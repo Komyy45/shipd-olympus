@@ -1,0 +1,1192 @@
+diff --git a/crates/biome_graphql_parser/tests/reparse_5a6e43.rs b/crates/biome_graphql_parser/tests/reparse_5a6e43.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/biome_graphql_parser/tests/reparse_5a6e43.rs
+@@ -0,0 +1,299 @@
++use biome_graphql_parser::{
++    AnchoredEdit, parse_graphql, reparse_graphql, reparse_graphql_multi, reparse_graphql_sequence,
++    reparse_graphql_str,
++};
++use biome_rowan::{Direction, Language, SyntaxNode, TextRange};
++
++fn dump_tree<L: Language>(node: &SyntaxNode<L>) -> String {
++    use std::fmt::Write;
++    let mut out = String::new();
++    for token in node.descendants_tokens(Direction::Next) {
++        let _ = write!(out, "{:?}@{:?}", token.kind(), token.text_range());
++        for piece in token.leading_trivia().pieces() {
++            let _ = write!(out, " L<{:?}:{:?}>", piece.kind(), piece.text());
++        }
++        let _ = write!(out, " {:?}", token.text_trimmed());
++        for piece in token.trailing_trivia().pieces() {
++            let _ = write!(out, " T<{:?}:{:?}>", piece.kind(), piece.text());
++        }
++        out.push('\n');
++    }
++    out
++}
++
++fn dump(text: &str) -> String {
++    dump_tree(&parse_graphql(text).syntax())
++}
++
++fn diagnostics_of(text: &str) -> Vec<String> {
++    parse_graphql(text)
++        .into_diagnostics()
++        .iter()
++        .map(|d| format!("{d:?}"))
++        .collect()
++}
++
++fn token_key<L: Language>(
++    root: &SyntaxNode<L>,
++    needle: &str,
++) -> biome_rowan::syntax::SyntaxElementKey {
++    root.descendants_tokens(Direction::Next)
++        .find(|token| token.text_trimmed() == needle)
++        .expect("token not found")
++        .key()
++}
++
++#[track_caller]
++fn check(old: &str, new: &str) -> (bool, TextRange) {
++    let prev = parse_graphql(old);
++    let reparse = reparse_graphql_str(&prev, old, new);
++
++    assert_eq!(
++        reparse.syntax().text_with_trivia().to_string(),
++        new,
++        "reparsed text does not equal the edited text\n old: {old:?}\n new: {new:?}"
++    );
++    assert_eq!(
++        dump_tree(&reparse.syntax()),
++        dump(new),
++        "incremental tree differs from a full reparse\n old: {old:?}\n new: {new:?}"
++    );
++    let incremental_diagnostics: Vec<String> =
++        reparse.diagnostics().iter().map(|d| format!("{d:?}")).collect();
++    assert_eq!(
++        incremental_diagnostics,
++        diagnostics_of(new),
++        "incremental diagnostics differ from a full reparse\n old: {old:?}\n new: {new:?}"
++    );
++
++    (reparse.reused(), reparse.changed_range())
++}
++
++#[test]
++fn a_localized_edit_reuses_and_matches_full_reparse() {
++    assert!(
++        check(
++            "query A { first } query B { second }",
++            "query A { fixst } query B { second }",
++        )
++        .0
++    );
++}
++
++#[test]
++fn editing_a_field_reuses_the_document_and_rebuilds_a_smaller_range() {
++    let old = "query A { first } query B { second }";
++    let new = "query A { fixst } query B { second }";
++    let prev = parse_graphql(old);
++    let reparse = reparse_graphql_str(&prev, old, new);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), new);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(new));
++    assert!(reparse.reused());
++    let doc = parse_graphql(new).syntax().text_range_with_trivia();
++    assert!(
++        reparse.changed_range().len() < doc.len(),
++        "a localized field edit should rebuild less than the whole document"
++    );
++}
++
++#[test]
++fn an_untouched_definition_keeps_its_identity_across_reparse() {
++    let old = "query A { first } query B { second }";
++    let new = "query A { fixst } query B { second }";
++
++    let prev = parse_graphql(old);
++    let before = token_key(&prev.syntax(), "second");
++
++    let reparse = reparse_graphql_str(&prev, old, new);
++    let after = token_key(&reparse.syntax(), "second");
++    assert!(before == after, "the untouched definition must keep its node identity after reuse");
++
++    let fresh = token_key(&parse_graphql(new).syntax(), "second");
++    assert!(before != fresh, "a full reparse allocates new nodes, so identity must differ");
++}
++
++#[test]
++fn dropping_a_closing_brace_falls_back_to_full() {
++    assert!(!check("query A { x } query B { y }", "query A { x  query B { y }").0);
++}
++
++#[test]
++fn adding_content_after_the_document_falls_back_to_full() {
++    assert!(!check("query A { x }", "query A { x } !").0);
++}
++
++#[test]
++fn a_no_op_edit_leaves_the_tree_unchanged() {
++    let (reused, changed) = check("query A { x }", "query A { x }");
++    assert!(reused);
++    assert_eq!(changed.len(), 0u32.into());
++}
++
++#[test]
++fn change_given_as_an_explicit_replaced_range() {
++    let old = "query A { first } query B { second }";
++    let offset = old.find("first").unwrap() as u32;
++    let edit = AnchoredEdit::new(TextRange::new(offset.into(), (offset + 5).into()), "fixst");
++    let new = edit.apply(old);
++
++    let prev = parse_graphql(old);
++    let reparse = reparse_graphql(&prev, old, edit);
++
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), new);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(&new));
++    assert!(reparse.reused());
++}
++
++#[test]
++fn multi_edits_reuse_the_untouched_definition_between_them() {
++    let old = "query A { aaa } query B { bbb } query C { ccc }";
++    let first = old.find("aaa").unwrap() as u32;
++    let third = old.find("ccc").unwrap() as u32;
++    let ea = AnchoredEdit::new(TextRange::new(first.into(), (first + 3).into()), "axa");
++    let ec = AnchoredEdit::new(TextRange::new(third.into(), (third + 3).into()), "cxc");
++    let expected = "query A { axa } query B { bbb } query C { cxc }";
++
++    let prev = parse_graphql(old);
++    let before = token_key(&prev.syntax(), "bbb");
++
++    let reparse = reparse_graphql_multi(&prev, old, &[ea, ec]);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), expected);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(expected));
++    let incremental_diagnostics: Vec<String> =
++        reparse.diagnostics().iter().map(|d| format!("{d:?}")).collect();
++    assert_eq!(incremental_diagnostics, diagnostics_of(expected));
++
++    let after = token_key(&reparse.syntax(), "bbb");
++    assert!(before == after, "the untouched middle definition must be reused across two edits");
++    let fresh = token_key(&parse_graphql(expected).syntax(), "bbb");
++    assert!(before != fresh, "a full reparse allocates new nodes");
++}
++
++#[test]
++fn a_sequence_of_edits_matches_a_full_reparse_of_the_final_text() {
++    let start = "query A { first } query B { second }";
++    let e1 = AnchoredEdit::between(start, "query A { fixst } query B { second }");
++    let mid = e1.apply(start);
++    let e2 = AnchoredEdit::between(&mid, "query A { fixst } query B { third }");
++    let final_text = e2.apply(&mid);
++
++    let prev = parse_graphql(start);
++    let reparse = reparse_graphql_sequence(&prev, start, &[e1, e2]);
++
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), final_text);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(&final_text));
++    let incremental_diagnostics: Vec<String> =
++        reparse.diagnostics().iter().map(|d| format!("{d:?}")).collect();
++    assert_eq!(incremental_diagnostics, diagnostics_of(&final_text));
++}
++
++#[test]
++fn strategy_distinguishes_no_change_reuse_and_full_reparse() {
++    let of = |old: &str, new: &str| reparse_graphql_str(&parse_graphql(old), old, new).strategy();
++    let noop = of("query A { first }", "query A { first }");
++    let localized = of(
++        "query A { first } query B { second }",
++        "query A { fixst } query B { second }",
++    );
++    let full = of("query A { x } query B { y }", "query A { x  query B { y }");
++    assert!(noop != localized, "no change and a localized reuse must differ");
++    assert!(noop != full, "no change and a full reparse must differ");
++    assert!(localized != full, "a localized reuse and a full reparse must differ");
++
++    // Being distinct is not enough: every edit must land in the category its kind of
++    // change calls for, so a misreported category cannot pass.
++    assert!(of("query A { x }", "query A { x }") == noop, "an identical edit changes nothing");
++    assert!(
++        of(
++            "query A { aaa } query B { bbb }",
++            "query A { aaa } query C { ccc } query B { bbb }",
++        ) == localized,
++        "inserting a whole definition rebuilds the enclosing construct"
++    );
++    assert!(
++        of("query A { x }", "query A { x } !") == full,
++        "adding content after the document reparses it"
++    );
++}
++
++#[test]
++fn a_diagnostic_after_a_reused_edit_is_kept_and_shifted() {
++    assert!(check("query A { aaa } query B { 123 }", "query A { aaaa } query B { 123 }").0);
++}
++
++#[test]
++fn a_diagnostic_before_the_edit_keeps_its_position() {
++    // The diagnostic sits in the first definition, ahead of the rebuilt one, so it is
++    // kept where it is and the edit still reuses the untouched structure.
++    assert!(check("query A { 123 } query B { bbb }", "query A { 123 } query B { bxb }").0);
++}
++
++#[test]
++fn a_diagnostic_overlapping_the_rebuilt_region_forces_a_full_reparse() {
++    assert!(!check("query A { aaa 123 } query B { bbb }", "query A { aaaa 123 } query B { bbb }").0);
++}
++
++#[test]
++fn an_empty_sequence_returns_the_previous_tree_unchanged() {
++    let old = "query A { x }";
++    let prev = parse_graphql(old);
++    let reparse = reparse_graphql_sequence(&prev, old, &[]);
++    assert!(reparse.reused());
++    assert_eq!(reparse.changed_range().len(), 0u32.into());
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), old);
++}
++
++#[test]
++fn inserting_a_whole_definition_reuses_the_rest_of_the_document() {
++    // Adding a definition falls between two definitions, so the definition list is the
++    // enclosing construct that gets rebuilt while the rest of the document is reused.
++    assert!(
++        check(
++            "query A { aaa } query B { bbb }",
++            "query A { aaa } query C { ccc } query B { bbb }",
++        )
++        .0
++    );
++}
++
++#[test]
++fn removing_a_whole_definition_reuses_the_rest_of_the_document() {
++    assert!(
++        check(
++            "query A { aaa } query B { bbb } query C { ccc }",
++            "query A { aaa } query C { ccc }",
++        )
++        .0
++    );
++    // Removing the trailing definition truncates the end of the document instead of
++    // changing its interior, so reuse is not promised there. The result must still equal
++    // a fresh parse.
++    check("query A { aaa } query B { bbb }", "query A { aaa }");
++}
++
++#[test]
++fn appending_a_definition_after_the_document_falls_back_to_full() {
++    // A new trailing definition is content added after the previous document.
++    assert!(!check("query A { aaa }", "query A { aaa } query C { ccc }").0);
++}
++
++#[test]
++fn a_full_reparse_reports_the_whole_document_as_rebuilt() {
++    for (old, new) in [
++        ("query A { x } query B { y }", "query A { x  query B { y }"),
++        ("query A { x }", "query A { x } !"),
++    ] {
++        let reparse = reparse_graphql_str(&parse_graphql(old), old, new);
++        assert!(!reparse.reused(), "expected a full reparse
++ old: {old:?}
++ new: {new:?}");
++        let document = parse_graphql(new).syntax().text_range_with_trivia();
++        assert_eq!(
++            reparse.changed_range(),
++            document,
++            "a full reparse must report the whole document as rebuilt
++ old: {old:?}
++ new: {new:?}"
++        );
++    }
++}
+diff --git a/crates/biome_json_parser/tests/reparse_01e005.rs b/crates/biome_json_parser/tests/reparse_01e005.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/biome_json_parser/tests/reparse_01e005.rs
+@@ -0,0 +1,652 @@
++use biome_json_parser::{
++    AnchoredEdit, JsonParserOptions, parse_json, reparse_json, reparse_json_multi,
++    reparse_json_sequence, reparse_json_str,
++};
++use biome_rowan::{Direction, Language, SyntaxNode, TextRange};
++
++fn dump_tree<L: Language>(node: &SyntaxNode<L>) -> String {
++    use std::fmt::Write;
++    let mut out = String::new();
++    for token in node.descendants_tokens(Direction::Next) {
++        let _ = write!(out, "{:?}@{:?}", token.kind(), token.text_range());
++        for piece in token.leading_trivia().pieces() {
++            let _ = write!(out, " L<{:?}:{:?}>", piece.kind(), piece.text());
++        }
++        let _ = write!(out, " {:?}", token.text_trimmed());
++        for piece in token.trailing_trivia().pieces() {
++            let _ = write!(out, " T<{:?}:{:?}>", piece.kind(), piece.text());
++        }
++        out.push('\n');
++    }
++    out
++}
++
++fn dump_with(text: &str, options: JsonParserOptions) -> String {
++    dump_tree(&parse_json(text, options).syntax())
++}
++
++fn dump(text: &str) -> String {
++    dump_with(text, JsonParserOptions::default())
++}
++
++fn diagnostics_with(text: &str, options: JsonParserOptions) -> Vec<String> {
++    parse_json(text, options)
++        .into_diagnostics()
++        .iter()
++        .map(|d| format!("{d:?}"))
++        .collect()
++}
++
++fn diagnostics_of(text: &str) -> Vec<String> {
++    diagnostics_with(text, JsonParserOptions::default())
++}
++
++fn token_key<L: Language>(
++    root: &SyntaxNode<L>,
++    needle: &str,
++) -> biome_rowan::syntax::SyntaxElementKey {
++    root.descendants_tokens(Direction::Next)
++        .find(|token| token.text_trimmed() == needle)
++        .expect("token not found")
++        .key()
++}
++
++#[track_caller]
++fn check_with(old: &str, new: &str, options: JsonParserOptions) -> (bool, TextRange) {
++    let prev = parse_json(old, options);
++    let reparse = reparse_json_str(&prev, old, new, options);
++
++    let incremental = reparse.syntax();
++    assert_eq!(
++        incremental.text_with_trivia().to_string(),
++        new,
++        "reparsed text does not equal the edited text\n old: {old:?}\n new: {new:?}"
++    );
++    assert_eq!(
++        dump_tree(&incremental),
++        dump_with(new, options),
++        "incremental tree differs from a full reparse\n old: {old:?}\n new: {new:?}"
++    );
++
++    let incremental_diagnostics: Vec<String> =
++        reparse.diagnostics().iter().map(|d| format!("{d:?}")).collect();
++    assert_eq!(
++        incremental_diagnostics,
++        diagnostics_with(new, options),
++        "incremental diagnostics differ from a full reparse\n old: {old:?}\n new: {new:?}"
++    );
++
++    (reparse.reused(), reparse.changed_range())
++}
++
++#[track_caller]
++fn check(old: &str, new: &str) -> (bool, TextRange) {
++    check_with(old, new, JsonParserOptions::default())
++}
++
++#[test]
++fn replacing_a_scalar_inside_an_object_matches_full_reparse() {
++    assert!(check(r#"{ "a": 1 }"#, r#"{ "a": 2 }"#).0);
++}
++
++#[test]
++fn editing_a_string_interior_matches_full_reparse() {
++    assert!(check(r#"{ "key": 1 }"#, r#"{ "kez": 1 }"#).0);
++}
++
++#[test]
++fn growing_a_number_interior_matches_full_reparse() {
++    assert!(check(r#"{ "a": 1009 }"#, r#"{ "a": 1239 }"#).0);
++}
++
++#[test]
++fn inserting_a_member_reuses_the_rest_of_the_document() {
++    assert!(check(r#"{ "a": 1 }"#, r#"{ "a": 1, "b": 2 }"#).0);
++}
++
++#[test]
++fn deleting_an_array_element_reuses_the_rest_of_the_document() {
++    assert!(check(r#"[ 1, 2, 3 ]"#, r#"[ 1, 3 ]"#).0);
++}
++
++#[test]
++fn nested_edit_reuses_the_smallest_enclosing_structure() {
++    let old = r#"{ "outer": { "inner": 1 }, "tail": [ 9, 9 ] }"#;
++    let new = r#"{ "outer": { "inner": 2 }, "tail": [ 9, 9 ] }"#;
++    let (reused, changed) = check(old, new);
++    assert!(reused);
++    assert!(
++        changed.len() > 0u32.into(),
++        "changed_range should be non-empty for a localized edit: {changed:?}"
++    );
++}
++
++#[test]
++fn outer_whitespace_around_a_reparsed_value_is_preserved() {
++    assert!(check("  { \"a\": 1 }\n\n", "  { \"a\": 2 }\n\n").0);
++}
++
++#[test]
++fn interior_whitespace_is_recomputed_consistently() {
++    check(r#"{ "a":    1 }"#, r#"{ "a":    2 }"#);
++    check(r#"[ 1 ,  2 ]"#, r#"[ 1 ,  20 ]"#);
++}
++
++#[test]
++fn brace_inserted_inside_a_string_stays_in_the_string() {
++    check(r#"{ "a": "x" }"#, r#"{ "a": "x}" }"#);
++    check(r#"{ "a": "x" }"#, r#"{ "a": "x{[" }"#);
++}
++
++#[test]
++fn quote_inserted_inside_a_string_changes_token_boundaries() {
++    check(r#"{ "a": "xy" }"#, r#"{ "a": "x"y" }"#);
++}
++
++#[test]
++fn deleting_a_closing_bracket_falls_back_and_stays_correct() {
++    assert!(!check(r#"{ "a": [ 1, 2 ] }"#, r#"{ "a": [ 1, 2  }"#).0);
++}
++
++#[test]
++fn deleting_a_separator_comma_falls_back_and_stays_correct() {
++    assert!(!check(r#"{ "a": 1, "b": 2 }"#, r#"{ "a": 1 "b": 2 }"#).0);
++}
++
++#[test]
++fn editing_near_a_preexisting_error_matches_full_reparse() {
++    check(r#"{ "a": 1 "b": 2 }"#, r#"{ "a": 9 "b": 2 }"#);
++}
++
++#[test]
++fn splitting_a_number_into_two_tokens_falls_back() {
++    assert!(!check(r#"{ "a": 12 }"#, r#"{ "a": 1 2 }"#).0);
++}
++
++#[test]
++fn appending_after_the_root_reparses_fully() {
++    assert!(!check(r#"[ 1 ]"#, r#"[ 1 ] 2"#).0);
++    check(r#"{ "a": 1 }"#, r#"{ "a": 1 } "#);
++}
++
++#[test]
++fn editing_a_top_level_scalar_matches_full_reparse() {
++    check("123", "124");
++}
++
++#[test]
++fn no_op_edit_leaves_the_tree_unchanged() {
++    let (reused, changed) = check(r#"{ "a": 1 }"#, r#"{ "a": 1 }"#);
++    assert!(reused);
++    assert_eq!(changed.len(), 0u32.into());
++
++    let options = JsonParserOptions::default();
++    let old = r#"{ "a": 1 }"#;
++    let offset = old.find('1').unwrap() as u32;
++    let edit = AnchoredEdit::new(TextRange::new(offset.into(), (offset + 1).into()), "1");
++    let prev = parse_json(old, options);
++    let reparse = reparse_json(&prev, old, edit, options);
++    assert!(reparse.reused());
++    assert_eq!(reparse.changed_range().len(), 0u32.into());
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), old);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(old));
++}
++
++#[test]
++fn deeply_nested_localized_edit_matches_full_reparse() {
++    let old = r#"{ "a": { "b": { "c": [ 1, { "d": 5 } ] } } }"#;
++    let new = r#"{ "a": { "b": { "c": [ 1, { "d": 6 } ] } } }"#;
++    assert!(check(old, new).0);
++}
++
++#[test]
++fn an_unaffected_sibling_keeps_its_identity_across_reparse() {
++    let options = JsonParserOptions::default();
++    let old = r#"{ "outer": { "inner": 1 }, "tail": [ 9, 9 ] }"#;
++    let new = r#"{ "outer": { "inner": 2 }, "tail": [ 9, 9 ] }"#;
++
++    let prev = parse_json(old, options);
++    let before = token_key(&prev.syntax(), r#""tail""#);
++
++    let reparse = reparse_json_str(&prev, old, new, options);
++    let after = token_key(&reparse.syntax(), r#""tail""#);
++    assert!(before == after, "the untouched sibling must keep its node identity after reuse");
++
++    let fresh = token_key(&parse_json(new, options).syntax(), r#""tail""#);
++    assert!(before != fresh, "a full reparse allocates new nodes, so identity must differ");
++}
++
++#[test]
++fn editing_multibyte_content_matches_full_reparse() {
++    check("{ \"a\": \"caf\u{00e9}\", \"b\": 1 }", "{ \"a\": \"cafe\", \"b\": 1 }");
++    check("{ \"a\": \"x\" }", "{ \"a\": \"x\u{00e9}y\" }");
++    check("[ \"\u{1F600}\", 2 ]", "[ \"\u{1F600}\", 3 ]");
++    check("{ \"na\u{00ef}ve\": 1 }", "{ \"na\u{00ef}ve\": 2 }");
++}
++
++#[test]
++fn editing_one_array_element_reuses_every_sibling() {
++    let options = JsonParserOptions::default();
++    let old = r#"[ { "k": 1 }, { "k": 2 }, { "k": 3 }, { "k": 4 }, { "k": 5 } ]"#;
++    let new = r#"[ { "k": 1 }, { "k": 2 }, { "k": 9 }, { "k": 4 }, { "k": 5 } ]"#;
++
++    let prev = parse_json(old, options);
++    let reparse = reparse_json_str(&prev, old, new, options);
++    let fresh = parse_json(new, options);
++
++    for value in ["1", "2", "4", "5"] {
++        assert!(
++            token_key(&prev.syntax(), value) == token_key(&reparse.syntax(), value),
++            "sibling {value} must keep its identity after reuse"
++        );
++        assert!(
++            token_key(&prev.syntax(), value) != token_key(&fresh.syntax(), value),
++            "a fresh parse must not share sibling identity"
++        );
++    }
++}
++
++#[test]
++fn an_edit_nested_several_levels_deep_reuses_the_untouched_top_level_elements() {
++    let options = JsonParserOptions::default();
++    let old = r#"[ { "a": 1 }, { "b": [ 10, 20, 30 ] }, { "c": 3 } ]"#;
++    let new = r#"[ { "a": 1 }, { "b": [ 10, 22, 30 ] }, { "c": 3 } ]"#;
++    check(old, new);
++
++    let prev = parse_json(old, options);
++    let reparse = reparse_json_str(&prev, old, new, options);
++    let fresh = parse_json(new, options);
++    for value in ["1", "3"] {
++        assert!(
++            token_key(&prev.syntax(), value) == token_key(&reparse.syntax(), value),
++            "untouched top-level element {value} must keep its identity"
++        );
++        assert!(
++            token_key(&prev.syntax(), value) != token_key(&fresh.syntax(), value),
++            "a fresh parse must not share identity"
++        );
++    }
++}
++
++#[test]
++fn structural_and_lexical_edits_all_match_a_full_reparse() {
++    assert!(!check("[ 1, 2, 3 ]", "[ 1 2, 3 ]").0);
++    assert!(!check(r#"{ "a": 1 }"#, r#"{ "a": 1 "#).0);
++    assert!(check(r#"[ "ab" ]"#, r#"[ "a\"b" ]"#).0);
++    assert!(check(r#"[ "a" ]"#, r#"[ "a}" ]"#).0);
++    assert!(check("[ 1, 2 ]", "[ 1, 9, 2 ]").0);
++    assert!(check("[ 1, 2, 3 ]", "[ 1, 3 ]").0);
++}
++
++#[test]
++fn a_distant_region_keeps_its_identity_through_a_batch_of_edits() {
++    let options = JsonParserOptions::default();
++    let start = r#"[ { "a": 1 }, { "z": 9 } ]"#;
++    let e1 = AnchoredEdit::between(start, r#"[ { "a": 2 }, { "z": 9 } ]"#);
++    let mid = e1.apply(start);
++    let e2 = AnchoredEdit::between(&mid, r#"[ { "a": 7 }, { "z": 9 } ]"#);
++    let final_text = e2.apply(&mid);
++
++    let prev = parse_json(start, options);
++    let before = token_key(&prev.syntax(), "9");
++
++    let reparse = reparse_json_sequence(&prev, start, &[e1, e2], options);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), final_text);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(&final_text));
++
++    let after = token_key(&reparse.syntax(), "9");
++    assert!(before == after, "the distant region must keep its identity through the whole batch");
++
++    let fresh = token_key(&parse_json(&final_text, options).syntax(), "9");
++    assert!(before != fresh, "a fresh parse must not share identity");
++}
++
++#[test]
++fn an_empty_sequence_returns_the_previous_tree_unchanged() {
++    let options = JsonParserOptions::default();
++    let old = r#"{ "a": 1 }"#;
++    let prev = parse_json(old, options);
++    let reparse = reparse_json_sequence(&prev, old, &[], options);
++    assert!(reparse.reused());
++    assert_eq!(reparse.changed_range().len(), 0u32.into());
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), old);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(old));
++}
++
++#[test]
++fn multi_edits_at_both_ends_match_a_full_reparse() {
++    let options = JsonParserOptions::default();
++    let old = r#"[ { "k": 1 }, { "k": 2 }, { "k": 3 }, { "k": 4 }, { "k": 5 } ]"#;
++    let first = (old.find(": 1").unwrap() + 2) as u32;
++    let last = (old.rfind(": 5").unwrap() + 2) as u32;
++    let e1 = AnchoredEdit::new(TextRange::new(first.into(), (first + 1).into()), "100");
++    let e5 = AnchoredEdit::new(TextRange::new(last.into(), (last + 1).into()), "500");
++    let expected = r#"[ { "k": 100 }, { "k": 2 }, { "k": 3 }, { "k": 4 }, { "k": 500 } ]"#;
++
++    let prev = parse_json(old, options);
++    let reparse = reparse_json_multi(&prev, old, &[e1, e5], options);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), expected);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(expected));
++    let diagnostics: Vec<String> =
++        reparse.diagnostics().iter().map(|d| format!("{d:?}")).collect();
++    assert_eq!(diagnostics, diagnostics_of(expected));
++    assert!(reparse.reused());
++}
++
++#[test]
++fn multi_edits_reuse_every_region_between_them() {
++    let options = JsonParserOptions::default();
++    let old = r#"[ { "k": 1 }, { "k": 2 }, { "k": 3 }, { "k": 4 }, { "k": 5 } ]"#;
++    let first = (old.find(": 1").unwrap() + 2) as u32;
++    let last = (old.rfind(": 5").unwrap() + 2) as u32;
++    let e1 = AnchoredEdit::new(TextRange::new(first.into(), (first + 1).into()), "9");
++    let e5 = AnchoredEdit::new(TextRange::new(last.into(), (last + 1).into()), "8");
++    let expected = r#"[ { "k": 9 }, { "k": 2 }, { "k": 3 }, { "k": 4 }, { "k": 8 } ]"#;
++
++    let prev = parse_json(old, options);
++    let reparse = reparse_json_multi(&prev, old, &[e1, e5], options);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), expected);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(expected));
++
++    let fresh = parse_json(expected, options);
++    for value in ["2", "3", "4"] {
++        assert!(
++            token_key(&prev.syntax(), value) == token_key(&reparse.syntax(), value),
++            "middle element {value} must be reused across two edits"
++        );
++        assert!(
++            token_key(&prev.syntax(), value) != token_key(&fresh.syntax(), value),
++            "a fresh parse must not share identity"
++        );
++    }
++}
++
++#[test]
++fn editing_a_delimited_array_element_reuses_its_siblings() {
++    assert!(check(r#"[ 1, { "k": 5 }, 3 ]"#, r#"[ 1, { "k": 6 }, 3 ]"#).0);
++}
++
++#[test]
++fn editing_a_member_with_an_object_value_reuses_other_members() {
++    assert!(check(r#"{ "a": { "x": 1 }, "b": 2 }"#, r#"{ "a": { "x": 9 }, "b": 2 }"#).0);
++}
++
++#[test]
++fn a_diagnostic_overlapping_the_rebuilt_region_forces_a_full_reparse() {
++    assert!(!check(r#"{ "a": [ 1 2 ] }"#, r#"{ "a": [ 9 2 ] }"#).0);
++}
++
++#[test]
++fn list_element_reuse_holds_with_a_trailing_error() {
++    assert!(check(r#"[ { "k": 5 }, "tail", [ 1 2 ] ]"#, r#"[ { "k": 555 }, "tail", [ 1 2 ] ]"#).0);
++}
++
++#[test]
++fn error_after_a_reused_edit_is_kept_and_shifted() {
++    assert!(check(r#"{ "a": "x", "b": [ 1 2 ] }"#, r#"{ "a": "xyz", "b": [ 1 2 ] }"#).0);
++}
++
++#[test]
++fn error_after_a_same_length_edit_is_kept() {
++    assert!(check(r#"{ "a": "name", "b": [ 1 2 ] }"#, r#"{ "a": "naam", "b": [ 1 2 ] }"#).0);
++}
++
++#[test]
++fn a_sequence_of_edits_matches_a_full_reparse_of_the_final_text() {
++    let options = JsonParserOptions::default();
++    let start = r#"{ "a": 1, "b": 2 }"#;
++
++    let e1 = AnchoredEdit::between(start, r#"{ "a": 1, "b": 2, "c": 3 }"#);
++    let mid = e1.apply(start);
++    let e2 = AnchoredEdit::between(&mid, r#"{ "a": 1, "b": 20, "c": 3 }"#);
++    let final_text = e2.apply(&mid);
++
++    let prev = parse_json(start, options);
++    let reparse = reparse_json_sequence(&prev, start, &[e1, e2], options);
++
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), final_text);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(&final_text));
++}
++
++#[test]
++fn a_diagnostic_before_the_edit_keeps_its_position() {
++    assert!(check(r#"[ [ 1 2 ], { "k": 5 } ]"#, r#"[ [ 1 2 ], { "k": 6 } ]"#).0);
++}
++
++#[test]
++fn change_given_as_an_explicit_replaced_range() {
++    let options = JsonParserOptions::default();
++    let old = r#"{ "a": { "x": 1 }, "b": 2 }"#;
++    let offset = old.find('1').unwrap() as u32;
++    let edit = AnchoredEdit::new(TextRange::new(offset.into(), (offset + 1).into()), "9");
++    let new = edit.apply(old);
++
++    let prev = parse_json(old, options);
++    let reparse = reparse_json(&prev, old, edit, options);
++
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), new);
++    assert_eq!(dump_tree(&reparse.syntax()), dump(&new));
++    assert!(reparse.reused());
++}
++
++#[test]
++fn strategy_reports_four_distinct_categories() {
++    let options = JsonParserOptions::default();
++    let of = |old: &str, new: &str| {
++        reparse_json_str(&parse_json(old, options), old, new, options).strategy()
++    };
++
++    // One representative edit per category the result is required to report.
++    let no_change = of(r#"{ "a": 1 }"#, r#"{ "a": 1 }"#);
++    let relexed_token = of(r#"{ "a": 1009 }"#, r#"{ "a": 1239 }"#);
++    let rebuilt_construct = of(r#"{ "a": 1 }"#, r#"{ "a": 1, "b": 2 }"#);
++    let full_reparse = of(r#"[ 1 ]"#, r#"[ 1 ] 2"#);
++
++    let all = [no_change, relexed_token, rebuilt_construct, full_reparse];
++    for (i, left) in all.iter().enumerate() {
++        for right in &all[i + 1..] {
++            assert!(left != right, "the four strategy categories must be distinct");
++        }
++    }
++
++    // Being distinct is not enough: every edit must land in the category its kind of
++    // change calls for, so a misreported category cannot pass.
++    assert!(of(r#"[ 1 ]"#, r#"[ 1 ]"#) == no_change, "an identical edit changes nothing");
++    assert!(
++        of(r#"{ "key": 1 }"#, r#"{ "kez": 1 }"#) == relexed_token,
++        "an edit inside a string literal that stays one token relexes that token"
++    );
++    assert!(
++        of(r#"[ 1, 2, 3 ]"#, r#"[ 1, 3 ]"#) == rebuilt_construct,
++        "removing a whole element rebuilds the enclosing construct"
++    );
++    assert!(
++        of(r#"{ "a": { "b": 1 }, "c": 2 }"#, r#"{ "a": { "b": 1, "d": 3 }, "c": 2 }"#)
++            == rebuilt_construct,
++        "a nested member insertion rebuilds the enclosing construct"
++    );
++    assert!(
++        of(r#"{ "a": 1, "b": 2 }"#, r#"{ "a": 1 "b": 2 }"#) == full_reparse,
++        "fusing two values by deleting the comma between them reparses the document"
++    );
++    assert!(
++        of(r#"{ "a": 12 }"#, r#"{ "a": 1 2 }"#) == full_reparse,
++        "splitting a literal reparses the document"
++    );
++}
++
++#[test]
++fn a_token_edit_rebuilds_a_smaller_range_than_a_structural_edit() {
++    let options = JsonParserOptions::default();
++    let old = r#"{ "a": 1009 }"#;
++    let token = reparse_json_str(&parse_json(old, options), old, r#"{ "a": 1239 }"#, options);
++    let structural = reparse_json_str(&parse_json(old, options), old, r#"{ "a": 1009, "b": 2 }"#, options);
++    assert!(token.reused() && structural.reused());
++    assert!(
++        token.changed_range().len() < structural.changed_range().len(),
++        "a token relex should rebuild a smaller range than a structural rebuild"
++    );
++}
++
++#[test]
++fn parser_options_are_threaded_through_incremental_reparsing() {
++    let comments = JsonParserOptions::default().with_allow_comments();
++    let strict = JsonParserOptions::default();
++
++    // Guard against a vacuous test: the option must really change how this text parses,
++    // otherwise the equivalence checks below would hold for any implementation.
++    let commented = "{\n  // note\n  \"key\": 1\n}";
++    assert!(
++        diagnostics_with(commented, comments).is_empty(),
++        "a comment should parse cleanly when comments are allowed"
++    );
++    assert!(
++        !diagnostics_with(commented, strict).is_empty(),
++        "a comment should be an error when comments are disallowed"
++    );
++
++    // A same-kind literal edit sitting next to comments must stay reusable and match a
++    // fresh parse of the edited text under the same options.
++    assert!(check_with("{ /* keep */ \"a\": 1009 }", "{ /* keep */ \"a\": 1239 }", comments).0);
++
++    // Editing a string interior below a line comment.
++    assert!(check_with(commented, "{\n  // note\n  \"kez\": 1\n}", comments).0);
++
++    // The very same edit under strict options keeps its own comment diagnostics and must
++    // still equal a fresh strict parse. Reuse is not required here, only equivalence.
++    check_with(commented, "{\n  // note\n  \"kez\": 1\n}", strict);
++
++    // Trailing commas behave the same way: allowed, the edit stays localized.
++    let trailing = JsonParserOptions::default().with_allow_trailing_commas();
++    assert!(check_with("[ 1, 2, ]", "[ 1, 3, ]", trailing).0);
++    assert!(
++        diagnostics_with("[ 1, 2, ]", trailing).is_empty()
++            && !diagnostics_with("[ 1, 2, ]", strict).is_empty(),
++        "the trailing-comma option must change how this text parses"
++    );
++}
++
++#[test]
++fn parser_options_reach_every_json_reparse_helper() {
++    let options = JsonParserOptions::default().with_allow_comments();
++    let old = "[ /* a */ 1, 2, /* b */ 3 ]";
++
++    // The plain helper, taking a single AnchoredEdit.
++    let offset = old.find('2').unwrap() as u32;
++    let edit = AnchoredEdit::new(TextRange::new(offset.into(), (offset + 1).into()), "9");
++    let expected = edit.apply(old);
++    let reparse = reparse_json(&parse_json(old, options), old, edit, options);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), expected);
++    assert_eq!(dump_tree(&reparse.syntax()), dump_with(&expected, options));
++    assert!(reparse.diagnostics().is_empty() && diagnostics_with(&expected, options).is_empty());
++
++    // The _multi helper, taking disjoint edits anchored in the original text.
++    let first = old.find('1').unwrap() as u32;
++    let third = old.find('3').unwrap() as u32;
++    let e1 = AnchoredEdit::new(TextRange::new(first.into(), (first + 1).into()), "7");
++    let e3 = AnchoredEdit::new(TextRange::new(third.into(), (third + 1).into()), "8");
++    let expected = "[ /* a */ 7, 2, /* b */ 8 ]";
++    let reparse = reparse_json_multi(&parse_json(old, options), old, &[e1, e3], options);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), expected);
++    assert_eq!(dump_tree(&reparse.syntax()), dump_with(expected, options));
++    assert_eq!(
++        reparse.diagnostics().iter().map(|d| format!("{d:?}")).collect::<Vec<_>>(),
++        diagnostics_with(expected, options)
++    );
++
++    // The _sequence helper, taking sequential edits.
++    let mid = "[ /* a */ 5, 2, /* b */ 3 ]";
++    let final_text = "[ /* a */ 5, 6, /* b */ 3 ]";
++    let s1 = AnchoredEdit::between(old, mid);
++    let s2 = AnchoredEdit::between(mid, final_text);
++    let reparse = reparse_json_sequence(&parse_json(old, options), old, &[s1, s2], options);
++    assert_eq!(reparse.syntax().text_with_trivia().to_string(), final_text);
++    assert_eq!(dump_tree(&reparse.syntax()), dump_with(final_text, options));
++    assert_eq!(
++        reparse.diagnostics().iter().map(|d| format!("{d:?}")).collect::<Vec<_>>(),
++        diagnostics_with(final_text, options)
++    );
++}
++
++#[test]
++fn a_full_reparse_reports_the_whole_document_as_rebuilt() {
++    let options = JsonParserOptions::default();
++    // When an edit cannot be localized the whole document is rebuilt, so the reported
++    // rebuilt range must span it exactly.
++    for (old, new) in [
++        (r#"{ "a": 1, "b": 2 }"#, r#"{ "a": 1 "b": 2 }"#),
++        (r#"{ "a": 12 }"#, r#"{ "a": 1 2 }"#),
++        (r#"[ 1 ]"#, r#"[ 1 ] 2"#),
++    ] {
++        let reparse = reparse_json_str(&parse_json(old, options), old, new, options);
++        assert!(!reparse.reused(), "expected a full reparse
++ old: {old:?}
++ new: {new:?}");
++        let document = parse_json(new, options).syntax().text_range_with_trivia();
++        assert_eq!(
++            reparse.changed_range(),
++            document,
++            "a full reparse must report the whole document as rebuilt
++ old: {old:?}
++ new: {new:?}"
++        );
++    }
++}
++
++#[test]
++fn the_metavariables_option_is_threaded_through_incremental_reparsing() {
++    let meta = JsonParserOptions::default().allow_metavariables();
++    let strict = JsonParserOptions::default();
++
++    // A GritQL metavariable only lexes as its own token when the option is enabled, so the
++    // same text must produce different token streams under the two option sets. Without
++    // this the checks below would hold for an implementation that ignored the options.
++    let old = "{ \"a\": \u{00b5}foo, \"b\": 1 }";
++    assert_ne!(
++        dump_with(old, meta),
++        dump_with(old, strict),
++        "allow_metavariables must change how this text lexes"
++    );
++
++    // Under either option set the incremental result must equal a fresh parse of the
++    // edited text, token dump and diagnostics included.
++    let new = "{ \"a\": \u{00b5}foo, \"b\": 2 }";
++    check_with(old, new, meta);
++    check_with(old, new, strict);
++
++    // An edit strictly inside a string literal beside the metavariable stays reusable.
++    assert!(check_with(old, "{ \"z\": \u{00b5}foo, \"b\": 1 }", meta).0);
++}
++
++#[test]
++fn a_token_edit_rebuilds_no_more_than_that_token() {
++    let options = JsonParserOptions::default();
++    // An edit that stays inside one literal of the same kind rebuilds only that token,
++    // so the rebuilt range must cover that token and reach no further.
++    for (old, new, token_text) in [
++        (r#"{ "a": 1009 }"#, r#"{ "a": 1239 }"#, "1239"),
++        (r#"{ "key": 1 }"#, r#"{ "kez": 1 }"#, r#""kez""#),
++        (r#"[ "ab", 7 ]"#, r#"[ "axb", 7 ]"#, r#""axb""#),
++    ] {
++        let reparse = reparse_json_str(&parse_json(old, options), old, new, options);
++        assert!(reparse.reused(), "a same-kind literal edit reuses the tree: {new:?}");
++        let changed = reparse.changed_range();
++
++        let fresh = parse_json(new, options).syntax();
++        let token = fresh
++            .descendants_tokens(Direction::Next)
++            .find(|token| token.text_trimmed() == token_text)
++            .expect("the relexed token");
++
++        assert!(
++            changed.contains_range(token.text_trimmed_range()),
++            "the rebuilt range must cover the relexed token: {changed:?} vs {:?}",
++            token.text_trimmed_range()
++        );
++        assert!(
++            token.text_range().contains_range(changed),
++            "the rebuilt range must not reach past the relexed token: {changed:?} vs {:?}",
++            token.text_range()
++        );
++    }
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,226 @@
++#!/usr/bin/env bash
++# Test runner for the incremental-reparse feature.
++#
++# Usage:
++#   test.sh base                       run the existing crate baseline tests
++#   test.sh new                        run the patch-added behavioral tests
++#   test.sh --output_path <p> base|new write the JUnit report to <p>
++#
++# The incremental reparse feature is shared infrastructure used by more than one language
++# parser, so both the JSON and GraphQL crates are exercised. base runs each crate's
++# existing library unit tests (present on the clean repository); new runs only the
++# behavioral test targets added by the test patch. The runner emits a JUnit XML report
++# with at least one <testcase>, scrubs stale reports before running, and propagates the
++# runner's exit status. The report lists exactly the real tests the runner reported; if
++# none were produced (for example a compile error) it emits a single skipped placeholder,
++# never a named failure, leaving the exit status as the source of truth. The report is
++# generated with python or awk, so it never hard-depends on either.
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift ;;
++    base|new) MODE="$1"; shift ;;
++    *) echo "unknown arg: $1" >&2; exit 2 ;;
++  esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <p>] base|new" >&2; exit 2; }
++
++REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
++cd "$REPO_ROOT" || exit 2
++
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="$REPO_ROOT/report.xml"
++
++# Locate the Rust toolchain, probing the common locations.
++CARGO=""
++for candidate in "${CARGO_HOME:-}/bin/cargo" "$HOME/.cargo/bin/cargo" \
++                 /usr/local/cargo/bin/cargo /usr/local/bin/cargo /usr/bin/cargo; do
++  if [ -n "$candidate" ] && [ -x "$candidate" ]; then CARGO="$candidate"; break; fi
++done
++if [ -z "$CARGO" ] && command -v cargo >/dev/null 2>&1; then CARGO="$(command -v cargo)"; fi
++
++# Scrub stale reports at every plausible location before running.
++rm -f "$OUTPUT_PATH" "$REPO_ROOT/report.xml" 2>/dev/null || true
++
++# Writes a placeholder report with a single skipped case. Used only when the runner
++# produced no parseable per-test results (for example a compile error). The synthesized
++# case is reported as skipped rather than as a named failure, so it never masquerades as
++# one of the suite's real tests; the runner's exit status remains the source of truth for
++# success or failure.
++write_skipped_report() {
++  local name="$1" msg="$2"
++  mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null || true
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo '<testsuites>'
++    echo "  <testsuite name=\"$SUITE\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\">"
++    echo "    <testcase name=\"$name\" classname=\"$SUITE\"><skipped message=\"$msg\"/></testcase>"
++    echo '  </testsuite>'
++    echo '</testsuites>'
++  } > "$OUTPUT_PATH"
++}
++
++SUITE="reparse"
++if [ -z "$CARGO" ]; then
++  write_skipped_report "toolchain" "cargo not found"
++  exit 127
++fi
++
++# Select the targets. The incremental reparse feature is shared infrastructure used by
++# more than one language parser, so both the JSON and GraphQL crates are exercised. base
++# runs each crate's existing library unit tests; new runs only the behavioral test
++# targets added by the test patch. Each entry is "<crate> <cargo test selector>".
++case "$MODE" in
++  base)
++    TARGETS=("biome_json_parser --lib" "biome_graphql_parser --lib")
++    SUITE="baseline"
++    ;;
++  new)
++    TARGETS=("biome_json_parser --test reparse_01e005" "biome_graphql_parser --test reparse_5a6e43")
++    SUITE="reparse"
++    ;;
++esac
++
++# Run every target, appending each runner's output. The exit status is the first
++# non-zero status seen, so a failure in any crate fails the whole run.
++RAW="$(mktemp)"
++STATUS=0
++for entry in "${TARGETS[@]}"; do
++  # word-split "<crate> <selector...>" into cargo arguments intentionally
++  # shellcheck disable=SC2086
++  "$CARGO" test --offline -p $entry -- --test-threads=1 >> "$RAW" 2>&1
++  rc=$?
++  [ "$rc" -ne 0 ] && [ "$STATUS" -eq 0 ] && STATUS="$rc"
++done
++cat "$RAW"
++
++# Translate libtest output into a JUnit report: one <testcase> per
++# "test NAME ... ok|FAILED|ignored" line. Real test names are plain Rust identifiers, so
++# no XML escaping is required. When no per-test results are parsed (for example a compile
++# error), a single skipped placeholder is emitted rather than a named failure, so it is
++# never mistaken for one of the suite's real tests; the runner's exit status remains the
++# source of truth.
++#
++# python3 is used when present and awk otherwise, so there is no hard dependency on
++# either. Both parse identically: the test name is the second whitespace field and the
++# result is the word after "...", which tolerates trailing timing output and carriage
++# returns.
++if command -v python3 >/dev/null 2>&1; then
++  python3 - "$RAW" "$OUTPUT_PATH" "$SUITE" "$STATUS" <<'PY'
++import sys, re
++raw, out, suite, status = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
++lines = open(raw, encoding="utf-8", errors="replace").read().splitlines()
++cases = []
++for line in lines:
++    parts = line.split()
++    if len(parts) >= 4 and parts[0] == "test" and parts[2] == "..." and parts[3] in ("ok", "FAILED", "ignored"):
++        cases.append((parts[1], parts[3]))
++# Capture each failing test's panic/assertion block, printed by libtest as
++# "---- <name> stdout ----" followed by the message and panic location.
++details = {}
++i = 0
++while i < len(lines):
++    m = re.match(r'^---- (\S+) stdout ----', lines[i])
++    if m:
++        name = m.group(1)
++        i += 1
++        buf = []
++        while i < len(lines) and not lines[i].startswith('---- ') \
++                and not re.match(r'^(failures:|test result:)', lines[i]):
++            buf.append(lines[i])
++            i += 1
++        details[name] = "\n".join(buf).strip()
++    else:
++        i += 1
++def esc(s):
++    return (s.replace("&", "&amp;").replace("<", "&lt;")
++             .replace(">", "&gt;").replace('"', "&quot;"))
++with open(out, "w", encoding="utf-8") as fh:
++    fh.write('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n')
++    if not cases:
++        fh.write(f'  <testsuite name="{suite}" tests="1" failures="0" errors="0" skipped="1">\n')
++        fh.write(f'    <testcase name="run" classname="{suite}"><skipped message="no test results; exit {status}"/></testcase>\n')
++        fh.write('  </testsuite>\n')
++    else:
++        failures = sum(1 for _, r in cases if r == "FAILED")
++        fh.write(f'  <testsuite name="{suite}" tests="{len(cases)}" failures="{failures}" errors="0">\n')
++        for name, res in cases:
++            if res == "FAILED":
++                detail = details.get(name, "test failed")
++                msg = detail.splitlines()[0] if detail else "test failed"
++                fh.write(f'    <testcase name="{name}" classname="{suite}"><failure message="{esc(msg)}">{esc(detail)}</failure></testcase>\n')
++            elif res == "ignored":
++                fh.write(f'    <testcase name="{name}" classname="{suite}"><skipped/></testcase>\n')
++            else:
++                fh.write(f'    <testcase name="{name}" classname="{suite}"/>\n')
++        fh.write('  </testsuite>\n')
++    fh.write('</testsuites>\n')
++PY
++elif command -v awk >/dev/null 2>&1; then
++  awk -v suite="$SUITE" -v status="$STATUS" '
++    function esc(s,   i, c, out) {
++      out = ""
++      for (i = 1; i <= length(s); i++) {
++        c = substr(s, i, 1)
++        if (c == "&") out = out "&amp;"
++        else if (c == "<") out = out "&lt;"
++        else if (c == ">") out = out "&gt;"
++        else if (c == "\"") out = out "&quot;"
++        else out = out c
++      }
++      return out
++    }
++    { sub(/\r$/, "") }
++    $1 == "test" && $3 == "..." && ($4 == "ok" || $4 == "FAILED" || $4 == "ignored") {
++      n++; names[n] = $2; results[n] = $4
++      if ($4 == "FAILED") f++
++    }
++    # Capture each failing test'"'"'s panic/assertion block for the failure body.
++    /^---- .* stdout ----$/ {
++      cap = $0; sub(/^---- /, "", cap); sub(/ stdout ----$/, "", cap)
++      curname = cap; capturing = 1; detail[curname] = ""; next
++    }
++    capturing {
++      if ($0 ~ /^---- / || $0 ~ /^failures:/ || $0 ~ /^test result:/) {
++        capturing = 0
++      } else {
++        detail[curname] = detail[curname] (detail[curname] == "" ? "" : "\n") $0
++      }
++    }
++    END {
++      print "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
++      print "<testsuites>"
++      if (n == 0) {
++        print "  <testsuite name=\"" suite "\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"1\">"
++        print "    <testcase name=\"run\" classname=\"" suite "\"><skipped message=\"no test results; exit " status "\"/></testcase>"
++        print "  </testsuite>"
++      } else {
++        print "  <testsuite name=\"" suite "\" tests=\"" n "\" failures=\"" (f + 0) "\" errors=\"0\">"
++        for (i = 1; i <= n; i++) {
++          if (results[i] == "FAILED") {
++            d = detail[names[i]]; if (d == "") d = "test failed"
++            msg = d; sub(/\n.*/, "", msg)
++            print "    <testcase name=\"" names[i] "\" classname=\"" suite "\"><failure message=\"" esc(msg) "\">" esc(d) "</failure></testcase>"
++          } else if (results[i] == "ignored")
++            print "    <testcase name=\"" names[i] "\" classname=\"" suite "\"><skipped/></testcase>"
++          else
++            print "    <testcase name=\"" names[i] "\" classname=\"" suite "\"/>"
++        }
++        print "  </testsuite>"
++      }
++      print "</testsuites>"
++    }
++  ' "$RAW" > "$OUTPUT_PATH"
++fi
++
++# If no report exists (neither generator available, or it wrote nothing), fall back to a
++# skipped placeholder. The runner's exit code remains the source of truth.
++if [ ! -s "$OUTPUT_PATH" ]; then
++  write_skipped_report "run" "test runner exit $STATUS"
++fi
++
++rm -f "$RAW" 2>/dev/null || true
++exit "$STATUS"

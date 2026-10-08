@@ -1,0 +1,553 @@
+diff --git a/docs/api.rst b/docs/api.rst
+index 780d366..f30cc38 100644
+--- a/docs/api.rst
++++ b/docs/api.rst
+@@ -189,6 +189,10 @@ Standard MIDI Files
+ 
+ .. autofunction:: merge_tracks
+ 
++.. autofunction:: concat_files
++
++.. autofunction:: overlay_files
++
+ .. module:: mido.midifiles
+ 
+ .. todo: Expose more of the internal API? (meta, tracks, units…)
+diff --git a/mido/__init__.py b/mido/__init__.py
+index 99a7e3a..75a01be 100644
+--- a/mido/__init__.py
++++ b/mido/__init__.py
+@@ -114,7 +114,9 @@ from .midifiles import (
+     MidiTrack,
+     UnknownMetaMessage,
+     bpm2tempo,
++    concat_files,
+     merge_tracks,
++    overlay_files,
+     second2tick,
+     tempo2bpm,
+     tick2second,
+@@ -139,8 +141,10 @@ __all__ = [
+     "Parser",
+     "UnknownMetaMessage",
+     "bpm2tempo",
++    "concat_files",
+     "format_as_string",
+     "merge_tracks",
++    "overlay_files",
+     "parse",
+     "parse_all",
+     "parse_string",
+diff --git a/mido/midifiles/__init__.py b/mido/midifiles/__init__.py
+index d3df4c1..54814e8 100644
+--- a/mido/midifiles/__init__.py
++++ b/mido/midifiles/__init__.py
+@@ -2,6 +2,7 @@
+ #
+ # SPDX-License-Identifier: MIT
+ 
++from .arrange import concat_files, overlay_files
+ from .meta import KeySignatureError, MetaMessage, UnknownMetaMessage
+ from .midifiles import MidiFile
+ from .tracks import MidiTrack, merge_tracks
+@@ -14,7 +15,9 @@ __all__ = [
+     "MidiTrack",
+     "UnknownMetaMessage",
+     "bpm2tempo",
++    "concat_files",
+     "merge_tracks",
++    "overlay_files",
+     "second2tick",
+     "tempo2bpm",
+     "tick2second",
+diff --git a/mido/midifiles/arrange.py b/mido/midifiles/arrange.py
+new file mode 100644
+index 0000000..5721971
+--- /dev/null
++++ b/mido/midifiles/arrange.py
+@@ -0,0 +1,485 @@
++# SPDX-FileCopyrightText: 2016 Ole Martin Bjorndalen <ombdalen@gmail.com>
++#
++# SPDX-License-Identifier: MIT
++
++"""Building one MIDI file out of several.
++
++Laying files end to end and laying them over each other share a picture
++of what a track has established and of the notes it has left sounding,
++so both are built on the state model in this module.
++"""
++
++from bisect import bisect_right
++
++from ..messages import Message
++from .meta import MetaMessage
++from .tracks import MidiTrack
++
++_FILE_META_TYPES = ('set_tempo', 'time_signature', 'key_signature')
++
++_TRACK_META_TYPES = ('track_name', 'instrument_name', 'midi_port',
++                     'channel_prefix')
++
++_CHANNEL_FIELDS = {
++    'program_change': 'program',
++    'pitchwheel': 'pitch',
++    'aftertouch': 'value',
++}
++
++_DEFAULT_TEMPO = 500000
++
++_PERCUSSION_CHANNEL = 9
++
++_CHANNEL_COUNT = 16
++
++_PORT_COUNT = 16
++
++
++def _is_strike(message):
++    """Tell whether a message starts a note."""
++    return message.type == 'note_on' and message.velocity > 0
++
++
++def _is_release(message):
++    """Tell whether a message releases a note."""
++    if message.type == 'note_off':
++        return True
++    return message.type == 'note_on' and message.velocity == 0
++
++
++def _message_channel(message):
++    """Return the channel a message names, or None when it names none."""
++    return getattr(message, 'channel', None)
++
++
++def _absolute(track):
++    """Pair every message of a track with its position in ticks."""
++    position = 0
++    pairs = []
++    for message in track:
++        position += message.time
++        pairs.append((position, message))
++    return pairs
++
++
++def _build_track(pairs):
++    """Build a track from (position, message) pairs in playback order."""
++    track = MidiTrack()
++    previous = 0
++    for position, message in pairs:
++        track.append(message.copy(time=position - previous))
++        previous = position
++    return track
++
++
++def _track_length(track):
++    """Return the position of the last message of a track."""
++    return sum(message.time for message in track)
++
++
++def _file_length(midi_file):
++    """Return the position of the last message of any of the tracks."""
++    return max((_track_length(track) for track in midi_file.tracks),
++               default=0)
++
++
++def _playback_order(midi_file):
++    """List the messages of a file as (position, track, order, message).
++
++    Messages come out in playback order: by position first and by track
++    order second, with the order inside a track kept as it is.
++    """
++    events = []
++    for index, track in enumerate(midi_file.tracks):
++        for order, (position, message) in enumerate(_absolute(track)):
++            events.append((position, index, order, message))
++    events.sort(key=lambda event: event[:3])
++    return events
++
++
++def _rescale(position, numerator, denominator):
++    """Move a position to another scale, halves away from zero."""
++    if numerator == denominator:
++        return position
++    whole, remainder = divmod(position * numerator, denominator)
++    if remainder * 2 >= denominator:
++        whole += 1
++    return whole
++
++
++def _same_value(one, other):
++    """Tell whether two messages of one type carry the same values."""
++    return one.copy(time=0) == other.copy(time=0)
++
++
++def _strike_off(strike):
++    """Return the note_off that ends a strike."""
++    channel, note = strike
++    return Message('note_off', channel=channel, note=note, velocity=0, time=0)
++
++
++def _track_name(track):
++    """Return the name a track declares, or None when it declares none."""
++    for message in track:
++        if message.type == 'track_name':
++            return message.name
++    return None
++
++
++def _join_targets(midi_file, opening_names):
++    """Map each track of a file to the output track it joins.
++
++    A track that names itself lands on the output track already
++    carrying that name, so parts stay together even when a later file
++    orders them differently. Everything else joins by place. Both sides
++    are read the same way a track reads its own name, from the first
++    one it declares, so a track renamed later keeps its identity.
++    """
++    names = {}
++    for index, name in enumerate(opening_names):
++        if name is not None:
++            names.setdefault(name, index)
++
++    targets = []
++    for index, track in enumerate(midi_file.tracks):
++        name = _track_name(track)
++        targets.append(index if name is None else names.get(name, index))
++    return targets
++
++
++def _prepare(files, what):
++    """Reject the files that cannot go onto one timeline."""
++    if not files:
++        raise ValueError('need at least one file to ' + what)
++    resolution = files[0].ticks_per_beat
++    for midi_file in files:
++        if midi_file.type == 2:
++            raise ValueError(
++                'cannot ' + what + ' a type 2 (asynchronous) file')
++        if midi_file.ticks_per_beat != resolution:
++            raise ValueError('the files must share a resolution')
++    return resolution
++
++
++class _TempoMap:
++    """The tempo a file is under, stretch of ticks by stretch of ticks."""
++
++    def __init__(self, midi_file):
++        self.segments = [(0, _DEFAULT_TEMPO)]
++        for position, _, _, message in _playback_order(midi_file):
++            if message.type != 'set_tempo':
++                continue
++            if position == self.segments[-1][0]:
++                self.segments[-1] = (position, message.tempo)
++            else:
++                self.segments.append((position, message.tempo))
++
++        self.starts = [start for start, _ in self.segments]
++        self.weighed = [0]
++        for index in range(1, len(self.segments)):
++            start, tempo = self.segments[index - 1]
++            width = self.segments[index][0] - start
++            self.weighed.append(self.weighed[-1] + width * tempo)
++
++    def opening(self):
++        """Return the tempo the file is under at tick 0."""
++        return self.segments[0][1]
++
++    def weigh(self, position):
++        """Return a position with every tick weighed by its own tempo.
++
++        This is how long the file has been playing at that point, give
++        or take the resolution, so it is what a file has to keep when it
++        is moved onto another file's timeline. Every stretch before the
++        one holding the position is already summed, so the answer costs
++        a search rather than a walk.
++        """
++        index = bisect_right(self.starts, position) - 1
++        start, tempo = self.segments[index]
++        return self.weighed[index] + (position - start) * tempo
++
++
++class _Timeline:
++    """Moves the positions of one file onto the shared timeline.
++
++    The file in first place passes through; every later one is weighed
++    by its own tempo and lands in one rounding. Place decides this, not
++    the identity of the file, so a file given twice still counts once
++    as the first and once as a later one.
++    """
++
++    def __init__(self, midi_file, leads, tempo):
++        self.leads = leads
++        self.tempos = None if leads else _TempoMap(midi_file)
++        self.tempo = tempo
++
++    def at(self, position):
++        """Return where a position of the file lands on the timeline."""
++        if self.leads:
++            return position
++        return _rescale(self.tempos.weigh(position), 1, self.tempo)
++
++
++class _FileState:
++    """The tempo, meter and key a file has established up to a point."""
++
++    def __init__(self):
++        self.meta = {}
++
++    def apply(self, message):
++        """Take a message into the state, ignoring the ones it holds no."""
++        if message.type in _FILE_META_TYPES:
++            self.meta[message.type] = message
++
++    def carries(self, message):
++        """Tell whether the state already holds the value of a message."""
++        held = self.meta.get(message.type)
++        return held is not None and _same_value(held, message)
++
++
++class _TrackState:
++    """The device state and open notes of one track up to a point."""
++
++    def __init__(self):
++        self.controls = {}
++        self.values = {type_: {} for type_ in _CHANNEL_FIELDS}
++        self.meta = {}
++        self.strikes = []
++
++    def apply(self, message):
++        """Take a message into the state, ignoring the ones it holds no."""
++        type_ = message.type
++        if type_ == 'control_change':
++            self.controls[(message.channel, message.control)] = message.value
++        elif type_ in _CHANNEL_FIELDS:
++            value = getattr(message, _CHANNEL_FIELDS[type_])
++            self.values[type_][message.channel] = value
++        elif type_ in _TRACK_META_TYPES:
++            self.meta[type_] = message
++        elif _is_strike(message):
++            self.strikes.append((message.channel, message.note))
++        elif _is_release(message):
++            self.release(message.channel, message.note)
++
++    def release(self, channel, note):
++        """Close the oldest open strike of a note, if there is one."""
++        for index, strike in enumerate(self.strikes):
++            if strike == (channel, note):
++                del self.strikes[index]
++                return True
++        return False
++
++    def carries(self, message):
++        """Tell whether the state already holds the value of a message."""
++        type_ = message.type
++        if type_ == 'control_change':
++            held = self.controls.get((message.channel, message.control))
++            return held is not None and held == message.value
++        if type_ in _CHANNEL_FIELDS:
++            held = self.values[type_].get(message.channel)
++            return held is not None \
++                and held == getattr(message, _CHANNEL_FIELDS[type_])
++        if type_ in _TRACK_META_TYPES:
++            held = self.meta.get(type_)
++            return held is not None and _same_value(held, message)
++        return False
++
++    def release_messages(self):
++        """Return one note_off per open strike, oldest strike first."""
++        return [_strike_off(strike) for strike in self.strikes]
++
++
++def concat_files(files):
++    """Return a new file holding the given files one after the other.
++
++    Every file keeps its own length, so the second one starts where the
++    first one ends, and notes left open at the end of a file are
++    released there.
++    """
++    files = list(files)
++    ticks_per_beat = _prepare(files, 'concatenate')
++
++    count = len(files[0].tracks)
++    states = [_TrackState() for _ in range(count)]
++    opening_names = [None] * count
++    file_state = _FileState()
++    pairs = [[] for _ in range(count)]
++    offset = 0
++
++    for index, midi_file in enumerate(files):
++        if index:
++            for track_index, state in enumerate(states):
++                for message in state.release_messages():
++                    pairs[track_index].append((offset, message))
++                    state.apply(message)
++
++        targets = (_join_targets(midi_file, opening_names) if index
++                   else list(range(len(midi_file.tracks))))
++
++        while targets and len(states) <= max(targets):
++            states.append(_TrackState())
++            opening_names.append(None)
++            pairs.append([])
++
++        for position, track_index, _, message in _playback_order(midi_file):
++            if message.type == 'end_of_track':
++                continue
++            moved = offset + position
++            target = targets[track_index]
++            state = states[target]
++            if index and moved == offset and (state.carries(message)
++                                              or file_state.carries(message)):
++                continue
++            pairs[target].append((moved, message))
++            if message.type == 'track_name' and opening_names[target] is None:
++                opening_names[target] = message.name
++            state.apply(message)
++            file_state.apply(message)
++
++        offset += _file_length(midi_file)
++
++    tracks = []
++    for track_index, state in enumerate(states):
++        items = pairs[track_index]
++        for message in state.release_messages():
++            items.append((offset, message))
++            state.apply(message)
++        items.append((offset, MetaMessage('end_of_track')))
++        tracks.append(_build_track(items))
++
++    return files[0].__class__(type=1, ticks_per_beat=ticks_per_beat,
++                              tracks=tracks)
++
++
++def _track_port(track):
++    """Return the port a track declares, or 0 when it declares none."""
++    for message in track:
++        if message.type == 'midi_port':
++            return message.port
++    return 0
++
++
++def _group_channels(midi_file, ports, source):
++    """List the channels the tracks of a file on one port name."""
++    found = set()
++    for track, port in zip(midi_file.tracks, ports):
++        if port != source:
++            continue
++        for _, message in _absolute(track):
++            channel = _message_channel(message)
++            if channel is not None:
++                found.add(channel)
++    return found
++
++
++def _melodic(channels):
++    """List the channels of a set that are not the percussion one."""
++    return sorted(channel for channel in channels
++                  if channel != _PERCUSSION_CHANNEL)
++
++
++def _fresh_port():
++    """Return the melodic channels a port starts out with."""
++    return {channel for channel in range(_CHANNEL_COUNT)
++            if channel != _PERCUSSION_CHANNEL}
++
++
++def _take_channels(used, free):
++    """Take a channel out of a port for each channel a group uses."""
++    mapping = {}
++    for channel in sorted(used):
++        if channel == _PERCUSSION_CHANNEL:
++            mapping[channel] = channel
++            continue
++        target = min(free)
++        free.discard(target)
++        mapping[channel] = target
++    return mapping
++
++
++def _place_files(files):
++    """Give every port group of every file a port and a channel map.
++
++    A file's tracks that share a port move together and its tracks on
++    different ports move apart, so a group is the unit that has to fit.
++    """
++    free = {}
++    placements = []
++    for index, midi_file in enumerate(files):
++        ports = [_track_port(track) for track in midi_file.tracks]
++        groups = {}
++        for source in sorted(set(ports)):
++            used = _group_channels(midi_file, ports, source)
++            if not index:
++                free.setdefault(source, _fresh_port()).difference_update(used)
++                groups[source] = (
++                    source, {channel: channel for channel in used})
++                continue
++
++            melodic = _melodic(used)
++            port = next((number for number in range(_PORT_COUNT)
++                         if len(free.setdefault(number, _fresh_port()))
++                         >= len(melodic)), None)
++            if port is None:
++                raise ValueError('no port has room left for the files')
++            groups[source] = (port, _take_channels(used, free[port]))
++        placements.append((ports, groups))
++    return placements
++
++
++def _overlay_track(track, placement, timeline, length, drop_file_meta):
++    """Lay one track of one file onto the shared timeline."""
++    port, mapping = placement
++    state = _TrackState()
++    pairs = []
++    for position, message in _absolute(track):
++        channel = _message_channel(message)
++        if channel is not None and mapping[channel] != channel:
++            message = message.copy(channel=mapping[channel])
++        state.apply(message)
++        if message.type in ('end_of_track', 'midi_port'):
++            continue
++        if drop_file_meta and message.type in _FILE_META_TYPES:
++            continue
++        pairs.append((timeline.at(position), message))
++
++    if port:
++        pairs.insert(0, (0, MetaMessage('midi_port', port=port)))
++    pairs.extend((length, message) for message in state.release_messages())
++    return pairs
++
++
++def overlay_files(files):
++    """Return a new file holding the given files over each other.
++
++    Every file starts at tick 0 and keeps its own tracks. Files after
++    the first are moved aside so no two of them write to one channel of
++    one port, the percussion channel excepted, and they are weighed by
++    their own tempo so that they keep their real timing.
++    """
++    files = list(files)
++    ticks_per_beat = _prepare(files, 'overlay')
++
++    tempo = _TempoMap(files[0]).opening()
++    if not tempo:
++        raise ValueError('the first file opens at a tempo of zero')
++    placements = _place_files(files)
++    collected = []
++    total = 0
++
++    for index, midi_file in enumerate(files):
++        timeline = _Timeline(midi_file, not index, tempo)
++        length = timeline.at(_file_length(midi_file))
++        total = max(total, length)
++        ports, groups = placements[index]
++        for track, source in zip(midi_file.tracks, ports):
++            collected.append(_overlay_track(
++                track, groups[source], timeline, length, bool(index)))
++
++    tracks = []
++    for pairs in collected:
++        pairs.append((total, MetaMessage('end_of_track')))
++        tracks.append(_build_track(pairs))
++
++    return files[0].__class__(type=1, ticks_per_beat=ticks_per_beat,
++                              tracks=tracks)

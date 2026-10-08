@@ -1,0 +1,3156 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2232,30 +2232,31 @@ dependencies = [
+  "sha2",
+  "tokio",
+  "uuid",
+ ]
+ 
+ [[package]]
+ name = "datafusion-functions-aggregate"
+ version = "54.0.0"
+ dependencies = [
+  "arrow",
+  "criterion",
+  "datafusion-common",
+  "datafusion-doc",
+  "datafusion-execution",
+  "datafusion-expr",
++ "datafusion-functions",
+  "datafusion-functions-aggregate-common",
+  "datafusion-macros",
+  "datafusion-physical-expr",
+  "datafusion-physical-expr-common",
+  "half",
+  "log",
+  "num-traits",
+  "rand 0.9.4",
+ ]
+ 
+ [[package]]
+ name = "datafusion-functions-aggregate-common"
+ version = "54.0.0"
+ dependencies = [
+  "arrow",
+diff --git a/datafusion/common/src/config.rs b/datafusion/common/src/config.rs
+--- a/datafusion/common/src/config.rs
++++ b/datafusion/common/src/config.rs
+@@ -720,30 +720,34 @@ impl From<SpillCompression> for Option<CompressionType> {
+     }
+ }
+ 
+ config_namespace! {
+     /// Options related to query execution
+     ///
+     /// See also: [`SessionConfig`]
+     ///
+     /// [`SessionConfig`]: https://docs.rs/datafusion/latest/datafusion/prelude/struct.SessionConfig.html
+     pub struct ExecutionOptions {
+         /// Default batch size while creating new batches, it's especially useful for
+         /// buffer-in-memory batches since creating tiny batches would result in too much
+         /// metadata memory consumption
+         pub batch_size: ConfigNonZeroUsize, default = non_zero_usize_default(8192)
+ 
++        /// When true, the JSON functions raise an error on a document that is not
++        /// well-formed JSON instead of returning NULL.
++        pub json_strict: bool, default = false
++
+         /// A perfect hash join (see `HashJoinExec` for more details) will be considered
+         /// if the range of keys (max - min) on the build side is < this threshold.
+         /// This provides a fast path for joins with very small key ranges,
+         /// bypassing the density check.
+         ///
+         /// Currently only supports cases where build_side.num_rows() < u32::MAX.
+         /// Support for build_side.num_rows() >= u32::MAX will be added in the future.
+         pub perfect_hash_join_small_build_threshold: usize, default = 1024
+ 
+         /// The minimum required density of join keys on the build side to consider a
+         /// perfect hash join (see `HashJoinExec` for more details). Density is calculated as:
+         /// `(number of rows) / (max_key - min_key + 1)`.
+         /// A perfect hash join may be used if the actual key density > this
+         /// value.
+         ///
+diff --git a/datafusion/core/src/execution/session_state_defaults.rs b/datafusion/core/src/execution/session_state_defaults.rs
+--- a/datafusion/core/src/execution/session_state_defaults.rs
++++ b/datafusion/core/src/execution/session_state_defaults.rs
+@@ -24,31 +24,31 @@ use crate::datasource::file_format::avro::AvroFormatFactory;
+ use crate::datasource::file_format::csv::CsvFormatFactory;
+ use crate::datasource::file_format::json::JsonFormatFactory;
+ #[cfg(feature = "parquet")]
+ use crate::datasource::file_format::parquet::ParquetFormatFactory;
+ use crate::datasource::provider::DefaultTableFactory;
+ use crate::execution::context::SessionState;
+ #[cfg(feature = "nested_expressions")]
+ use crate::functions_nested;
+ use crate::{functions, functions_aggregate, functions_table, functions_window};
+ use datafusion_catalog::TableFunction;
+ use datafusion_catalog::{MemoryCatalogProvider, MemorySchemaProvider};
+ use datafusion_execution::config::SessionConfig;
+ use datafusion_execution::object_store::ObjectStoreUrl;
+ use datafusion_execution::runtime_env::RuntimeEnv;
+ use datafusion_expr::planner::ExprPlanner;
+-use datafusion_expr::registry::ExtensionTypeRegistrationRef;
++use datafusion_expr::registry::{ExtensionTypeRegistrationRef, FunctionRegistry};
+ use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, WindowUDF};
+ use std::collections::HashMap;
+ use std::sync::Arc;
+ use url::Url;
+ 
+ /// Defaults that are used as part of creating a SessionState such as table providers,
+ /// file formats, registering of builtin functions, etc.
+ pub struct SessionStateDefaults {}
+ 
+ impl SessionStateDefaults {
+     /// returns a map of the default [`TableProviderFactory`]s
+     pub fn default_table_factories() -> HashMap<String, Arc<dyn TableProviderFactory>> {
+         let mut table_factories: HashMap<String, Arc<dyn TableProviderFactory>> =
+             HashMap::new();
+         #[cfg(feature = "parquet")]
+@@ -113,30 +113,36 @@ impl SessionStateDefaults {
+         functions
+     }
+ 
+     /// returns the list of default [`HigherOrderUDF`]s
+     pub fn default_higher_order_functions() -> Vec<Arc<HigherOrderUDF>> {
+         #[cfg(feature = "nested_expressions")]
+         return functions_nested::all_default_higher_order_functions();
+ 
+         #[cfg(not(feature = "nested_expressions"))]
+         return Vec::new();
+     }
+ 
+     /// returns the list of default [`AggregateUDF`]s
+     pub fn default_aggregate_functions() -> Vec<Arc<AggregateUDF>> {
+         functions_aggregate::all_default_aggregate_functions()
++            .into_iter()
++            .chain([
++                functions_aggregate::json_group_object_udaf(),
++                functions_aggregate::json_group_array_udaf(),
++            ])
++            .collect()
+     }
+ 
+     /// returns the list of default [`WindowUDF`]s
+     pub fn default_window_functions() -> Vec<Arc<WindowUDF>> {
+         functions_window::all_default_window_functions()
+     }
+ 
+     /// Returns the list of default extension types.
+     ///
+     /// For now, we do not register any extension types by default.
+     pub fn default_extension_types() -> Vec<ExtensionTypeRegistrationRef> {
+         vec![]
+     }
+ 
+     /// returns the list of default [`TableFunction`]s
+@@ -172,30 +178,36 @@ impl SessionStateDefaults {
+     }
+ 
+     /// registers all the builtin array functions
+     #[cfg_attr(not(feature = "nested_expressions"), expect(unused_variables))]
+     pub fn register_array_functions(state: &mut SessionState) {
+         // register crate of array expressions (if enabled)
+         #[cfg(feature = "nested_expressions")]
+         functions_nested::register_all(state)
+             .expect("can not register nested expressions");
+     }
+ 
+     /// registers all the builtin aggregate functions
+     pub fn register_aggregate_functions(state: &mut SessionState) {
+         functions_aggregate::register_all(state)
+             .expect("can not register aggregate functions");
++        state
++            .register_udaf(functions_aggregate::json_group_object_udaf())
++            .expect("can not register json_group_object");
++        state
++            .register_udaf(functions_aggregate::json_group_array_udaf())
++            .expect("can not register json_group_array");
+     }
+ 
+     /// registers the default schema
+     pub fn register_default_schema(
+         config: &SessionConfig,
+         table_factories: &HashMap<String, Arc<dyn TableProviderFactory>>,
+         runtime: &Arc<RuntimeEnv>,
+         default_catalog: &MemoryCatalogProvider,
+     ) {
+         let url = config.options().catalog.location.as_ref();
+         let format = config.options().catalog.format.as_ref();
+         let (url, format) = match (url, format) {
+             (Some(url), Some(format)) => (url, format),
+             _ => return,
+         };
+diff --git a/datafusion/functions-aggregate/Cargo.toml b/datafusion/functions-aggregate/Cargo.toml
+--- a/datafusion/functions-aggregate/Cargo.toml
++++ b/datafusion/functions-aggregate/Cargo.toml
+@@ -34,30 +34,31 @@ all-features = true
+ # Note: add additional linter rules in lib.rs.
+ # Rust does not support workspace + new linter rules in subcrates yet
+ # https://github.com/rust-lang/cargo/issues/13157
+ [lints]
+ workspace = true
+ 
+ [lib]
+ name = "datafusion_functions_aggregate"
+ 
+ [dependencies]
+ arrow = { workspace = true }
+ datafusion-common = { workspace = true }
+ datafusion-doc = { workspace = true }
+ datafusion-execution = { workspace = true }
+ datafusion-expr = { workspace = true }
++datafusion-functions = { workspace = true }
+ datafusion-functions-aggregate-common = { workspace = true }
+ datafusion-macros = { workspace = true }
+ datafusion-physical-expr = { workspace = true }
+ datafusion-physical-expr-common = { workspace = true }
+ half = { workspace = true }
+ log = { workspace = true }
+ num-traits = { workspace = true }
+ 
+ [dev-dependencies]
+ arrow = { workspace = true, features = ["test_utils"] }
+ criterion = { workspace = true }
+ rand = { workspace = true }
+ 
+ [[bench]]
+ name = "count"
+diff --git a/datafusion/functions-aggregate/src/json_group_array.rs b/datafusion/functions-aggregate/src/json_group_array.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/json_group_array.rs
+@@ -0,0 +1,142 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use arrow::array::{Array, ArrayRef};
++use arrow::datatypes::{DataType, Field, FieldRef};
++use datafusion_common::{Result, ScalarValue, exec_err, internal_err};
++use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
++use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
++
++use crate::array_agg::ArrayAgg;
++use datafusion_functions::json::json_parser::JsonNode;
++use datafusion_functions::json::{encode_value, is_encodable_value};
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonGroupArrayFunc {
++    signature: Signature,
++    array_agg: ArrayAgg,
++}
++
++impl Default for JsonGroupArrayFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonGroupArrayFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++            array_agg: ArrayAgg::default(),
++        }
++    }
++}
++
++impl AggregateUDFImpl for JsonGroupArrayFunc {
++    fn name(&self) -> &str {
++        "json_group_array"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 1 {
++            return exec_err!("json_group_array expects one argument");
++        }
++        if !is_encodable_value(&arg_types[0]) {
++            return exec_err!(
++                "json_group_array value cannot be encoded: {}",
++                arg_types[0]
++            );
++        }
++        Ok(vec![arg_types[0].clone()])
++    }
++
++    fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
++        self.array_agg.state_fields(args)
++    }
++
++    fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
++        let element_type = acc_args.expr_fields[0].data_type().clone();
++        let array_agg_acc = self.array_agg.accumulator(AccumulatorArgs {
++            return_field: Field::new(
++                "f",
++                DataType::new_list(element_type, true),
++                true,
++            )
++            .into(),
++            exprs: acc_args.exprs,
++            expr_fields: acc_args.expr_fields,
++            schema: acc_args.schema,
++            ignore_nulls: acc_args.ignore_nulls,
++            order_bys: acc_args.order_bys,
++            is_reversed: acc_args.is_reversed,
++            name: acc_args.name,
++            is_distinct: acc_args.is_distinct,
++        })?;
++        Ok(Box::new(JsonGroupArrayAccumulator { array_agg_acc }))
++    }
++}
++
++#[derive(Debug)]
++struct JsonGroupArrayAccumulator {
++    array_agg_acc: Box<dyn Accumulator>,
++}
++
++impl Accumulator for JsonGroupArrayAccumulator {
++    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        self.array_agg_acc.update_batch(values)
++    }
++
++    fn evaluate(&mut self) -> Result<ScalarValue> {
++        let scalar = self.array_agg_acc.evaluate()?;
++        let ScalarValue::List(list) = scalar else {
++            return internal_err!(
++                "json_group_array expected a list from array_agg, got {}",
++                scalar.data_type()
++            );
++        };
++        let elements = list.values();
++        if elements.is_empty() {
++            return Ok(ScalarValue::Utf8(None));
++        }
++        let items = (0..elements.len())
++            .map(|row| encode_value(elements, row))
++            .collect::<Result<Vec<JsonNode>>>()?;
++        Ok(ScalarValue::Utf8(Some(
++            JsonNode::Array(items).to_compact_string(),
++        )))
++    }
++
++    fn size(&self) -> usize {
++        size_of_val(self) - size_of_val(&self.array_agg_acc) + self.array_agg_acc.size()
++    }
++
++    fn state(&mut self) -> Result<Vec<ScalarValue>> {
++        self.array_agg_acc.state()
++    }
++
++    fn merge_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        self.array_agg_acc.merge_batch(values)
++    }
++}
+diff --git a/datafusion/functions-aggregate/src/json_group_object.rs b/datafusion/functions-aggregate/src/json_group_object.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions-aggregate/src/json_group_object.rs
+@@ -0,0 +1,179 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::collections::HashMap;
++
++use arrow::array::{Array, ArrayRef, AsArray};
++use arrow::datatypes::{DataType, Field, FieldRef};
++use datafusion_common::{Result, ScalarValue, exec_err};
++use datafusion_expr::function::{AccumulatorArgs, StateFieldsArgs};
++use datafusion_expr::{Accumulator, AggregateUDFImpl, Signature, Volatility};
++
++use datafusion_functions::json::json_parser::{JsonNode, canonical_cmp, parse};
++use datafusion_functions::json::{coerce_key_type, encode_value, is_encodable_value};
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonGroupObjectFunc {
++    signature: Signature,
++}
++
++impl Default for JsonGroupObjectFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonGroupObjectFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl AggregateUDFImpl for JsonGroupObjectFunc {
++    fn name(&self) -> &str {
++        "json_group_object"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 2 {
++            return exec_err!("json_group_object expects two arguments");
++        }
++        let key = coerce_key_type(&arg_types[0])?;
++        if !is_encodable_value(&arg_types[1]) {
++            return exec_err!(
++                "json_group_object value cannot be encoded: {}",
++                arg_types[1]
++            );
++        }
++        Ok(vec![key, arg_types[1].clone()])
++    }
++
++    fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
++        Ok(vec![
++            Field::new("json_group_object_pairs", DataType::Utf8, true).into(),
++        ])
++    }
++
++    fn accumulator(&self, _args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
++        Ok(Box::new(JsonGroupObjectAccumulator::default()))
++    }
++}
++
++#[derive(Debug, Default)]
++struct JsonGroupObjectAccumulator {
++    members: HashMap<String, JsonNode>,
++}
++
++impl JsonGroupObjectAccumulator {
++    fn insert(&mut self, key: String, value: JsonNode) {
++        use std::collections::hash_map::Entry;
++        match self.members.entry(key) {
++            Entry::Occupied(mut slot) => {
++                if canonical_cmp(&value, slot.get()) == std::cmp::Ordering::Greater {
++                    slot.insert(value);
++                }
++            }
++            Entry::Vacant(slot) => {
++                slot.insert(value);
++            }
++        }
++    }
++
++    fn members_to_json(&self) -> String {
++        let items = self
++            .members
++            .iter()
++            .map(|(key, value)| {
++                JsonNode::Array(vec![JsonNode::Str(key.clone()), value.clone()])
++            })
++            .collect();
++        JsonNode::Array(items).to_compact_string()
++    }
++}
++
++impl Accumulator for JsonGroupObjectAccumulator {
++    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        let keys = values[0].as_string::<i32>();
++        let vals = &values[1];
++        for row in 0..keys.len() {
++            if keys.is_null(row) {
++                continue;
++            }
++            let value = encode_value(vals, row)?;
++            self.insert(keys.value(row).to_string(), value);
++        }
++        Ok(())
++    }
++
++    fn evaluate(&mut self) -> Result<ScalarValue> {
++        if self.members.is_empty() {
++            return Ok(ScalarValue::Utf8(None));
++        }
++        let members: Vec<(String, JsonNode)> = self
++            .members
++            .iter()
++            .map(|(key, value)| (key.clone(), value.clone()))
++            .collect();
++        Ok(ScalarValue::Utf8(Some(
++            JsonNode::Object(members).to_compact_string(),
++        )))
++    }
++
++    fn size(&self) -> usize {
++        let entries: usize = self
++            .members
++            .iter()
++            .map(|(key, value)| key.capacity() + value.deep_size())
++            .sum();
++        size_of_val(self)
++            + self.members.capacity() * (size_of::<String>() + size_of::<JsonNode>())
++            + entries
++    }
++
++    fn state(&mut self) -> Result<Vec<ScalarValue>> {
++        Ok(vec![ScalarValue::Utf8(Some(self.members_to_json()))])
++    }
++
++    fn merge_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
++        let states = values[0].as_string::<i32>();
++        for row in 0..states.len() {
++            if states.is_null(row) {
++                continue;
++            }
++            if let Some(JsonNode::Array(items)) = parse(states.value(row)) {
++                for item in items {
++                    if let JsonNode::Array(pair) = item {
++                        if let [JsonNode::Str(key), value] = pair.as_slice() {
++                            self.insert(key.clone(), value.clone());
++                        }
++                    }
++                }
++            }
++        }
++        Ok(())
++    }
++}
+diff --git a/datafusion/functions-aggregate/src/lib.rs b/datafusion/functions-aggregate/src/lib.rs
+--- a/datafusion/functions-aggregate/src/lib.rs
++++ b/datafusion/functions-aggregate/src/lib.rs
+@@ -67,51 +67,73 @@ pub mod macros;
+ 
+ pub mod approx_distinct;
+ pub mod approx_median;
+ pub mod approx_percentile_cont;
+ pub mod approx_percentile_cont_with_weight;
+ pub mod array_agg;
+ pub mod average;
+ pub mod bit_and_or_xor;
+ pub mod bool_and_or;
+ pub mod correlation;
+ pub mod count;
+ pub mod covariance;
+ pub mod first_last;
+ pub mod grouping;
+ pub mod hyperloglog;
++pub mod json_group_array;
++pub mod json_group_object;
+ pub mod median;
+ pub mod min_max;
+ pub mod nth_value;
+ pub mod percentile_cont;
+ pub mod regr;
+ pub mod stddev;
+ pub mod string_agg;
+ pub mod sum;
+ pub mod variance;
+ 
+ pub mod planner;
+ mod utils;
+ 
+ use crate::approx_percentile_cont::approx_percentile_cont_udaf;
+ use crate::approx_percentile_cont_with_weight::approx_percentile_cont_with_weight_udaf;
+ use datafusion_common::Result;
+ use datafusion_execution::FunctionRegistry;
+ use datafusion_expr::AggregateUDF;
+ use log::debug;
+ use std::sync::Arc;
+ 
++pub fn json_group_object_udaf() -> Arc<AggregateUDF> {
++    static INSTANCE: std::sync::LazyLock<Arc<AggregateUDF>> =
++        std::sync::LazyLock::new(|| {
++            Arc::new(AggregateUDF::new_from_impl(
++                json_group_object::JsonGroupObjectFunc::new(),
++            ))
++        });
++    Arc::clone(&INSTANCE)
++}
++
++pub fn json_group_array_udaf() -> Arc<AggregateUDF> {
++    static INSTANCE: std::sync::LazyLock<Arc<AggregateUDF>> =
++        std::sync::LazyLock::new(|| {
++            Arc::new(AggregateUDF::new_from_impl(
++                json_group_array::JsonGroupArrayFunc::new(),
++            ))
++        });
++    Arc::clone(&INSTANCE)
++}
++
+ /// Fluent-style API for creating `Expr`s
+ pub mod expr_fn {
+     pub use super::approx_distinct::approx_distinct;
+     pub use super::approx_median::approx_median;
+     pub use super::approx_percentile_cont::approx_percentile_cont;
+     pub use super::approx_percentile_cont_with_weight::approx_percentile_cont_with_weight;
+     pub use super::array_agg::array_agg;
+     pub use super::average::avg;
+     pub use super::average::avg_distinct;
+     pub use super::bit_and_or_xor::bit_and;
+     pub use super::bit_and_or_xor::bit_or;
+     pub use super::bit_and_or_xor::bit_xor;
+     pub use super::bool_and_or::bool_and;
+     pub use super::bool_and_or::bool_or;
+     pub use super::correlation::corr;
+diff --git a/datafusion/functions/src/json/json_array.rs b/datafusion/functions/src/json/json_array.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_array.rs
+@@ -0,0 +1,95 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use arrow::array::{Array, ArrayRef, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, ScalarValue, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::json_parser::JsonNode;
++use crate::json::{encode_value, is_encodable_value};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonArrayFunc {
++    signature: Signature,
++}
++
++impl Default for JsonArrayFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonArrayFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonArrayFunc {
++    fn name(&self) -> &str {
++        "json_array"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        arg_types
++            .iter()
++            .map(|data_type| {
++                if is_encodable_value(data_type) {
++                    Ok(data_type.clone())
++                } else {
++                    exec_err!("json_array value cannot be encoded: {data_type}")
++                }
++            })
++            .collect()
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        if args.args.is_empty() {
++            return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
++                "[]".to_string(),
++            ))));
++        }
++        make_scalar_function(eval_array, vec![])(&args.args)
++    }
++}
++
++fn eval_array(columns: &[ArrayRef]) -> Result<ArrayRef> {
++    let rows = columns[0].len();
++    let mut builder = StringBuilder::with_capacity(rows, 0);
++    for row in 0..rows {
++        let items = columns
++            .iter()
++            .map(|values| encode_value(values, row))
++            .collect::<Result<Vec<JsonNode>>>()?;
++        builder.append_value(JsonNode::Array(items).to_compact_string());
++    }
++    Ok(std::sync::Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_canonical.rs b/datafusion/functions/src/json/json_canonical.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_canonical.rs
+@@ -0,0 +1,91 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonCanonicalFunc {
++    signature: Signature,
++}
++
++impl Default for JsonCanonicalFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonCanonicalFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonCanonicalFunc {
++    fn name(&self) -> &str {
++        "json_canonical"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 1 {
++            return exec_err!("json_canonical expects one argument");
++        }
++        Ok(vec![coerce_json_arg(&arg_types[0])?])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_canonical(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_canonical(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let json = columns[0].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(json.len(), 0);
++    for row in 0..json.len() {
++        if json.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        match parse_doc(json.value(row), strict)? {
++            Some(node) => builder.append_value(node.to_compact_string()),
++            None => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_concat.rs b/datafusion/functions/src/json/json_concat.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_concat.rs
+@@ -0,0 +1,105 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::json_parser::JsonNode;
++use crate::json::{coerce_json_arg, concat_nodes, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonConcatFunc {
++    signature: Signature,
++}
++
++impl Default for JsonConcatFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonConcatFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonConcatFunc {
++    fn name(&self) -> &str {
++        "json_concat"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() < 2 {
++            return exec_err!("json_concat requires at least two arguments");
++        }
++        arg_types.iter().map(coerce_json_arg).collect()
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_concat(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_concat(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let cols: Vec<&StringArray> = columns.iter().map(|c| c.as_string::<i32>()).collect();
++    let rows = cols[0].len();
++    let mut builder = StringBuilder::with_capacity(rows, 0);
++    for row in 0..rows {
++        if cols.iter().any(|values| values.is_null(row)) {
++            builder.append_null();
++            continue;
++        }
++        let mut nodes: Vec<JsonNode> = Vec::with_capacity(cols.len());
++        let mut null_row = false;
++        for values in &cols {
++            match parse_doc(values.value(row), strict)? {
++                Some(node) => nodes.push(node),
++                None => {
++                    null_row = true;
++                    break;
++                }
++            }
++        }
++        if null_row {
++            builder.append_null();
++        } else {
++            builder.append_value(concat_nodes(&nodes)?.to_compact_string());
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_deep_merge.rs b/datafusion/functions/src/json/json_deep_merge.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_deep_merge.rs
+@@ -0,0 +1,100 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, deep_merge, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonDeepMergeFunc {
++    signature: Signature,
++}
++
++impl Default for JsonDeepMergeFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonDeepMergeFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonDeepMergeFunc {
++    fn name(&self) -> &str {
++        "json_deep_merge"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 2 {
++            return exec_err!("json_deep_merge expects two arguments");
++        }
++        Ok(vec![
++            coerce_json_arg(&arg_types[0])?,
++            coerce_json_arg(&arg_types[1])?,
++        ])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_deep_merge(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_deep_merge(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let left = columns[0].as_string::<i32>();
++    let right = columns[1].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(left.len(), 0);
++    for row in 0..left.len() {
++        if left.is_null(row) || right.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        match (
++            parse_doc(left.value(row), strict)?,
++            parse_doc(right.value(row), strict)?,
++        ) {
++            (Some(a), Some(b)) => {
++                builder.append_value(deep_merge(&a, &b).to_compact_string())
++            }
++            _ => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_diff.rs b/datafusion/functions/src/json/json_diff.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_diff.rs
+@@ -0,0 +1,100 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, diff_nodes, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonDiffFunc {
++    signature: Signature,
++}
++
++impl Default for JsonDiffFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonDiffFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonDiffFunc {
++    fn name(&self) -> &str {
++        "json_diff"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 2 {
++            return exec_err!("json_diff expects two arguments");
++        }
++        Ok(vec![
++            coerce_json_arg(&arg_types[0])?,
++            coerce_json_arg(&arg_types[1])?,
++        ])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_diff(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_diff(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let left = columns[0].as_string::<i32>();
++    let right = columns[1].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(left.len(), 0);
++    for row in 0..left.len() {
++        if left.is_null(row) || right.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        match (
++            parse_doc(left.value(row), strict)?,
++            parse_doc(right.value(row), strict)?,
++        ) {
++            (Some(a), Some(b)) => {
++                builder.append_value(diff_nodes(&a, &b).to_compact_string())
++            }
++            _ => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_flatten.rs b/datafusion/functions/src/json/json_flatten.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_flatten.rs
+@@ -0,0 +1,93 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, flatten_one, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonFlattenFunc {
++    signature: Signature,
++}
++
++impl Default for JsonFlattenFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonFlattenFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonFlattenFunc {
++    fn name(&self) -> &str {
++        "json_flatten"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 1 {
++            return exec_err!("json_flatten expects one argument");
++        }
++        Ok(vec![coerce_json_arg(&arg_types[0])?])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_flatten(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_flatten(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let json = columns[0].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(json.len(), 0);
++    for row in 0..json.len() {
++        if json.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        let flattened =
++            parse_doc(json.value(row), strict)?.as_ref().and_then(flatten_one);
++        match flattened {
++            Some(node) => builder.append_value(node.to_compact_string()),
++            None => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_merge_all.rs b/datafusion/functions/src/json/json_merge_all.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_merge_all.rs
+@@ -0,0 +1,109 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::json_parser::JsonNode;
++use crate::json::{coerce_json_arg, deep_merge, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonMergeAllFunc {
++    signature: Signature,
++}
++
++impl Default for JsonMergeAllFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonMergeAllFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonMergeAllFunc {
++    fn name(&self) -> &str {
++        "json_merge_all"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() < 2 {
++            return exec_err!("json_merge_all requires at least two arguments");
++        }
++        arg_types.iter().map(coerce_json_arg).collect()
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_merge_all(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_merge_all(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let cols: Vec<&StringArray> = columns.iter().map(|c| c.as_string::<i32>()).collect();
++    let rows = cols[0].len();
++    let mut builder = StringBuilder::with_capacity(rows, 0);
++    for row in 0..rows {
++        if cols.iter().any(|values| values.is_null(row)) {
++            builder.append_null();
++            continue;
++        }
++        let mut merged: Option<JsonNode> = None;
++        let mut null_row = false;
++        for values in &cols {
++            match parse_doc(values.value(row), strict)? {
++                Some(node) => {
++                    merged = Some(match merged {
++                        Some(acc) => deep_merge(&acc, &node),
++                        None => node,
++                    });
++                }
++                None => {
++                    null_row = true;
++                    break;
++                }
++            }
++        }
++        match (null_row, merged) {
++            (false, Some(node)) => builder.append_value(node.to_compact_string()),
++            _ => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_merge_patch.rs b/datafusion/functions/src/json/json_merge_patch.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_merge_patch.rs
+@@ -0,0 +1,100 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, merge_patch, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonMergePatchFunc {
++    signature: Signature,
++}
++
++impl Default for JsonMergePatchFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonMergePatchFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonMergePatchFunc {
++    fn name(&self) -> &str {
++        "json_merge_patch"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 2 {
++            return exec_err!("json_merge_patch expects two arguments");
++        }
++        Ok(vec![
++            coerce_json_arg(&arg_types[0])?,
++            coerce_json_arg(&arg_types[1])?,
++        ])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_merge_patch(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_merge_patch(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let target = columns[0].as_string::<i32>();
++    let patch = columns[1].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(target.len(), 0);
++    for row in 0..target.len() {
++        if target.is_null(row) || patch.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        match (
++            parse_doc(target.value(row), strict)?,
++            parse_doc(patch.value(row), strict)?,
++        ) {
++            (Some(t), Some(p)) => {
++                builder.append_value(merge_patch(&t, &p).to_compact_string())
++            }
++            _ => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_object.rs b/datafusion/functions/src/json/json_object.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_object.rs
+@@ -0,0 +1,113 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, ScalarValue, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::json_parser::JsonNode;
++use crate::json::{coerce_key_type, encode_value, is_encodable_value};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonObjectFunc {
++    signature: Signature,
++}
++
++impl Default for JsonObjectFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonObjectFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonObjectFunc {
++    fn name(&self) -> &str {
++        "json_object"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() % 2 != 0 {
++            return exec_err!("json_object requires an even number of arguments");
++        }
++        arg_types
++            .iter()
++            .enumerate()
++            .map(|(index, data_type)| {
++                if index % 2 == 0 {
++                    coerce_key_type(data_type)
++                } else if is_encodable_value(data_type) {
++                    Ok(data_type.clone())
++                } else {
++                    exec_err!("json_object value cannot be encoded: {data_type}")
++                }
++            })
++            .collect()
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        if args.args.is_empty() {
++            return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(Some(
++                "{}".to_string(),
++            ))));
++        }
++        make_scalar_function(eval_object, vec![])(&args.args)
++    }
++}
++
++fn eval_object(columns: &[ArrayRef]) -> Result<ArrayRef> {
++    let rows = columns[0].len();
++    let mut builder = StringBuilder::with_capacity(rows, 0);
++    for row in 0..rows {
++        let mut members: Vec<(String, JsonNode)> = Vec::new();
++        let mut pair = 0;
++        while pair < columns.len() {
++            let keys = columns[pair].as_string::<i32>();
++            let values = &columns[pair + 1];
++            if !keys.is_null(row) {
++                let key = keys.value(row).to_string();
++                let value = encode_value(values, row)?;
++                if let Some(slot) = members.iter_mut().find(|(name, _)| *name == key) {
++                    slot.1 = value;
++                } else {
++                    members.push((key, value));
++                }
++            }
++            pair += 2;
++        }
++        builder.append_value(JsonNode::Object(members).to_compact_string());
++    }
++    Ok(std::sync::Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_parser.rs b/datafusion/functions/src/json/json_parser.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_parser.rs
+@@ -0,0 +1,735 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum JsonNode {
++    Null,
++    Bool(bool),
++    Number(String),
++    Str(String),
++    Array(Vec<JsonNode>),
++    Object(Vec<(String, JsonNode)>),
++}
++
++pub fn parse(input: &str) -> Option<JsonNode> {
++    let mut parser = Parser {
++        chars: input.chars().collect(),
++        pos: 0,
++    };
++    let value = parser.parse_value()?;
++    parser.skip_whitespace();
++    if parser.pos != parser.chars.len() {
++        return None;
++    }
++    Some(value)
++}
++
++struct Parser {
++    chars: Vec<char>,
++    pos: usize,
++}
++
++impl Parser {
++    fn peek(&self) -> Option<char> {
++        self.chars.get(self.pos).copied()
++    }
++
++    fn bump(&mut self) -> Option<char> {
++        let c = self.peek();
++        if c.is_some() {
++            self.pos += 1;
++        }
++        c
++    }
++
++    fn expect(&mut self, expected: char) -> Option<()> {
++        if self.peek() == Some(expected) {
++            self.pos += 1;
++            Some(())
++        } else {
++            None
++        }
++    }
++
++    fn skip_whitespace(&mut self) {
++        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
++            self.pos += 1;
++        }
++    }
++
++    fn parse_value(&mut self) -> Option<JsonNode> {
++        self.skip_whitespace();
++        let node = match self.peek()? {
++            '{' => self.parse_object()?,
++            '[' => self.parse_array()?,
++            '"' => JsonNode::Str(self.parse_string()?),
++            't' | 'f' => self.parse_bool()?,
++            'n' => self.parse_null()?,
++            c if c == '-' || c.is_ascii_digit() => self.parse_number()?,
++            _ => return None,
++        };
++        Some(node)
++    }
++
++    fn parse_object(&mut self) -> Option<JsonNode> {
++        self.expect('{')?;
++        let mut entries: Vec<(String, JsonNode)> = Vec::new();
++        self.skip_whitespace();
++        if self.peek() == Some('}') {
++            self.bump();
++            return Some(JsonNode::Object(entries));
++        }
++        loop {
++            self.skip_whitespace();
++            if self.peek() != Some('"') {
++                return None;
++            }
++            let key = self.parse_string()?;
++            self.skip_whitespace();
++            self.expect(':')?;
++            let value = self.parse_value()?;
++            entries.push((key, value));
++            self.skip_whitespace();
++            match self.bump()? {
++                ',' => continue,
++                '}' => break,
++                _ => return None,
++            }
++        }
++        Some(JsonNode::Object(entries))
++    }
++
++    fn parse_array(&mut self) -> Option<JsonNode> {
++        self.expect('[')?;
++        let mut items: Vec<JsonNode> = Vec::new();
++        self.skip_whitespace();
++        if self.peek() == Some(']') {
++            self.bump();
++            return Some(JsonNode::Array(items));
++        }
++        loop {
++            let value = self.parse_value()?;
++            items.push(value);
++            self.skip_whitespace();
++            match self.bump()? {
++                ',' => continue,
++                ']' => break,
++                _ => return None,
++            }
++        }
++        Some(JsonNode::Array(items))
++    }
++
++    fn parse_string(&mut self) -> Option<String> {
++        self.expect('"')?;
++        let mut out = String::new();
++        loop {
++            let c = self.bump()?;
++            match c {
++                '"' => return Some(out),
++                '\\' => {
++                    let escape = self.bump()?;
++                    match escape {
++                        '"' => out.push('"'),
++                        '\\' => out.push('\\'),
++                        '/' => out.push('/'),
++                        'n' => out.push('\n'),
++                        't' => out.push('\t'),
++                        'r' => out.push('\r'),
++                        'b' => out.push('\u{08}'),
++                        'f' => out.push('\u{0c}'),
++                        'u' => {
++                            let code = self.parse_hex4()?;
++                            if (0xD800..=0xDBFF).contains(&code) {
++                                self.expect('\\')?;
++                                self.expect('u')?;
++                                let low = self.parse_hex4()?;
++                                if !(0xDC00..=0xDFFF).contains(&low) {
++                                    return None;
++                                }
++                                let combined = 0x10000
++                                    + ((code - 0xD800) << 10)
++                                    + (low - 0xDC00);
++                                out.push(char::from_u32(combined)?);
++                            } else if (0xDC00..=0xDFFF).contains(&code) {
++                                return None;
++                            } else {
++                                out.push(char::from_u32(code)?);
++                            }
++                        }
++                        _ => return None,
++                    }
++                }
++                c if (c as u32) < 0x20 => {
++                    return None;
++                }
++                c => out.push(c),
++            }
++        }
++    }
++
++    fn parse_hex4(&mut self) -> Option<u32> {
++        let mut value = 0u32;
++        for _ in 0..4 {
++            let digit = self.bump()?.to_digit(16)?;
++            value = value * 16 + digit;
++        }
++        Some(value)
++    }
++
++    fn parse_number(&mut self) -> Option<JsonNode> {
++        let start = self.pos;
++        if self.peek() == Some('-') {
++            self.pos += 1;
++        }
++        match self.peek()? {
++            '0' => {
++                self.pos += 1;
++            }
++            '1'..='9' => {
++                self.pos += 1;
++                self.consume_digits();
++            }
++            _ => return None,
++        }
++        if self.peek() == Some('.') {
++            self.pos += 1;
++            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
++                return None;
++            }
++            self.consume_digits();
++        }
++        if matches!(self.peek(), Some('e' | 'E')) {
++            self.pos += 1;
++            if matches!(self.peek(), Some('+' | '-')) {
++                self.pos += 1;
++            }
++            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
++                return None;
++            }
++            self.consume_digits();
++        }
++        let raw: String = self.chars[start..self.pos].iter().collect();
++        Some(JsonNode::Number(raw))
++    }
++
++    fn consume_digits(&mut self) {
++        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
++            self.pos += 1;
++        }
++    }
++
++    fn parse_bool(&mut self) -> Option<JsonNode> {
++        if self.parse_keyword("true") {
++            Some(JsonNode::Bool(true))
++        } else if self.parse_keyword("false") {
++            Some(JsonNode::Bool(false))
++        } else {
++            None
++        }
++    }
++
++    fn parse_null(&mut self) -> Option<JsonNode> {
++        if self.parse_keyword("null") {
++            Some(JsonNode::Null)
++        } else {
++            None
++        }
++    }
++
++    fn parse_keyword(&mut self, keyword: &str) -> bool {
++        let end = self.pos + keyword.chars().count();
++        if end <= self.chars.len()
++            && self.chars[self.pos..end].iter().copied().eq(keyword.chars())
++        {
++            self.pos = end;
++            true
++        } else {
++            false
++        }
++    }
++}
++
++impl JsonNode {
++    pub fn to_compact_string(&self) -> String {
++        let mut out = String::new();
++        self.write_compact(&mut out);
++        out
++    }
++
++    pub fn deep_size(&self) -> usize {
++        match self {
++            JsonNode::Null | JsonNode::Bool(_) => 0,
++            JsonNode::Number(s) | JsonNode::Str(s) => s.capacity(),
++            JsonNode::Array(items) => {
++                items.capacity() * size_of::<JsonNode>()
++                    + items.iter().map(JsonNode::deep_size).sum::<usize>()
++            }
++            JsonNode::Object(entries) => {
++                entries.capacity() * size_of::<(String, JsonNode)>()
++                    + entries
++                        .iter()
++                        .map(|(k, v)| k.capacity() + v.deep_size())
++                        .sum::<usize>()
++            }
++        }
++    }
++
++    fn write_compact(&self, out: &mut String) {
++        match self {
++            JsonNode::Null => out.push_str("null"),
++            JsonNode::Bool(true) => out.push_str("true"),
++            JsonNode::Bool(false) => out.push_str("false"),
++            JsonNode::Number(raw) => out.push_str(raw),
++            JsonNode::Str(s) => encode_json_string(s, out),
++            JsonNode::Array(items) => {
++                out.push('[');
++                for (i, item) in items.iter().enumerate() {
++                    if i > 0 {
++                        out.push(',');
++                    }
++                    item.write_compact(out);
++                }
++                out.push(']');
++            }
++            JsonNode::Object(entries) => {
++                let mut order: Vec<usize> = (0..entries.len()).collect();
++                order.sort_by(|&a, &b| utf16_cmp(&entries[a].0, &entries[b].0));
++                out.push('{');
++                for (position, &index) in order.iter().enumerate() {
++                    if position > 0 {
++                        out.push(',');
++                    }
++                    encode_json_string(&entries[index].0, out);
++                    out.push(':');
++                    entries[index].1.write_compact(out);
++                }
++                out.push('}');
++            }
++        }
++    }
++
++    pub fn to_pretty_string(&self) -> String {
++        let mut out = String::new();
++        self.write_pretty(&mut out, 0);
++        out
++    }
++
++    fn write_pretty(&self, out: &mut String, depth: usize) {
++        match self {
++            JsonNode::Null => out.push_str("null"),
++            JsonNode::Bool(true) => out.push_str("true"),
++            JsonNode::Bool(false) => out.push_str("false"),
++            JsonNode::Number(raw) => out.push_str(raw),
++            JsonNode::Str(s) => encode_json_string(s, out),
++            JsonNode::Array(items) => {
++                if items.is_empty() {
++                    out.push_str("[]");
++                    return;
++                }
++                out.push_str("[\n");
++                for (i, item) in items.iter().enumerate() {
++                    if i > 0 {
++                        out.push_str(",\n");
++                    }
++                    write_indent(out, depth + 1);
++                    item.write_pretty(out, depth + 1);
++                }
++                out.push('\n');
++                write_indent(out, depth);
++                out.push(']');
++            }
++            JsonNode::Object(entries) => {
++                if entries.is_empty() {
++                    out.push_str("{}");
++                    return;
++                }
++                let mut order: Vec<usize> = (0..entries.len()).collect();
++                order.sort_by(|&a, &b| utf16_cmp(&entries[a].0, &entries[b].0));
++                out.push_str("{\n");
++                for (position, &index) in order.iter().enumerate() {
++                    if position > 0 {
++                        out.push_str(",\n");
++                    }
++                    write_indent(out, depth + 1);
++                    encode_json_string(&entries[index].0, out);
++                    out.push_str(": ");
++                    entries[index].1.write_pretty(out, depth + 1);
++                }
++                out.push('\n');
++                write_indent(out, depth);
++                out.push('}');
++            }
++        }
++    }
++
++    pub fn is_object(&self) -> bool {
++        matches!(self, JsonNode::Object(_))
++    }
++
++    pub fn is_array(&self) -> bool {
++        matches!(self, JsonNode::Array(_))
++    }
++
++    pub fn to_text(&self) -> Option<String> {
++        match self {
++            JsonNode::Null => None,
++            JsonNode::Bool(true) => Some("true".to_string()),
++            JsonNode::Bool(false) => Some("false".to_string()),
++            JsonNode::Number(raw) => Some(raw.clone()),
++            JsonNode::Str(s) => Some(s.clone()),
++            JsonNode::Array(_) | JsonNode::Object(_) => Some(self.to_compact_string()),
++        }
++    }
++}
++
++fn write_indent(out: &mut String, depth: usize) {
++    for _ in 0..depth {
++        out.push_str("  ");
++    }
++}
++
++fn utf16_cmp(a: &str, b: &str) -> std::cmp::Ordering {
++    a.encode_utf16().cmp(b.encode_utf16())
++}
++
++pub fn canonical_cmp(a: &JsonNode, b: &JsonNode) -> std::cmp::Ordering {
++    use std::cmp::Ordering;
++    match (a, b) {
++        (JsonNode::Null, JsonNode::Null) => Ordering::Equal,
++        (JsonNode::Bool(x), JsonNode::Bool(y)) => x.cmp(y),
++        (JsonNode::Number(x), JsonNode::Number(y)) => compare_number_tokens(x, y),
++        (JsonNode::Str(x), JsonNode::Str(y)) => utf16_cmp(x, y),
++        (JsonNode::Array(x), JsonNode::Array(y)) => {
++            for (xi, yi) in x.iter().zip(y.iter()) {
++                let ord = canonical_cmp(xi, yi);
++                if ord != Ordering::Equal {
++                    return ord;
++                }
++            }
++            x.len().cmp(&y.len())
++        }
++        (JsonNode::Object(x), JsonNode::Object(y)) => {
++            let xs = canonical_members(x);
++            let ys = canonical_members(y);
++            for ((xk, xv), (yk, yv)) in xs.iter().zip(ys.iter()) {
++                let ord = utf16_cmp(xk, yk);
++                if ord != Ordering::Equal {
++                    return ord;
++                }
++                let ord = canonical_cmp(xv, yv);
++                if ord != Ordering::Equal {
++                    return ord;
++                }
++            }
++            xs.len().cmp(&ys.len())
++        }
++        _ => kind_rank(a).cmp(&kind_rank(b)),
++    }
++}
++
++fn kind_rank(node: &JsonNode) -> u8 {
++    match node {
++        JsonNode::Null => 0,
++        JsonNode::Bool(_) => 1,
++        JsonNode::Number(_) => 2,
++        JsonNode::Str(_) => 3,
++        JsonNode::Array(_) => 4,
++        JsonNode::Object(_) => 5,
++    }
++}
++
++fn canonical_members(entries: &[(String, JsonNode)]) -> Vec<(&String, &JsonNode)> {
++    let mut refs: Vec<(&String, &JsonNode)> =
++        entries.iter().map(|(key, value)| (key, value)).collect();
++    refs.sort_by(|(a, _), (b, _)| utf16_cmp(a, b));
++    refs
++}
++
++#[derive(Clone)]
++struct BigInt {
++    neg: bool,
++    mag: Vec<u8>,
++}
++
++fn strip_leading_zeros(v: Vec<u8>) -> Vec<u8> {
++    let nz = v.iter().position(|&d| d != 0).unwrap_or(v.len());
++    v[nz..].to_vec()
++}
++
++fn mag_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
++    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
++}
++
++fn mag_add(a: &[u8], b: &[u8]) -> Vec<u8> {
++    let mut out = Vec::new();
++    let (mut i, mut j, mut carry) = (a.len(), b.len(), 0u8);
++    while i > 0 || j > 0 || carry > 0 {
++        let da = if i > 0 {
++            i -= 1;
++            a[i]
++        } else {
++            0
++        };
++        let db = if j > 0 {
++            j -= 1;
++            b[j]
++        } else {
++            0
++        };
++        let s = da + db + carry;
++        out.push(s % 10);
++        carry = s / 10;
++    }
++    out.reverse();
++    strip_leading_zeros(out)
++}
++
++fn mag_sub(a: &[u8], b: &[u8]) -> Vec<u8> {
++    let mut out = Vec::new();
++    let (mut i, mut j, mut borrow) = (a.len(), b.len(), 0i16);
++    while i > 0 {
++        i -= 1;
++        let da = a[i] as i16;
++        let db = if j > 0 {
++            j -= 1;
++            b[j] as i16
++        } else {
++            0
++        };
++        let mut d = da - db - borrow;
++        if d < 0 {
++            d += 10;
++            borrow = 1;
++        } else {
++            borrow = 0;
++        }
++        out.push(d as u8);
++    }
++    out.reverse();
++    strip_leading_zeros(out)
++}
++
++fn bigint_from_i64(v: i64) -> BigInt {
++    if v == 0 {
++        return BigInt {
++            neg: false,
++            mag: Vec::new(),
++        };
++    }
++    let mut u = (v as i128).unsigned_abs();
++    let mut mag = Vec::new();
++    while u > 0 {
++        mag.push((u % 10) as u8);
++        u /= 10;
++    }
++    mag.reverse();
++    BigInt { neg: v < 0, mag }
++}
++
++fn bigint_add(a: &BigInt, b: &BigInt) -> BigInt {
++    if a.mag.is_empty() {
++        return b.clone();
++    }
++    if b.mag.is_empty() {
++        return a.clone();
++    }
++    if a.neg == b.neg {
++        return BigInt {
++            neg: a.neg,
++            mag: mag_add(&a.mag, &b.mag),
++        };
++    }
++    match mag_cmp(&a.mag, &b.mag) {
++        std::cmp::Ordering::Equal => BigInt {
++            neg: false,
++            mag: Vec::new(),
++        },
++        std::cmp::Ordering::Greater => BigInt {
++            neg: a.neg,
++            mag: mag_sub(&a.mag, &b.mag),
++        },
++        std::cmp::Ordering::Less => BigInt {
++            neg: b.neg,
++            mag: mag_sub(&b.mag, &a.mag),
++        },
++    }
++}
++
++fn bigint_cmp(a: &BigInt, b: &BigInt) -> std::cmp::Ordering {
++    use std::cmp::Ordering;
++    match (a.mag.is_empty(), b.mag.is_empty()) {
++        (true, true) => Ordering::Equal,
++        (true, false) => {
++            if b.neg {
++                Ordering::Greater
++            } else {
++                Ordering::Less
++            }
++        }
++        (false, true) => {
++            if a.neg {
++                Ordering::Less
++            } else {
++                Ordering::Greater
++            }
++        }
++        (false, false) => match (a.neg, b.neg) {
++            (false, true) => Ordering::Greater,
++            (true, false) => Ordering::Less,
++            (false, false) => mag_cmp(&a.mag, &b.mag),
++            (true, true) => mag_cmp(&b.mag, &a.mag),
++        },
++    }
++}
++
++struct Decimal {
++    neg: bool,
++    digits: Vec<u8>,
++    exp: BigInt,
++}
++
++fn decompose_number(token: &str) -> Decimal {
++    let bytes = token.as_bytes();
++    let mut i = 0;
++    let neg = bytes.first() == Some(&b'-');
++    if neg {
++        i += 1;
++    }
++    let int_start = i;
++    while i < bytes.len() && bytes[i].is_ascii_digit() {
++        i += 1;
++    }
++    let int_len = (i - int_start) as i64;
++
++    let mut all: Vec<u8> = bytes[int_start..i].iter().map(|c| c - b'0').collect();
++    if i < bytes.len() && bytes[i] == b'.' {
++        i += 1;
++        while i < bytes.len() && bytes[i].is_ascii_digit() {
++            all.push(bytes[i] - b'0');
++            i += 1;
++        }
++    }
++
++    let mut exp_neg = false;
++    let mut exp_digits: Vec<u8> = Vec::new();
++    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
++        i += 1;
++        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
++            exp_neg = bytes[i] == b'-';
++            i += 1;
++        }
++        while i < bytes.len() && bytes[i].is_ascii_digit() {
++            exp_digits.push(bytes[i] - b'0');
++            i += 1;
++        }
++    }
++    let token_exp = BigInt {
++        neg: exp_neg,
++        mag: strip_leading_zeros(exp_digits),
++    };
++
++    let mut start = 0;
++    while start < all.len() && all[start] == 0 {
++        start += 1;
++    }
++    let mut end = all.len();
++    while end > start && all[end - 1] == 0 {
++        end -= 1;
++    }
++    if start == end {
++        return Decimal {
++            neg: false,
++            digits: Vec::new(),
++            exp: bigint_from_i64(0),
++        };
++    }
++    let exp = bigint_add(&token_exp, &bigint_from_i64(int_len - start as i64));
++    Decimal {
++        neg,
++        digits: all[start..end].to_vec(),
++        exp,
++    }
++}
++
++fn compare_magnitude(a: &Decimal, b: &Decimal) -> std::cmp::Ordering {
++    bigint_cmp(&a.exp, &b.exp).then_with(|| {
++        let width = a.digits.len().max(b.digits.len());
++        for k in 0..width {
++            let da = a.digits.get(k).copied().unwrap_or(0);
++            let db = b.digits.get(k).copied().unwrap_or(0);
++            if da != db {
++                return da.cmp(&db);
++            }
++        }
++        std::cmp::Ordering::Equal
++    })
++}
++
++fn compare_number_tokens(a: &str, b: &str) -> std::cmp::Ordering {
++    use std::cmp::Ordering;
++    let da = decompose_number(a);
++    let db = decompose_number(b);
++    let numeric = match (da.digits.is_empty(), db.digits.is_empty()) {
++        (true, true) => Ordering::Equal,
++        (true, false) => {
++            if db.neg {
++                Ordering::Greater
++            } else {
++                Ordering::Less
++            }
++        }
++        (false, true) => {
++            if da.neg {
++                Ordering::Less
++            } else {
++                Ordering::Greater
++            }
++        }
++        (false, false) => match (da.neg, db.neg) {
++            (false, true) => Ordering::Greater,
++            (true, false) => Ordering::Less,
++            (false, false) => compare_magnitude(&da, &db),
++            (true, true) => compare_magnitude(&da, &db).reverse(),
++        },
++    };
++    numeric.then_with(|| a.cmp(b))
++}
++
++fn encode_json_string(s: &str, out: &mut String) {
++    out.push('"');
++    for c in s.chars() {
++        match c {
++            '"' => out.push_str("\\\""),
++            '\\' => out.push_str("\\\\"),
++            '\n' => out.push_str("\\n"),
++            '\r' => out.push_str("\\r"),
++            '\t' => out.push_str("\\t"),
++            '\u{08}' => out.push_str("\\b"),
++            '\u{0c}' => out.push_str("\\f"),
++            c if (c as u32) < 0x20 => {
++                out.push_str("\\u");
++                for shift in [12, 8, 4, 0] {
++                    let nibble = ((c as u32) >> shift) & 0xF;
++                    out.push(char::from_digit(nibble, 16).unwrap());
++                }
++            }
++            c => out.push(c),
++        }
++    }
++    out.push('"');
++}
+diff --git a/datafusion/functions/src/json/json_pretty.rs b/datafusion/functions/src/json/json_pretty.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_pretty.rs
+@@ -0,0 +1,91 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, parse_doc};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonPrettyFunc {
++    signature: Signature,
++}
++
++impl Default for JsonPrettyFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonPrettyFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonPrettyFunc {
++    fn name(&self) -> &str {
++        "json_pretty"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 1 {
++            return exec_err!("json_pretty expects one argument");
++        }
++        Ok(vec![coerce_json_arg(&arg_types[0])?])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_pretty(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_pretty(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let json = columns[0].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(json.len(), 0);
++    for row in 0..json.len() {
++        if json.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        match parse_doc(json.value(row), strict)? {
++            Some(node) => builder.append_value(node.to_pretty_string()),
++            None => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_quote.rs b/datafusion/functions/src/json/json_quote.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_quote.rs
+@@ -0,0 +1,84 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{ArrayRef, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{encode_value, is_encodable_value};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonQuoteFunc {
++    signature: Signature,
++}
++
++impl Default for JsonQuoteFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonQuoteFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonQuoteFunc {
++    fn name(&self) -> &str {
++        "json_quote"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 1 {
++            return exec_err!("json_quote expects one argument");
++        }
++        if !is_encodable_value(&arg_types[0]) {
++            return exec_err!("json_quote value cannot be encoded: {}", arg_types[0]);
++        }
++        Ok(vec![arg_types[0].clone()])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        make_scalar_function(eval_quote, vec![])(&args.args)
++    }
++}
++
++fn eval_quote(columns: &[ArrayRef]) -> Result<ArrayRef> {
++    let values = &columns[0];
++    let mut builder = StringBuilder::with_capacity(values.len(), 0);
++    for row in 0..values.len() {
++        builder.append_value(encode_value(values, row)?.to_compact_string());
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_sort.rs b/datafusion/functions/src/json/json_sort.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_sort.rs
+@@ -0,0 +1,91 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, parse_doc, sort_node};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonSortFunc {
++    signature: Signature,
++}
++
++impl Default for JsonSortFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonSortFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonSortFunc {
++    fn name(&self) -> &str {
++        "json_sort"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 1 {
++            return exec_err!("json_sort expects one argument");
++        }
++        Ok(vec![coerce_json_arg(&arg_types[0])?])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_sort(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_sort(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let json = columns[0].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(json.len(), 0);
++    for row in 0..json.len() {
++        if json.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        match parse_doc(json.value(row), strict)? {
++            Some(node) => builder.append_value(sort_node(&node).to_compact_string()),
++            None => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/json_strip_nulls.rs b/datafusion/functions/src/json/json_strip_nulls.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/json_strip_nulls.rs
+@@ -0,0 +1,91 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{Array, ArrayRef, AsArray, StringBuilder};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::{
++    ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
++};
++
++use crate::json::{coerce_json_arg, parse_doc, strip_nulls};
++use crate::utils::make_scalar_function;
++
++#[derive(Debug, PartialEq, Eq, Hash)]
++pub struct JsonStripNullsFunc {
++    signature: Signature,
++}
++
++impl Default for JsonStripNullsFunc {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl JsonStripNullsFunc {
++    pub fn new() -> Self {
++        Self {
++            signature: Signature::user_defined(Volatility::Immutable),
++        }
++    }
++}
++
++impl ScalarUDFImpl for JsonStripNullsFunc {
++    fn name(&self) -> &str {
++        "json_strip_nulls"
++    }
++
++    fn signature(&self) -> &Signature {
++        &self.signature
++    }
++
++    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
++        Ok(DataType::Utf8)
++    }
++
++    fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
++        if arg_types.len() != 1 {
++            return exec_err!("json_strip_nulls expects one argument");
++        }
++        Ok(vec![coerce_json_arg(&arg_types[0])?])
++    }
++
++    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
++        let strict = args.config_options.execution.json_strict;
++        make_scalar_function(move |columns| eval_strip_nulls(columns, strict), vec![])(
++            &args.args,
++        )
++    }
++}
++
++fn eval_strip_nulls(columns: &[ArrayRef], strict: bool) -> Result<ArrayRef> {
++    let json = columns[0].as_string::<i32>();
++    let mut builder = StringBuilder::with_capacity(json.len(), 0);
++    for row in 0..json.len() {
++        if json.is_null(row) {
++            builder.append_null();
++            continue;
++        }
++        match parse_doc(json.value(row), strict)? {
++            Some(node) => builder.append_value(strip_nulls(&node).to_compact_string()),
++            None => builder.append_null(),
++        }
++    }
++    Ok(Arc::new(builder.finish()))
++}
+diff --git a/datafusion/functions/src/json/mod.rs b/datafusion/functions/src/json/mod.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/functions/src/json/mod.rs
+@@ -0,0 +1,365 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++use std::sync::Arc;
++
++use arrow::array::{ArrayRef, AsArray};
++use arrow::datatypes::DataType;
++use datafusion_common::{Result, exec_err};
++use datafusion_expr::ScalarUDF;
++
++use crate::json::json_parser::{JsonNode, canonical_cmp, parse};
++
++pub mod json_array;
++pub mod json_canonical;
++pub mod json_concat;
++pub mod json_deep_merge;
++pub mod json_diff;
++pub mod json_flatten;
++pub mod json_merge_all;
++pub mod json_merge_patch;
++pub mod json_object;
++pub mod json_parser;
++pub mod json_pretty;
++pub mod json_quote;
++pub mod json_sort;
++pub mod json_strip_nulls;
++
++make_udf_function!(json_object::JsonObjectFunc, json_object);
++make_udf_function!(json_array::JsonArrayFunc, json_array);
++make_udf_function!(json_canonical::JsonCanonicalFunc, json_canonical);
++make_udf_function!(json_pretty::JsonPrettyFunc, json_pretty);
++make_udf_function!(json_quote::JsonQuoteFunc, json_quote);
++make_udf_function!(json_concat::JsonConcatFunc, json_concat);
++make_udf_function!(json_deep_merge::JsonDeepMergeFunc, json_deep_merge);
++make_udf_function!(json_strip_nulls::JsonStripNullsFunc, json_strip_nulls);
++make_udf_function!(json_flatten::JsonFlattenFunc, json_flatten);
++make_udf_function!(json_merge_all::JsonMergeAllFunc, json_merge_all);
++make_udf_function!(json_sort::JsonSortFunc, json_sort);
++make_udf_function!(json_merge_patch::JsonMergePatchFunc, json_merge_patch);
++make_udf_function!(json_diff::JsonDiffFunc, json_diff);
++
++pub mod expr_fn {
++    use datafusion_expr::Expr;
++
++    pub fn json_object(args: Vec<Expr>) -> Expr {
++        super::json_object().call(args)
++    }
++
++    pub fn json_array(args: Vec<Expr>) -> Expr {
++        super::json_array().call(args)
++    }
++
++    pub fn json_canonical(json: Expr) -> Expr {
++        super::json_canonical().call(vec![json])
++    }
++
++    pub fn json_pretty(json: Expr) -> Expr {
++        super::json_pretty().call(vec![json])
++    }
++
++    pub fn json_quote(value: Expr) -> Expr {
++        super::json_quote().call(vec![value])
++    }
++
++    pub fn json_concat(args: Vec<Expr>) -> Expr {
++        super::json_concat().call(args)
++    }
++
++    pub fn json_deep_merge(a: Expr, b: Expr) -> Expr {
++        super::json_deep_merge().call(vec![a, b])
++    }
++
++    pub fn json_strip_nulls(json: Expr) -> Expr {
++        super::json_strip_nulls().call(vec![json])
++    }
++
++    pub fn json_flatten(json: Expr) -> Expr {
++        super::json_flatten().call(vec![json])
++    }
++
++    pub fn json_merge_all(args: Vec<Expr>) -> Expr {
++        super::json_merge_all().call(args)
++    }
++
++    pub fn json_sort(json: Expr) -> Expr {
++        super::json_sort().call(vec![json])
++    }
++
++    pub fn json_merge_patch(target: Expr, patch: Expr) -> Expr {
++        super::json_merge_patch().call(vec![target, patch])
++    }
++
++    pub fn json_diff(a: Expr, b: Expr) -> Expr {
++        super::json_diff().call(vec![a, b])
++    }
++}
++
++pub fn functions() -> Vec<Arc<ScalarUDF>> {
++    vec![
++        json_object(),
++        json_array(),
++        json_canonical(),
++        json_pretty(),
++        json_quote(),
++        json_concat(),
++        json_deep_merge(),
++        json_strip_nulls(),
++        json_flatten(),
++        json_merge_all(),
++        json_sort(),
++        json_merge_patch(),
++        json_diff(),
++    ]
++}
++
++pub(crate) fn coerce_json_arg(data_type: &DataType) -> Result<DataType> {
++    match data_type {
++        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
++            Ok(DataType::Utf8)
++        }
++        other => exec_err!("json argument must be a string, got {other}"),
++    }
++}
++
++pub fn coerce_key_type(data_type: &DataType) -> Result<DataType> {
++    match data_type {
++        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::Null => {
++            Ok(DataType::Utf8)
++        }
++        other => exec_err!("json_object key must be a string, got {other}"),
++    }
++}
++
++pub(crate) fn parse_doc(text: &str, strict: bool) -> Result<Option<JsonNode>> {
++    match parse(text) {
++        Some(node) => Ok(Some(node)),
++        None if strict => exec_err!("invalid JSON value: '{text}'"),
++        None => Ok(None),
++    }
++}
++
++pub fn is_encodable_value(data_type: &DataType) -> bool {
++    use DataType::*;
++    matches!(
++        data_type,
++        Null | Boolean
++            | Int8
++            | Int16
++            | Int32
++            | Int64
++            | UInt8
++            | UInt16
++            | UInt32
++            | UInt64
++            | Float32
++            | Float64
++            | Utf8
++            | LargeUtf8
++            | Utf8View
++    )
++}
++
++pub fn encode_value(array: &ArrayRef, row: usize) -> Result<JsonNode> {
++    use arrow::array::Array;
++    use arrow::datatypes::*;
++    if array.is_null(row) {
++        return Ok(JsonNode::Null);
++    }
++    let node = match array.data_type() {
++        DataType::Boolean => JsonNode::Bool(array.as_boolean().value(row)),
++        DataType::Int8 => number(array.as_primitive::<Int8Type>().value(row)),
++        DataType::Int16 => number(array.as_primitive::<Int16Type>().value(row)),
++        DataType::Int32 => number(array.as_primitive::<Int32Type>().value(row)),
++        DataType::Int64 => number(array.as_primitive::<Int64Type>().value(row)),
++        DataType::UInt8 => number(array.as_primitive::<UInt8Type>().value(row)),
++        DataType::UInt16 => number(array.as_primitive::<UInt16Type>().value(row)),
++        DataType::UInt32 => number(array.as_primitive::<UInt32Type>().value(row)),
++        DataType::UInt64 => number(array.as_primitive::<UInt64Type>().value(row)),
++        DataType::Float32 => finite_number(array.as_primitive::<Float32Type>().value(row)),
++        DataType::Float64 => finite_number(array.as_primitive::<Float64Type>().value(row)),
++        DataType::Utf8 => JsonNode::Str(array.as_string::<i32>().value(row).to_string()),
++        DataType::LargeUtf8 => {
++            JsonNode::Str(array.as_string::<i64>().value(row).to_string())
++        }
++        DataType::Utf8View => {
++            JsonNode::Str(array.as_string_view().value(row).to_string())
++        }
++        other => return exec_err!("cannot encode value of type {other} as JSON"),
++    };
++    Ok(node)
++}
++
++fn number(value: impl std::fmt::Display) -> JsonNode {
++    JsonNode::Number(value.to_string())
++}
++
++fn finite_number<F: Into<f64> + std::fmt::Display + Copy>(value: F) -> JsonNode {
++    if value.into().is_finite() {
++        JsonNode::Number(value.to_string())
++    } else {
++        JsonNode::Null
++    }
++}
++
++pub(crate) fn deep_merge(a: &JsonNode, b: &JsonNode) -> JsonNode {
++    match (a, b) {
++        (JsonNode::Object(a_members), JsonNode::Object(b_members)) => {
++            let mut result = a_members.clone();
++            for (key, value) in b_members {
++                if let Some(slot) = result.iter_mut().find(|(name, _)| name == key) {
++                    slot.1 = deep_merge(&slot.1, value);
++                } else {
++                    result.push((key.clone(), value.clone()));
++                }
++            }
++            JsonNode::Object(result)
++        }
++        _ => b.clone(),
++    }
++}
++
++pub(crate) fn strip_nulls(node: &JsonNode) -> JsonNode {
++    match node {
++        JsonNode::Object(entries) => JsonNode::Object(
++            entries
++                .iter()
++                .filter(|(_, value)| !matches!(value, JsonNode::Null))
++                .map(|(key, value)| (key.clone(), strip_nulls(value)))
++                .collect(),
++        ),
++        JsonNode::Array(items) => {
++            JsonNode::Array(items.iter().map(strip_nulls).collect())
++        }
++        other => other.clone(),
++    }
++}
++
++pub(crate) fn flatten_one(node: &JsonNode) -> Option<JsonNode> {
++    match node {
++        JsonNode::Array(items) => {
++            let mut out = Vec::new();
++            for item in items {
++                match item {
++                    JsonNode::Array(inner) => out.extend(inner.iter().cloned()),
++                    other => out.push(other.clone()),
++                }
++            }
++            Some(JsonNode::Array(out))
++        }
++        _ => None,
++    }
++}
++
++pub(crate) fn concat_nodes(nodes: &[JsonNode]) -> Result<JsonNode> {
++    if nodes.iter().all(JsonNode::is_object) {
++        let mut result: Vec<(String, JsonNode)> = Vec::new();
++        for node in nodes {
++            if let JsonNode::Object(entries) = node {
++                for (key, value) in entries {
++                    if let Some(slot) = result.iter_mut().find(|(name, _)| name == key)
++                    {
++                        slot.1 = value.clone();
++                    } else {
++                        result.push((key.clone(), value.clone()));
++                    }
++                }
++            }
++        }
++        Ok(JsonNode::Object(result))
++    } else if nodes.iter().all(JsonNode::is_array) {
++        let mut items = Vec::new();
++        for node in nodes {
++            if let JsonNode::Array(elements) = node {
++                items.extend(elements.iter().cloned());
++            }
++        }
++        Ok(JsonNode::Array(items))
++    } else {
++        exec_err!("json_concat requires all arguments to be objects, or all arrays")
++    }
++}
++
++pub(crate) fn sort_node(node: &JsonNode) -> JsonNode {
++    match node {
++        JsonNode::Array(items) => {
++            let mut sorted: Vec<JsonNode> = items.iter().map(sort_node).collect();
++            sorted.sort_by(canonical_cmp);
++            JsonNode::Array(sorted)
++        }
++        JsonNode::Object(entries) => JsonNode::Object(
++            entries
++                .iter()
++                .map(|(key, value)| (key.clone(), sort_node(value)))
++                .collect(),
++        ),
++        other => other.clone(),
++    }
++}
++
++pub(crate) fn merge_patch(target: &JsonNode, patch: &JsonNode) -> JsonNode {
++    match patch {
++        JsonNode::Object(patch_members) => {
++            let mut result: Vec<(String, JsonNode)> = match target {
++                JsonNode::Object(entries) => entries.clone(),
++                _ => Vec::new(),
++            };
++            for (key, value) in patch_members {
++                if matches!(value, JsonNode::Null) {
++                    result.retain(|(name, _)| name != key);
++                } else if let Some(slot) = result.iter_mut().find(|(name, _)| name == key)
++                {
++                    slot.1 = merge_patch(&slot.1, value);
++                } else {
++                    result.push((key.clone(), merge_patch(&JsonNode::Null, value)));
++                }
++            }
++            JsonNode::Object(result)
++        }
++        other => other.clone(),
++    }
++}
++
++pub(crate) fn diff_nodes(a: &JsonNode, b: &JsonNode) -> JsonNode {
++    match (a, b) {
++        (JsonNode::Object(a_members), JsonNode::Object(b_members)) => {
++            let mut patch: Vec<(String, JsonNode)> = Vec::new();
++            for (key, _) in a_members {
++                if !b_members.iter().any(|(name, _)| name == key) {
++                    patch.push((key.clone(), JsonNode::Null));
++                }
++            }
++            for (key, b_value) in b_members {
++                match a_members.iter().find(|(name, _)| name == key) {
++                    None => patch.push((key.clone(), b_value.clone())),
++                    Some((_, a_value)) => {
++                        if canonical_cmp(a_value, b_value) != std::cmp::Ordering::Equal {
++                            let sub = if a_value.is_object() && b_value.is_object() {
++                                diff_nodes(a_value, b_value)
++                            } else {
++                                b_value.clone()
++                            };
++                            patch.push((key.clone(), sub));
++                        }
++                    }
++                }
++            }
++            JsonNode::Object(patch)
++        }
++        _ => b.clone(),
++    }
++}
+diff --git a/datafusion/functions/src/lib.rs b/datafusion/functions/src/lib.rs
+--- a/datafusion/functions/src/lib.rs
++++ b/datafusion/functions/src/lib.rs
+@@ -92,30 +92,35 @@ use datafusion_execution::FunctionRegistry;
+ use datafusion_expr::ScalarUDF;
+ use log::debug;
+ use std::sync::Arc;
+ 
+ #[macro_use]
+ pub mod macros;
+ 
+ #[cfg(feature = "string_expressions")]
+ pub mod string;
+ make_stub_package!(string, "string_expressions");
+ 
+ /// Core datafusion expressions
+ /// These are always available and not controlled by a feature flag
+ pub mod core;
+ 
++/// JSON building and canonicalization expressions.
++/// Contains `json_object`, `json_array` and `json_canonical`. Always available
++/// and not controlled by a feature flag.
++pub mod json;
++
+ /// Date and time expressions.
+ /// Contains functions such as to_timestamp
+ /// Enabled via feature flag `datetime_expressions`
+ #[cfg(feature = "datetime_expressions")]
+ pub mod datetime;
+ make_stub_package!(datetime, "datetime_expressions");
+ 
+ /// Encoding expressions.
+ /// Contains Hex and binary `encode` and `decode` functions.
+ /// Enabled via feature flag `encoding_expressions`
+ #[cfg(feature = "encoding_expressions")]
+ pub mod encoding;
+ make_stub_package!(encoding, "encoding_expressions");
+ 
+ /// Mathematical functions.
+@@ -137,50 +142,52 @@ make_stub_package!(crypto, "crypto_expressions");
+ #[cfg(feature = "unicode_expressions")]
+ pub mod unicode;
+ make_stub_package!(unicode, "unicode_expressions");
+ 
+ #[cfg(any(feature = "datetime_expressions", feature = "unicode_expressions"))]
+ pub mod planner;
+ 
+ pub mod binaries;
+ pub mod strings;
+ 
+ pub mod utils;
+ 
+ /// Fluent-style API for creating `Expr`s
+ pub mod expr_fn {
+     pub use super::core::expr_fn::*;
++    pub use super::json::expr_fn::*;
+     #[cfg(feature = "crypto_expressions")]
+     pub use super::crypto::expr_fn::*;
+     #[cfg(feature = "datetime_expressions")]
+     pub use super::datetime::expr_fn::*;
+     #[cfg(feature = "encoding_expressions")]
+     pub use super::encoding::expr_fn::*;
+     #[cfg(feature = "math_expressions")]
+     pub use super::math::expr_fn::*;
+     #[cfg(feature = "regex_expressions")]
+     pub use super::regex::expr_fn::*;
+     #[cfg(feature = "string_expressions")]
+     pub use super::string::expr_fn::*;
+     #[cfg(feature = "unicode_expressions")]
+     pub use super::unicode::expr_fn::*;
+ }
+ 
+ /// Return all default functions
+ pub fn all_default_functions() -> Vec<Arc<ScalarUDF>> {
+     core::functions()
+         .into_iter()
++        .chain(json::functions())
+         .chain(datetime::functions())
+         .chain(encoding::functions())
+         .chain(math::functions())
+         .chain(regex::functions())
+         .chain(crypto::functions())
+         .chain(unicode::functions())
+         .chain(string::functions())
+         .collect::<Vec<_>>()
+ }
+ 
+ /// Registers all enabled packages with a [`FunctionRegistry`]
+ pub fn register_all(registry: &mut dyn FunctionRegistry) -> Result<()> {
+     let all_functions = all_default_functions();
+ 
+     all_functions.into_iter().try_for_each(|udf| {

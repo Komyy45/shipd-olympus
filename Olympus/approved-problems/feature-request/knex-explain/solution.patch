@@ -1,0 +1,567 @@
+diff --git a/lib/dialects/cockroachdb/crdb-querycompiler.js b/lib/dialects/cockroachdb/crdb-querycompiler.js
+index 0a9cf105..ccc01cb5 100644
+--- a/lib/dialects/cockroachdb/crdb-querycompiler.js
++++ b/lib/dialects/cockroachdb/crdb-querycompiler.js
+@@ -117,6 +117,27 @@ class QueryCompiler_CRDB extends QueryCompiler_PG {
+       ')'
+     );
+   }
++
++  get _supportedExplainOptions() {
++    return ['analyze', 'verbose', 'types', 'debug', 'distsql', 'vec', 'opt', 'env'];
++  }
++
++  get _supportedExplainFormats() {
++    return null;
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++    const optionParts = this._supportedExplainOptions.filter(opt => options[opt]);
++
++    if (optionParts.length > 0) {
++      return `explain (${optionParts.join(', ')}) ${sql}`;
++    }
++
++    return `explain ${sql}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler_CRDB;
+diff --git a/lib/dialects/mssql/query/mssql-querycompiler.js b/lib/dialects/mssql/query/mssql-querycompiler.js
+index 74c9b8ae..d5fc7b4d 100644
+--- a/lib/dialects/mssql/query/mssql-querycompiler.js
++++ b/lib/dialects/mssql/query/mssql-querycompiler.js
+@@ -594,6 +594,36 @@ class QueryCompiler_MSSQL extends QueryCompiler {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('JSON_VALUE', clause);
+   }
++
++  get _supportedExplainOptions() {
++    return ['analyze', 'verbose', 'format'];
++  }
++
++  get _supportedExplainFormats() {
++    return ['text', 'xml', 'json'];
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++    let showplanType = 'showplan_text';
++
++    if (options.format) {
++      const fmt = options.format.toLowerCase();
++      if (fmt === 'xml') {
++        showplanType = 'showplan_xml';
++      } else if (fmt === 'json') {
++        showplanType = 'showplan_json';
++      }
++    } else if (options.analyze) {
++      showplanType = 'statistics profile';
++    } else if (options.verbose) {
++      showplanType = 'showplan_all';
++    }
++
++    return `set ${showplanType} on; ${sql}; set ${showplanType} off`;
++  }
+ }
+ 
+ // Set the QueryBuilder & QueryCompiler on the client object,
+diff --git a/lib/dialects/mysql/query/mysql-querycompiler.js b/lib/dialects/mysql/query/mysql-querycompiler.js
+index e694c994..90bea75e 100644
+--- a/lib/dialects/mysql/query/mysql-querycompiler.js
++++ b/lib/dialects/mysql/query/mysql-querycompiler.js
+@@ -285,6 +285,32 @@ class QueryCompiler_MySQL extends QueryCompiler {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('json_extract', clause);
+   }
++
++  get _supportedExplainOptions() {
++    return ['analyze', 'format'];
++  }
++
++  get _supportedExplainFormats() {
++    return ['json', 'tree', 'traditional'];
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++    let prefix = 'explain';
++
++    if (options.analyze) {
++      prefix = 'explain analyze';
++      if (options.format) {
++        prefix = `explain analyze format=${options.format.toLowerCase()}`;
++      }
++    } else if (options.format) {
++      prefix = `explain format=${options.format.toLowerCase()}`;
++    }
++
++    return `${prefix} ${sql}`;
++  }
+ }
+ 
+ // Set the QueryBuilder & QueryCompiler on the client object,
+diff --git a/lib/dialects/oracle/index.js b/lib/dialects/oracle/index.js
+index af669f93..e8adc880 100644
+--- a/lib/dialects/oracle/index.js
++++ b/lib/dialects/oracle/index.js
+@@ -3,6 +3,7 @@
+ const { ReturningHelper } = require('./utils');
+ const { isConnectionError } = require('./utils');
+ const Client = require('../../client');
++const QueryCompiler = require('./query/oracle-querycompiler');
+ const SchemaCompiler = require('./schema/oracle-compiler');
+ const ColumnBuilder = require('./schema/oracle-columnbuilder');
+ const ColumnCompiler = require('./schema/oracle-columncompiler');
+@@ -12,6 +13,10 @@ const TableCompiler = require('./schema/oracle-tablecompiler');
+ // objects, which extend the base 'lib/query/builder' and
+ // 'lib/query/compiler', respectively.
+ class Client_Oracle extends Client {
++  queryCompiler(builder, formatter) {
++    return new QueryCompiler(this, builder, formatter);
++  }
++
+   schemaCompiler() {
+     return new SchemaCompiler(this, ...arguments);
+   }
+diff --git a/lib/dialects/oracle/query/oracle-querycompiler.js b/lib/dialects/oracle/query/oracle-querycompiler.js
+index ee934cb4..959a3f20 100644
+--- a/lib/dialects/oracle/query/oracle-querycompiler.js
++++ b/lib/dialects/oracle/query/oracle-querycompiler.js
+@@ -338,6 +338,40 @@ class QueryCompiler_Oracle extends QueryCompiler {
+       this._getValueOrParameterFromAttribute('offset', offset)
+     );
+   }
++
++  get _supportedExplainOptions() {
++    return ['analyze', 'statementId'];
++  }
++
++  get _supportedExplainFormats() {
++    return null;
++  }
++
++  _sanitizeStatementId(statementId) {
++    let id = String(statementId || 'knex_explain').trim();
++    if (id.length === 0) {
++      id = 'knex_explain';
++    }
++    if (id.length > 128) {
++      throw new TypeError(
++        `Statement ID exceeds maximum length of 128 characters`
++      );
++    }
++    return id.replace(/'/g, "''");
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++
++    if (options.analyze) {
++      const statementId = this._sanitizeStatementId(options.statementId);
++      return `explain plan set statement_id = '${statementId}' for ${sql}`;
++    }
++
++    return `explain plan for ${sql}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler_Oracle;
+diff --git a/lib/dialects/postgres/query/pg-querycompiler.js b/lib/dialects/postgres/query/pg-querycompiler.js
+index 137486f7..25ef6311 100644
+--- a/lib/dialects/postgres/query/pg-querycompiler.js
++++ b/lib/dialects/postgres/query/pg-querycompiler.js
+@@ -395,6 +395,78 @@ class QueryCompiler_PG extends QueryCompiler {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('jsonb_path_query_first', clause);
+   }
++
++  get _supportedExplainOptions() {
++    return ['analyze', 'verbose', 'costs', 'buffers', 'timing', 'summary', 'wal', 'settings', 'format', 'generic_plan'];
++  }
++
++  get _supportedExplainFormats() {
++    return ['text', 'xml', 'json', 'yaml'];
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++    const optionParts = [];
++    const shortFormOptions = [];
++
++    if (options.analyze) {
++      shortFormOptions.push('analyze');
++      optionParts.push('analyze true');
++    }
++    if (options.verbose) {
++      shortFormOptions.push('verbose');
++      optionParts.push('verbose true');
++    }
++    if (options.costs === true) {
++      optionParts.push('costs true');
++    } else if (options.costs === false) {
++      optionParts.push('costs false');
++    }
++    if (options.settings === true) {
++      optionParts.push('settings true');
++    } else if (options.settings === false) {
++      optionParts.push('settings false');
++    }
++    if (options.buffers) {
++      optionParts.push('buffers true');
++    }
++    if (options.timing === true) {
++      optionParts.push('timing true');
++    } else if (options.timing === false) {
++      optionParts.push('timing false');
++    }
++    if (options.summary === true) {
++      optionParts.push('summary true');
++    } else if (options.summary === false) {
++      optionParts.push('summary false');
++    }
++    if (options.wal) {
++      optionParts.push('wal true');
++    }
++    if (options.generic_plan) {
++      optionParts.push('generic_plan true');
++    }
++    if (options.format) {
++      optionParts.push(`format ${options.format.toLowerCase()}`);
++    }
++
++    const hasOnlyShortFormOptions = optionParts.length === shortFormOptions.length &&
++      options.costs === undefined && options.settings === undefined &&
++      !options.buffers && options.timing === undefined &&
++      options.summary === undefined && !options.wal && !options.generic_plan && !options.format;
++
++    if (hasOnlyShortFormOptions && shortFormOptions.length > 0) {
++      return `explain ${shortFormOptions.join(' ')} ${sql}`;
++    }
++
++    if (optionParts.length > 0) {
++      return `explain (${optionParts.join(', ')}) ${sql}`;
++    }
++
++    return `explain ${sql}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler_PG;
+diff --git a/lib/dialects/redshift/query/redshift-querycompiler.js b/lib/dialects/redshift/query/redshift-querycompiler.js
+index 6687b80c..49bb175d 100644
+--- a/lib/dialects/redshift/query/redshift-querycompiler.js
++++ b/lib/dialects/redshift/query/redshift-querycompiler.js
+@@ -158,6 +158,34 @@ class QueryCompiler_Redshift extends QueryCompiler_PG {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('json_extract_path_text', clause);
+   }
++
++  get _supportedExplainOptions() {
++    return ['analyze', 'verbose'];
++  }
++
++  get _supportedExplainFormats() {
++    return null;
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++    const parts = [];
++
++    if (options.analyze) {
++      parts.push('analyze');
++    }
++    if (options.verbose) {
++      parts.push('verbose');
++    }
++
++    if (parts.length > 0) {
++      return `explain ${parts.join(' ')} ${sql}`;
++    }
++
++    return `explain ${sql}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler_Redshift;
+diff --git a/lib/dialects/sqlite3/query/sqlite-querycompiler.js b/lib/dialects/sqlite3/query/sqlite-querycompiler.js
+index 0d853976..df9b68ab 100644
+--- a/lib/dialects/sqlite3/query/sqlite-querycompiler.js
++++ b/lib/dialects/sqlite3/query/sqlite-querycompiler.js
+@@ -336,6 +336,26 @@ class QueryCompiler_SQLite3 extends QueryCompiler {
+       'like '
+     )}${this._valueClause(statement)}`;
+   }
++
++  get _supportedExplainOptions() {
++    return ['analyze'];
++  }
++
++  get _supportedExplainFormats() {
++    return null;
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++
++    if (options.analyze) {
++      return `explain ${sql}`;
++    }
++
++    return `explain query plan ${sql}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler_SQLite3;
+diff --git a/lib/query/querybuilder.js b/lib/query/querybuilder.js
+index 0d3cff51..404d6f7e 100644
+--- a/lib/query/querybuilder.js
++++ b/lib/query/querybuilder.js
+@@ -73,6 +73,8 @@ class Builder extends EventEmitter {
+     this._boolFlag = 'and';
+     this._notFlag = false;
+     this._asColumnFlag = false;
++    this._explain = false;
++    this._explainOptions = {};
+   }
+ 
+   toString() {
+@@ -92,6 +94,8 @@ class Builder extends EventEmitter {
+     cloned._comments = clone(this._comments);
+     cloned._statements = clone(this._statements);
+     cloned._debug = this._debug;
++    cloned._explain = this._explain;
++    cloned._explainOptions = clone(this._explainOptions);
+ 
+     // `_option` is assigned by the `Interface` mixin.
+     if (this._options !== undefined) {
+@@ -118,6 +122,31 @@ class Builder extends EventEmitter {
+     return this;
+   }
+ 
++  explain(options = {}) {
++    if (options === false) {
++      this._explain = false;
++      this._explainOptions = {};
++      return this;
++    }
++    if (typeof options !== 'object' || options === null || Array.isArray(options)) {
++      throw new TypeError(
++        `Expected object or boolean for explain options, got ${typeof options}`
++      );
++    }
++    const cloned = {};
++    const keys = Object.keys(options);
++    for (let i = 0; i < keys.length; i++) {
++      const key = keys[i];
++      const val = options[key];
++      if (val !== undefined && val !== null) {
++        cloned[key] = val;
++      }
++    }
++    this._explain = true;
++    this._explainOptions = cloned;
++    return this;
++  }
++
+   // With
+   // ------
+   isValidStatementArg(statement) {
+diff --git a/lib/query/querycompiler.js b/lib/query/querycompiler.js
+index b18abcba..5b152fda 100644
+--- a/lib/query/querycompiler.js
++++ b/lib/query/querycompiler.js
+@@ -67,7 +67,8 @@ class QueryCompiler {
+     this.cancelOnTimeout = builder._cancelOnTimeout || false;
+     this.grouped = groupBy(builder._statements, 'grouping');
+     this.formatter = client.formatter(builder);
+-    // Used when the insert call is empty.
++    this._explain = builder._explain || false;
++    this._explainOptions = builder._explainOptions || {};
+     this._emptyInsertValue = 'default values';
+     this.first = this.select;
+ 
+@@ -146,6 +147,12 @@ class QueryCompiler {
+       assign(query, val);
+     }
+ 
++    if (this._explain) {
++      query.sql = this._compileExplain(query.sql);
++      query.explain = true;
++      query.explainOptions = this._normalizeExplainOptions(this._explainOptions);
++    }
++
+     if (method === 'select' || method === 'first') {
+       if (this.single.as) {
+         query.as = this.single.as;
+@@ -1629,6 +1636,112 @@ class QueryCompiler {
+       ')'
+     );
+   }
++
++  get _supportedExplainOptions() {
++    return null;
++  }
++
++  get _supportedExplainFormats() {
++    return null;
++  }
++
++  get _booleanExplainOptions() {
++    return [
++      'analyze', 'verbose', 'costs', 'buffers', 'timing',
++      'summary', 'wal', 'settings', 'generic_plan',
++      'types', 'debug', 'distsql', 'vec', 'opt', 'env'
++    ];
++  }
++
++  get _stringExplainOptions() {
++    return ['format', 'statementId'];
++  }
++
++  _validateExplainFormat(format) {
++    if (!format) return;
++    if (typeof format !== 'string') {
++      throw new TypeError(
++        `Expected string for explain format, got ${typeof format}`
++      );
++    }
++    const supported = this._supportedExplainFormats;
++    if (!supported) return;
++    if (!supported.includes(format.toLowerCase())) {
++      throw new TypeError(
++        `Unsupported explain format '${format}' for ${this.client.dialect}. Supported formats: ${supported.join(', ')}`
++      );
++    }
++  }
++
++  _validateExplainOptionTypes(options) {
++    const booleanOpts = this._booleanExplainOptions;
++    const stringOpts = this._stringExplainOptions;
++    const keys = Object.keys(options);
++
++    for (let i = 0; i < keys.length; i++) {
++      const key = keys[i];
++      const value = options[key];
++
++      if (booleanOpts.includes(key)) {
++        if (typeof value !== 'boolean') {
++          throw new TypeError(
++            `Expected boolean for explain option '${key}', got ${typeof value}`
++          );
++        }
++      } else if (stringOpts.includes(key)) {
++        if (typeof value !== 'string') {
++          throw new TypeError(
++            `Expected string for explain option '${key}', got ${typeof value}`
++          );
++        }
++      }
++    }
++  }
++
++  _normalizeExplainOptions(options) {
++    const supported = this._supportedExplainOptions;
++    if (!supported) {
++      return options;
++    }
++    const booleanOpts = this._booleanExplainOptions;
++    const normalized = {};
++    const keys = Object.keys(options);
++    for (let i = 0; i < keys.length; i++) {
++      const key = keys[i];
++      if (supported.includes(key)) {
++        const value = options[key];
++        if (booleanOpts.includes(key) && value === false) {
++          continue;
++        }
++        normalized[key] = value;
++      }
++    }
++    return normalized;
++  }
++
++  _compileExplain(sql) {
++    const options = this._explainOptions;
++    this._validateExplainOptionTypes(options);
++    this._validateExplainFormat(options.format);
++    const parts = [];
++
++    if (options.analyze) {
++      parts.push('analyze');
++    }
++    if (options.verbose) {
++      parts.push('verbose');
++    }
++
++    if (options.format) {
++      parts.push(`format ${options.format.toLowerCase()}`);
++    }
++
++    if (parts.length > 0) {
++      return `explain ${parts.join(' ')} ${sql}`;
++    }
++
++    return `explain ${sql}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler;
+diff --git a/types/index.d.ts b/types/index.d.ts
+index bc30510f..1b685285 100644
+--- a/types/index.d.ts
++++ b/types/index.d.ts
+@@ -2255,6 +2255,28 @@ declare namespace Knex {
+       ms: number,
+       options?: { cancel?: boolean }
+     ): QueryBuilder<TRecord, TResult>;
++
++    explain(options?: ExplainOptions | false): QueryBuilder<TRecord, TResult>;
++  }
++
++  interface ExplainOptions {
++    analyze?: boolean;
++    verbose?: boolean;
++    costs?: boolean;
++    buffers?: boolean;
++    timing?: boolean;
++    summary?: boolean;
++    wal?: boolean;
++    format?: 'text' | 'json' | 'xml' | 'yaml' | 'tree' | 'traditional';
++    settings?: boolean;
++    generic_plan?: boolean;
++    types?: boolean;
++    debug?: boolean;
++    distsql?: boolean;
++    vec?: boolean;
++    opt?: boolean;
++    env?: boolean;
++    statementId?: string;
+   }
+ 
+   interface Sql {
+@@ -2263,6 +2285,8 @@ declare namespace Knex {
+     bindings: readonly Value[];
+     sql: string;
+     toNative(): SqlNative;
++    explain?: boolean;
++    explainOptions?: ExplainOptions;
+   }
+ 
+   interface SqlNative {

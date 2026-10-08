@@ -1,0 +1,1018 @@
+diff --git a/index.mjs b/index.mjs
+index f7ba45f9..33bdeb02 100644
+--- a/index.mjs
++++ b/index.mjs
+@@ -1 +1 @@
+-export { default } from './lib/index.mjs'
++export { default, AstNode, serializeTree, deserializeTree, cloneTree, queryTree, ancestors, nodesBetween, treeToTokens, renderTree, filterTree, mapTree, walkTree } from './lib/index.mjs'
+diff --git a/lib/index.mjs b/lib/index.mjs
+index 8a8af9dd..5fef4070 100644
+--- a/lib/index.mjs
++++ b/lib/index.mjs
+@@ -13,6 +13,8 @@ import punycode from 'punycode.js'
+ import cfg_default from './presets/default.mjs'
+ import cfg_zero from './presets/zero.mjs'
+ import cfg_commonmark from './presets/commonmark.mjs'
++import { walkTree, serializeTree, deserializeTree, cloneTree, queryTree, ancestors, treeToTokens, renderTree, AstNode, filterTree, mapTree, nodesBetween } from './tree/index.mjs'
++import { buildTree } from './tree/build.mjs'
+ 
+ const config = {
+   default: cfg_default,
+@@ -562,4 +564,18 @@ MarkdownIt.prototype.renderInline = function (src, env) {
+   return this.renderer.render(this.parseInline(src, env), this.options, env)
+ }
+ 
++MarkdownIt.prototype.parseTree = function (src, env) {
++  return buildTree(this.parse(src, env || {}))
++}
++
++MarkdownIt.prototype.walkTree = function (root, fn, order) {
++  return walkTree(root, fn, order)
++}
++
++MarkdownIt.prototype.walkTree.SKIP = walkTree.SKIP
++MarkdownIt.prototype.walkTree.STOP = walkTree.STOP
++
++export { AstNode, serializeTree, deserializeTree, cloneTree, queryTree, ancestors, treeToTokens, renderTree, filterTree, mapTree, nodesBetween, walkTree }
++
++
+ export default MarkdownIt
+diff --git a/lib/tree/build.mjs b/lib/tree/build.mjs
+new file mode 100644
+index 00000000..9a4facea
+--- /dev/null
++++ b/lib/tree/build.mjs
+@@ -0,0 +1,115 @@
++import { AstNode } from './node.mjs'
++
++function attrsToObject (attrs) {
++  if (!attrs || attrs.length === 0) { return null }
++  const obj = {}
++  for (let i = 0; i < attrs.length; i++) {
++    obj[attrs[i][0]] = attrs[i][1]
++  }
++  return obj
++}
++
++function fillNode (node, token) {
++  node.attrs   = attrsToObject(token.attrs)
++  node.map     = token.map ? token.map.slice() : null
++  node.level   = token.level
++  node.content = token.content  || ''
++  node.markup  = token.markup   || ''
++  node.info    = token.info     || ''
++  node.meta    = token.meta     || null
++  node.block   = token.block    || false
++  node.hidden  = token.hidden   || false
++}
++
++function buildInlineChildren (inlineToken) {
++  var children = inlineToken.children || []
++  return buildInlineList(children, 0, children.length)
++}
++
++function buildInlineList (tokens, start, end) {
++  var result = []
++  var i = start
++
++  while (i < end) {
++    var tok = tokens[i]
++
++    if (tok.nesting === 1) {
++      var baseName  = tok.type.replace(/_open$/, '')
++      var closeType = tok.type.replace(/_open$/, '_close')
++      var node      = new AstNode(baseName, tok.tag)
++      fillNode(node, tok)
++      node.children = []
++      i++
++
++      var innerStart = i
++      while (i < end && tokens[i].type !== closeType) { i++ }
++      var innerEnd = i
++      i++
++
++      var childNodes = buildInlineList(tokens, innerStart, innerEnd)
++      for (var j = 0; j < childNodes.length; j++) {
++        childNodes[j].parent = node
++        node.children.push(childNodes[j])
++      }
++
++      result.push(node)
++    } else {
++      result.push(buildInlineLeaf(tok))
++      i++
++    }
++  }
++  return result
++}
++
++function buildInlineLeaf (token) {
++  const node = new AstNode(token.type, token.tag)
++  fillNode(node, token)
++  if (token.type === 'image' && token.children && token.children.length) {
++    node.children = buildInlineChildren(token)
++  }
++  return node
++}
++
++function buildTree (tokens) {
++  const root = new AstNode('root', '')
++  root.children = []
++
++  let current = root
++  let i = 0
++
++  while (i < tokens.length) {
++    const token = tokens[i]
++
++    if (token.nesting === 1) {
++      const baseName = token.type.replace(/_open$/, '')
++      const node     = new AstNode(baseName, token.tag)
++      fillNode(node, token)
++      node.children = []
++      current.appendChild(node)
++      current = node
++      i++
++    } else if (token.nesting === -1) {
++      if (current.parent !== null) { current = current.parent }
++      i++
++    } else {
++      if (token.type === 'inline') {
++        const inlineNode = new AstNode('inline', '')
++        fillNode(inlineNode, token)
++        inlineNode.children = buildInlineChildren(token)
++        for (let j = 0; j < inlineNode.children.length; j++) {
++          inlineNode.children[j].parent = inlineNode
++        }
++        current.appendChild(inlineNode)
++      } else {
++        const node = new AstNode(token.type, token.tag)
++        fillNode(node, token)
++        current.appendChild(node)
++      }
++      i++
++    }
++  }
++
++  return root
++}
++
++export { buildTree }
+diff --git a/lib/tree/index.mjs b/lib/tree/index.mjs
+new file mode 100644
+index 00000000..32488328
+--- /dev/null
++++ b/lib/tree/index.mjs
+@@ -0,0 +1,9 @@
++import { AstNode } from './node.mjs'
++import { buildTree } from './build.mjs'
++import { walkTree } from './walk.mjs'
++import { serializeTree, deserializeTree, cloneTree } from './serialize.mjs'
++import { queryTree, ancestors, nodesBetween } from './query.mjs'
++import { treeToTokens, renderTree } from './render.mjs'
++import { filterTree, mapTree } from './transform.mjs'
++
++export { AstNode, walkTree, serializeTree, deserializeTree, cloneTree, queryTree, ancestors, treeToTokens, renderTree, filterTree, mapTree, nodesBetween }
+diff --git a/lib/tree/node.mjs b/lib/tree/node.mjs
+new file mode 100644
+index 00000000..efc23027
+--- /dev/null
++++ b/lib/tree/node.mjs
+@@ -0,0 +1,74 @@
++function AstNode (type, tag) {
++  this.type     = type
++  this.tag      = tag
++  this.attrs    = null
++  this.map      = null
++  this.level    = 0
++  this.children = null
++  this.parent   = null
++  this.content  = ''
++  this.markup   = ''
++  this.info     = ''
++  this.meta     = null
++  this.block    = false
++  this.hidden   = false
++}
++
++AstNode.prototype.attrGet = function attrGet (name) {
++  if (!this.attrs) { return null }
++  return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null
++}
++
++AstNode.prototype.attrSet = function attrSet (name, value) {
++  if (!this.attrs) { this.attrs = {} }
++  this.attrs[name] = value
++}
++
++AstNode.prototype.appendChild = function appendChild (child) {
++  if (!this.children) { this.children = [] }
++  child.parent = this
++  this.children.push(child)
++  return child
++}
++
++AstNode.prototype.insertBefore = function insertBefore (referenceChild, newChild) {
++  if (!this.children) {
++    throw new Error('referenceChild is not a child of this node')
++  }
++  const idx = this.children.indexOf(referenceChild)
++  if (idx === -1) {
++    throw new Error('referenceChild is not a child of this node')
++  }
++  newChild.parent = this
++  this.children.splice(idx, 0, newChild)
++  return newChild
++}
++
++AstNode.prototype.removeChild = function removeChild (child) {
++  if (!this.children) {
++    throw new Error('child is not a child of this node')
++  }
++  const idx = this.children.indexOf(child)
++  if (idx === -1) {
++    throw new Error('child is not a child of this node')
++  }
++  this.children.splice(idx, 1)
++  child.parent = null
++  return child
++}
++
++AstNode.prototype.replaceChild = function replaceChild (oldChild, newChild) {
++  if (!this.children) {
++    throw new Error('oldChild is not a child of this node')
++  }
++  const idx = this.children.indexOf(oldChild)
++  if (idx === -1) {
++    throw new Error('oldChild is not a child of this node')
++  }
++  this.children[idx] = newChild
++  newChild.parent = this
++  oldChild.parent = null
++  return oldChild
++}
++
++export { AstNode }
+diff --git a/lib/tree/query.mjs b/lib/tree/query.mjs
+new file mode 100644
+index 00000000..798146a3
+--- /dev/null
++++ b/lib/tree/query.mjs
+@@ -0,0 +1,90 @@
++function queryTree (root, selector) {
++  var tokens = selector.trim().split(/\s+/)
++  var segments = []
++  var i = 0
++
++  while (i < tokens.length) {
++    if (tokens[i] === '>') {
++      i++
++      if (i < tokens.length) {
++        segments.push({ type: tokens[i], direct: true })
++      }
++    } else {
++      segments.push({ type: tokens[i], direct: false })
++    }
++    i++
++  }
++
++  if (segments.length === 0) { return [] }
++
++  var targetType = segments[segments.length - 1].type
++  var results = []
++
++  function matchesChain (node) {
++    var si = segments.length - 2
++    var current = node.parent
++
++    while (current !== null && si >= 0) {
++      if (current.type === segments[si].type || segments[si].type === '*') {
++        si--
++        current = current.parent
++      } else if (segments[si + 1].direct) {
++        return false
++      } else {
++        current = current.parent
++      }
++    }
++
++    return si < 0
++  }
++
++  function walk (node) {
++    if ((targetType === '*' || node.type === targetType) && matchesChain(node)) {
++      results.push(node)
++    }
++    if (node.children) {
++      for (var j = 0; j < node.children.length; j++) {
++        walk(node.children[j])
++      }
++    }
++  }
++
++  walk(root)
++  return results
++}
++
++function ancestors (node) {
++  var result = []
++  var current = node.parent
++  while (current !== null) {
++    result.push(current)
++    current = current.parent
++  }
++  return result
++}
++
++function nodesBetween (root, startNode, endNode) {
++  var all = []
++  function collect (node) {
++    all.push(node)
++    if (node.children) {
++      for (var i = 0; i < node.children.length; i++) {
++        collect(node.children[i])
++      }
++    }
++  }
++  collect(root)
++
++  var startIdx = all.indexOf(startNode)
++  var endIdx   = all.indexOf(endNode)
++
++  if (startIdx === -1 || endIdx === -1) {
++    throw new Error('node is not a descendant of root')
++  }
++
++  if (startIdx > endIdx) { return [] }
++
++  return all.slice(startIdx, endIdx + 1)
++}
++
++export { queryTree, ancestors, nodesBetween }
+diff --git a/lib/tree/render.mjs b/lib/tree/render.mjs
+new file mode 100644
+index 00000000..795c88cd
+--- /dev/null
++++ b/lib/tree/render.mjs
+@@ -0,0 +1,316 @@
++import { escapeHtml, unescapeAll } from '../common/utils.mjs'
++
++function attrsToArray (attrsObj) {
++  if (!attrsObj) { return null }
++  var result = []
++  for (var key in attrsObj) {
++    result.push([key, attrsObj[key]])
++  }
++  return result.length > 0 ? result : null
++}
++
++function inlineChildrenToTokens (children) {
++  var tokens = []
++  if (!children) { return tokens }
++  for (var i = 0; i < children.length; i++) {
++    var child = children[i]
++    if (child.children && child.children.length > 0 && child.type !== 'image') {
++      tokens.push({
++        type: child.type + '_open', tag: child.tag, nesting: 1,
++        attrs: attrsToArray(child.attrs), map: child.map,
++        level: child.level, content: child.content,
++        markup: child.markup, info: child.info,
++        meta: child.meta, block: child.block, hidden: child.hidden,
++        children: null
++      })
++      var innerTokens = inlineChildrenToTokens(child.children)
++      for (var j = 0; j < innerTokens.length; j++) {
++        tokens.push(innerTokens[j])
++      }
++      tokens.push({
++        type: child.type + '_close', tag: child.tag, nesting: -1,
++        attrs: null, map: null,
++        level: child.level, content: '',
++        markup: child.markup, info: '',
++        meta: null, block: false, hidden: false,
++        children: null
++      })
++    } else {
++      var tok = {
++        type: child.type, tag: child.tag, nesting: 0,
++        attrs: attrsToArray(child.attrs), map: child.map,
++        level: child.level, content: child.content,
++        markup: child.markup, info: child.info,
++        meta: child.meta, block: child.block, hidden: child.hidden,
++        children: null
++      }
++      if (child.type === 'image' && child.children) {
++        tok.children = inlineChildrenToTokens(child.children)
++      }
++      tokens.push(tok)
++    }
++  }
++  return tokens
++}
++
++function treeToTokens (root) {
++  var tokens = []
++
++  function emitBlock (node) {
++    if (node.type === 'root') {
++      if (node.children) {
++        for (var i = 0; i < node.children.length; i++) {
++          emitBlock(node.children[i])
++        }
++      }
++      return
++    }
++
++    if (node.type === 'inline') {
++      var inlineChildren = inlineChildrenToTokens(node.children)
++      tokens.push({
++        type: 'inline', tag: node.tag, nesting: 0,
++        attrs: attrsToArray(node.attrs), map: node.map,
++        level: node.level, content: node.content,
++        markup: node.markup, info: node.info,
++        meta: node.meta, block: node.block, hidden: node.hidden,
++        children: inlineChildren
++      })
++      return
++    }
++
++    if (node.children && node.children.length > 0) {
++      tokens.push({
++        type: node.type + '_open', tag: node.tag, nesting: 1,
++        attrs: attrsToArray(node.attrs), map: node.map,
++        level: node.level, content: node.content,
++        markup: node.markup, info: node.info,
++        meta: node.meta, block: node.block, hidden: node.hidden,
++        children: null
++      })
++      for (var j = 0; j < node.children.length; j++) {
++        emitBlock(node.children[j])
++      }
++      tokens.push({
++        type: node.type + '_close', tag: node.tag, nesting: -1,
++        attrs: null, map: null,
++        level: node.level, content: '',
++        markup: node.markup, info: '',
++        meta: null, block: true, hidden: node.hidden,
++        children: null
++      })
++    } else {
++      tokens.push({
++        type: node.type, tag: node.tag, nesting: 0,
++        attrs: attrsToArray(node.attrs), map: node.map,
++        level: node.level, content: node.content,
++        markup: node.markup, info: node.info,
++        meta: node.meta, block: node.block, hidden: node.hidden,
++        children: null
++      })
++    }
++  }
++
++  emitBlock(root)
++  return tokens
++}
++
++function renderAttrsHtml (node) {
++  if (!node.attrs) { return '' }
++  var result = ''
++  var keys = Object.keys(node.attrs)
++  for (var i = 0; i < keys.length; i++) {
++    result += ' ' + escapeHtml(keys[i]) + '="' + escapeHtml(String(node.attrs[keys[i]])) + '"'
++  }
++  return result
++}
++
++function renderInlineAsText (node) {
++  var result = ''
++  if (!node.children) { return result }
++  for (var i = 0; i < node.children.length; i++) {
++    var child = node.children[i]
++    if (child.type === 'text') {
++      result += child.content
++    } else if (child.type === 'image') {
++      result += renderInlineAsText(child)
++    } else if (child.type === 'html_inline' || child.type === 'html_block') {
++      result += child.content
++    } else if (child.type === 'softbreak' || child.type === 'hardbreak') {
++      result += '\n'
++    } else if (child.children) {
++      result += renderInlineAsText(child)
++    }
++  }
++  return result
++}
++
++function renderInlineContent (children, options) {
++  var result = ''
++  if (!children) { return result }
++
++  for (var i = 0; i < children.length; i++) {
++    var child = children[i]
++
++    if (child.type === 'text') {
++      result += escapeHtml(child.content)
++    } else if (child.type === 'code_inline') {
++      result += '<code' + renderAttrsHtml(child) + '>' + escapeHtml(child.content) + '</code>'
++    } else if (child.type === 'softbreak') {
++      result += options.breaks ? (options.xhtmlOut ? '<br />\n' : '<br>\n') : '\n'
++    } else if (child.type === 'hardbreak') {
++      result += options.xhtmlOut ? '<br />\n' : '<br>\n'
++    } else if (child.type === 'html_inline') {
++      result += child.content
++    } else if (child.type === 'image') {
++      var altText = renderInlineAsText(child)
++      var imgAttrs = ''
++      if (child.attrs) {
++        var keys = Object.keys(child.attrs)
++        for (var j = 0; j < keys.length; j++) {
++          var val = keys[j] === 'alt' ? altText : child.attrs[keys[j]]
++          imgAttrs += ' ' + escapeHtml(keys[j]) + '="' + escapeHtml(String(val)) + '"'
++        }
++      }
++      result += '<img' + imgAttrs + (options.xhtmlOut ? ' /' : '') + '>'
++    } else if (child.children && child.children.length > 0) {
++      result += '<' + child.tag + renderAttrsHtml(child) + '>'
++      result += renderInlineContent(child.children, options)
++      result += '</' + child.tag + '>'
++    } else if (child.tag) {
++      result += '<' + child.tag + renderAttrsHtml(child) + '>'
++    }
++  }
++
++  return result
++}
++
++function renderTree (root, options, env) {
++  options = options || {}
++  env = env || {}
++
++  function renderNode (node, siblings, index) {
++    if (node.hidden) { return '' }
++
++    var result = ''
++
++    if (node.block && index > 0 && siblings[index - 1].hidden) {
++      result += '\n'
++    }
++
++    if (node.type === 'root') {
++      if (node.children) {
++        for (var i = 0; i < node.children.length; i++) {
++          result += renderNode(node.children[i], node.children, i)
++        }
++      }
++      return result
++    }
++
++    if (node.type === 'inline') {
++      return renderInlineContent(node.children, options)
++    }
++
++    if (node.type === 'fence') {
++      var info = node.info ? unescapeAll(node.info).trim() : ''
++      var langName = ''
++      var langAttrs = ''
++      if (info) {
++        var arr = info.split(/(\s+)/g)
++        langName = arr[0]
++        langAttrs = arr.slice(2).join('')
++      }
++      var highlighted
++      if (options.highlight) {
++        highlighted = options.highlight(node.content, langName, langAttrs) || escapeHtml(node.content)
++      } else {
++        highlighted = escapeHtml(node.content)
++      }
++      if (highlighted.indexOf('<pre') === 0) {
++        return result + highlighted + '\n'
++      }
++      if (info) {
++        var fenceAttrs = ''
++        if (node.attrs) {
++          var fk = Object.keys(node.attrs)
++          for (var fi = 0; fi < fk.length; fi++) {
++            if (fk[fi] === 'class') {
++              fenceAttrs += ' class="' + escapeHtml(node.attrs[fk[fi]] + ' ' + options.langPrefix + langName) + '"'
++            } else {
++              fenceAttrs += ' ' + escapeHtml(fk[fi]) + '="' + escapeHtml(String(node.attrs[fk[fi]])) + '"'
++            }
++          }
++          if (!Object.prototype.hasOwnProperty.call(node.attrs, 'class')) {
++            fenceAttrs += ' class="' + escapeHtml(options.langPrefix + langName) + '"'
++          }
++        } else {
++          fenceAttrs = ' class="' + escapeHtml(options.langPrefix + langName) + '"'
++        }
++        return result + '<pre><code' + fenceAttrs + '>' + highlighted + '</code></pre>\n'
++      }
++      return result + '<pre><code' + renderAttrsHtml(node) + '>' + highlighted + '</code></pre>\n'
++    }
++
++    if (node.type === 'code_block') {
++      return result + '<pre' + renderAttrsHtml(node) + '><code>' + escapeHtml(node.content) + '</code></pre>\n'
++    }
++
++    if (node.type === 'html_block') {
++      return result + node.content
++    }
++
++    if (!node.tag) {
++      if (node.children) {
++        for (var n = 0; n < node.children.length; n++) {
++          result += renderNode(node.children[n], node.children, n)
++        }
++      }
++      return result
++    }
++
++    if (node.children === null) {
++      result += '<' + node.tag + renderAttrsHtml(node)
++      if (options.xhtmlOut) { result += ' /' }
++      result += '>\n'
++      return result
++    }
++
++    result += '<' + node.tag + renderAttrsHtml(node) + '>'
++
++    var needLf = true
++    if (node.children.length > 0) {
++      var first = node.children[0]
++      if (first.type === 'inline' || first.hidden) {
++        needLf = false
++      }
++    } else {
++      needLf = false
++    }
++    if (needLf) { result += '\n' }
++
++    for (var c = 0; c < node.children.length; c++) {
++      var ch = node.children[c]
++      if (ch.type === 'inline') {
++        result += renderInlineContent(ch.children, options)
++      } else if (ch.hidden) {
++        if (ch.children) {
++          for (var h = 0; h < ch.children.length; h++) {
++            if (ch.children[h].type === 'inline') {
++              result += renderInlineContent(ch.children[h].children, options)
++            }
++          }
++        }
++      } else {
++        result += renderNode(ch, node.children, c)
++      }
++    }
++
++    result += '</' + node.tag + '>\n'
++
++    return result
++  }
++
++  return renderNode(root, [root], 0)
++}
++
++export { treeToTokens, renderTree }
+diff --git a/lib/tree/serialize.mjs b/lib/tree/serialize.mjs
+new file mode 100644
+index 00000000..c1731a91
+--- /dev/null
++++ b/lib/tree/serialize.mjs
+@@ -0,0 +1,76 @@
++import { AstNode } from './node.mjs'
++
++function serializeTree (node) {
++  const out = {
++    type:     node.type,
++    tag:      node.tag,
++    attrs:    node.attrs || null,
++    map:      node.map   || null,
++    level:    node.level,
++    content:  node.content,
++    markup:   node.markup,
++    info:     node.info,
++    meta:     node.meta,
++    block:    node.block,
++    hidden:   node.hidden,
++    children: null
++  }
++
++  if (node.children !== null) {
++    out.children = node.children.map(serializeTree)
++  }
++
++  return out
++}
++
++function deserializeTree (obj, parent) {
++  const node = new AstNode(obj.type, obj.tag)
++  node.attrs    = obj.attrs    || null
++  node.map      = obj.map      || null
++  node.level    = obj.level    || 0
++  node.content  = obj.content  || ''
++  node.markup   = obj.markup   || ''
++  node.info     = obj.info     || ''
++  node.meta     = obj.meta     || null
++  node.block    = obj.block    || false
++  node.hidden   = obj.hidden   || false
++  node.parent   = parent || null
++
++  if (obj.children !== null && obj.children !== undefined) {
++    node.children = obj.children.map(function (childObj) {
++      return deserializeTree(childObj, node)
++    })
++  } else {
++    node.children = null
++  }
++
++  return node
++}
++
++function cloneTree (node, deep) {
++  const clone = new AstNode(node.type, node.tag)
++  clone.attrs    = node.attrs ? Object.assign({}, node.attrs) : null
++  clone.map      = node.map  ? node.map.slice() : null
++  clone.level    = node.level
++  clone.content  = node.content
++  clone.markup   = node.markup
++  clone.info     = node.info
++  clone.meta     = node.meta
++  clone.block    = node.block
++  clone.hidden   = node.hidden
++  clone.parent   = null
++
++  if (deep && node.children !== null) {
++    clone.children = node.children.map(function (child) {
++      const childClone = cloneTree(child, true)
++      childClone.parent = clone
++      return childClone
++    })
++  } else {
++    clone.children = null
++  }
++
++  return clone
++}
++
++export { serializeTree, deserializeTree, cloneTree }
+diff --git a/lib/tree/transform.mjs b/lib/tree/transform.mjs
+new file mode 100644
+index 00000000..55ef9e3c
+--- /dev/null
++++ b/lib/tree/transform.mjs
+@@ -0,0 +1,118 @@
++import { AstNode } from './node.mjs'
++
++function cloneNodeShallow (node) {
++  var clone = new AstNode(node.type, node.tag)
++  clone.attrs   = node.attrs ? Object.assign({}, node.attrs) : null
++  clone.map     = node.map  ? node.map.slice() : null
++  clone.level   = node.level
++  clone.content = node.content
++  clone.markup  = node.markup
++  clone.info    = node.info
++  clone.meta    = node.meta
++  clone.block   = node.block
++  clone.hidden  = node.hidden
++  clone.parent  = null
++  clone.children = null
++  return clone
++}
++
++function filterTree (root, predicate) {
++  function buildFiltered (node, parentClone) {
++    var dominated = predicate(node)
++    var clone = null
++
++    if (dominated) {
++      clone = cloneNodeShallow(node)
++      clone.parent = parentClone
++      clone.children = []
++    }
++
++    if (node.children) {
++      for (var i = 0; i < node.children.length; i++) {
++        var childResults = buildFiltered(node.children[i], clone || parentClone)
++        if (childResults.length > 0) {
++          if (clone) {
++            for (var j = 0; j < childResults.length; j++) {
++              childResults[j].parent = clone
++              clone.children.push(childResults[j])
++            }
++          }
++        }
++      }
++    }
++
++    if (clone) {
++      return [clone]
++    }
++
++    var promoted = []
++    if (node.children) {
++      for (var k = 0; k < node.children.length; k++) {
++        var sub = buildFiltered(node.children[k], parentClone)
++        for (var m = 0; m < sub.length; m++) {
++          promoted.push(sub[m])
++        }
++      }
++    }
++    return promoted
++  }
++
++  var rootClone = cloneNodeShallow(root)
++  rootClone.children = []
++
++  if (root.children) {
++    for (var i = 0; i < root.children.length; i++) {
++      var results = buildFiltered(root.children[i], rootClone)
++      for (var j = 0; j < results.length; j++) {
++        results[j].parent = rootClone
++        rootClone.children.push(results[j])
++      }
++    }
++  }
++
++  return rootClone
++}
++
++function mapTree (root, fn) {
++  function buildMapped (node, parentClone) {
++    var shallow = cloneNodeShallow(node)
++    var mapped = fn(shallow)
++
++    if (mapped === null) { return null }
++
++    mapped.parent = parentClone
++
++    if (node.children) {
++      mapped.children = []
++      for (var i = 0; i < node.children.length; i++) {
++        var childMapped = buildMapped(node.children[i], mapped)
++        if (childMapped !== null) {
++          mapped.children.push(childMapped)
++        }
++      }
++    }
++
++    return mapped
++  }
++
++  var rootShallow = cloneNodeShallow(root)
++  var rootMapped = fn(rootShallow)
++
++  if (rootMapped === null) { rootMapped = cloneNodeShallow(root) }
++
++  rootMapped.parent = null
++
++  if (root.children) {
++    rootMapped.children = []
++    for (var i = 0; i < root.children.length; i++) {
++      var childMapped = buildMapped(root.children[i], rootMapped)
++      if (childMapped !== null) {
++        rootMapped.children.push(childMapped)
++      }
++    }
++  }
++
++  return rootMapped
++}
++
++export { filterTree, mapTree }
+diff --git a/lib/tree/walk.mjs b/lib/tree/walk.mjs
+new file mode 100644
+index 00000000..34b76b9f
+--- /dev/null
++++ b/lib/tree/walk.mjs
+@@ -0,0 +1,133 @@
++var SKIP = Symbol('walkTree.SKIP')
++var STOP = Symbol('walkTree.STOP')
++
++function walkTree (root, fn, order) {
++  var postOrder = (order === 'post')
++
++  if (!postOrder) {
++
++    function walkSyncChildren (node) {
++      if (!node.children) { return }
++      var i = 0
++      while (i < node.children.length) {
++        var child = node.children[i]
++        var ret = fn(child, node)
++        if (ret === STOP) { return STOP }
++        if (ret !== SKIP) {
++          if (walkSyncChildren(child) === STOP) { return STOP }
++        }
++        if (node.children[i] === child) { i++ }
++      }
++    }
++
++    function walkAsyncChildren (node) {
++      if (!node.children) { return Promise.resolve() }
++      var i = 0
++      function next () {
++        if (i >= node.children.length) { return Promise.resolve() }
++        var child = node.children[i]
++        var ret = fn(child, node)
++
++        function afterVisit (resolved) {
++          if (resolved === STOP) { return STOP }
++          if (resolved === SKIP) {
++            if (node.children[i] === child) { i++ }
++            return next()
++          }
++          return walkAsyncChildren(child).then(function (r) {
++            if (r === STOP) { return STOP }
++            if (node.children[i] === child) { i++ }
++            return next()
++          })
++        }
++
++        if (ret === STOP) { return Promise.resolve(STOP) }
++        if (ret === SKIP) {
++          if (node.children[i] === child) { i++ }
++          return next()
++        }
++        if (ret && typeof ret.then === 'function') {
++          return ret.then(afterVisit)
++        }
++        return walkAsyncChildren(child).then(function (r) {
++          if (r === STOP) { return STOP }
++          if (node.children[i] === child) { i++ }
++          return next()
++        })
++      }
++      return next()
++    }
++
++    var ret = fn(root, null)
++    if (ret === STOP) { return }
++    if (ret && typeof ret.then === 'function') {
++      return ret.then(function (resolved) {
++        if (resolved === STOP) { return }
++        if (resolved === SKIP) { return }
++        return walkAsyncChildren(root)
++      }).then(function () {})
++    }
++    if (ret !== SKIP) {
++      if (walkSyncChildren(root) === STOP) { return }
++    }
++
++  } else {
++
++    var firstLeaf = root
++    var firstParent = null
++    while (firstLeaf.children && firstLeaf.children.length > 0) {
++      firstParent = firstLeaf
++      firstLeaf = firstLeaf.children[0]
++    }
++    if (firstLeaf === root) { firstParent = null }
++
++    var probe = fn(firstLeaf, firstParent)
++
++    if (probe && typeof probe.then === 'function') {
++      return (async function () {
++        var v = await probe
++        if (v === STOP) { return }
++
++        async function walkAsyncPost (node, parent) {
++          if (node.children) {
++            var i = 0
++            while (i < node.children.length) {
++              var child = node.children[i]
++              var res = await walkAsyncPost(child, node)
++              if (res === STOP) { return STOP }
++              if (node.children[i] === child) { i++ }
++            }
++          }
++          if (node === firstLeaf) { return }
++          var ret = await fn(node, parent)
++          if (ret === STOP) { return STOP }
++        }
++
++        if ((await walkAsyncPost(root, null)) === STOP) { return }
++      })()
++    }
++
++    if (probe === STOP) { return }
++
++    function walkSyncPost (node, parent) {
++      if (node.children) {
++        var i = 0
++        while (i < node.children.length) {
++          var child = node.children[i]
++          if (walkSyncPost(child, node) === STOP) { return STOP }
++          if (node.children[i] === child) { i++ }
++        }
++      }
++      if (node === firstLeaf) { return }
++      var ret = fn(node, parent)
++      if (ret === STOP) { return STOP }
++    }
++
++    walkSyncPost(root, null)
++  }
++}
++
++walkTree.SKIP = SKIP
++walkTree.STOP = STOP
++
++export { walkTree }

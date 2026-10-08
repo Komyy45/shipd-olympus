@@ -1,0 +1,19 @@
+# Add command-line override replay for config flags
+
+Add `config_flags.compute_overrides(base, target, name='config', override_mode=None)`, which returns the command-line arguments that make a config flag reproduce `target`. If a flag called `name` is defined for `base` with that override mode and those arguments are parsed, the flag's config must equal `target`, value types included. `base` is a `ConfigDict` or a dataclass instance, and `target` has to be an instance of the same class.
+
+Each argument has the form `--<name>.<path>=<text>`. The path follows the flag's own split rules, so it splits back into the right keys, as in `layers[1].width`, `names['my-key']` or `names['class']`. The text is whatever that field's override parser reads back into the target value. What has to match the target is the value the field ends up storing, which is not always exactly what the parser returned.
+
+Fields are visited depth first, in config order: the key order of a `ConfigDict`, a dataclass's field order, and list and mapping order. A field is only overridden if, once the arguments chosen so far are applied, its value still differs from the target. The arguments come in the order the fields are visited.
+
+Some fields follow other fields' references, through a one-way reference or a value computed from references. Such a field is visited right after all of its source fields, which keep their own place in config order, so when another field lies between a source and its follower, the follower still comes right after the source. If the sources already give it its target value, it is left alone and keeps following them; otherwise it is overridden whole.
+
+Fields that share one reference or one nested config are set through the first of them, and a nested config, list or dataclass that a plain reference holds is walked into like any other. Once `get_ref` or `get_oneway_ref` has been called on a `ConfigDict` field, that field itself holds a reference, so a source can be such a field too.
+
+Arguments go down to single fields while the structure matches: nested configs with the same keys, lists of the same length, mappings with the same keys, and dataclass fields. Anything else is overridden whole, as is any tuple, and so is any field whose type (for a dataclass field, its declared type) has a parser registered with `register_flag_parser`, written with the serializer registered alongside it.
+
+When the override mode is not `NEVER`, keys that only the target has are added one by one after the other fields of their config, instead of replacing it. An optional nested dataclass that is `None` in `base` and set in `target` is created with `build` before its fields are set, and one that becomes `None` is set with `none` (`None` in `ALWAYS` mode).
+
+Raise `ValueError` when no arguments can reach the target. The target can have the wrong shape: it is not an instance of the same class as `base`, it lacks a top-level key, or it adds one while the mode is `NEVER`. An override can also be impossible: a field needs a value its parser cannot produce, a top-level key that has to be overridden is not an identifier, fields sharing a reference or a nested config get different values, or a dataclass `base` needs any argument in `ALWAYS` mode, which such a flag cannot parse.
+
+Also add `config_flags.get_overrides(config_flag, target=None)` for a parsed config flag, given as a `Flag` or a `FlagHolder`. It works from the config as the flag loaded it, before any command-line override, uses the flag's name and override mode, and by default reproduces the flag's current value, including changes made to it after parsing. The flag applies command-line overrides to the loaded config in place, so compare against the config as loaded before them, not the object they changed. Test both functions end to end: parse the arguments you produce with a fresh flag and compare its config with the target.

@@ -1,0 +1,674 @@
+diff --git a/trustfall_core/src/frontend/filters.rs b/trustfall_core/src/frontend/filters.rs
+index ec84f32..a488c64 100644
+--- a/trustfall_core/src/frontend/filters.rs
++++ b/trustfall_core/src/frontend/filters.rs
+@@ -40,7 +40,7 @@ pub(super) fn make_filter_expr<LeftT: NamedTypedValue>(
+                             component_path,
+                             current_vertex_vid,
+                         ) {
+-                            Ok(defined_tag) => defined_tag,
++                            Ok(field_ref) => field_ref,
+                             Err(TagLookupError::UndefinedTag(tag_name)) => {
+                                 return Err(FrontendError::UndefinedTagInFilter(
+                                     left_operand.named().to_string(),
+@@ -61,7 +61,7 @@ pub(super) fn make_filter_expr<LeftT: NamedTypedValue>(
+                             }
+                         };
+ 
+-                        Argument::Tag(defined_tag.field.clone())
++                        Argument::Tag(defined_tag)
+                     }
+                 })
+             },
+diff --git a/trustfall_core/src/frontend/mod.rs b/trustfall_core/src/frontend/mod.rs
+index 5fb42c9..3dd7d3d 100644
+--- a/trustfall_core/src/frontend/mod.rs
++++ b/trustfall_core/src/frontend/mod.rs
+@@ -15,8 +15,8 @@ use crate::{
+         query::{parse_document, FieldConnection, FieldNode, Query},
+     },
+     ir::{
+-        get_typename_meta_field, Argument, ContextField, EdgeParameters, Eid, FieldRef, FieldValue,
+-        FoldSpecificField, FoldSpecificFieldKind, IREdge, IRFold, IRQuery, IRQueryComponent,
++        get_typename_meta_field, Argument, ContextField, EdgeParameters, Eid, ExportedTag, FieldRef,
++        FieldValue, FoldSpecificField, FoldSpecificFieldKind, IREdge, IRFold, IRQuery, IRQueryComponent,
+         IRVertex, IndexedQuery, LocalField, Operation, Recursive, TransformationKind, Type, Vid,
+         TYPENAME_META_FIELD,
+     },
+@@ -290,7 +290,7 @@ pub fn make_ir_for_query(schema: &Schema, query: &Query) -> Result<IRQuery, Fron
+         errors.extend(e.iter().cloned());
+     }
+ 
+-    let root_component = match root_component {
++    let mut root_component = match root_component {
+         Ok(r) => r,
+         Err(e) => {
+             errors.extend(e);
+@@ -302,6 +302,8 @@ pub fn make_ir_for_query(schema: &Schema, query: &Query) -> Result<IRQuery, Fron
+         errors.extend(v.into_iter().map(|x| x.into()));
+     }
+ 
++    finalize_exported_tags(&mut root_component, &tags);
++
+     if let Err(e) = tags.finish() {
+         errors.push(FrontendError::UnusedTags(e.into_iter().map(String::from).collect()));
+     }
+@@ -421,6 +423,10 @@ fn make_duplicated_output_names_error(
+                                 ),
+                             }
+                         }
++                        FieldRef::ExportedFoldField(field) => (
++                            ir_vertices[&field.fold_root_vid].type_name.to_string(),
++                            field.field_name.to_string(),
++                        ),
+                     })
+                     .collect();
+                 (k.to_string(), duplicate_values)
+@@ -601,7 +607,7 @@ where
+         .into_iter()
+         .filter_map(|(k, v)| match v {
+             FieldRef::ContextField(c) => Some((k, c)),
+-            FieldRef::FoldSpecificField(_) => None,
++            FieldRef::FoldSpecificField(_) | FieldRef::ExportedFoldField(_) => None,
+         })
+         .collect();
+ 
+@@ -614,6 +620,18 @@ where
+     })
+ }
+ 
++/// Walk every fold in the query, telling each which of its tags were referenced
++/// from an enclosing scope so it collects exactly those values across its
++/// elements. Done after the whole query is built, so references from any depth
++/// -- including several `@fold` levels above the tag -- are all known.
++fn finalize_exported_tags(component: &mut IRQueryComponent, tags: &TagHandler<'_>) {
++    for fold in component.folds.values_mut() {
++        let fold = Arc::make_mut(fold);
++        fold.exported_tags = tags.exported_tags_for(fold.eid);
++        finalize_exported_tags(Arc::make_mut(&mut fold.component), tags);
++    }
++}
++
+ /// Four possible cases exist for the relationship between the `from_vid` vertex type
+ /// and the destination type of the edge as defined on the field representing it.
+ /// Let's the `from_vid` vertex type be S for "source,"
+@@ -1115,6 +1133,21 @@ where
+     component_path.pop(starting_vid);
+     let imported_tags = tags.end_subcomponent(starting_vid);
+ 
++    // Property tags defined inside this fold can be referenced from a scope that
++    // encloses the fold. Record the properties the fold could collect and make
++    // each tag usable from those outer scopes; the fold only actually collects
++    // the ones that turn out to be referenced (filled in by its parent).
++    let available_exports: Vec<ExportedTag> = tags
++        .take_defined_tags(starting_vid)
++        .into_iter()
++        .map(|(name, field)| {
++            let collected_name: Arc<str> = Arc::from(format!("%{name}"));
++            tags.mark_exportable(name, fold_eid, collected_name.clone());
++            ExportedTag { name: collected_name, field }
++        })
++        .collect();
++    tags.record_available_exports(fold_eid, available_exports);
++
+     if !starting_field.output.is_empty() {
+         // The edge has @fold @output but no @transform.
+         // If it had a @transform then the output would have been in the field's transform group.
+@@ -1217,6 +1250,7 @@ where
+         parameters: edge_parameters,
+         component: component.into(),
+         imported_tags,
++        exported_tags: vec![],
+         post_filters,
+         fold_specific_outputs,
+     })
+diff --git a/trustfall_core/src/frontend/tags.rs b/trustfall_core/src/frontend/tags.rs
+index 67e38f4..f041d9e 100644
+--- a/trustfall_core/src/frontend/tags.rs
++++ b/trustfall_core/src/frontend/tags.rs
+@@ -1,11 +1,13 @@
+ use std::{
+     collections::{BTreeMap, BTreeSet},
+     fmt::Debug,
++    sync::Arc,
+ };
+ 
+ use super::util::ComponentPath;
+ use crate::{
+-    ir::{FieldRef, Vid},
++    ir::Vid,
++    ir::{ContextField, Eid, ExportedFoldField, ExportedTag, FieldRef, Type},
+     util::{BTreeMapOccupiedError, BTreeMapTryInsertExt},
+ };
+ 
+@@ -14,6 +16,13 @@ pub(super) struct TagHandler<'a> {
+     tags: BTreeMap<&'a str, TagEntry<'a>>,
+     used_tags: BTreeSet<&'a str>,
+     component_imported_tags: Vec<(Vid, Vec<FieldRef>)>,
++    component_defined_tags: Vec<(Vid, Vec<(&'a str, ContextField)>)>,
++    /// Every tag a fold could export, keyed by the fold's edge id. A fold only
++    /// collects the ones that turn out to be referenced (`used_exports`).
++    available_exports: BTreeMap<Eid, Vec<ExportedTag>>,
++    /// The exported tags actually referenced from an enclosing scope, by fold
++    /// edge id and the name the fold collects them under.
++    used_exports: BTreeSet<(Eid, Arc<str>)>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -21,11 +30,16 @@ pub(super) struct TagEntry<'a> {
+     pub(super) name: &'a str,
+     pub(super) field: FieldRef,
+     pub(super) path: ComponentPath,
++    /// Set once the `@fold` this tag is defined in finishes building: the fold's
++    /// edge id and the name under which that fold collects the tag's values, so
++    /// a filter enclosing the fold can read the resulting list. Absent for tags
++    /// that cannot be exported (e.g. a fold-count tag).
++    export: Option<(Eid, Arc<str>)>,
+ }
+ 
+ impl<'a> TagEntry<'a> {
+     fn new(name: &'a str, field: FieldRef, path: ComponentPath) -> Self {
+-        Self { name, field, path }
++        Self { name, field, path, export: None }
+     }
+ }
+ 
+@@ -41,6 +55,14 @@ impl<'a> TagHandler<'a> {
+         field: FieldRef,
+         path: &ComponentPath,
+     ) -> Result<(), BTreeMapOccupiedError<'_, &'a str, TagEntry<'a>>> {
++        // A property tag defined inside a `@fold` is a candidate for export to
++        // an enclosing scope. Record it against the current subcomponent so the
++        // fold can collect its values when it finishes building.
++        if let (FieldRef::ContextField(context_field), Some((_, defined))) =
++            (&field, self.component_defined_tags.last_mut())
++        {
++            defined.push((name, context_field.clone()));
++        }
+         self.tags.insert_or_error(name, TagEntry::new(name, field, path.clone()))?;
+ 
+         Ok(())
+@@ -48,6 +70,7 @@ impl<'a> TagHandler<'a> {
+ 
+     pub(super) fn begin_subcomponent(&mut self, component_root: Vid) {
+         self.component_imported_tags.push((component_root, vec![]));
++        self.component_defined_tags.push((component_root, vec![]));
+     }
+ 
+     pub(super) fn end_subcomponent(&mut self, component_root: Vid) -> Vec<FieldRef> {
+@@ -56,38 +79,108 @@ impl<'a> TagHandler<'a> {
+         external_tags
+     }
+ 
++    /// The property tags defined directly inside the subcomponent that is now
++    /// finishing, paired with the property each collects. The caller turns
++    /// these into the fold's exported tags and marks each entry exportable.
++    pub(super) fn take_defined_tags(&mut self, component_root: Vid) -> Vec<(&'a str, ContextField)> {
++        let (expected_vid, defined) = self.component_defined_tags.pop().unwrap();
++        assert_eq!(expected_vid, component_root);
++        defined
++    }
++
++    /// Record that `name`'s fold collects its values under `collected_name`,
++    /// making the tag usable from a scope that encloses the fold.
++    pub(super) fn mark_exportable(&mut self, name: &str, fold_eid: Eid, collected_name: Arc<str>) {
++        if let Some(entry) = self.tags.get_mut(name) {
++            entry.export = Some((fold_eid, collected_name));
++        }
++    }
++
++    /// Record the full set of tags a fold could export, so that the fold can
++    /// later be told which of them were actually referenced.
++    pub(super) fn record_available_exports(&mut self, fold_eid: Eid, exports: Vec<ExportedTag>) {
++        if !exports.is_empty() {
++            self.available_exports.insert(fold_eid, exports);
++        }
++    }
++
++    /// The exported tags a fold must collect: those it could export that were
++    /// actually referenced from an enclosing scope.
++    pub(super) fn exported_tags_for(&self, fold_eid: Eid) -> Vec<ExportedTag> {
++        self.available_exports
++            .get(&fold_eid)
++            .into_iter()
++            .flatten()
++            .filter(|export| self.used_exports.contains(&(fold_eid, export.name.clone())))
++            .cloned()
++            .collect()
++    }
++
+     pub(super) fn reference_tag(
+         &mut self,
+         name: &str,
+         use_path: &ComponentPath,
+         use_vid: Vid,
+-    ) -> Result<&TagEntry<'_>, TagLookupError> {
++    ) -> Result<FieldRef, TagLookupError> {
+         let entry =
+             self.tags.get(name).ok_or_else(|| TagLookupError::UndefinedTag(name.to_string()))?;
++        let entry_name = entry.name;
++        let entry_field = entry.field.clone();
++        let entry_path = entry.path.clone();
++        let entry_export = entry.export.clone();
+ 
+-        if entry.path.is_parent(use_path) {
+-            if entry.field.defined_at() > use_vid {
++        if entry_path.is_parent(use_path) {
++            if entry_field.defined_at() > use_vid {
+                 return Err(TagLookupError::TagUsedBeforeDefinition(name.to_string()));
+             }
+ 
+-            if &entry.path != use_path {
++            if &entry_path != use_path {
+                 // The tag is used inside a fold and imported from an outer component.
+                 // Mark it as imported at the appropriate level.
+-                let importing_component_root = use_path[entry.path.len()];
++                let importing_component_root = use_path[entry_path.len()];
+ 
+                 // The -1 in the index calculation is because the root component
+                 // cannot import tags -- it has no parent component to import from.
+                 let (component_root, imported_tags) =
+-                    self.component_imported_tags.get_mut(entry.path.len() - 1).unwrap();
++                    self.component_imported_tags.get_mut(entry_path.len() - 1).unwrap();
+                 assert_eq!(*component_root, importing_component_root);
+-                imported_tags.push(entry.field.clone());
++                imported_tags.push(entry_field.clone());
++            }
++
++            self.used_tags.insert(entry_name);
++            Ok(entry_field)
++        } else if use_path.is_parent(&entry_path) {
++            // The tag is defined inside one or more `@fold`s nested below the
++            // using scope. Its value there is the list of the tagged property's
++            // values across the fold's elements, gaining one list level for
++            // each `@fold` boundary it is used outside of.
++            let Some((fold_eid, collected_name)) = entry_export else {
++                return Err(TagLookupError::TagDefinedInsideFold(name.to_string()));
++            };
++
++            // The fold's values only exist once the fold has been expanded, so
++            // the tag cannot be used at a vertex processed before the fold.
++            if entry_field.defined_at() > use_vid {
++                return Err(TagLookupError::TagUsedBeforeDefinition(name.to_string()));
++            }
++
++            let fold_levels = entry_path.len() - use_path.len();
++            let mut field_type = entry_field.field_type().clone();
++            for _ in 0..fold_levels {
++                field_type = Type::new_list_type(field_type, false);
+             }
+ 
+-            self.used_tags.insert(entry.name);
+-            Ok(entry)
++            self.used_tags.insert(entry_name);
++            self.used_exports.insert((fold_eid, collected_name.clone()));
++            Ok(FieldRef::ExportedFoldField(ExportedFoldField {
++                fold_eid,
++                fold_root_vid: entry_field.defined_at(),
++                field_name: collected_name,
++                field_type,
++            }))
+         } else {
+-            // The tag is defined in a fold that is either inside of, or parallel to,
+-            // the component that uses the tag. This is not allowed.
++            // The tag is defined in a fold that is parallel to the component that
++            // uses the tag -- neither encloses the other. This is not allowed.
+             Err(TagLookupError::TagDefinedInsideFold(name.to_string()))
+         }
+     }
+diff --git a/trustfall_core/src/interpreter/execution.rs b/trustfall_core/src/interpreter/execution.rs
+index aa11119..8f7a4f5 100644
+--- a/trustfall_core/src/interpreter/execution.rs
++++ b/trustfall_core/src/interpreter/execution.rs
+@@ -236,6 +236,11 @@ fn construct_outputs<'query, AdapterT: Adapter<'query>>(
+             output_names.iter().cloned().zip(context.values.drain(..)).collect();
+ 
+         for ((_, output_name), output_value) in context.folded_values {
++            // Values a fold collected only to export a `@tag` outside the fold
++            // are keyed by an internal name and are not part of the query output.
++            if output_name.starts_with('%') {
++                continue;
++            }
+             let existing = output.insert(output_name, output_value.into());
+             assert!(existing.is_none());
+         }
+@@ -470,6 +475,11 @@ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+                     }),
+                 );
+             }
++            FieldRef::ExportedFoldField(_) => {
++                unreachable!(
++                    "a fold's imported_tags should never contain an exported fold tag: {imported_field:?}"
++                )
++            }
+         }
+     }
+ 
+@@ -524,7 +534,11 @@ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+                 })
+             });
+ 
+-            if no_outputs_in_fold && !has_output_on_fold_count && !has_tag_on_fold_count {
++            if no_outputs_in_fold
++                && !has_output_on_fold_count
++                && !has_tag_on_fold_count
++                && fold.exported_tags.is_empty()
++            {
+                 Some(min_fold_size)
+             } else {
+                 None
+@@ -593,6 +607,7 @@ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+     let cloned_adapter = adapter.clone();
+     let mut cloned_carrier = carrier.clone();
+     let fold_component = fold.component.clone();
++    let exported_tags = fold.exported_tags.clone();
+     let final_iterator = post_filtered_iterator.map(move |mut ctx| {
+         let fold_elements = &ctx.folded_contexts[&fold_eid];
+         debug_assert_eq!(
+@@ -705,6 +720,44 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
+             }
+         };
+ 
++        // Collect each tag exported out of this fold: the list of the tagged
++        // property's values across the fold's elements, stored under the name
++        // the using filter reads. Empty and non-existent-`@optional` folds use
++        // the same default as outputs (empty list, or null when absent).
++        for exported in exported_tags.iter() {
++            let key = (fold_eid, exported.name.clone());
++            if !fold_contains_elements {
++                folded_values.insert(key, default_value.clone());
++                continue;
++            }
++            let vertex_id = exported.field.vertex_id;
++            let element_iterator: ContextIterator<'query, AdapterT::Vertex> = Box::new(
++                fold_elements
++                    .as_ref()
++                    .expect("fold did not contain elements")
++                    .clone()
++                    .into_iter()
++                    .map(move |context| {
++                        let new_vertex = context.vertices[&vertex_id].clone();
++                        context.move_to_vertex(new_vertex)
++                    }),
++            );
++
++            let query = cloned_carrier.query.take().expect("query was not returned");
++            let resolve_info = ResolveInfo::new(query, vertex_id, true);
++            let field_data_iterator = cloned_adapter.resolve_property(
++                element_iterator,
++                &fold_component.vertices[&vertex_id].type_name,
++                &exported.field.field_name,
++                &resolve_info,
++            );
++            cloned_carrier.query = Some(resolve_info.into_inner());
++
++            let collected: Vec<ValueOrVec> =
++                field_data_iterator.map(|(_, value)| ValueOrVec::Value(value)).collect();
++            folded_values.insert(key, Some(ValueOrVec::Vec(collected)));
++        }
++
+         let prior_folded_values_count = ctx.folded_values.len();
+         let new_folded_values_count = folded_values.len();
+         ctx.folded_values.extend(folded_values);
+diff --git a/trustfall_core/src/interpreter/filtering.rs b/trustfall_core/src/interpreter/filtering.rs
+index 77416af..4320fbd 100644
+--- a/trustfall_core/src/interpreter/filtering.rs
++++ b/trustfall_core/src/interpreter/filtering.rs
+@@ -334,6 +334,23 @@ pub(super) fn apply_filter<'query, AdapterT: Adapter<'query>>(
+             };
+             apply_filter_with_tagged_argument_value(filter, argument_value_iterator)
+         }
++        Some(Argument::Tag(FieldRef::ExportedFoldField(exported))) => {
++            // The tag was defined inside a `@fold` and is used here, outside it.
++            // Its value is the list the fold collected for that property, already
++            // materialized into this context's folded values. A missing list (the
++            // fold was inside a non-existent `@optional`) makes the filter pass
++            // vacuously, the same as any other tag from a non-existent optional.
++            let key = (exported.fold_eid, exported.field_name.clone());
++            let argument_value_iterator: ContextOutcomeIterator<'query, AdapterT::Vertex, TaggedValue> =
++                Box::new(iterator.map(move |ctx| {
++                    let tagged_value = match ctx.exported_fold_value(&key) {
++                        Some(value) => TaggedValue::Some(value),
++                        None => TaggedValue::NonexistentOptional,
++                    };
++                    (ctx, tagged_value)
++                }));
++            apply_filter_with_tagged_argument_value(filter, argument_value_iterator)
++        }
+         None => unreachable!(
+             "no argument present for filter, but not handled in unary filters fn: {filter:?}"
+         ),
+diff --git a/trustfall_core/src/interpreter/hints/dynamic.rs b/trustfall_core/src/interpreter/hints/dynamic.rs
+index e0b6414..e17819f 100644
+--- a/trustfall_core/src/interpreter/hints/dynamic.rs
++++ b/trustfall_core/src/interpreter/hints/dynamic.rs
+@@ -11,7 +11,8 @@ use crate::{
+         VertexIterator,
+     },
+     ir::{
+-        ContextField, FieldRef, FieldValue, FoldSpecificField, IRQueryComponent, Operation, Type,
++        ContextField, ExportedFoldField, FieldRef, FieldValue, FoldSpecificField, IRQueryComponent,
++        Operation, Type,
+     },
+ };
+ 
+@@ -226,9 +227,41 @@ impl<'a> DynamicallyResolvedValue<'a> {
+                     self.resolve_fold_specific_field(fold_field, contexts)
+                 }
+             }
++            FieldRef::ExportedFoldField(_) => {
++                let FieldRef::ExportedFoldField(exported) = self.field.clone() else {
++                    unreachable!()
++                };
++                self.compute_candidate_from_exported_fold_field(exported, contexts)
++            }
+         }
+     }
+ 
++    /// Narrow against a tag exported out of a `@fold`: read the list the fold
++    /// collected from this context's folded values and feed it to the operation,
++    /// exactly as for any other tagged value. A missing list (the fold was inside
++    /// a non-existent `@optional`) yields no constraint.
++    fn compute_candidate_from_exported_fold_field<'vertex, VertexT: Debug + Clone + 'vertex>(
++        self,
++        exported: ExportedFoldField,
++        contexts: ContextIterator<'vertex, VertexT>,
++    ) -> ContextOutcomeIterator<'vertex, VertexT, CandidateValue<FieldValue>> {
++        let key = (exported.fold_eid, exported.field_name.clone());
++        let iterator = Box::new(contexts.map(move |ctx| {
++            let value = match ctx.exported_fold_value(&key) {
++                Some(value) => TaggedValue::Some(value),
++                None => TaggedValue::NonexistentOptional,
++            };
++            (ctx, value)
++        }));
++        compute_candidate_from_operation(
++            &self.operation,
++            self.initial_candidate,
++            exported.field_name,
++            exported.field_type,
++            iterator,
++        )
++    }
++
+     #[allow(dead_code)] // false-positive: dead in the bin target, not dead in the lib
+     pub fn resolve_with<
+         'vertex,
+@@ -302,6 +335,7 @@ impl<'a> DynamicallyResolvedValue<'a> {
+             FieldRef::FoldSpecificField(f) => {
+                 (f.kind.field_name().into(), f.kind.field_type().clone())
+             }
++            FieldRef::ExportedFoldField(f) => (f.field_name.clone(), f.field_type.clone()),
+         };
+         compute_candidate_from_operation(
+             &self.operation,
+diff --git a/trustfall_core/src/interpreter/mod.rs b/trustfall_core/src/interpreter/mod.rs
+index c4e4d43..c61ab31 100644
+--- a/trustfall_core/src/interpreter/mod.rs
++++ b/trustfall_core/src/interpreter/mod.rs
+@@ -113,6 +113,17 @@ impl<Vertex> DataContext<Vertex> {
+         self.active_vertex.is_none()
+     }
+ 
++    /// The value of a `@tag` exported from a `@fold`: the list the fold collected
++    /// for the tagged property, keyed by the fold's edge id and the property
++    /// name. Returns `None` when that list is absent because the fold was inside
++    /// a non-existent `@optional`, so the using filter passes vacuously.
++    pub(crate) fn exported_fold_value(&self, key: &(Eid, Arc<str>)) -> Option<FieldValue> {
++        match self.folded_values.get(key) {
++            Some(Some(value_or_vec)) => Some(value_or_vec.clone().into()),
++            _ => None,
++        }
++    }
++
+     /// Converts `DataContext<Vertex>` to `DataContext<Other>` by mapping each `Vertex` to `Other`.
+     ///
+     /// If you are implementing an [`Adapter`] for a data source,
+diff --git a/trustfall_core/src/ir/mod.rs b/trustfall_core/src/ir/mod.rs
+index a3843e2..00c3147 100644
+--- a/trustfall_core/src/ir/mod.rs
++++ b/trustfall_core/src/ir/mod.rs
+@@ -209,6 +209,13 @@ pub struct IRFold {
+     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+     pub imported_tags: Vec<FieldRef>,
+ 
++    /// Tags defined on a property inside this fold's component that are
++    /// referenced from a scope enclosing the fold. Each names the property to
++    /// collect across the fold's elements and the key under which the executor
++    /// stores the resulting list for the using filter to read.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub exported_tags: Vec<ExportedTag>,
++
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+     pub fold_specific_outputs: BTreeMap<Arc<str>, FoldSpecificFieldKind>,
+ 
+@@ -262,11 +269,44 @@ pub enum TransformationKind {
+     Count,
+ }
+ 
++/// One tag a `@fold` must collect for use outside the fold: the property whose
++/// values are gathered across the fold's elements, keyed by the name under
++/// which the executor stores the resulting list.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct ExportedTag {
++    /// The name keying this tag's collected list among the fold's outputs.
++    pub name: Arc<str>,
++
++    /// The property inside the fold whose values are collected.
++    pub field: ContextField,
++}
++
++/// A `@tag` defined on a property inside a `@fold`, referenced from a scope
++/// that encloses that fold. Its value is the list of the tagged property's
++/// values across the fold's elements, with one list level added for each
++/// `@fold` boundary between the tag's definition and its use.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct ExportedFoldField {
++    /// The fold whose elements supply the exported values.
++    pub fold_eid: Eid,
++
++    /// The root vertex of that fold, used to detect a non-existent `@optional`.
++    pub fold_root_vid: Vid,
++
++    /// The name under which the fold collects this property, keying its entry
++    /// in the executor's folded values.
++    pub field_name: Arc<str>,
++
++    /// The list-typed value at the point of use (one list level per fold).
++    pub field_type: Type,
++}
++
+ #[non_exhaustive]
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum FieldRef {
+     ContextField(ContextField),
+     FoldSpecificField(FoldSpecificField),
++    ExportedFoldField(ExportedFoldField),
+ }
+ 
+ impl Ord for FieldRef {
+@@ -281,6 +321,12 @@ impl Ord for FieldRef {
+             (FieldRef::FoldSpecificField(f1), FieldRef::FoldSpecificField(f2)) => {
+                 f1.fold_eid.cmp(&f2.fold_eid).then(f1.kind.cmp(&f2.kind))
+             }
++            (FieldRef::ExportedFoldField(f1), FieldRef::ExportedFoldField(f2)) => f1
++                .fold_eid
++                .cmp(&f2.fold_eid)
++                .then(f1.field_name.as_ref().cmp(f2.field_name.as_ref())),
++            (FieldRef::ExportedFoldField(_), _) => Ordering::Greater,
++            (_, FieldRef::ExportedFoldField(_)) => Ordering::Less,
+         }
+     }
+ }
+@@ -303,11 +349,18 @@ impl From<FoldSpecificField> for FieldRef {
+     }
+ }
+ 
++impl From<ExportedFoldField> for FieldRef {
++    fn from(f: ExportedFoldField) -> Self {
++        Self::ExportedFoldField(f)
++    }
++}
++
+ impl FieldRef {
+     pub fn field_type(&self) -> &Type {
+         match self {
+             FieldRef::ContextField(c) => &c.field_type,
+             FieldRef::FoldSpecificField(f) => f.kind.field_type(),
++            FieldRef::ExportedFoldField(f) => &f.field_type,
+         }
+     }
+ 
+@@ -315,6 +368,7 @@ impl FieldRef {
+         match self {
+             FieldRef::ContextField(c) => c.field_name.as_ref(),
+             FieldRef::FoldSpecificField(f) => f.kind.field_name(),
++            FieldRef::ExportedFoldField(f) => f.field_name.as_ref(),
+         }
+     }
+ 
+@@ -323,6 +377,7 @@ impl FieldRef {
+         match self {
+             FieldRef::ContextField(c) => c.vertex_id,
+             FieldRef::FoldSpecificField(f) => f.fold_root_vid,
++            FieldRef::ExportedFoldField(f) => f.fold_root_vid,
+         }
+     }
+ }
+diff --git a/trustfall_core/src/ir/types/named_typed.rs b/trustfall_core/src/ir/types/named_typed.rs
+index a56d2b0..26b928c 100644
+--- a/trustfall_core/src/ir/types/named_typed.rs
++++ b/trustfall_core/src/ir/types/named_typed.rs
+@@ -69,6 +69,7 @@ impl NamedTypedValue for FieldRef {
+         match self {
+             FieldRef::ContextField(c) => c.typed(),
+             FieldRef::FoldSpecificField(f) => f.kind.typed(),
++            FieldRef::ExportedFoldField(f) => &f.field_type,
+         }
+     }
+ 
+@@ -76,6 +77,7 @@ impl NamedTypedValue for FieldRef {
+         match self {
+             FieldRef::ContextField(c) => c.named(),
+             FieldRef::FoldSpecificField(f) => f.kind.named(),
++            FieldRef::ExportedFoldField(f) => f.field_name.as_ref(),
+         }
+     }
+ }
+diff --git a/trustfall_core/test_data/tests/frontend_errors/duplicate_tag_with_parent_after_fold.frontend-error.ron b/trustfall_core/test_data/tests/frontend_errors/duplicate_tag_with_parent_after_fold.frontend-error.ron
+index fe2f937..22049e3 100644
+--- a/trustfall_core/test_data/tests/frontend_errors/duplicate_tag_with_parent_after_fold.frontend-error.ron
++++ b/trustfall_core/test_data/tests/frontend_errors/duplicate_tag_with_parent_after_fold.frontend-error.ron
+@@ -1,4 +1,4 @@
+ Err(MultipleErrors(DisplayVec([
+   MultipleTagsWithSameName("tagged"),
+-  TagUsedOutsideItsFoldedSubquery("value", "tagged"),
++  FilterTypeError(TypeMismatchBetweenFilterSubjectAndArgument(">", "property \"value\" of type \"Int\"", "tag \"tagged\" of type \"[Int]!\"")),
+ ])))
+diff --git a/trustfall_core/test_data/tests/frontend_errors/tag_from_inside_fold.frontend-error.ron b/trustfall_core/test_data/tests/frontend_errors/tag_from_inside_fold.frontend-error.ron
+index f9bf2aa..2423dbd 100644
+--- a/trustfall_core/test_data/tests/frontend_errors/tag_from_inside_fold.frontend-error.ron
++++ b/trustfall_core/test_data/tests/frontend_errors/tag_from_inside_fold.frontend-error.ron
+@@ -1 +1 @@
+-Err(TagUsedOutsideItsFoldedSubquery("value", "folded"))
++Err(FilterTypeError(TypeMismatchBetweenFilterSubjectAndArgument(">", "property \"value\" of type \"Int\"", "tag \"folded\" of type \"[Int]!\"")))

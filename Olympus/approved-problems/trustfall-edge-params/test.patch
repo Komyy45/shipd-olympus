@@ -1,0 +1,440 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..61d7cd0
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,101 @@
++#!/usr/bin/env bash
++set -uo pipefail
++export PATH="/root/.cargo/bin:$PATH"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++run_and_produce_junit() {
++    local output_path="$1"; shift
++    local test_output exit_code=0
++    test_output=$("$@" 2>&1) || exit_code=$?
++    echo "$test_output"
++    local passed=0 failed=0 testcases=""
++    while IFS= read -r line; do
++        if [[ "$line" =~ ^test\ (.+)\ \.\.\.\ ok ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\" />"$'\n'
++            ((passed++)) || true
++        elif [[ "$line" =~ ^test\ (.+)\ \.\.\.\ FAILED ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\"><failure message=\"test failed\"/></testcase>"$'\n'
++            ((failed++)) || true
++        fi
++    done <<< "$test_output"
++
++    if [ -n "$output_path" ]; then
++        mkdir -p "$(dirname "$output_path")"
++        cat > "$output_path" <<XMLEOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++  <testsuite name="cargo-test" tests="$((passed + failed))" failures="${failed}" errors="0">
++${testcases}  </testsuite>
++</testsuites>
++XMLEOF
++    fi
++    return $exit_code
++}
++
++emit_synthetic_failures() {
++    local output_path="$1"
++    if [ -z "$output_path" ]; then
++        return 0
++    fi
++    python3 -c '
++import sys
++tests = [
++  "variable_on_root_edge",
++  "variable_on_traversal_edge",
++  "variable_value_changes_with_argument",
++  "variable_on_fold_edge",
++  "tagged_param_differs_per_source_vertex",
++  "tagged_param_preserves_source_order_across_types",
++  "tagged_param_groups_repeated_values_keeping_source_order",
++  "tagged_param_single_source",
++  "tagged_param_on_fold_edge",
++  "tagged_param_with_explicit_tag_name",
++  "imported_tag_param_inside_fold",
++  "tagged_param_from_fold_count",
++  "fromtag_requires_an_existing_tag",
++  "fromtag_parameter_type_must_match_its_tag",
++  "fromtag_parameter_is_rejected_on_a_recursive_edge",
++  "variable_definition_is_allowed_only_with_fromtag",
++  "fromtag_variable_must_be_used_as_a_parameter",
++  "fromtag_rejects_unknown_arguments",
++  "variable_and_tagged_parameters_coexist",
++  "variable_parameter_can_make_result_empty",
++  "empty_root_range_yields_no_rows",
++  "tagged_param_alongside_unparameterized_edge",
++]
++with open(sys.argv[1], "w") as f:
++    f.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n")
++    f.write(f"  <testsuite name=\"cargo-test\" tests=\"{len(tests)}\" failures=\"{len(tests)}\" errors=\"0\">\n")
++    for t in tests:
++        f.write(f"    <testcase classname=\"cargo-test\" name=\"{t}\"><failure message=\"solution not applied\"/></testcase>\n")
++    f.write("  </testsuite>\n</testsuites>\n")
++' "$output_path"
++}
++
++case "$MODE" in
++  base)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --features __private --lib
++    ;;
++  new)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --features __private --test edge_parameter_binding_5b9e3c
++    ec=$?
++    if [ -n "$OUTPUT_PATH" ] && { [ ! -f "$OUTPUT_PATH" ] || ! grep -q '<testcase' "$OUTPUT_PATH"; }; then
++        emit_synthetic_failures "$OUTPUT_PATH"
++        ec=1
++    fi
++    exit $ec
++    ;;
++esac
+diff --git a/trustfall_core/tests/edge_parameter_binding_5b9e3c.rs b/trustfall_core/tests/edge_parameter_binding_5b9e3c.rs
+new file mode 100644
+index 0000000..d2d3ed9
+--- /dev/null
++++ b/trustfall_core/tests/edge_parameter_binding_5b9e3c.rs
+@@ -0,0 +1,327 @@
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++use trustfall_core::{
++    frontend::parse, interpreter::execution::interpret_ir, ir::FieldValue,
++    numbers_interpreter::NumbersAdapter,
++};
++
++fn results(query: &str, args: &[(&str, FieldValue)]) -> Vec<BTreeMap<Arc<str>, FieldValue>> {
++    let adapter = Arc::new(NumbersAdapter::new());
++    let parsed = parse(adapter.schema(), query).expect("query should parse");
++    let arguments: Arc<BTreeMap<Arc<str>, FieldValue>> =
++        Arc::new(args.iter().map(|(k, v)| (Arc::from(*k), v.clone())).collect());
++    interpret_ir(adapter, parsed, arguments).expect("query should execute").collect()
++}
++
++fn accepted(query: &str) -> bool {
++    let adapter = NumbersAdapter::new();
++    parse(adapter.schema(), query).is_ok()
++}
++
++fn rejected(query: &str) -> bool {
++    !accepted(query)
++}
++
++fn col(rows: &[BTreeMap<Arc<str>, FieldValue>], name: &str) -> Vec<i64> {
++    rows.iter().map(|r| r.get(name).and_then(|v| v.as_i64()).unwrap()).collect()
++}
++
++fn col_lists(rows: &[BTreeMap<Arc<str>, FieldValue>], name: &str) -> Vec<Vec<i64>> {
++    rows.iter()
++        .map(|r| match r.get(name) {
++            Some(FieldValue::List(items)) => {
++                items.iter().map(|v| v.as_i64().unwrap()).collect()
++            }
++            other => panic!("expected list for {name}, got {other:?}"),
++        })
++        .collect()
++}
++
++fn i(v: i64) -> FieldValue {
++    FieldValue::Int64(v)
++}
++
++// ---- variable-valued parameters ----
++
++#[test]
++fn variable_on_root_edge() {
++    let rows = results(r#"{ Number(min: 0, max: $n) { value @output(name: "v") } }"#, &[("n", i(3))]);
++    assert_eq!(col(&rows, "v"), vec![0, 1, 2, 3]);
++}
++
++#[test]
++fn variable_on_traversal_edge() {
++    let rows =
++        results(r#"{ Four { multiple(max: $m) { value @output(name: "m") } } }"#, &[("m", i(3))]);
++    assert_eq!(col(&rows, "m"), vec![4, 8, 12]);
++}
++
++#[test]
++fn variable_value_changes_with_argument() {
++    let rows =
++        results(r#"{ Four { multiple(max: $m) { value @output(name: "m") } } }"#, &[("m", i(2))]);
++    assert_eq!(col(&rows, "m"), vec![4, 8]);
++}
++
++#[test]
++fn variable_on_fold_edge() {
++    let rows = results(
++        r#"{ Four { multiple(max: $m) @fold { value @output(name: "ms") } } }"#,
++        &[("m", i(2))],
++    );
++    assert_eq!(col_lists(&rows, "ms"), vec![vec![4, 8]]);
++}
++
++// ---- tagged parameters (@fromTag) ----
++
++#[test]
++fn tagged_param_differs_per_source_vertex() {
++    let rows = results(
++        r#"query Q($v: Int @fromTag) {
++            Number(min: 2, max: 3) {
++                value @tag(name: "v")
++                multiple(max: $v) { value @output(name: "m") }
++            }
++        }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "m"), vec![4, 6, 9]);
++}
++
++#[test]
++fn tagged_param_preserves_source_order_across_types() {
++    let rows = results(
++        r#"query Q($v: Int @fromTag) {
++            Number(min: 2, max: 4) {
++                value @tag(name: "v")
++                multiple(max: $v) { value @output(name: "m") }
++            }
++        }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "m"), vec![4, 6, 9, 4, 8, 12, 16]);
++}
++
++#[test]
++fn tagged_param_groups_repeated_values_keeping_source_order() {
++    // Prime factors of composites 6..12 repeat (2 and 3 appear several times), so
++    // several source vertices resolve to the same parameter value. Each must still
++    // expand from its own vertex and the rows must stay in source order - a naive
++    // group-and-concatenate that does not restore per-vertex order fails this.
++    let rows = results(
++        r#"query Q($p: Int @fromTag) {
++            Number(min: 6, max: 12) {
++                ... on Composite {
++                    primeFactor {
++                        value @tag(name: "p")
++                        multiple(max: $p) { value @output(name: "m") }
++                    }
++                }
++            }
++        }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "m"), vec![4, 6, 9, 4, 6, 9, 4, 10, 15, 20, 25, 4, 6, 9]);
++}
++
++#[test]
++fn tagged_param_single_source() {
++    let rows = results(
++        r#"query Q($v: Int @fromTag) {
++            Four { value @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "m"), vec![4, 8, 12, 16]);
++}
++
++#[test]
++fn tagged_param_on_fold_edge() {
++    let rows = results(
++        r#"query Q($v: Int @fromTag) {
++            Number(min: 2, max: 3) {
++                value @tag(name: "v")
++                multiple(max: $v) @fold { value @output(name: "ms") }
++            }
++        }"#,
++        &[],
++    );
++    assert_eq!(col_lists(&rows, "ms"), vec![vec![4], vec![6, 9]]);
++}
++
++#[test]
++fn tagged_param_with_explicit_tag_name() {
++    let rows = results(
++        r#"query Q($p: Int @fromTag(name: "t")) {
++            Four { value @tag(name: "t") multiple(max: $p) { value @output(name: "m") } }
++        }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "m"), vec![4, 8, 12, 16]);
++}
++
++#[test]
++fn imported_tag_param_inside_fold() {
++    let rows = results(
++        r#"query Q($outer: Int @fromTag) {
++            Four {
++                value @tag(name: "outer")
++                divisor @fold { multiple(max: $outer) { value @output(name: "m") } }
++            }
++        }"#,
++        &[],
++    );
++    assert_eq!(col_lists(&rows, "m"), vec![vec![4, 6, 8]]);
++}
++
++#[test]
++fn tagged_param_from_fold_count() {
++    let rows = results(
++        r#"query Q($c: Int @fromTag(name: "cnt")) {
++            Four {
++                divisor @fold @transform(op: "count") @tag(name: "cnt")
++                successor { multiple(max: $c) { value @output(name: "m") } }
++            }
++        }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "m"), vec![10]);
++}
++
++// ---- errors ----
++// Each case toggles exactly the offending element: the malformed query is rejected
++// while the otherwise-identical valid query is accepted. The pair pins the rejection
++// to the specific condition without depending on any internal diagnostic identifier.
++
++#[test]
++fn fromtag_requires_an_existing_tag() {
++    // No tag named "x" is defined.
++    assert!(rejected(
++        r#"query Q($x: Int @fromTag) { Four { multiple(max: $x) { value @output(name: "m") } } }"#
++    ));
++    // Adding the tag makes the same query valid.
++    assert!(accepted(
++        r#"query Q($x: Int @fromTag) {
++            Four { value @tag(name: "x") multiple(max: $x) { value @output(name: "m") } }
++        }"#
++    ));
++}
++
++#[test]
++fn fromtag_parameter_type_must_match_its_tag() {
++    // The tag is a String (name) but the parameter expects an Int.
++    assert!(rejected(
++        r#"query Q($v: String @fromTag) {
++            Four { name @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#
++    ));
++    // Tagging an Int property instead is accepted.
++    assert!(accepted(
++        r#"query Q($v: Int @fromTag) {
++            Four { value @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#
++    ));
++}
++
++#[test]
++fn fromtag_parameter_is_rejected_on_a_recursive_edge() {
++    assert!(rejected(
++        r#"query Q($v: Int @fromTag) {
++            Four { value @tag(name: "v") multiple(max: $v) @recurse(depth: 2) { value @output(name: "m") } }
++        }"#
++    ));
++    // The same tagged parameter is fine on a non-recursive edge.
++    assert!(accepted(
++        r#"query Q($v: Int @fromTag) {
++            Four { value @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#
++    ));
++}
++
++#[test]
++fn variable_definition_is_allowed_only_with_fromtag() {
++    // A @fromTag variable definition is accepted...
++    assert!(accepted(
++        r#"query Q($v: Int @fromTag) {
++            Four { value @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#
++    ));
++    // ...but the same definition without @fromTag is rejected.
++    assert!(rejected(r#"query Q($v: Int) { Four { value @output(name: "v") } }"#));
++}
++
++#[test]
++fn fromtag_variable_must_be_used_as_a_parameter() {
++    // $v is declared @fromTag but never used as a parameter.
++    assert!(rejected(r#"query Q($v: Int @fromTag) { Four { value @output(name: "v") } }"#));
++    // Using it as a parameter is accepted.
++    assert!(accepted(
++        r#"query Q($v: Int @fromTag) {
++            Four { value @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#
++    ));
++}
++
++#[test]
++fn fromtag_rejects_unknown_arguments() {
++    assert!(rejected(
++        r#"query Q($v: Int @fromTag(bogus: "x")) {
++            Four { value @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#
++    ));
++    // Only the `name` argument is accepted.
++    assert!(accepted(
++        r#"query Q($v: Int @fromTag(name: "v")) {
++            Four { value @tag(name: "v") multiple(max: $v) { value @output(name: "m") } }
++        }"#
++    ));
++}
++
++// ---- edge cases ----
++
++#[test]
++fn variable_and_tagged_parameters_coexist() {
++    let rows = results(
++        r#"query Q($v: Int @fromTag) {
++            Number(min: 0, max: $n) {
++                value @tag(name: "v")
++                multiple(max: $v) { value @output(name: "m") }
++            }
++        }"#,
++        &[("n", i(3))],
++    );
++    assert_eq!(col(&rows, "m"), vec![4, 6, 9]);
++}
++
++#[test]
++fn variable_parameter_can_make_result_empty() {
++    let rows = results(
++        r#"{ Number(min: 3, max: 3) { multiple(max: $m) { value @output(name: "m") } } }"#,
++        &[("m", i(1))],
++    );
++    assert!(rows.is_empty());
++}
++
++#[test]
++fn empty_root_range_yields_no_rows() {
++    let rows =
++        results(r#"{ Number(min: 5, max: $n) { value @output(name: "v") } }"#, &[("n", i(3))]);
++    assert!(rows.is_empty());
++}
++
++#[test]
++fn tagged_param_alongside_unparameterized_edge() {
++    let rows = results(
++        r#"query Q($v: Int @fromTag) {
++            Number(min: 2, max: 3) {
++                value @tag(name: "v")
++                successor { value @output(name: "s") }
++                multiple(max: $v) { value @output(name: "m") }
++            }
++        }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "s"), vec![3, 4, 4]);
++    assert_eq!(col(&rows, "m"), vec![4, 6, 9]);
++}

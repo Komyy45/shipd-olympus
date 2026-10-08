@@ -1,0 +1,2605 @@
+diff --git a/crates/polars-sql/tests/dml_a7b160.rs b/crates/polars-sql/tests/dml_a7b160.rs
+new file mode 100644
+index 0000000000..e88ac692c6
+--- /dev/null
++++ b/crates/polars-sql/tests/dml_a7b160.rs
+@@ -0,0 +1,2429 @@
++use polars_core::prelude::*;
++use polars_lazy::prelude::*;
++use polars_sql::*;
++
++fn ctx_ts(t_id: &[i64], t_val: &[Option<i64>], s_id: &[i64], s_val: &[i64]) -> SQLContext {
++    let t = df! { "id" => t_id.to_vec(), "val" => t_val.to_vec() }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => s_id.to_vec(), "val" => s_val.to_vec() }
++        .unwrap()
++        .lazy();
++    let ctx = SQLContext::new();
++    ctx.register("t", t);
++    ctx.register("s", s);
++    ctx
++}
++
++fn some(v: &[i64]) -> Vec<Option<i64>> {
++    v.iter().map(|x| Some(*x)).collect()
++}
++
++fn run(ctx: &mut SQLContext, sql: &str) -> DataFrame {
++    ctx.execute(sql).unwrap().collect().unwrap()
++}
++
++// Cast integer columns to Int64 (so literal width is not pinned), then sort on every
++// column. Duplicate rows are preserved.
++fn canon(df: &DataFrame) -> DataFrame {
++    let exprs: Vec<Expr> = df
++        .schema()
++        .iter()
++        .map(|(name, dtype)| {
++            if dtype.is_integer() {
++                col(name.clone()).cast(DataType::Int64)
++            } else {
++                col(name.clone())
++            }
++        })
++        .collect();
++    let casted = df.clone().lazy().select(exprs).collect().unwrap();
++    let by: Vec<PlSmallStr> = casted.get_column_names().into_iter().cloned().collect();
++    casted
++        .sort(
++            by,
++            SortMultipleOptions::default()
++                .with_nulls_last(true)
++                .with_maintain_order(true),
++        )
++        .unwrap()
++}
++
++fn assert_same(actual: &DataFrame, expected: &DataFrame) {
++    let a = canon(actual);
++    let e = canon(expected);
++    assert!(
++        a.equals_missing(&e),
++        "frames differ:\n actual:\n{a:?}\n expected:\n{e:?}"
++    );
++}
++
++// Compare row-for-row in the frames' own order (no sort), for cases where the order the
++// statement produces is itself the contract.
++fn assert_same_ordered(actual: &DataFrame, expected: &DataFrame) {
++    assert!(
++        actual.equals_missing(expected),
++        "frames differ (order matters):\n actual:\n{actual:?}\n expected:\n{expected:?}"
++    );
++}
++
++// The statement must fail; each caller pairs this with a nearly identical succeeding
++// statement, so the failure is specific to the rule under test without pinning wording.
++fn assert_err(ctx: &mut SQLContext, sql: &str) {
++    assert!(
++        ctx.execute(sql).and_then(|lf| lf.collect()).is_err(),
++        "expected `{sql}` to fail"
++    );
++}
++
++#[test]
++fn base_select_passthrough() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn base_delete_where() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "DELETE FROM t WHERE id = 2"),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn base_values_select() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "SELECT * FROM (VALUES (1, 2), (3, 4)) AS v(a, b)"),
++        &df! { "a" => [1i64, 3], "b" => [2i64, 4] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_values() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    let out = run(&mut ctx, "INSERT INTO t (id, val) VALUES (5, 50), (6, 60)");
++    let expected = df! { "id" => [1i64, 5, 6], "val" => [10i64, 50, 60] }.unwrap();
++    assert_same(&out, &expected);
++    assert_same(&run(&mut ctx, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_insert_values_appends_in_order() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same_ordered(
++        &run(&mut ctx, "INSERT INTO t (id, val) VALUES (5, 50), (6, 60)"),
++        &df! { "id" => [1i64, 2, 5, 6], "val" => [10i64, 20, 50, 60] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_select() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2, 3], &[20, 30]);
++    assert_same(
++        &run(&mut ctx, "INSERT INTO t SELECT id, val FROM s"),
++        &df! { "id" => [1i64, 2, 3], "val" => [10i64, 20, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_select_appends_in_order() {
++    // Rows from a SELECT source append in the source's own (deliberately unsorted) order,
++    // the same as a VALUES source.
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [9i64, 5], "val" => [90i64, 50] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same_ordered(
++        &run(&mut ctx, "INSERT INTO t SELECT id, val FROM s"),
++        &df! { "id" => [1i64, 2, 9, 5], "val" => [10i64, 20, 90, 50] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_select_from_self_reads_pre_mutation() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same(
++        &run(&mut ctx, "INSERT INTO t SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2, 1, 2], "val" => [10i64, 20, 10, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_subset_columns_nulls_rest() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "INSERT INTO t (id) VALUES (9)"),
++        &df! { "id" => [Some(1i64), Some(9)], "val" => [Some(10i64), None] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_column_list_order() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "INSERT INTO t (val, id) VALUES (100, 5)"),
++        &df! { "id" => [1i64, 5], "val" => [10i64, 100] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_select_subset_columns_nulls_rest() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2, 3], &[20, 30]);
++    // Only `id` is written from the SELECT; the omitted `val` is filled with null, the
++    // same as for a VALUES source.
++    assert_same(
++        &run(&mut ctx, "INSERT INTO t (id) SELECT id FROM s"),
++        &df! { "id" => [Some(1i64), Some(2), Some(3)], "val" => [Some(10i64), None, None] }
++            .unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_nothing() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    // id=2 exists -> skipped; id=3 is new -> inserted.
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 99), (3, 30) ON CONFLICT (id) DO NOTHING",
++        ),
++        &df! { "id" => [1i64, 2, 3], "val" => [10i64, 20, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    // id=2 conflicts -> updated to the proposed 99; id=3 is new -> inserted.
++    let expected = df! { "id" => [1i64, 2, 3], "val" => [10i64, 99, 30] }.unwrap();
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 99), (3, 30) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++        ),
++        &expected,
++    );
++    // The upsert is persisted, so a later statement sees both the update and the insert.
++    assert_same(&run(&mut ctx, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_where() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    // A conditional upsert: only apply the update when the proposed value exceeds 50.
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (1, 100), (2, 5) \
++             ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE EXCLUDED.val > 50",
++        ),
++        // id=1: 100 > 50 -> updated; id=2: 5 > 50 is false -> keeps 20.
++        &df! { "id" => [1i64, 2], "val" => [100i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_uses_existing_and_excluded() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    // The assignment reads the existing target row (`val`) and the proposed row
++    // (`EXCLUDED.val`): the conflicting row is incremented by the proposed amount.
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 5), (3, 30) \
++             ON CONFLICT (id) DO UPDATE SET val = val + EXCLUDED.val",
++        ),
++        // id=2 conflicts -> 20 + 5 = 25; id=3 is new -> inserted as 30.
++        &df! { "id" => [1i64, 2, 3], "val" => [10i64, 25, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_composite_key() {
++    let t = df! { "a" => [1i64, 1], "b" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (a, b, val) VALUES (1, 1, 99), (1, 3, 77) \
++             ON CONFLICT (a, b) DO UPDATE SET val = EXCLUDED.val",
++        ),
++        // (1,1) -> updated to 99; (1,2) -> untouched; (1,3) -> appended as 77.
++        &df! { "a" => [1i64, 1, 1], "b" => [1i64, 2, 3], "val" => [99i64, 20, 77] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_where() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[25]);
++    let out = run(&mut ctx, "UPDATE t SET val = val + 1 WHERE id > 1");
++    let expected = df! { "id" => [1i64, 2, 3], "val" => [10i64, 21, 31] }.unwrap();
++    assert_same(&out, &expected);
++    assert_same(&run(&mut ctx, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_update_all_rows() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "UPDATE t SET val = 0"),
++        &df! { "id" => [1i64, 2], "val" => [0i64, 0] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_function_expr() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "UPDATE t SET val = ABS(val) + 1 WHERE id = 1"),
++        &df! { "id" => [1i64, 2], "val" => [11i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_function_over_sides() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[5]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = ABS(s.val - val) FROM s WHERE t.id = s.id",
++        ),
++        // id=1 has no source row -> unchanged; id=2 -> ABS(5 - 20) = 15.
++        &df! { "id" => [1i64, 2], "val" => [10i64, 15] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_unqualified_prefers_target() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[5]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val + s.val FROM s WHERE t.id = s.id",
++        ),
++        // id=1 has no source row -> unchanged; id=2 -> target 20 + source 5 = 25.
++        &df! { "id" => [1i64, 2], "val" => [10i64, 25] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_where_unqualified_prefers_target() {
++    let t = df! { "id" => [1i64, 2], "k" => [10i64, 20], "val" => [1i64, 2] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [1i64, 2], "k" => [100i64, 200] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = 99 FROM s WHERE t.id = s.id AND k > 50",
++        ),
++        // bare k = target k (10, 20), both <= 50 -> no match, unchanged. Source-first would
++        // use s.k (100, 200) -> both match -> val = [99, 99].
++        &df! { "id" => [1i64, 2], "k" => [10i64, 20], "val" => [1i64, 2] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_where_unqualified_prefers_target() {
++    // The same target-first rule in a DELETE ... USING WHERE: bare `k` is the target's k,
++    // so only id=2 (k=20 > 15) is removed; source-first (s.k = 100, 200) would remove both.
++    let t = df! { "id" => [1i64, 2], "k" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [1i64, 2], "k" => [100i64, 200] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id AND k > 15",
++        ),
++        &df! { "id" => [1i64], "k" => [10i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_tuple_assignment() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(&mut ctx, "UPDATE t SET (id, val) = (99, 100) WHERE id = 1"),
++        &df! { "id" => [99i64, 2], "val" => [100i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_source() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2, 3], &[25, 30]);
++    // id=2 draws from source; id=1 has no source row and is unchanged; s.id=3 is ignored.
++    let expected = df! { "id" => [1i64, 2], "val" => [10i64, 25] }.unwrap();
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s.val FROM s WHERE t.id = s.id",
++        ),
++        &expected,
++    );
++    // The correlated UPDATE is persisted, so a later statement sees the new values.
++    assert_same(&run(&mut ctx, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_update_from_subquery() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2, 3], &[25, 30]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = src.val FROM (SELECT id, val FROM s WHERE val >= 25) AS src \
++             WHERE t.id = src.id",
++        ),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 25] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_non_equi() {
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 50] }
++        .unwrap()
++        .lazy();
++    let s = df! { "th" => [30i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    // A condition with no equality: cross-join then filter.
++    assert_same(
++        &run(&mut ctx, "UPDATE t SET val = 0 FROM s WHERE t.val > s.th"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 0] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_multi_source() {
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s1 = df! { "id" => [1i64, 2], "a" => [100i64, 200] }
++        .unwrap()
++        .lazy();
++    let s2 = df! { "id" => [1i64, 2], "b" => [1i64, 2] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s1", s1);
++    ctx0.register("s2", s2);
++    let mut ctx = ctx0;
++    // Two correlated sources: val := s1.a + s2.b.
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s1.a + s2.b FROM s1, s2 WHERE t.id = s1.id AND t.id = s2.id",
++        ),
++        &df! { "id" => [1i64, 2], "val" => [101i64, 202] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_shared_source_column_resolves_per_source() {
++    // Two sources share a column name the target lacks; a qualified reference must read
++    // that source's own values, not silently fall back to the other source's column.
++    let t = df! { "sku" => [1i64, 2], "qty" => [0i64, 0] }
++        .unwrap()
++        .lazy();
++    let shipped = df! { "sku" => [1i64, 2], "amount" => [5i64, 6] }
++        .unwrap()
++        .lazy();
++    let returned = df! { "sku" => [1i64, 2], "amount" => [1i64, 2] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("shipped", shipped);
++    ctx0.register("returned", returned);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET qty = shipped.amount - returned.amount FROM shipped, returned \
++             WHERE t.sku = shipped.sku AND t.sku = returned.sku",
++        ),
++        // shipped minus returned per sku: 5-1 and 6-2; a first-source fallback gives 0.
++        &df! { "sku" => [1i64, 2], "qty" => [4i64, 4] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_shared_source_column_resolves_per_source() {
++    // The same per-source resolution inside a DELETE predicate: each qualified `flag`
++    // must gate on its own source, so only id=3 (7 > 5 and 8 > 5) is removed.
++    let t = df! { "id" => [1i64, 2, 3] }.unwrap().lazy();
++    let a = df! { "id" => [1i64, 2, 3], "flag" => [10i64, 0, 7] }
++        .unwrap()
++        .lazy();
++    let b = df! { "id" => [1i64, 2, 3], "flag" => [0i64, 10, 8] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("a", a);
++    ctx0.register("b", b);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING a, b \
++             WHERE t.id = a.id AND t.id = b.id AND a.flag > 5 AND b.flag > 5",
++        ),
++        &df! { "id" => [1i64, 2] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_plain_columns() {
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [2i64], "bonus" => [5i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val + bonus FROM s WHERE t.id = s.id",
++        ),
++        // id=1 has no source row -> unchanged; id=2 -> 20 + 5 = 25.
++        &df! { "id" => [1i64, 2], "val" => [10i64, 25] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_cardinality_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET val = s.val FROM s WHERE t.id = s.id")
++            .and_then(|lf| lf.collect())
++            .is_ok(),
++        "a unique-key correlated update should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1, 1], &[5, 6]);
++    assert_err(
++        &mut ctx,
++        "UPDATE t SET val = s.val FROM s WHERE t.id = s.id",
++    );
++}
++
++#[test]
++fn new_update_from_combined_source_cardinality_error() {
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let s1 = df! { "id" => [1i64], "a" => [100i64] }.unwrap().lazy();
++    let s2 = df! { "id" => [1i64], "b" => [1i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s1", s1);
++    ctx0.register("s2", s2);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s1.a + s2.b FROM s1, s2 WHERE t.id = s1.id AND t.id = s2.id",
++        ),
++        &df! { "id" => [1i64], "val" => [101i64] }.unwrap(),
++    );
++    // Now neither source is duplicated on its own key, but the two together multiply: s1
++    // has one row for id=1 and s2 has two, so the combined product yields two matches for
++    // the single target row, which is a cardinality violation.
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let s1 = df! { "id" => [1i64], "a" => [100i64] }.unwrap().lazy();
++    let s2 = df! { "id" => [1i64, 1], "b" => [1i64, 2] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s1", s1);
++    ctx0.register("s2", s2);
++    let mut ctx = ctx0;
++    assert_err(
++        &mut ctx,
++        "UPDATE t SET val = s1.a + s2.b FROM s1, s2 WHERE t.id = s1.id AND t.id = s2.id",
++    );
++}
++
++#[test]
++fn new_delete_using() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    let out = run(&mut ctx, "DELETE FROM t USING s WHERE t.id = s.id");
++    let expected = df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap();
++    assert_same(&out, &expected);
++    assert_same(&run(&mut ctx, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_delete_using_subquery() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING (SELECT id FROM s) AS src WHERE t.id = src.id",
++        ),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_multi_source() {
++    let t = df! { "id" => [1i64, 2, 3], "val" => [10i64, 20, 30] }
++        .unwrap()
++        .lazy();
++    let s1 = df! { "id" => [1i64, 2], "a" => [100i64, 10] }
++        .unwrap()
++        .lazy();
++    let s2 = df! { "id" => [1i64, 2], "b" => [5i64, 6] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s1", s1);
++    ctx0.register("s2", s2);
++    let mut ctx = ctx0;
++    // Delete rows joining both sources where s1.a > 50: only id=1 qualifies.
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s1, s2 WHERE t.id = s1.id AND t.id = s2.id AND s1.a > 50",
++        ),
++        &df! { "id" => [2i64, 3], "val" => [20i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_cardinality_error() {
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("DELETE FROM t USING s WHERE t.id = s.id")
++            .and_then(|lf| lf.collect())
++            .is_ok(),
++        "a unique-key correlated delete should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1, 1], &[5, 6]);
++    assert_err(&mut ctx, "DELETE FROM t USING s WHERE t.id = s.id");
++}
++
++#[test]
++fn new_delete_using_non_equi() {
++    // A purely non-equi correlated predicate deletes the rows it matches.
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 50] }
++        .unwrap()
++        .lazy();
++    let s = df! { "th" => [30i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(&mut ctx, "DELETE FROM t USING s WHERE t.val > s.th"),
++        // id=2 (50 > 30) is deleted; id=1 (10 > 30 is false) survives.
++        &df! { "id" => [1i64], "val" => [10i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_non_equi_cardinality_error() {
++    let ok_t = df! { "id" => [1i64], "val" => [100i64] }.unwrap().lazy();
++    let ok_s = df! { "th" => [10i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", ok_t);
++    ctx0.register("s", ok_s);
++    let mut ok = ctx0;
++    assert!(
++        ok.execute("DELETE FROM t USING s WHERE t.val > s.th")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a single non-equi match should delete successfully"
++    );
++    // Two source rows satisfy t.val > s.th for the one target row: a cardinality error.
++    let t = df! { "id" => [1i64], "val" => [100i64] }.unwrap().lazy();
++    let s = df! { "th" => [10i64, 20] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_err(&mut ctx, "DELETE FROM t USING s WHERE t.val > s.th");
++}
++
++#[test]
++fn new_insert_returning_star() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (5, 50), (6, 60) RETURNING *",
++        ),
++        &df! { "id" => [5i64, 6], "val" => [50i64, 60] }.unwrap(),
++    );
++    // The table itself still received the inserts.
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 5, 6], "val" => [10i64, 50, 60] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_returning_expr_alias() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    // Only `id` is written; `val` defaults to null; RETURNING projects an expression.
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id) VALUES (9) RETURNING id, id * 10 AS ten",
++        ),
++        &df! { "id" => [9i64], "ten" => [90i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_returning_matched_rows() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val + 1 WHERE id > 1 RETURNING id, val AS newval",
++        ),
++        &df! { "id" => [2i64, 3], "newval" => [21i64, 31] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_returning_both_sides() {
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [2i64], "a" => [5i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = a FROM s WHERE t.id = s.id RETURNING t.id, s.a, val",
++        ),
++        // Only id=2 matched; val post-image is 5 (from source column a).
++        &df! { "id" => [2i64], "a" => [5i64], "val" => [5i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_returning_star_target_columns_only() {
++    // A bare `*` in a correlated UPDATE's RETURNING expands over the target columns only;
++    // the paired source's columns appear only when named explicitly.
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [2i64], "a" => [5i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s.a FROM s WHERE t.id = s.id RETURNING *",
++        ),
++        // Exactly the target columns of the matched row: no `a` column.
++        &df! { "id" => [2i64], "val" => [5i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_returning() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id RETURNING id, val",
++        ),
++        &df! { "id" => [2i64], "val" => [20i64] }.unwrap(),
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_returning_old_and_new() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val + 5 WHERE id > 1 \
++             RETURNING id, OLD.val AS was, NEW.val AS now, NEW.val - OLD.val AS delta",
++        ),
++        &df! {
++            "id" => [2i64, 3],
++            "was" => [20i64, 30],
++            "now" => [25i64, 35],
++            "delta" => [5i64, 5],
++        }
++        .unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_returning_old_new() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[5]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val + s.val FROM s WHERE t.id = s.id \
++             RETURNING OLD.val AS was, NEW.val AS now, s.val AS sval",
++        ),
++        // Only id=2 matched: OLD.val=20 (pre), NEW.val=25 (post), s.val=5 (source).
++        &df! { "was" => [20i64], "now" => [25i64], "sval" => [5i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_returning_new_is_null() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id RETURNING OLD.id AS oid, OLD.val AS ov, NEW.val AS nv",
++        ),
++        &df! {
++            "oid" => [2i64],
++            "ov" => [20i64],
++            "nv" => vec![Option::<i64>::None],
++        }
++        .unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_returning_new_wildcard_is_null() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id RETURNING NEW.*",
++        ),
++        &df! {
++            "id" => vec![Option::<i64>::None],
++            "val" => vec![Option::<i64>::None],
++        }
++        .unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_returning_old_is_null() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (5, 50) RETURNING NEW.id AS nid, NEW.val AS nv, OLD.val AS ov",
++        ),
++        &df! {
++            "nid" => [5i64],
++            "nv" => [50i64],
++            "ov" => vec![Option::<i64>::None],
++        }
++        .unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_returning_old_wildcard_is_null() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (5, 50) RETURNING OLD.*",
++        ),
++        &df! {
++            "id" => vec![Option::<i64>::None],
++            "val" => vec![Option::<i64>::None],
++        }
++        .unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_returning_old_new() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 99), (3, 30) \
++             ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val RETURNING id, OLD.val AS ov, NEW.val AS nv",
++        ),
++        &df! {
++            "id" => [2i64, 3],
++            "ov" => vec![Some(20i64), None],
++            "nv" => [99i64, 30],
++        }
++        .unwrap(),
++    );
++}
++
++#[test]
++fn new_update_returning_old_wildcard() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val * 2 WHERE id = 2 RETURNING OLD.*",
++        ),
++        // OLD row for id=2: id=2, val=20 (not the new 40).
++        &df! { "id" => [2i64], "val" => [20i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_returning_new_wildcard() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (5, 50) RETURNING NEW.*",
++        ),
++        &df! { "id" => [5i64], "val" => [50i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_returning_old_wildcard() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id RETURNING OLD.*",
++        ),
++        &df! { "id" => [2i64], "val" => [20i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_returning_new_wildcard() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val * 2 WHERE id = 2 RETURNING NEW.*",
++        ),
++        // NEW row for id=2: id=2, val=40 (the updated value, not the old 20).
++        &df! { "id" => [2i64], "val" => [40i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_with_cte_source() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "WITH x AS (SELECT 2 AS id, 99 AS newval) \
++             UPDATE t SET val = x.newval FROM x WHERE t.id = x.id",
++        ),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 99] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_with_cte_source() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "WITH x AS (SELECT 5 AS id, 50 AS val) INSERT INTO t SELECT id, val FROM x",
++        ),
++        &df! { "id" => [1i64, 5], "val" => [10i64, 50] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_with_cte_source() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "WITH doomed AS (SELECT 2 AS id) DELETE FROM t USING doomed WHERE t.id = doomed.id",
++        ),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_on_conflict_qualified_target() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 5) \
++             ON CONFLICT (id) DO UPDATE SET val = t.val + EXCLUDED.val",
++        ),
++        // id=2: existing 20 + proposed 5 = 25.
++        &df! { "id" => [1i64, 2], "val" => [10i64, 25] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_derived_source_column_aliases() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s.b FROM (SELECT id, val FROM s) AS s(a, b) WHERE t.id = s.a",
++        ),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 25] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_casts_to_target_type() {
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[25]);
++    let out = run(&mut ctx, "INSERT INTO t (id, val) VALUES (5, 50.0)");
++    // val stays an integer column holding 50, not a float.
++    assert_same(
++        &out,
++        &df! { "id" => [1i64, 5], "val" => [10i64, 50] }.unwrap(),
++    );
++    assert_eq!(
++        out.column("val").unwrap().dtype(),
++        &DataType::Int64,
++        "val must keep the target column's exact dtype"
++    );
++}
++
++#[test]
++fn new_update_casts_to_target_type() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    let out = run(&mut ctx, "UPDATE t SET val = 50.0 WHERE id = 1");
++    assert_same(
++        &out,
++        &df! { "id" => [1i64, 2], "val" => [50i64, 20] }.unwrap(),
++    );
++    assert_eq!(
++        out.column("val").unwrap().dtype(),
++        &DataType::Int64,
++        "val must keep the target column's exact dtype"
++    );
++}
++
++#[test]
++fn new_update_from_substring_over_source() {
++    let t = df! { "id" => [1i64, 2], "name" => ["aa", "bb"] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [2i64], "name" => ["wxyz"] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET name = SUBSTRING(s.name FROM 1 FOR 2) FROM s WHERE t.id = s.id",
++        ),
++        // id=2 -> first two chars of 'wxyz' = 'wx'; id=1 unchanged.
++        &df! { "id" => [1i64, 2], "name" => ["aa", "wx"] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_aliased_target_with_table_name_source() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t AS dst SET val = t.val FROM t WHERE dst.id = t.id + 1",
++        ),
++        // dst.id=2 pairs with t.id=1 (pre-image val 10) -> 10; dst.id=1 has no match.
++        &df! { "id" => [1i64, 2], "val" => [10i64, 10] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_source_alias_collision_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET val = s.val FROM s WHERE t.id = s.id")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a distinct source alias should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut ctx, "UPDATE t SET val = 1 FROM s AS t WHERE t.id = 1");
++}
++
++#[test]
++fn new_update_from_duplicate_source_alias_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET val = s.val FROM s WHERE t.id = s.id")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a single source should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(
++        &mut ctx,
++        "UPDATE t SET val = 1 FROM s AS x, s AS x WHERE t.id = x.id",
++    );
++}
++
++#[test]
++fn new_update_unknown_column_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET val = 1")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a well-formed update should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut ctx, "UPDATE t SET nope = 1");
++}
++
++#[test]
++fn new_update_duplicate_assignment_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET val = 1")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a well-formed update should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut ctx, "UPDATE t SET val = 1, val = 2");
++}
++
++#[test]
++fn new_insert_unknown_column_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("INSERT INTO t (id) VALUES (2)")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a well-formed insert should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut ctx, "INSERT INTO t (nope) VALUES (2)");
++}
++
++#[test]
++fn new_insert_duplicate_column_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (2, 3)")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a well-formed insert should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut ctx, "INSERT INTO t (id, id) VALUES (2, 3)");
++}
++
++#[test]
++fn new_delete_using_source_alias_collision_is_error() {
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("DELETE FROM t USING s WHERE t.id = s.id")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a distinct source alias should succeed"
++    );
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(&mut ctx, "DELETE FROM t USING s AS t WHERE t.id = 1");
++}
++
++#[test]
++fn new_delete_using_duplicate_source_alias_is_error() {
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("DELETE FROM t USING s WHERE t.id = s.id")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a single source should succeed"
++    );
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut ctx,
++        "DELETE FROM t USING s AS x, s AS x WHERE t.id = x.id",
++    );
++}
++
++#[test]
++fn new_insert_conflict_key_not_a_column_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (1, 9) ON CONFLICT (id) DO NOTHING")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a valid conflict key should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (1, 9) ON CONFLICT (nope) DO NOTHING",
++    );
++}
++
++#[test]
++fn new_delete_where_persists() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    run(&mut ctx, "DELETE FROM t WHERE id = 2");
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_where_subquery_predicate_persists() {
++    // A plain DELETE keeps the engine's existing predicate forms: an IN-subquery WHERE
++    // still works, and (the new part) the deletion persists.
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    let expected = df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap();
++    assert_same(
++        &run(&mut ctx, "DELETE FROM t WHERE id IN (SELECT id FROM s)"),
++        &expected,
++    );
++    assert_same(&run(&mut ctx, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_delete_using_preserves_survivor_order() {
++    // Survivors of a correlated delete keep their original relative order.
++    let mut ctx = ctx_ts(&[1, 2, 3, 4], &some(&[10, 20, 30, 40]), &[3], &[0]);
++    assert_same_ordered(
++        &run(&mut ctx, "DELETE FROM t USING s WHERE t.id = s.id"),
++        &df! { "id" => [1i64, 2, 4], "val" => [10i64, 20, 40] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_where_returning() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(&mut ctx, "DELETE FROM t WHERE id = 2 RETURNING id, val"),
++        &df! { "id" => [2i64], "val" => [20i64] }.unwrap(),
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_returning_star() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = val + 1 WHERE id > 1 RETURNING *",
++        ),
++        &df! { "id" => [2i64, 3], "val" => [21i64, 31] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_returning_star() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id RETURNING *",
++        ),
++        &df! { "id" => [2i64], "val" => [20i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_nothing_returning() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 99), (3, 30) ON CONFLICT (id) DO NOTHING RETURNING *",
++        ),
++        &df! { "id" => [3i64], "val" => [30i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_returning() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 99), (3, 30) \
++             ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val RETURNING *",
++        ),
++        &df! { "id" => [2i64, 3], "val" => [99i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_where_returning() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    let out = run(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (1, 100), (2, 5), (3, 30) \
++         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE EXCLUDED.val > 50 RETURNING *",
++    );
++    // id=1: 100 > 50 -> updated (written); id=2: 5 > 50 false -> not written (excluded);
++    // id=3: new key -> inserted (written).
++    assert_same(
++        &out,
++        &df! { "id" => [1i64, 3], "val" => [100i64, 30] }.unwrap(),
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        // id=2 keeps its old value 20 in the table.
++        &df! { "id" => [1i64, 2, 3], "val" => [100i64, 20, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_combined_source_cardinality_error() {
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let s1 = df! { "id" => [1i64], "a" => [100i64] }.unwrap().lazy();
++    let s2 = df! { "id" => [1i64], "b" => [1i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s1", s1);
++    ctx0.register("s2", s2);
++    let mut ctx = ctx0;
++    assert!(
++        ctx.execute("DELETE FROM t USING s1, s2 WHERE t.id = s1.id AND t.id = s2.id")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a unique combined match should succeed"
++    );
++    // s2 has two rows for id=1, so the combined product yields two matches for one target
++    // row: a cardinality violation.
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let s1 = df! { "id" => [1i64], "a" => [100i64] }.unwrap().lazy();
++    let s2 = df! { "id" => [1i64, 1], "b" => [1i64, 2] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s1", s1);
++    ctx0.register("s2", s2);
++    let mut ctx = ctx0;
++    assert_err(
++        &mut ctx,
++        "DELETE FROM t USING s1, s2 WHERE t.id = s1.id AND t.id = s2.id",
++    );
++}
++
++#[test]
++fn new_update_returning_empty_set() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    let out = run(
++        &mut ctx,
++        "UPDATE t SET val = 0 WHERE id = 99 RETURNING id, val",
++    );
++    assert_eq!(out.height(), 0, "no rows matched, so RETURNING is empty");
++    assert!(
++        out.column("id").is_ok() && out.column("val").is_ok(),
++        "the projected columns are present even when empty"
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_returning_empty_set() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[9], &[0]);
++    let out = run(
++        &mut ctx,
++        "DELETE FROM t USING s WHERE t.id = s.id RETURNING id, val",
++    );
++    assert_eq!(out.height(), 0, "no target row joined a source row");
++    assert!(
++        out.column("id").is_ok() && out.column("val").is_ok(),
++        "the projected columns are present even when empty"
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_where_returning_empty_set() {
++    // A plain DELETE whose WHERE matches nothing removes nothing; RETURNING is empty but
++    // keeps the projected columns, and the table is unchanged.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    let out = run(&mut ctx, "DELETE FROM t WHERE id = 99 RETURNING id, val");
++    assert_eq!(out.height(), 0, "no row matched the WHERE");
++    assert!(
++        out.column("id").is_ok() && out.column("val").is_ok(),
++        "the projected columns are present even when empty"
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_nothing_returning_empty() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[25]);
++    let out = run(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (1, 99), (2, 88) ON CONFLICT (id) DO NOTHING RETURNING *",
++    );
++    assert_eq!(
++        out.height(),
++        0,
++        "all rows conflicted, so nothing was inserted"
++    );
++    assert!(
++        out.column("id").is_ok() && out.column("val").is_ok(),
++        "RETURNING * keeps the target columns even when empty"
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_arity_mismatch_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (2, 3)")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a matching column/value count should succeed"
++    );
++    // A source of the wrong width is rejected (too few/many VALUES, narrower/wider SELECT);
++    // the count-mismatch message wording is not pinned.
++    for sql in [
++        "INSERT INTO t (id, val) VALUES (2)",
++        "INSERT INTO t (id, val) SELECT id FROM s",
++        "INSERT INTO t (id) VALUES (2, 3)",
++        "INSERT INTO t (id) SELECT id, val FROM s",
++    ] {
++        let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++        assert!(
++            ctx.execute(sql).and_then(|l| l.collect()).is_err(),
++            "arity mismatch must be rejected: {sql}"
++        );
++    }
++}
++
++#[test]
++fn new_update_tuple_mismatch_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET (id, val) = (7, 8)")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a balanced tuple assignment should succeed"
++    );
++    // More targets than values.
++    let mut c1 = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut c1, "UPDATE t SET (id, val) = (7)");
++    // More values than targets.
++    let mut c2 = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut c2, "UPDATE t SET (id, val) = (7, 8, 9)");
++    // The same column named twice across a tuple target.
++    let mut c3 = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut c3, "UPDATE t SET (val, val) = (7, 8)");
++}
++
++#[test]
++fn new_update_unconvertible_value_is_error() {
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET val = 5 WHERE id = 1")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a convertible value should succeed"
++    );
++    let mut c1 = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut c1, "UPDATE t SET val = 'abc' WHERE id = 1");
++    let mut c2 = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut c2, "INSERT INTO t (id, val) VALUES (5, 'x')");
++}
++
++#[test]
++fn new_update_from_unconvertible_source_value_is_error() {
++    // The write-side cast also applies when the assigned value comes from a correlated
++    // source column: a numeric source converts, a non-numeric string one errors.
++    let mk = || {
++        let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++        let s = df! { "id" => [1i64], "v" => [5i64], "name" => ["abc"] }
++            .unwrap()
++            .lazy();
++        let ctx = SQLContext::new();
++        ctx.register("t", t);
++        ctx.register("s", s);
++        ctx
++    };
++    let mut ok = mk();
++    assert!(
++        ok.execute("UPDATE t SET val = s.v FROM s WHERE t.id = s.id")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a convertible source column should succeed"
++    );
++    let mut ctx = mk();
++    assert_err(
++        &mut ctx,
++        "UPDATE t SET val = s.name FROM s WHERE t.id = s.id",
++    );
++}
++
++#[test]
++fn new_delete_using_multiple_cte_sources() {
++    // A WITH prelude may define several sources for one DELETE ... USING.
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[9], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "WITH a AS (SELECT 2 AS id), b AS (SELECT 2 AS k) \
++             DELETE FROM t USING a, b WHERE t.id = a.id AND t.id = b.k",
++        ),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_where_null_predicate_excludes() {
++    let t = df! { "id" => [1i64, 2, 3], "val" => vec![Some(10i64), None, Some(30)] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(&mut ctx, "UPDATE t SET val = 0 WHERE val > 5"),
++        // id=1: 10>5 true -> 0; id=2: NULL>5 is NULL -> unchanged (null); id=3: 30>5 -> 0.
++        &df! { "id" => [1i64, 2, 3], "val" => vec![Some(0i64), None, Some(0)] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_self_reference() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = t2.val FROM t AS t2 WHERE t.id = t2.id + 1",
++        ),
++        // id=2 matches t2.id=1 (pre-image val 10) -> 10; id=1 has no match -> unchanged.
++        &df! { "id" => [1i64, 2], "val" => [10i64, 10] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_batch_duplicate_key_is_error() {
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (2, 5), (3, 6) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "distinct proposed keys should succeed"
++    );
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (2, 5), (2, 6) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++    );
++    // The same holds for a key that is wholly new to the target, not just one that
++    // already conflicts with an existing row.
++    let mut fresh = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut fresh,
++        "INSERT INTO t (id, val) VALUES (5, 1), (5, 2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++    );
++    // ... and under DO NOTHING as well.
++    let mut nothing = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut nothing,
++        "INSERT INTO t (id, val) VALUES (5, 1), (5, 2) ON CONFLICT (id) DO NOTHING",
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_composite_batch_duplicate_key_is_error() {
++    let t = df! { "a" => [1i64], "b" => [1i64], "val" => [10i64] }
++        .unwrap()
++        .lazy();
++    let ok0 = SQLContext::new();
++    ok0.register("t", t);
++    let mut ok = ok0;
++    assert!(
++        ok.execute("INSERT INTO t (a, b, val) VALUES (1, 2, 5), (2, 1, 6) ON CONFLICT (a, b) DO UPDATE SET val = EXCLUDED.val")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "distinct composite keys sharing one component should succeed"
++    );
++    let t = df! { "a" => [1i64], "b" => [1i64], "val" => [10i64] }
++        .unwrap()
++        .lazy();
++    let c0 = SQLContext::new();
++    c0.register("t", t);
++    let mut ctx = c0;
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (a, b, val) VALUES (1, 2, 5), (1, 2, 6) ON CONFLICT (a, b) DO UPDATE SET val = EXCLUDED.val",
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_batch_duplicate_leaves_table_unchanged() {
++    // A statement rejected for a duplicated batch key mutates nothing: the target still
++    // holds exactly the rows it had after the last successful statement.
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut ctx, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (5, 1), (5, 2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_failed_statement_leaves_table_unchanged() {
++    // A rejected statement mutates nothing, across the failure modes: an unconvertible
++    // value, a cardinality violation, a wrong-width INSERT, and an alias collision. The
++    // target still reads exactly as after the last successful statement.
++    let expected = df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap();
++    let mut c1 = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut c1, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c1, "UPDATE t SET val = 'abc'");
++    assert_same(&run(&mut c1, "SELECT id, val FROM t"), &expected);
++    let mut c2 = ctx_ts(&[1], &some(&[10]), &[1, 1], &[5, 6]);
++    run(&mut c2, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c2, "UPDATE t SET val = s.val FROM s WHERE t.id = s.id");
++    assert_same(&run(&mut c2, "SELECT id, val FROM t"), &expected);
++    let mut c3 = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut c3, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c3, "INSERT INTO t (id, val) VALUES (7)");
++    assert_same(&run(&mut c3, "SELECT id, val FROM t"), &expected);
++    let mut c4 = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut c4, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c4, "UPDATE t SET val = 0 FROM s AS t WHERE t.id = 1");
++    assert_same(&run(&mut c4, "SELECT id, val FROM t"), &expected);
++    let mut c5 = ctx_ts(&[1], &some(&[10]), &[1, 1], &[5, 6]);
++    run(&mut c5, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c5, "DELETE FROM t USING s WHERE t.id = s.id");
++    assert_same(&run(&mut c5, "SELECT id, val FROM t"), &expected);
++    let mut c6 = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut c6, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c6, "DELETE FROM t USING s AS t WHERE t.id = 1");
++    assert_same(&run(&mut c6, "SELECT id, val FROM t"), &expected);
++    // A statement rejected for its RETURNING clause is no different: nothing persists.
++    let mut c7 = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut c7, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c7, "UPDATE t SET val = 0 RETURNING nope");
++    assert_same(&run(&mut c7, "SELECT id, val FROM t"), &expected);
++    let mut c8 = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut c8, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut c8, "DELETE FROM t WHERE id = 2 RETURNING nope");
++    assert_same(&run(&mut c8, "SELECT id, val FROM t"), &expected);
++    let mut c9 = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut c9, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(
++        &mut c9,
++        "INSERT INTO t (id, val) VALUES (5, 50) RETURNING nope",
++    );
++    assert_same(&run(&mut c9, "SELECT id, val FROM t"), &expected);
++    let mut c10 = ctx_ts(&[1], &some(&[10]), &[2], &[7]);
++    run(&mut c10, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(
++        &mut c10,
++        "UPDATE t SET val = s.val FROM s WHERE t.id = s.id RETURNING s.nope",
++    );
++    assert_same(&run(&mut c10, "SELECT id, val FROM t"), &expected);
++    let mut c11 = ctx_ts(&[1], &some(&[10]), &[2], &[7]);
++    run(&mut c11, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(
++        &mut c11,
++        "DELETE FROM t USING s WHERE t.id = s.id RETURNING s.nope",
++    );
++    assert_same(&run(&mut c11, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_update_no_match_returns_whole_table_in_order() {
++    // A plain UPDATE whose WHERE matches nothing returns the complete unchanged table in
++    // its original (unsorted) order.
++    let t = df! { "id" => [3i64, 1, 2], "val" => [30i64, 10, 20] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    let mut ctx = ctx0;
++    assert_same_ordered(
++        &run(&mut ctx, "UPDATE t SET val = 0 WHERE id = 99"),
++        &df! { "id" => [3i64, 1, 2], "val" => [30i64, 10, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_where_null_gate_excludes() {
++    // A per-row DO UPDATE gate that evaluates to NULL (not true) leaves the conflicting
++    // row unwritten and out of RETURNING; the fresh key is still appended and returned.
++    let t = df! { "id" => [1i64, 2], "val" => [None, Some(20i64)] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    let mut ctx = ctx0;
++    let out = run(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (1, 99), (9, 90) \
++         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE val > 5 RETURNING *",
++    );
++    assert_same(&out, &df! { "id" => [9i64], "val" => [90i64] }.unwrap());
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2, 9], "val" => [None, Some(20i64), Some(90)] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_where_function_predicate_persists() {
++    // Another already-supported predicate form in a plain DELETE: a function call over a
++    // target column; the deletion persists.
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, -20, 30]), &[2], &[0]);
++    let expected = df! { "id" => [1i64], "val" => [10i64] }.unwrap();
++    assert_same(
++        &run(&mut ctx, "DELETE FROM t WHERE ABS(val) > 15"),
++        &expected,
++    );
++    assert_same(&run(&mut ctx, "SELECT id, val FROM t"), &expected);
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_where_reads_both_sides() {
++    // The per-row DO UPDATE gate can combine the existing row (bare name) with the
++    // proposed one: only the conflicting row whose stored value is smaller is replaced.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (1, 5), (2, 25) \
++             ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE val < EXCLUDED.val",
++        ),
++        // id=1: 10 < 5 is false -> keeps 10; id=2: 20 < 25 -> replaced with 25.
++        &df! { "id" => [1i64, 2], "val" => [10i64, 25] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_derived_source_column_aliases() {
++    // A parenthesized DELETE source may rename its columns with an alias list, as the
++    // UPDATE form does.
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING (SELECT id, val FROM s) AS src(a, b) WHERE t.id = src.a",
++        ),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_all_rows_persists_empty_with_columns() {
++    // An unconditional DELETE empties the table; the empty result keeps the target
++    // columns and the emptied state persists.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    let out = run(&mut ctx, "DELETE FROM t");
++    assert_eq!(out.height(), 0, "an unconditional DELETE removes every row");
++    assert!(
++        out.column("id").is_ok() && out.column("val").is_ok(),
++        "the empty table keeps the target columns"
++    );
++    assert_eq!(
++        run(&mut ctx, "SELECT id, val FROM t").height(),
++        0,
++        "the emptied table persists"
++    );
++}
++
++#[test]
++fn new_correlated_no_match_returns_whole_table_in_order() {
++    // With zero joining rows and no RETURNING, both correlated forms return the complete
++    // unchanged target in its original (unsorted) order.
++    let mut ctx = ctx_ts(&[3, 1, 2], &some(&[30, 10, 20]), &[9], &[0]);
++    let unchanged = df! { "id" => [3i64, 1, 2], "val" => [30i64, 10, 20] }.unwrap();
++    assert_same_ordered(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s.val FROM s WHERE t.id = s.id",
++        ),
++        &unchanged,
++    );
++    assert_same_ordered(
++        &run(&mut ctx, "DELETE FROM t USING s WHERE t.id = s.id"),
++        &unchanged,
++    );
++}
++
++#[test]
++fn new_delete_using_returning_source_column() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[7]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id RETURNING t.id, s.val AS sval",
++        ),
++        &df! { "id" => [2i64], "sval" => [7i64] }.unwrap(),
++    );
++    // The removed row is really gone from the persisted table.
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 3], "val" => [10i64, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_preserves_row_order() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[99]);
++    assert_same_ordered(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s.val FROM s WHERE t.id = s.id",
++        ),
++        &df! { "id" => [1i64, 2, 3], "val" => [10i64, 99, 30] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_preserves_order_appends_fresh() {
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[2], &[0]);
++    assert_same_ordered(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (2, 88), (9, 90) \
++             ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++        ),
++        &df! { "id" => [1i64, 2, 3, 9], "val" => [10i64, 88, 30, 90] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_multiple_fresh_append_in_input_order() {
++    // Several fresh keys in deliberately unsorted input order append after the existing
++    // rows in exactly that order.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same_ordered(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, val) VALUES (9, 90), (5, 50), (2, 88) \
++             ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++        ),
++        &df! { "id" => [1i64, 2, 9, 5], "val" => [10i64, 88, 90, 50] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_casts_to_target_type() {
++    // A DO UPDATE assignment is cast to the target column's type like any other write.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    let out = run(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET val = 88.0",
++    );
++    assert_same(
++        &out,
++        &df! { "id" => [1i64, 2], "val" => [10i64, 88] }.unwrap(),
++    );
++    assert_eq!(
++        out.column("val").unwrap().dtype(),
++        &DataType::Int64,
++        "val must keep the target column's exact dtype"
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_unconvertible_is_error() {
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET val = 9")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a convertible DO UPDATE assignment should succeed"
++    );
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET val = 'abc'",
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_tuple_mismatch_is_error() {
++    // The tuple-width rule also holds inside DO UPDATE, with and without a conflict.
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute(
++            "INSERT INTO t (id, val) VALUES (2, 5) \
++             ON CONFLICT (id) DO UPDATE SET (id, val) = (2, 99)"
++        )
++        .and_then(|l| l.collect())
++        .is_ok(),
++        "a balanced DO UPDATE tuple assignment should succeed"
++    );
++    let mut conflicting = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut conflicting,
++        "INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET (id, val) = (2)",
++    );
++    let mut fresh = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut fresh,
++        "INSERT INTO t (id, val) VALUES (9, 5) ON CONFLICT (id) DO UPDATE SET (id, val) = (9)",
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_unconvertible_fresh_key_is_error() {
++    // The DO UPDATE clause is part of the statement: an unconvertible assignment value is
++    // rejected even when no proposed key conflicts and the update would apply nowhere.
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (9, 90) ON CONFLICT (id) DO UPDATE SET val = 9")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a convertible DO UPDATE value with a fresh key should succeed"
++    );
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (9, 90) ON CONFLICT (id) DO UPDATE SET val = 'abc'",
++    );
++}
++
++#[test]
++fn new_delete_using_plain_source_column() {
++    // A bare column that exists only on the source resolves to the source in a DELETE
++    // predicate, as in the UPDATE form.
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [2i64], "th" => [5i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id AND th > 1",
++        ),
++        &df! { "id" => [1i64], "val" => [10i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_composite_key_returning_old_new() {
++    // A mixed composite-key upsert exposes OLD/NEW images per affected row: the existing
++    // (1,1) pair updates with a non-null OLD, the fresh (1,3) pair inserts with OLD null.
++    let t = df! { "a" => [1i64, 1], "b" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (a, b, val) VALUES (1, 1, 99), (1, 3, 77) \
++             ON CONFLICT (a, b) DO UPDATE SET val = EXCLUDED.val \
++             RETURNING a, b, OLD.val AS ov, NEW.val AS nv",
++        ),
++        &df! {
++            "a" => [1i64, 1],
++            "b" => [1i64, 3],
++            "ov" => [Some(10i64), None],
++            "nv" => [99i64, 77],
++        }
++        .unwrap(),
++    );
++}
++
++#[test]
++fn new_update_duplicate_across_scalar_and_tuple_is_error() {
++    // 'assigned more than once' spans the whole SET list, catching a duplicate spread
++    // across a scalar and a tuple assignment.
++    let mut ok = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert!(
++        ok.execute("UPDATE t SET (id, val) = (5, 6)")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a tuple-only assignment should succeed"
++    );
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[1], &[5]);
++    assert_err(&mut ctx, "UPDATE t SET val = 1, (id, val) = (2, 3)");
++}
++
++#[test]
++fn new_insert_late_unconvertible_row_writes_nothing() {
++    // A batch whose earlier row is convertible but whose later row is not fails as a
++    // whole: no earlier write persists.
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut ctx, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut ctx, "INSERT INTO t (id, val) VALUES (5, 50), (6, 'x')");
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_insert_select_late_unconvertible_row_writes_nothing() {
++    // The SELECT-source counterpart of batch atomicity: a later source row that cannot
++    // cast fails the whole statement, and no earlier source row persists.
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let src = df! { "id" => [5i64, 6], "val" => ["50", "x"] }
++        .unwrap()
++        .lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    c.register("src", src);
++    let mut ctx = c;
++    run(&mut ctx, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(&mut ctx, "INSERT INTO t (id, val) SELECT id, val FROM src");
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++#[test]
++fn new_insert_on_conflict_do_update_unknown_column_is_error() {
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET val = 9")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a known DO UPDATE assignment column should succeed"
++    );
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET nope = 9",
++    );
++    // The clause is validated as part of the statement, so it is rejected even when no
++    // proposed key conflicts and the update would apply to zero rows.
++    let mut fresh = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut fresh,
++        "INSERT INTO t (id, val) VALUES (9, 5) ON CONFLICT (id) DO UPDATE SET nope = 9",
++    );
++}
++
++#[test]
++fn new_insert_on_conflict_do_update_duplicate_assignment_is_error() {
++    let mut ok = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert!(
++        ok.execute("INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET val = 9")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a single DO UPDATE assignment per column should succeed"
++    );
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET val = 1, val = 2",
++    );
++    let mut fresh = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_err(
++        &mut fresh,
++        "INSERT INTO t (id, val) VALUES (9, 5) ON CONFLICT (id) DO UPDATE SET val = 1, val = 2",
++    );
++}
++
++#[test]
++fn new_update_preserves_order_of_unsorted_target() {
++    // An unsorted target keeps its own row order through a plain UPDATE.
++    let t = df! { "id" => [3i64, 1, 2], "val" => [30i64, 10, 20] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    let mut ctx = ctx0;
++    assert_same_ordered(
++        &run(&mut ctx, "UPDATE t SET val = 0 WHERE id = 1"),
++        &df! { "id" => [3i64, 1, 2], "val" => [30i64, 0, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_preserves_order_of_unsorted_target() {
++    // An unsorted target keeps its own row order through a plain DELETE, and the ordered
++    // survivors persist (checked through a later statement).
++    let t = df! { "id" => [3i64, 1, 2], "val" => [30i64, 10, 20] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    let mut ctx = ctx0;
++    run(&mut ctx, "DELETE FROM t WHERE id = 1");
++    assert_same_ordered(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [3i64, 2], "val" => [30i64, 20] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_delete_using_aliased_target_self_source() {
++    // Aliasing the DELETE target frees its table name for a pre-mutation self-source,
++    // as in the correlated UPDATE form.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t AS dst USING t WHERE dst.id = t.id + 1",
++        ),
++        // dst.id=2 pairs with pre-mutation t.id=1 and is removed; dst.id=1 has no pair.
++        &df! { "id" => [1i64], "val" => [10i64] }.unwrap(),
++    );
++}
++
++#[test]
++fn new_update_from_non_equi_cardinality_error() {
++    // Non-equi correlation where one target row matches two source rows -> cardinality error.
++    let ok_t = df! { "id" => [1i64], "val" => [100i64] }.unwrap().lazy();
++    let ok_s = df! { "th" => [10i64] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", ok_t);
++    ctx0.register("s", ok_s);
++    let mut ok = ctx0;
++    assert!(
++        ok.execute("UPDATE t SET val = 0 FROM s WHERE t.val > s.th")
++            .and_then(|l| l.collect())
++            .is_ok(),
++        "a single non-equi match should succeed"
++    );
++    let t = df! { "id" => [1i64], "val" => [100i64] }.unwrap().lazy();
++    let s = df! { "th" => [10i64, 20] }.unwrap().lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_err(&mut ctx, "UPDATE t SET val = 0 FROM s WHERE t.val > s.th");
++}
++
++#[test]
++fn new_update_from_where_narrows_multiple_matches() {
++    // Two equi-joined source rows, but the residual WHERE keeps exactly one -> success,
++    // not a cardinality error.
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let s = df! { "id" => [1i64, 1], "v" => [7i64, 9], "keep" => [true, false] }
++        .unwrap()
++        .lazy();
++    let ctx0 = SQLContext::new();
++    ctx0.register("t", t);
++    ctx0.register("s", s);
++    let mut ctx = ctx0;
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = s.v FROM s WHERE t.id = s.id AND s.keep",
++        ),
++        &df! { "id" => [1i64], "val" => [7i64] }.unwrap(),
++    );
++}
++
++// Gap-hunt remedies: each closes a demonstrated or designed wrong-model class.
++#[test]
++fn new_delete_where_subquery_star_sees_true_target_schema() {
++    // A subquery inside a plain DELETE's WHERE reads the target with its real schema: a
++    // one-column target projected as `SELECT *` stays one column.
++    let t = df! { "id" => [1i64, 2, 3] }.unwrap().lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    let mut ctx = c;
++    run(
++        &mut ctx,
++        "DELETE FROM t WHERE id IN (SELECT * FROM t WHERE id > 1)",
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id FROM t"),
++        &df! { "id" => [1i64] }.unwrap(),
++    );
++}
++#[test]
++fn new_delete_where_union_self_subquery_schema_intact() {
++    // A UNION of the target with a same-shaped table inside the predicate requires the
++    // target's true column count end-to-end.
++    let mut ctx = ctx_ts(&[1, 2, 3], &some(&[10, 20, 30]), &[9], &[99]);
++    run(
++        &mut ctx,
++        "DELETE FROM t WHERE id IN (SELECT id FROM (SELECT * FROM t UNION ALL SELECT * FROM s) AS z WHERE z.val > 25)",
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++#[test]
++fn new_update_from_star_subquery_of_target_with_alias_list() {
++    // Composing three granted source forms: a subquery projecting the target with `*`,
++    // an alias column list, and the pre-mutation self-read.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[9], &[0]);
++    assert_same(
++        &run(
++            &mut ctx,
++            "UPDATE t SET val = x.b FROM (SELECT * FROM t) AS x(a, b) WHERE t.id = x.a + 1",
++        ),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 10] }.unwrap(),
++    );
++}
++#[test]
++fn new_insert_values_no_column_list_is_positional() {
++    // A no-list INSERT with a VALUES source maps positionally onto the full target
++    // schema, and a wrong-width VALUES row is rejected atomically.
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    assert_same(
++        &run(&mut ctx, "INSERT INTO t VALUES (7, 70)"),
++        &df! { "id" => [1i64, 7], "val" => [10i64, 70] }.unwrap(),
++    );
++    assert_err(&mut ctx, "INSERT INTO t VALUES (8)");
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 7], "val" => [10i64, 70] }.unwrap(),
++    );
++}
++#[test]
++fn new_correlated_zero_match_returning_keeps_source_projection() {
++    // A zero-match correlated RETURNING that projects a source column stays empty but
++    // keeps the projected columns, source-derived ones included.
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[9], &[0]);
++    let out = run(
++        &mut ctx,
++        "DELETE FROM t USING s WHERE t.id = s.id RETURNING t.id AS tid, s.val AS sval",
++    );
++    assert_eq!(out.height(), 0, "no target row joined a source row");
++    assert!(
++        out.column("tid").is_ok() && out.column("sval").is_ok(),
++        "projected target and source columns are present even when empty"
++    );
++    let up = run(
++        &mut ctx,
++        "UPDATE t SET val = s.val FROM s WHERE t.id = s.id RETURNING t.id AS tid, s.val AS sval",
++    );
++    assert_eq!(up.height(), 0, "no target row joined a source row");
++    assert!(
++        up.column("tid").is_ok() && up.column("sval").is_ok(),
++        "the UPDATE form keeps the projected columns too"
++    );
++}
++#[test]
++fn new_insert_on_conflict_batch_dup_detected_after_cast() {
++    // Keys are the values as written: 2.2 and 2.7 both cast to key 2, a batch duplicate.
++    let mut ctx = ctx_ts(&[1], &some(&[10]), &[2], &[0]);
++    run(&mut ctx, "INSERT INTO t (id, val) VALUES (2, 20)");
++    assert_err(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (2.2, 5), (2.7, 6) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [10i64, 20] }.unwrap(),
++    );
++}
++#[test]
++fn new_insert_on_conflict_do_update_gate_reads_pre_image_for_returning() {
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    let mut ctx = c;
++    let ret = run(
++        &mut ctx,
++        "INSERT INTO t (id, val) VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val WHERE val < 15 RETURNING id, OLD.val AS ov, NEW.val AS nv",
++    );
++    assert_same(
++        &ret,
++        &df! { "id" => [1i64], "ov" => [10i64], "nv" => [99i64] }.unwrap(),
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64], "val" => [99i64] }.unwrap(),
++    );
++}
++#[test]
++fn new_update_noop_write_still_returned() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    let ret = run(&mut ctx, "UPDATE t SET val = 10 WHERE id <= 2 RETURNING id");
++    assert_same(&ret, &df! { "id" => [1i64, 2] }.unwrap());
++}
++#[test]
++fn new_insert_on_conflict_excluded_unwritten_column_is_null() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    run(
++        &mut ctx,
++        "INSERT INTO t (id) VALUES (2) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val",
++    );
++    assert_same(
++        &run(&mut ctx, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64, 2], "val" => [Some(10i64), None] }.unwrap(),
++    );
++}
++#[test]
++fn new_update_tuple_values_are_cast() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    let out = run(&mut ctx, "UPDATE t SET (val, id) = (50.7, 1) WHERE id = 1");
++    assert_eq!(out.column("val").unwrap().dtype(), &DataType::Int64);
++    assert_same(
++        &out,
++        &df! { "id" => [1i64, 2], "val" => [50i64, 20] }.unwrap(),
++    );
++}
++#[test]
++fn new_insert_no_column_list_is_positional() {
++    let t = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let s = df! { "id" => [7i64], "val" => [70i64] }.unwrap().lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    c.register("s", s);
++    let mut ctx = c;
++    assert_same(
++        &run(&mut ctx, "INSERT INTO t SELECT val, id FROM s"),
++        &df! { "id" => [1i64, 70], "val" => [10i64, 7] }.unwrap(),
++    );
++    let t2 = df! { "id" => [1i64], "val" => [10i64] }.unwrap().lazy();
++    let s2 = df! { "id" => [7i64], "val" => [70i64] }.unwrap().lazy();
++    let c2 = SQLContext::new();
++    c2.register("t", t2);
++    c2.register("s", s2);
++    let mut ctx2 = c2;
++    assert_err(&mut ctx2, "INSERT INTO t SELECT id FROM s");
++    assert_same(
++        &run(&mut ctx2, "SELECT id, val FROM t"),
++        &df! { "id" => [1i64], "val" => [10i64] }.unwrap(),
++    );
++}
++#[test]
++fn new_insert_string_and_bool_writes_succeed() {
++    let t = df! { "id" => [1i64], "name" => ["a"], "flag" => [true] }
++        .unwrap()
++        .lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    let mut ctx = c;
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (id, name, flag) VALUES (2, 'bob', false)",
++        ),
++        &df! { "id" => [1i64, 2], "name" => ["a", "bob"], "flag" => [true, false] }.unwrap(),
++    );
++    run(&mut ctx, "UPDATE t SET name = 'z' WHERE id = 1");
++    assert_same(
++        &run(&mut ctx, "SELECT id, name, flag FROM t"),
++        &df! { "id" => [1i64, 2], "name" => ["z", "bob"], "flag" => [true, false] }.unwrap(),
++    );
++}
++#[test]
++fn new_insert_on_conflict_composite_key_is_componentwise() {
++    let t = df! { "a" => [1i64], "b" => [12i64], "val" => [10i64] }
++        .unwrap()
++        .lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    let mut ctx = c;
++    assert_same(
++        &run(
++            &mut ctx,
++            "INSERT INTO t (a, b, val) VALUES (11, 2, 99) ON CONFLICT (a, b) DO NOTHING",
++        ),
++        &df! { "a" => [1i64, 11], "b" => [12i64, 2], "val" => [10i64, 99] }.unwrap(),
++    );
++}
++#[test]
++fn new_delete_using_mixed_equi_and_cross_sources() {
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 50] }
++        .unwrap()
++        .lazy();
++    let s1 = df! { "id" => [1i64, 2] }.unwrap().lazy();
++    let s2 = df! { "th" => [30i64] }.unwrap().lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    c.register("s1", s1);
++    c.register("s2", s2);
++    let mut ctx = c;
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s1, s2 WHERE t.id = s1.id AND t.val > s2.th",
++        ),
++        &df! { "id" => [1i64], "val" => [10i64] }.unwrap(),
++    );
++}
++#[test]
++fn new_update_tuple_assignments_are_simultaneous() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[2], &[0]);
++    assert_same(
++        &run(&mut ctx, "UPDATE t SET (id, val) = (val, id) WHERE id = 1"),
++        &df! { "id" => [10i64, 2], "val" => [1i64, 20] }.unwrap(),
++    );
++}
++#[test]
++fn new_update_from_aliased_target_returning_uses_alias_scope() {
++    let mut ctx = ctx_ts(&[1, 2], &some(&[10, 20]), &[9], &[0]);
++    let ret = run(
++        &mut ctx,
++        "UPDATE t AS dst SET val = t.val + 5 FROM t WHERE dst.id = t.id + 1 RETURNING dst.id AS did, t.val AS srcval, NEW.val AS nv",
++    );
++    assert_same(
++        &ret,
++        &df! { "did" => [2i64], "srcval" => [10i64], "nv" => [15i64] }.unwrap(),
++    );
++}
++#[test]
++fn new_delete_using_correlated_ref_inside_between() {
++    let t = df! { "id" => [1i64, 2], "val" => [10i64, 20] }
++        .unwrap()
++        .lazy();
++    let s = df! { "id" => [1i64, 2], "val" => [15i64, 100] }
++        .unwrap()
++        .lazy();
++    let c = SQLContext::new();
++    c.register("t", t);
++    c.register("s", s);
++    let mut ctx = c;
++    assert_same(
++        &run(
++            &mut ctx,
++            "DELETE FROM t USING s WHERE t.id = s.id AND s.val BETWEEN 10 AND 20",
++        ),
++        &df! { "id" => [2i64], "val" => [20i64] }.unwrap(),
++    );
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000000..e7b1060e5c
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,164 @@
++#!/usr/bin/env bash
++# Test runner for the SQL data-modification (INSERT / UPDATE / DELETE ... USING)
++# problem.
++#
++# Usage:
++#   test.sh base|new
++#   test.sh --output_path <file> base|new
++#
++# `new` runs the behavioral tests (prefix `new_`) that this problem adds. `base` is a
++# regression guard: it runs the 3 `base_` smoke tests over the statement-dispatch path
++# the solution also rewrites, PLUS every pre-existing polars-sql integration test across
++# all other test targets (they must keep passing since the solution edits the shared
++# `execute_statement` / `execute_delete_from_table` paths). A JUnit XML report is written
++# to --output_path (or ./test-report.xml). The report is synthesized from the plain
++# `cargo test` runner's text output, so no external formatter is required and it runs
++# offline; failing testcases carry the libtest stdout block as the <failure> body.
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++    case "$1" in
++        --output_path) OUTPUT_PATH="$2"; shift 2;;
++        --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++        base|new) MODE="$1"; shift;;
++        *) echo "unknown arg: $1" >&2; exit 2;;
++    esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <p>] base|new" >&2; exit 2; }
++
++# Run from the script's own directory (the repo root), independent of the caller CWD.
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="./test-report.xml"
++
++# XML-escape stdin for embedding as element content.
++xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
++
++# Write a JUnit report with a single errored testcase (used when the runner produces
++# nothing, e.g. a compile error), so an empty/missing report can never read as PASS.
++# A runner/compile breakdown is an <error>, distinct from an assertion <failure>; the
++# body carries whatever output we captured (e.g. the compiler error).
++write_failing_report() {
++    local msg="$1"
++    local body
++    body="$(printf '%s' "$msg" | xml_escape)"
++    mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++    cat > "$OUTPUT_PATH" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++  <testsuite name="dml" tests="1" failures="0" errors="1">
++    <testcase classname="polars-sql::dml" name="${MODE}_runner">
++      <error message="runner error">${body}</error>
++    </testcase>
++  </testsuite>
++</testsuites>
++EOF
++}
++
++# Locate cargo: PATH first, then the usual toolchain homes. Hard-fail if absent.
++CARGO=""
++if command -v cargo >/dev/null 2>&1; then
++    CARGO="$(command -v cargo)"
++else
++    for c in /usr/local/bin/cargo /usr/local/cargo/bin/cargo "$HOME/.cargo/bin/cargo" /root/.cargo/bin/cargo; do
++        if [ -x "$c" ]; then CARGO="$c"; break; fi
++    done
++fi
++if [ -z "$CARGO" ]; then
++    echo "cargo toolchain not found" >&2
++    write_failing_report "cargo toolchain not found"
++    exit 127
++fi
++
++# Scrub any stale report before running so a previous run cannot be read as current.
++rm -f "$OUTPUT_PATH" 2>/dev/null
++
++RAW_LOG="$(mktemp 2>/dev/null || echo ./.dml_test.log)"
++: > "$RAW_LOG"
++
++if [ "$MODE" = "new" ]; then
++    # Only the new behavioral tests, which live in the added dml test target.
++    CARGO_TERM_COLOR=never "$CARGO" test -p polars-sql --test dml_a7b160 -- new_ \
++        >>"$RAW_LOG" 2>&1
++    STATUS=$?
++else
++    # Regression guard, two merged invocations appended to one log:
++    #   (1) every pre-existing polars-sql test (all targets, no name filter) -- the
++    #       shared dispatch path the solution rewrites must not regress. `--skip new_
++    #       --skip base_` excludes only this problem's own tests (no pre-existing test
++    #       name contains those substrings).
++    #   (2) the 3 `base_` smoke tests in the added target.
++    CARGO_TERM_COLOR=never "$CARGO" test -p polars-sql --tests -- --skip new_ --skip base_ \
++        >>"$RAW_LOG" 2>&1
++    STATUS_A=$?
++    CARGO_TERM_COLOR=never "$CARGO" test -p polars-sql --test dml_a7b160 -- base_ \
++        >>"$RAW_LOG" 2>&1
++    STATUS_B=$?
++    STATUS=$STATUS_A
++    [ "$STATUS" -eq 0 ] && STATUS=$STATUS_B
++fi
++cat "$RAW_LOG"
++
++# Synthesize JUnit from libtest's textual output: one <testcase> per test line, with the
++# `---- <name> stdout ----` block (panic / assertion detail) as the <failure> body.
++awk -v out="$OUTPUT_PATH" '
++    # XML-escape by scanning chars: gsub replacement treats & as the matched text, which
++    # varies across awk builds, so build the result with plain string concatenation.
++    function xesc(s,   i, c, r) {
++        r = ""
++        for (i = 1; i <= length(s); i++) {
++            c = substr(s, i, 1)
++            if      (c == "&") r = r "&amp;"
++            else if (c == "<") r = r "&lt;"
++            else if (c == ">") r = r "&gt;"
++            else               r = r c
++        }
++        return r
++    }
++    BEGIN { n = 0; failures = 0; skipped = 0; capturing = 0 }
++    /^test .* \.\.\. (ok|FAILED|ignored)$/ {
++        name=$2; status=$NF
++        names[n]=name; states[n]=status; n++
++        if (status=="FAILED") failures++
++        else if (status=="ignored") skipped++
++        next
++    }
++    /^---- .* stdout ----$/ { cap=$2; capturing=1; body[cap]=""; next }
++    /^failures:$/           { capturing=0; next }
++    /^test result:/         { capturing=0; next }
++    { if (capturing) body[cap] = body[cap] $0 "\n" }
++    END {
++        if (n==0) exit 3
++        printf("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") > out
++        printf("<testsuites>\n") > out
++        printf("  <testsuite name=\"dml\" tests=\"%d\" failures=\"%d\" errors=\"0\" skipped=\"%d\">\n", n, failures+0, skipped+0) > out
++        for (i=0;i<n;i++) {
++            printf("    <testcase classname=\"polars-sql::dml\" name=\"%s\">", names[i]) > out
++            if (states[i]=="FAILED") {
++                b = body[names[i]]
++                if (b=="") b = "test failed (no captured output)"
++                printf("<failure message=\"test failed\">%s</failure>", xesc(b)) > out
++            } else if (states[i]=="ignored") printf("<skipped/>") > out
++            printf("</testcase>\n") > out
++        }
++        printf("  </testsuite>\n</testsuites>\n") > out
++    }
++' "$RAW_LOG"
++AWK_STATUS=$?
++
++# Keep the raw output for the runner-failure path before discarding it.
++COMPILE_TAIL="$(tail -c 4000 "$RAW_LOG" 2>/dev/null)"
++rm -f "$RAW_LOG" 2>/dev/null
++
++# No testcases parsed (compile error, panic before any test, etc.): fail loudly and carry
++# the captured cargo/compiler output so the report explains why.
++if [ "$AWK_STATUS" -ne 0 ] || [ ! -s "$OUTPUT_PATH" ]; then
++    write_failing_report "runner produced no test results (build or collection error):
++
++${COMPILE_TAIL}"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++fi
++
++exit "$STATUS"

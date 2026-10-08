@@ -1,0 +1,839 @@
+diff --git a/prompt/mod.ts b/prompt/mod.ts
+index b9d38e3..d9154cf 100644
+--- a/prompt/mod.ts
++++ b/prompt/mod.ts
+@@ -107,3 +107,16 @@ export {
+   type PromptMiddleware,
+   type PromptOptions,
+ } from "./prompt.ts";
++
++export {
++  injectWizard,
++  wizard,
++  WizardCancelError,
++  WizardDependencyError,
++  WizardSkipError,
++  WizardValidationError,
++} from "./wizard.ts";
++export type {
++  WizardGlobalOptions,
++  WizardPromptOptions,
++} from "./wizard_types.ts";
+diff --git a/prompt/wizard.ts b/prompt/wizard.ts
+new file mode 100644
+index 0000000..09432af
+--- /dev/null
++++ b/prompt/wizard.ts
+@@ -0,0 +1,687 @@
++import {
++  GenericPrompt,
++  type StaticGenericPrompt,
++} from "./_generic_prompt.ts";
++import {
++  type WizardPromptOptions,
++  type WizardGlobalOptions,
++  type WizardNext,
++  WizardSkipError,
++  WizardValidationError,
++  WizardDependencyError,
++  WizardCancelError,
++} from "./wizard_types.ts";
++
++export {
++  WizardSkipError,
++  WizardValidationError,
++  WizardDependencyError,
++  WizardCancelError,
++} from "./wizard_types.ts";
++
++interface InjectedState {
++  values: Record<string, unknown[]>;
++  cancelAtPrompt: string | null;
++  confirmResponse: boolean | null;
++  editPrompt: string | null;
++}
++
++let injected: InjectedState = {
++  values: {},
++  cancelAtPrompt: null,
++  confirmResponse: null,
++  editPrompt: null,
++};
++
++/**
++ * Inject wizard values for testing. Control keys `_cancel`, `_confirm`,
++ * `_editPrompt`, and the `_retry` suffix are parsed into their respective
++ * injection slots. All other entries are treated as prompt answers.
++ *
++ * @param values Map of prompt names to injected answer values.
++ */
++export function injectWizard(values: Record<string, unknown>): void {
++  injected = {
++    values: {},
++    cancelAtPrompt: null,
++    confirmResponse: null,
++    editPrompt: null,
++  };
++
++  const baseValues: Record<string, unknown> = {};
++  const retryValues: Record<string, unknown[]> = {};
++
++  for (const [key, value] of Object.entries(values)) {
++    if (key === "_cancel") {
++      injected.cancelAtPrompt = "_first";
++      continue;
++    }
++    if (key === "_confirm") {
++      injected.confirmResponse = value as boolean;
++      continue;
++    }
++    if (key === "_editPrompt") {
++      injected.editPrompt = value as string;
++      continue;
++    }
++    if (key === "_confirm_retry") {
++      if (!retryValues["_confirm"]) retryValues["_confirm"] = [];
++      retryValues["_confirm"].push(value);
++      continue;
++    }
++    if (key.endsWith("_retry")) {
++      const baseName = key.slice(0, -6);
++      if (!retryValues[baseName]) retryValues[baseName] = [];
++      retryValues[baseName].push(value);
++      continue;
++    }
++    if (value === "_cancel") {
++      injected.cancelAtPrompt = key;
++      continue;
++    }
++    baseValues[key] = value;
++  }
++
++  for (const [name, value] of Object.entries(baseValues)) {
++    injected.values[name] = [value];
++    if (retryValues[name]) {
++      injected.values[name].push(...retryValues[name]);
++    }
++  }
++
++  for (const [name, vals] of Object.entries(retryValues)) {
++    if (!injected.values[name]) {
++      injected.values[name] = vals;
++    }
++  }
++}
++
++/**
++ * Run a multi-step prompt wizard. Accepts an array of prompt definitions and
++ * optional global options, returning the accumulated result object.
++ *
++ * @param prompts Array of wizard prompt option objects.
++ * @param options Optional global wizard options.
++ * @returns Accumulated result from all executed prompts.
++ */
++export async function wizard<TResult extends Record<string, unknown>>(
++  prompts: WizardPromptOptions<string, StaticGenericPrompt<unknown, unknown>, TResult>[],
++  options?: WizardGlobalOptions<TResult>,
++): Promise<TResult> {
++  const runner = new WizardRunner<TResult>(prompts, options);
++  return runner.run();
++}
++
++interface HistoryEntry {
++  name: string;
++  value: unknown;
++  index: number;
++}
++
++interface SectionInfo {
++  name: string;
++  whenCondition?: (context: Record<string, unknown>) => boolean;
++}
++
++class WizardRunner<TResult extends Record<string, unknown>> {
++  private prompts: WizardPromptOptions<string, StaticGenericPrompt<unknown, unknown>, TResult>[];
++  private options: WizardGlobalOptions<TResult>;
++  private result: Partial<TResult>;
++  private promptNames: string[];
++  private currentIndex: number;
++  private historyStack: HistoryEntry[];
++  private history: string[];
++  private skipped: Set<string>;
++  private sectionSkipped: Set<string>;
++  private repeatValues: Map<string, unknown[]>;
++  private repeatCount: Map<string, number>;
++  private sections: Map<string, SectionInfo>;
++  private retryCounters: Map<string, number>;
++  private dependencies: Map<string, string[]>;
++
++  constructor(
++    prompts: WizardPromptOptions<string, StaticGenericPrompt<unknown, unknown>, TResult>[],
++    options?: WizardGlobalOptions<TResult>,
++  ) {
++    this.prompts = prompts;
++    this.options = options || {};
++    this.result = {};
++    this.promptNames = prompts.map((p) => p.name);
++    this.currentIndex = -1;
++    this.historyStack = [];
++    this.history = [];
++    this.skipped = new Set();
++    this.sectionSkipped = new Set();
++    this.repeatValues = new Map();
++    this.repeatCount = new Map();
++    this.sections = new Map();
++    this.retryCounters = new Map();
++    this.dependencies = new Map();
++
++    this.initializeDependencies();
++    this.initializeSections();
++  }
++
++  private initializeDependencies(): void {
++    for (const prompt of this.prompts) {
++      this.dependencies.set(prompt.name, prompt.depends || []);
++    }
++    this.validateDependencies();
++  }
++
++  private validateDependencies(): void {
++    const cycle = this.detectCircularDependency();
++    if (cycle) {
++      throw new WizardDependencyError(
++        `Circular dependency detected: ${cycle.join(" -> ")}`,
++        cycle,
++      );
++    }
++
++    for (const [name, deps] of this.dependencies) {
++      for (const dep of deps) {
++        if (!this.dependencies.has(dep)) {
++          throw new WizardDependencyError(
++            `Unknown dependency "${dep}" in prompt "${name}"`,
++            [dep],
++          );
++        }
++      }
++    }
++  }
++
++  private detectCircularDependency(): string[] | null {
++    const visiting = new Set<string>();
++    const visited = new Set<string>();
++
++    const visit = (name: string, path: string[]): string[] | null => {
++      if (visiting.has(name)) {
++        const cycleStart = path.indexOf(name);
++        return path.slice(cycleStart).concat(name);
++      }
++      if (visited.has(name)) return null;
++
++      visiting.add(name);
++      path.push(name);
++
++      const deps = this.dependencies.get(name) || [];
++      for (const dep of deps) {
++        const cycle = visit(dep, path);
++        if (cycle) return cycle;
++      }
++
++      visiting.delete(name);
++      visited.add(name);
++      path.pop();
++      return null;
++    };
++
++    for (const name of this.dependencies.keys()) {
++      const cycle = visit(name, []);
++      if (cycle) return cycle;
++    }
++    return null;
++  }
++
++  private shouldSkipDueToDependency(name: string): boolean {
++    const deps = this.dependencies.get(name);
++    if (!deps || deps.length === 0) return false;
++
++    for (const dep of deps) {
++      if (this.skipped.has(dep)) return true;
++      if (this.shouldSkipDueToDependency(dep)) return true;
++    }
++    return false;
++  }
++
++  private initializeSections(): void {
++    for (const prompt of this.prompts) {
++      if (prompt.section) {
++        if (!this.sections.has(prompt.section)) {
++          this.sections.set(prompt.section, {
++            name: prompt.section,
++          });
++        }
++        const section = this.sections.get(prompt.section)!;
++        if (prompt.sectionWhen) {
++          section.whenCondition = prompt.sectionWhen as (
++            context: Record<string, unknown>,
++          ) => boolean;
++        }
++      }
++    }
++  }
++
++  async run(): Promise<TResult> {
++    try {
++      await this.executePrompts();
++
++      if (this.options.crossValidate) {
++        await this.runCrossValidation();
++      }
++
++      if (this.options.confirm) {
++        const confirmed = await this.runConfirmation();
++        if (!confirmed) {
++          return this.run();
++        }
++      }
++
++      return this.result as TResult;
++    } catch (error) {
++      if (error instanceof WizardCancelError) {
++        if (this.options.onCancel) {
++          this.options.onCancel(error.partialResult as Partial<TResult>);
++        }
++        throw error;
++      }
++      throw error;
++    }
++  }
++
++  private async executePrompts(): Promise<void> {
++    while (this.currentIndex < this.prompts.length - 1) {
++      this.currentIndex++;
++      const prompt = this.prompts[this.currentIndex];
++
++      if (!prompt) break;
++
++      if (this.shouldSkipPrompt(prompt)) {
++        this.skipped.add(prompt.name);
++        continue;
++      }
++
++      if (this.options.progress && this.options.onProgress) {
++        const activeCount = this.promptNames.length - this.skipped.size;
++        const visitedCount = this.history.length + 1;
++        this.options.onProgress(visitedCount, activeCount);
++      }
++
++      await this.executePrompt(prompt);
++    }
++  }
++
++  private shouldSkipPrompt(
++    prompt: WizardPromptOptions<string, StaticGenericPrompt<unknown, unknown>, TResult>,
++  ): boolean {
++    if (prompt.section) {
++      const section = this.sections.get(prompt.section);
++      if (section?.whenCondition && !this.sectionSkipped.has(prompt.section)) {
++        const shouldShow = section.whenCondition(this.result as TResult);
++        if (!shouldShow) {
++          this.sectionSkipped.add(prompt.section);
++        }
++      }
++      if (this.sectionSkipped.has(prompt.section)) {
++        return true;
++      }
++    }
++
++    if (prompt.depends && prompt.depends.length > 0) {
++      if (this.shouldSkipDueToDependency(prompt.name)) {
++        return true;
++      }
++    }
++
++    if (prompt.when) {
++      const shouldShow = prompt.when(this.result as TResult);
++      if (!shouldShow) {
++        return true;
++      }
++    }
++
++    return false;
++  }
++
++  private async executePrompt(
++    prompt: WizardPromptOptions<string, StaticGenericPrompt<unknown, unknown>, TResult>,
++  ): Promise<void> {
++    if (prompt.before) {
++      const nextFn = this.createNextFunction();
++      await prompt.before(this.result as TResult, nextFn, this.getState());
++    }
++
++    if (prompt.repeat) {
++      await this.executeRepeatPrompt(prompt);
++    } else {
++      await this.executeSinglePrompt(prompt);
++    }
++
++    if (prompt.after) {
++      const nextFn = this.createNextFunction();
++      await prompt.after(this.result as TResult, nextFn, this.getState());
++    }
++
++    if (prompt.goto) {
++      const targetName = typeof prompt.goto === "function"
++        ? prompt.goto(this.result as TResult)
++        : prompt.goto;
++
++      if (targetName) {
++        const targetIndex = this.promptNames.indexOf(targetName);
++        if (targetIndex === -1) {
++          throw new WizardSkipError(`Invalid goto target: ${targetName}`);
++        }
++
++        const targetPrompt = this.prompts[targetIndex];
++        if (targetPrompt.repeat) {
++          this.repeatValues.delete(targetName);
++          this.repeatCount.delete(targetName);
++          delete (this.result as Record<string, unknown>)[targetName];
++        }
++
++        this.currentIndex = targetIndex - 1;
++
++        if (this.options.onNavigate) {
++          this.options.onNavigate([...this.history], "jump");
++        }
++      }
++    }
++  }
++
++  private async executeSinglePrompt(
++    prompt: WizardPromptOptions<string, StaticGenericPrompt<unknown, unknown>, TResult>,
++  ): Promise<void> {
++    const message = typeof prompt.message === "function"
++      ? prompt.message(this.result as TResult)
++      : prompt.message;
++
++    const defaultValue = typeof prompt.default === "function"
++      ? prompt.default(this.result as TResult)
++      : prompt.default;
++
++    const promptType = prompt.type as StaticGenericPrompt<unknown, unknown>;
++
++    let value: unknown;
++
++    if (this.checkForBack(prompt.name, prompt.back)) {
++      if (this.historyStack.length > 0) {
++        this.handleBack();
++      } else {
++        this.currentIndex--;
++      }
++      return;
++    }
++
++    const injectedValue = this.getInjectedValue(prompt.name);
++    if (injectedValue !== undefined) {
++      value = injectedValue;
++      if (promptType.inject) {
++        promptType.inject(value);
++      } else {
++        GenericPrompt.inject(value);
++      }
++    }
++
++    if (this.checkForCancellation(prompt.name)) {
++      throw new WizardCancelError(this.result as Record<string, unknown>);
++    }
++
++    try {
++      const promptOptions: Record<string, unknown> = {
++        message,
++        default: defaultValue,
++        hint: prompt.hint,
++        hideDefault: prompt.hideDefault,
++        reader: this.options.reader,
++        writer: this.options.writer,
++        cbreak: this.options.cbreak,
++      };
++
++      if (prompt.validate) {
++        promptOptions.validate = (val: unknown) =>
++          prompt.validate!(val, this.result as TResult);
++      }
++
++      if (prompt.transform) {
++        promptOptions.transform = (val: unknown) =>
++          prompt.transform!(val, this.result as TResult);
++      }
++
++      value = await promptType.prompt(promptOptions);
++    } catch (error) {
++      if (
++        error instanceof Error &&
++        error.message.includes("Invalid answer")
++      ) {
++        throw new WizardValidationError(prompt.name, error.message);
++      }
++      throw error;
++    }
++
++    (this.result as Record<string, unknown>)[prompt.name] = value;
++    this.pushHistory(prompt.name, value);
++
++    if (this.options.onNavigate) {
++      this.options.onNavigate([...this.history], "forward");
++    }
++  }
++
++  private async executeRepeatPrompt(
++    prompt: WizardPromptOptions<string, StaticGenericPrompt<unknown, unknown>, TResult>,
++  ): Promise<void> {
++    if (!this.repeatValues.has(prompt.name)) {
++      this.repeatValues.set(prompt.name, []);
++      this.repeatCount.set(prompt.name, 0);
++    }
++    const maxRepeat = prompt.maxRepeat ?? Infinity;
++    let continueRepeat = true;
++
++    while (
++      continueRepeat &&
++      (this.repeatCount.get(prompt.name) || 0) < maxRepeat
++    ) {
++      const message = typeof prompt.message === "function"
++        ? prompt.message(this.result as TResult)
++        : prompt.message;
++
++      const promptType = prompt.type as StaticGenericPrompt<unknown, unknown>;
++
++      let value: unknown;
++
++      const vals = injected.values[prompt.name];
++      if (vals && vals.length > 0) {
++        const firstValue = vals[0];
++        if (Array.isArray(firstValue)) {
++          const repeatIdx = this.repeatCount.get(prompt.name) || 0;
++          if (repeatIdx < firstValue.length) {
++            value = firstValue[repeatIdx];
++            if (promptType.inject) {
++              promptType.inject(value);
++            } else {
++              GenericPrompt.inject(value);
++            }
++          }
++        }
++      }
++
++      const promptOptions: Record<string, unknown> = {
++        message,
++        hint: prompt.hint,
++        reader: this.options.reader,
++        writer: this.options.writer,
++        cbreak: this.options.cbreak,
++      };
++
++      value = await promptType.prompt(promptOptions);
++
++      continueRepeat = prompt.repeat!(value, this.result as TResult);
++
++      if (continueRepeat || value !== "") {
++        const collected = this.repeatValues.get(prompt.name) || [];
++        collected.push(value);
++        this.repeatValues.set(prompt.name, collected);
++        const count = (this.repeatCount.get(prompt.name) || 0) + 1;
++        this.repeatCount.set(prompt.name, count);
++      }
++    }
++
++    const collectedValues = this.repeatValues.get(prompt.name) || [];
++    (this.result as Record<string, unknown>)[prompt.name] = collectedValues;
++    this.pushHistory(prompt.name, collectedValues);
++
++    if (this.options.onNavigate) {
++      this.options.onNavigate([...this.history], "forward");
++    }
++  }
++
++  private createNextFunction(): WizardNext {
++    return async (target?: string | number | "back" | null) => {
++      if (target === "back") {
++        this.handleBack();
++        return;
++      }
++
++      if (typeof target === "string") {
++        const targetIndex = this.promptNames.indexOf(target);
++        if (targetIndex === -1) {
++          throw new WizardSkipError(`Invalid prompt name: ${target}`);
++        }
++        this.currentIndex = targetIndex - 1;
++        return;
++      }
++
++      if (typeof target === "number") {
++        if (target < 0 || target >= this.prompts.length) {
++          throw new WizardSkipError(`Invalid prompt index: ${target}`);
++        }
++        this.currentIndex = target - 1;
++        return;
++      }
++    };
++  }
++
++  private handleBack(): void {
++    if (this.historyStack.length < 1) {
++      return;
++    }
++
++    const lastEntry = this.historyStack.pop();
++    if (lastEntry) {
++      const lastIndex = this.promptNames.indexOf(lastEntry.name);
++      this.currentIndex = lastIndex - 1;
++      this.skipped.delete(lastEntry.name);
++      delete (this.result as Record<string, unknown>)[lastEntry.name];
++      this.incrementRetryCounter(lastEntry.name);
++
++      const idx = this.history.indexOf(lastEntry.name);
++      if (idx !== -1) {
++        this.history.splice(idx, 1);
++      }
++
++      if (this.options.onNavigate) {
++        this.options.onNavigate([...this.history], "back");
++      }
++    }
++  }
++
++  private async runCrossValidation(): Promise<void> {
++    if (!this.options.crossValidate) return;
++
++    let iterations = 0;
++    const maxIterations = 100;
++
++    while (iterations < maxIterations) {
++      const errors = this.options.crossValidate(this.result as TResult);
++      if (!errors || Object.keys(errors).length === 0) return;
++
++      const firstErrorField = Object.keys(errors)[0];
++      const errorIndex = this.promptNames.indexOf(firstErrorField);
++      if (errorIndex === -1) return;
++
++      this.currentIndex = errorIndex - 1;
++      this.incrementRetryCounter(firstErrorField);
++      await this.executePrompts();
++      iterations++;
++    }
++  }
++
++  private async runConfirmation(): Promise<boolean> {
++    if (this.options.onConfirmRender) {
++      this.options.onConfirmRender(this.result as TResult);
++    }
++
++    if (injected.confirmResponse !== null) {
++      const response = injected.confirmResponse;
++      if (!response && injected.editPrompt) {
++        const editIndex = this.promptNames.indexOf(injected.editPrompt);
++        if (editIndex !== -1) {
++          this.currentIndex = editIndex - 1;
++          this.incrementRetryCounter(injected.editPrompt);
++
++          if (this.options.onNavigate) {
++            this.options.onNavigate([...this.history], "jump");
++          }
++
++          injected.editPrompt = null;
++        }
++      }
++      const confirmValues = injected.values["_confirm"];
++      if (confirmValues && confirmValues.length > 1) {
++        injected.confirmResponse = confirmValues.shift() as boolean;
++      } else {
++        injected.confirmResponse = true;
++      }
++      return response;
++    }
++
++    return true;
++  }
++
++  private getInjectedValue(name: string): unknown {
++    const values = injected.values[name];
++    if (!values || values.length === 0) return undefined;
++    const retryCounter = this.retryCounters.get(name) || 0;
++    const idx = Math.min(retryCounter, values.length - 1);
++    return values[idx];
++  }
++
++  private incrementRetryCounter(name: string): void {
++    const current = this.retryCounters.get(name) || 0;
++    this.retryCounters.set(name, current + 1);
++  }
++
++  private checkForCancellation(promptName: string): boolean {
++    return (
++      injected.cancelAtPrompt === "_first" ||
++      injected.cancelAtPrompt === promptName
++    );
++  }
++
++  private checkForBack(promptName: string, backEnabled?: boolean): boolean {
++    if (!backEnabled) return false;
++    const currentValue = this.getInjectedValue(promptName);
++    if (currentValue === "_back") {
++      this.incrementRetryCounter(promptName);
++      return true;
++    }
++    return false;
++  }
++
++  private pushHistory(name: string, value: unknown): void {
++    this.historyStack.push({ name, value, index: this.currentIndex });
++    if (!this.history.includes(name)) {
++      this.history.push(name);
++    }
++  }
++
++  private getState(): {
++    history: string[];
++    skipped: Set<string>;
++    currentIndex: number;
++    currentSection: string | null;
++    sectionSkipped: Set<string>;
++    repeatValues: Map<string, unknown[]>;
++    repeatCount: Map<string, number>;
++  } {
++    return {
++      history: [...this.history],
++      skipped: new Set(this.skipped),
++      currentIndex: this.currentIndex,
++      currentSection: this.prompts[this.currentIndex]?.section || null,
++      sectionSkipped: new Set(this.sectionSkipped),
++      repeatValues: new Map(this.repeatValues),
++      repeatCount: new Map(this.repeatCount),
++    };
++  }
++}
+diff --git a/prompt/wizard_types.ts b/prompt/wizard_types.ts
+new file mode 100644
+index 0000000..5d99065
+--- /dev/null
++++ b/prompt/wizard_types.ts
+@@ -0,0 +1,119 @@
++import type {
++  GenericPrompt,
++  GenericPromptOptions,
++  StaticGenericPrompt,
++} from "./_generic_prompt.ts";
++
++/** Options for a single prompt step within a wizard. */
++export interface WizardPromptOptions<
++  TName extends string,
++  TPrompt extends
++    | GenericPrompt<unknown, unknown>
++    | StaticGenericPrompt<unknown, unknown>,
++  TResult extends Record<string, unknown> = Record<string, unknown>,
++> {
++  name: TName;
++  message: string | ((context: TResult) => string);
++  type: TPrompt;
++  when?: (context: TResult) => boolean;
++  goto?: string | ((context: TResult) => string | undefined);
++  depends?: string[];
++  repeat?: (value: unknown, context: TResult) => boolean;
++  maxRepeat?: number;
++  section?: string;
++  sectionWhen?: (context: TResult) => boolean;
++  default?: unknown | ((context: TResult) => unknown);
++  validate?: (value: unknown, context: TResult) => boolean | string;
++  transform?: (value: unknown, context: TResult) => unknown;
++  before?: WizardMiddleware<TResult>;
++  after?: WizardMiddleware<TResult>;
++  hint?: string;
++  hideDefault?: boolean;
++  back?: boolean;
++}
++
++/** Global configuration options passed as the second argument to `wizard()`. */
++export interface WizardGlobalOptions<
++  TResult extends Record<string, unknown> = Record<string, unknown>,
++> {
++  crossValidate?: (result: TResult) => Record<string, string> | null;
++  onCancel?: (partialResult: Partial<TResult>) => void;
++  progress?: boolean;
++  onProgress?: (current: number, total: number) => void;
++  confirm?: boolean;
++  onConfirmRender?: (values: TResult) => void;
++  onNavigate?: (
++    breadcrumbs: string[],
++    direction: "forward" | "back" | "jump",
++  ) => void;
++  cbreak?: boolean;
++  reader?: GenericPromptOptions<unknown, unknown>["reader"];
++  writer?: GenericPromptOptions<unknown, unknown>["writer"];
++}
++
++/** Middleware function executed before or after a prompt step. */
++export type WizardMiddleware<TResult extends Record<string, unknown>> = (
++  context: TResult,
++  next: WizardNext,
++  state: {
++    history: string[];
++    skipped: Set<string>;
++    currentIndex: number;
++    currentSection: string | null;
++    sectionSkipped: Set<string>;
++    repeatValues: Map<string, unknown[]>;
++    repeatCount: Map<string, number>;
++  },
++) => void | Promise<void>;
++
++/** Navigation callback passed to wizard middleware. */
++export type WizardNext = (
++  target?: string | number | "back" | null,
++) => Promise<void>;
++
++/** Thrown when a goto target references a non-existent prompt name. */
++export class WizardSkipError extends Error {
++  constructor(message: string) {
++    super(message);
++    this.name = "WizardSkipError";
++    Object.setPrototypeOf(this, WizardSkipError.prototype);
++  }
++}
++
++/** Thrown when a prompt value fails validation. */
++export class WizardValidationError extends Error {
++  public readonly field: string;
++  public readonly validationMessage: string;
++
++  constructor(field: string, message: string) {
++    super(`Validation failed for ${field}: ${message}`);
++    this.name = "WizardValidationError";
++    this.field = field;
++    this.validationMessage = message;
++    Object.setPrototypeOf(this, WizardValidationError.prototype);
++  }
++}
++
++/** Thrown when prompt dependencies form a cycle or reference unknown prompts. */
++export class WizardDependencyError extends Error {
++  public readonly dependencies: string[];
++
++  constructor(message: string, dependencies: string[] = []) {
++    super(message);
++    this.name = "WizardDependencyError";
++    this.dependencies = dependencies;
++    Object.setPrototypeOf(this, WizardDependencyError.prototype);
++  }
++}
++
++/** Thrown when the user cancels the wizard. Contains partial results collected so far. */
++export class WizardCancelError extends Error {
++  public readonly partialResult: Record<string, unknown>;
++
++  constructor(partialResult: Record<string, unknown>) {
++    super("Wizard cancelled by user");
++    this.name = "WizardCancelError";
++    this.partialResult = partialResult;
++    Object.setPrototypeOf(this, WizardCancelError.prototype);
++  }
++}

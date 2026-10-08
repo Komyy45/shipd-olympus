@@ -1,0 +1,930 @@
+diff --git a/trustfall_core/src/interpreter/filtering.rs b/trustfall_core/src/interpreter/filtering.rs
+index 77416af..c2f9445 100644
+--- a/trustfall_core/src/interpreter/filtering.rs
++++ b/trustfall_core/src/interpreter/filtering.rs
+@@ -13,7 +13,7 @@ use super::{
+ };
+ 
+ #[inline(always)]
+-pub(super) fn equals(left: &FieldValue, right: &FieldValue) -> bool {
++pub(crate) fn equals(left: &FieldValue, right: &FieldValue) -> bool {
+     if mem::discriminant(left) == mem::discriminant(right) {
+         match (left, right) {
+             (FieldValue::List(l), FieldValue::List(r)) => {
+@@ -49,7 +49,7 @@ pub(super) fn equals(left: &FieldValue, right: &FieldValue) -> bool {
+ macro_rules! make_comparison_op_func {
+     ( $func: ident, $op: tt, $slow_path_handler: ident ) => {
+         #[inline(always)]
+-        pub(super) fn $func(left: &FieldValue, right: &FieldValue) -> bool {
++        pub(crate) fn $func(left: &FieldValue, right: &FieldValue) -> bool {
+             match (left, right) {
+                 (FieldValue::Null, _) => false,
+                 (_, FieldValue::Null) => false,
+@@ -139,7 +139,7 @@ make_less_than_func_slow_path!(slow_path_less_than_or_equal, <=);
+ make_comparison_op_func!(less_than_or_equal, <=, slow_path_less_than_or_equal);
+ 
+ #[inline(always)]
+-pub(super) fn has_substring(left: &FieldValue, right: &FieldValue) -> bool {
++pub(crate) fn has_substring(left: &FieldValue, right: &FieldValue) -> bool {
+     match (left, right) {
+         (FieldValue::String(l), FieldValue::String(r)) => l.contains(r.as_ref()),
+         (FieldValue::Null, FieldValue::String(_))
+@@ -150,7 +150,7 @@ pub(super) fn has_substring(left: &FieldValue, right: &FieldValue) -> bool {
+ }
+ 
+ #[inline(always)]
+-pub(super) fn has_prefix(left: &FieldValue, right: &FieldValue) -> bool {
++pub(crate) fn has_prefix(left: &FieldValue, right: &FieldValue) -> bool {
+     match (left, right) {
+         (FieldValue::String(l), FieldValue::String(r)) => l.starts_with(r.as_ref()),
+         (FieldValue::Null, FieldValue::String(_))
+@@ -161,7 +161,7 @@ pub(super) fn has_prefix(left: &FieldValue, right: &FieldValue) -> bool {
+ }
+ 
+ #[inline(always)]
+-pub(super) fn has_suffix(left: &FieldValue, right: &FieldValue) -> bool {
++pub(crate) fn has_suffix(left: &FieldValue, right: &FieldValue) -> bool {
+     match (left, right) {
+         (FieldValue::String(l), FieldValue::String(r)) => l.ends_with(r.as_ref()),
+         (FieldValue::Null, FieldValue::String(_))
+@@ -172,7 +172,7 @@ pub(super) fn has_suffix(left: &FieldValue, right: &FieldValue) -> bool {
+ }
+ 
+ #[inline(always)]
+-pub(super) fn one_of(left: &FieldValue, right: &FieldValue) -> bool {
++pub(crate) fn one_of(left: &FieldValue, right: &FieldValue) -> bool {
+     match right {
+         FieldValue::Null => false,
+         FieldValue::List(v) => {
+@@ -188,7 +188,7 @@ pub(super) fn one_of(left: &FieldValue, right: &FieldValue) -> bool {
+ }
+ 
+ #[inline(always)]
+-pub(super) fn contains(left: &FieldValue, right: &FieldValue) -> bool {
++pub(crate) fn contains(left: &FieldValue, right: &FieldValue) -> bool {
+     one_of(right, left)
+ }
+ 
+@@ -199,7 +199,7 @@ pub(super) fn contains(left: &FieldValue, right: &FieldValue) -> bool {
+ /// a runtime parameter, the optimized variant of this function should be called,
+ /// with a precompiled regex pattern matching the runtime parameter value.
+ #[inline(always)]
+-pub(super) fn regex_matches_slow_path(left: &FieldValue, right: &FieldValue) -> bool {
++pub(crate) fn regex_matches_slow_path(left: &FieldValue, right: &FieldValue) -> bool {
+     match (left, right) {
+         (FieldValue::String(l), FieldValue::String(r)) => {
+             // Bad regex values can happen in ways that can't be prevented,
+diff --git a/trustfall_core/src/interpreter/mod.rs b/trustfall_core/src/interpreter/mod.rs
+index c4e4d43..c60bc5a 100644
+--- a/trustfall_core/src/interpreter/mod.rs
++++ b/trustfall_core/src/interpreter/mod.rs
+@@ -13,7 +13,7 @@ use self::error::QueryArgumentsError;
+ pub mod basic_adapter;
+ pub mod error;
+ pub mod execution;
+-mod filtering;
++pub(crate) mod filtering;
+ pub mod helpers;
+ mod hints;
+ pub mod replay;
+diff --git a/trustfall_core/src/lib.rs b/trustfall_core/src/lib.rs
+index 1a02cf5..ff87daa 100644
+--- a/trustfall_core/src/lib.rs
++++ b/trustfall_core/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod frontend;
+ pub mod graphql_query;
+ pub mod interpreter;
+ pub mod ir;
++pub mod lint;
+ pub mod schema;
+ mod serialization;
+ mod util;
+diff --git a/trustfall_core/src/lint/diagnostics.rs b/trustfall_core/src/lint/diagnostics.rs
+new file mode 100644
+index 0000000..766df08
+--- /dev/null
++++ b/trustfall_core/src/lint/diagnostics.rs
+@@ -0,0 +1,72 @@
++use std::fmt::{self, Display};
++use std::sync::Arc;
++
++use serde::{Deserialize, Serialize};
++
++use crate::ir::Vid;
++
++/// The category of problem a [`LintDiagnostic`] reports about a pair of filters.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub enum LintKind {
++    /// No vertex can satisfy both filters at once, so the enclosing scope
++    /// can never produce a result.
++    UnsatisfiableFilters,
++
++    /// One of the two filters is implied by the other, so applying it
++    /// can never change which vertices are selected.
++    RedundantFilter,
++}
++
++/// A problem discovered by statically analyzing the filters of a parsed query.
++///
++/// Produced by [`lint`](super::lint) and [`lint_query`](super::lint_query).
++/// Each diagnostic describes one pair of filter operations applied to the same
++/// property of the same vertex, identified by the operation names as written
++/// in queries (`"="`, `"!="`, `"<"`, `"is_null"`, `"has_prefix"`, etc.).
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct LintDiagnostic {
++    /// The vertex whose filters conflict. For filters applied to the result of
++    /// a fold's count, this is the vertex at the root of the folded component.
++    pub vid: Vid,
++
++    /// The name of the filtered property, or `count` for fold count filters.
++    pub property: Arc<str>,
++
++    /// Whether the pair is unsatisfiable or merely redundant.
++    pub kind: LintKind,
++
++    /// Operation name of the filter that appears first in the query.
++    pub first_operation: String,
++
++    /// Operation name of the filter that appears second in the query.
++    pub second_operation: String,
++}
++
++impl Display for LintDiagnostic {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self.kind {
++            LintKind::UnsatisfiableFilters => {
++                write!(
++                    f,
++                    "filters \"{first}\" and \"{second}\" on property \"{property}\" of vertex \
++                     {vid} can never both be satisfied",
++                    first = self.first_operation,
++                    second = self.second_operation,
++                    property = self.property,
++                    vid = self.vid.0,
++                )
++            }
++            LintKind::RedundantFilter => {
++                write!(
++                    f,
++                    "one of the filters \"{first}\" and \"{second}\" on property \"{property}\" \
++                     of vertex {vid} is implied by the other and cannot affect the result",
++                    first = self.first_operation,
++                    second = self.second_operation,
++                    property = self.property,
++                    vid = self.vid.0,
++                )
++            }
++        }
++    }
++}
+diff --git a/trustfall_core/src/lint/mod.rs b/trustfall_core/src/lint/mod.rs
+new file mode 100644
+index 0000000..d72e0ca
+--- /dev/null
++++ b/trustfall_core/src/lint/mod.rs
+@@ -0,0 +1,81 @@
++//! Static analysis of parsed queries.
++//!
++//! Queries can contain filter combinations that are contradictory or useless
++//! regardless of what values the query's variables are given at run time:
++//! for example, requiring a property to simultaneously equal and not equal
++//! the same variable, or filtering a property with `is_null` together with a
++//! comparison that no null value can ever satisfy. Such queries are legal and
++//! execute normally, but the affected scope can never produce results, which
++//! almost always indicates a mistake in the query.
++//!
++//! This module finds those mistakes ahead of execution, using only the parsed
++//! query: no adapter, schema data, or variable values are required beyond
++//! what parsing already established.
++
++mod diagnostics;
++mod satisfiability;
++mod values;
++mod walk;
++
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++use crate::frontend::{self, error::FrontendError};
++use crate::ir::{FieldValue, IRQuery};
++use crate::schema::Schema;
++
++pub use diagnostics::{LintDiagnostic, LintKind};
++
++/// Parse the given query against the schema, then analyze its filters.
++///
++/// Returns the diagnostics for the parsed query, or the parse error unchanged
++/// if the query is not valid. A query that parses but has no filter problems
++/// produces an empty list.
++pub fn lint_query(
++    schema: &Schema,
++    query: impl AsRef<str>,
++) -> Result<Vec<LintDiagnostic>, FrontendError> {
++    frontend::parse_to_ir(schema, query).map(|ir_query| lint(&ir_query))
++}
++
++/// Like [`lint_query`], additionally using the supplied variable values to
++/// find combinations that are impossible for those specific values.
++pub fn lint_query_with_variables(
++    schema: &Schema,
++    query: impl AsRef<str>,
++    variables: &BTreeMap<Arc<str>, FieldValue>,
++) -> Result<Vec<LintDiagnostic>, FrontendError> {
++    frontend::parse_to_ir(schema, query).map(|ir_query| lint_with_variables(&ir_query, variables))
++}
++
++/// Analyze the filters of an already-parsed query.
++///
++/// Examines every vertex of every component, including components nested
++/// inside folds, together with fold count filters. Diagnostics are ordered by
++/// vertex, then property name, then the positions of the two involved filters
++/// among that property's filters in the query.
++pub fn lint(query: &IRQuery) -> Vec<LintDiagnostic> {
++    let sources = walk::exempt_tag_sources(query);
++    walk::analyze_query(query, &sources, None)
++}
++
++/// Analyze the filters of an already-parsed query together with concrete
++/// values for some or all of its variables.
++///
++/// All value-independent diagnostics are reported exactly as [`lint`] reports
++/// them. In addition, filters whose operands resolve to the supplied values
++/// are checked against each other: an equality whose value another filter on
++/// the same property rejects, two `one_of` filters with no common element, or
++/// a pair of bounds with no value between them is reported as unsatisfiable.
++/// A single filter that no value can satisfy - `one_of` with an empty list,
++/// or a comparison against a null operand - is reported on its own, with its
++/// operation name in both operation fields, and is excluded from pair
++/// analysis. Variables without a supplied value participate only in the
++/// value-independent rules.
++pub fn lint_with_variables(
++    query: &IRQuery,
++    variables: &BTreeMap<Arc<str>, FieldValue>,
++) -> Vec<LintDiagnostic> {
++    let sources = walk::exempt_tag_sources(query);
++    walk::analyze_query(query, &sources, Some(variables))
++}
+diff --git a/trustfall_core/src/lint/satisfiability.rs b/trustfall_core/src/lint/satisfiability.rs
+new file mode 100644
+index 0000000..4f3c24c
+--- /dev/null
++++ b/trustfall_core/src/lint/satisfiability.rs
+@@ -0,0 +1,106 @@
++use super::diagnostics::LintKind;
++
++/// Operations that can never match a vertex whose property value is null,
++/// regardless of what their operand evaluates to.
++pub(super) fn rejects_null_property(operation: &str) -> bool {
++    matches!(
++        operation,
++        "<" | "<="
++            | ">"
++            | ">="
++            | "has_prefix"
++            | "has_suffix"
++            | "has_substring"
++            | "regex"
++            | "contains"
++    )
++}
++
++/// Operations that can never match any property value when their own operand
++/// is null. This is a strict subset of [`rejects_null_property`]: `contains`
++/// rejects a null *property* but not a null *operand*, because the engine
++/// evaluates `contains(property, operand)` as `one_of(operand, property)`, so
++/// a null operand is matched by a list property that holds a null element.
++pub(super) fn rejects_null_operand(operation: &str) -> bool {
++    matches!(
++        operation,
++        "<" | "<=" | ">" | ">=" | "has_prefix" | "has_suffix" | "has_substring" | "regex"
++    )
++}
++
++/// The operation that matches exactly the values the given operation does not.
++fn complement(operation: &str) -> Option<&'static str> {
++    match operation {
++        "is_null" => Some("is_not_null"),
++        "=" => Some("!="),
++        "one_of" => Some("not_one_of"),
++        "contains" => Some("not_contains"),
++        "has_prefix" => Some("not_has_prefix"),
++        "has_suffix" => Some("not_has_suffix"),
++        "has_substring" => Some("not_has_substring"),
++        "regex" => Some("not_regex"),
++        _ => None,
++    }
++}
++
++/// Whether the two operations form an operation/negated-operation pair.
++fn complementary(first: &str, second: &str) -> bool {
++    complement(first) == Some(second) || complement(second) == Some(first)
++}
++
++/// Ordering comparisons against the same operand that exclude each other:
++/// no value can satisfy both sides of any of these pairs.
++fn orderings_conflict(first: &str, second: &str) -> bool {
++    const CONFLICTS: [(&str, &str); 5] =
++        [("=", "<"), ("=", ">"), ("<", ">"), ("<", ">="), (">", "<=")];
++    CONFLICTS
++        .iter()
++        .any(|&(a, b)| (first == a && second == b) || (first == b && second == a))
++}
++
++/// Whether every value matched by `stronger` is also matched by `weaker`,
++/// for the same non-null operand.
++fn implies(stronger: &str, weaker: &str) -> bool {
++    const IMPLICATIONS: [(&str, &str); 4] = [("=", "<="), ("=", ">="), ("<", "<="), (">", ">=")];
++    IMPLICATIONS.iter().any(|&(a, b)| stronger == a && weaker == b)
++}
++
++/// Classify a pair of filter operations applied to the same property.
++///
++/// `same_operand` is true when both filters compare against the same variable
++/// or the same tag (or when both operations are unary). `operand_nonnull` is
++/// true when the shared operand's deduced type cannot be null; implication
++/// based redundancy is only sound in that case, since a null operand satisfies
++/// an equality filter but fails the ordering filters it would otherwise imply.
++pub(super) fn pair_verdict(
++    first: &str,
++    second: &str,
++    same_operand: bool,
++    operand_nonnull: bool,
++) -> Option<LintKind> {
++    let null_conflict = (first == "is_null" && rejects_null_property(second))
++        || (second == "is_null" && rejects_null_property(first));
++    let operand_conflict =
++        same_operand && (complementary(first, second) || orderings_conflict(first, second));
++    if null_conflict || operand_conflict {
++        return Some(LintKind::UnsatisfiableFilters);
++    }
++
++    let null_redundancy = (first == "is_not_null" && rejects_null_property(second))
++        || (second == "is_not_null" && rejects_null_property(first));
++    let duplicate = same_operand && first == second;
++    let implied = same_operand
++        && operand_nonnull
++        && (implies(first, second) || implies(second, first));
++    (null_redundancy || duplicate || implied).then_some(LintKind::RedundantFilter)
++}
++
++/// Classify a filter whose operand is a tag of the very property being
++/// filtered: the comparison runs every value against itself.
++pub(super) fn self_comparison_verdict(operation: &str) -> Option<LintKind> {
++    match operation {
++        "!=" | "<" | ">" => Some(LintKind::UnsatisfiableFilters),
++        "=" => Some(LintKind::RedundantFilter),
++        _ => None,
++    }
++}
+diff --git a/trustfall_core/src/lint/values.rs b/trustfall_core/src/lint/values.rs
+new file mode 100644
+index 0000000..3f37054
+--- /dev/null
++++ b/trustfall_core/src/lint/values.rs
+@@ -0,0 +1,273 @@
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++use crate::interpreter::filtering::{
++    contains, equals, greater_than, greater_than_or_equal, has_prefix, has_substring, has_suffix,
++    less_than, less_than_or_equal, one_of, regex_matches_slow_path,
++};
++use crate::ir::{Argument, FieldValue};
++
++use super::diagnostics::LintKind;
++
++/// Resolve a filter operand to its concrete value, when one is usable: the
++/// operand must be a variable, the caller must have supplied a value for it,
++/// and that value must be type-compatible with the variable's declared type.
++/// A value of the wrong type is ignored rather than fed to the runtime
++/// comparison helpers, which would otherwise reject it as unreachable. A null
++/// value is always usable - the helpers handle it, and a null operand is
++/// itself a reportable always-empty case. Tag operands have no value before
++/// execution.
++pub(super) fn operand_value<'a>(
++    operand: Option<&Argument>,
++    variables: &'a BTreeMap<Arc<str>, FieldValue>,
++) -> Option<&'a FieldValue> {
++    match operand {
++        Some(Argument::Variable(var)) => {
++            let value = variables.get(&var.variable_name)?;
++            let usable =
++                matches!(value, FieldValue::Null) || var.variable_type.is_valid_value(value);
++            usable.then_some(value)
++        }
++        _ => None,
++    }
++}
++
++/// Apply a filter operation to a concrete property value, mirroring exactly
++/// how the interpreter would evaluate it.
++fn accepts(operation: &str, property_value: &FieldValue, operand: &FieldValue) -> bool {
++    match operation {
++        "=" => equals(property_value, operand),
++        "!=" => !equals(property_value, operand),
++        "<" => less_than(property_value, operand),
++        "<=" => less_than_or_equal(property_value, operand),
++        ">" => greater_than(property_value, operand),
++        ">=" => greater_than_or_equal(property_value, operand),
++        "one_of" => one_of(property_value, operand),
++        "not_one_of" => !one_of(property_value, operand),
++        "contains" => contains(property_value, operand),
++        "not_contains" => !contains(property_value, operand),
++        "has_prefix" => has_prefix(property_value, operand),
++        "not_has_prefix" => !has_prefix(property_value, operand),
++        "has_suffix" => has_suffix(property_value, operand),
++        "not_has_suffix" => !has_suffix(property_value, operand),
++        "has_substring" => has_substring(property_value, operand),
++        "not_has_substring" => !has_substring(property_value, operand),
++        "regex" => regex_matches_slow_path(property_value, operand),
++        "not_regex" => !regex_matches_slow_path(property_value, operand),
++        "is_null" => matches!(property_value, FieldValue::Null),
++        "is_not_null" => !matches!(property_value, FieldValue::Null),
++        _ => true,
++    }
++}
++
++/// A single filter that no property value can ever satisfy, given the
++/// concrete operand value it was supplied with.
++pub(super) fn always_empty_filter(operation: &str, operand: &FieldValue) -> bool {
++    let null_operand = matches!(operand, FieldValue::Null);
++    if super::satisfiability::rejects_null_operand(operation) && null_operand {
++        return true;
++    }
++    matches!((operation, operand), ("one_of", FieldValue::List(values)) if values.is_empty())
++}
++
++/// The lower or upper bound a comparison filter places on a property.
++struct Bound<'a> {
++    value: &'a FieldValue,
++    inclusive: bool,
++}
++
++fn lower_bound<'a>(operation: &str, operand: &'a FieldValue) -> Option<Bound<'a>> {
++    match operation {
++        ">" => Some(Bound { value: operand, inclusive: false }),
++        ">=" => Some(Bound { value: operand, inclusive: true }),
++        _ => None,
++    }
++}
++
++fn upper_bound<'a>(operation: &str, operand: &'a FieldValue) -> Option<Bound<'a>> {
++    match operation {
++        "<" => Some(Bound { value: operand, inclusive: false }),
++        "<=" => Some(Bound { value: operand, inclusive: true }),
++        _ => None,
++    }
++}
++
++fn as_integer(value: &FieldValue) -> Option<i128> {
++    match value {
++        FieldValue::Int64(value) => Some(i128::from(*value)),
++        FieldValue::Uint64(value) => Some(i128::from(*value)),
++        _ => None,
++    }
++}
++
++/// Whether a lower bound and an upper bound leave no value in between.
++///
++/// For integer bounds the check is gap-aware: `> 4` together with `< 5`
++/// excludes every integer even though the bounds themselves differ. All other
++/// comparable values (floats, strings) are dense, so the range is only empty
++/// when the bounds cross or, for a pair of strict comparisons, coincide.
++fn bounds_exclude_everything(lower: &Bound<'_>, upper: &Bound<'_>) -> bool {
++    if matches!(lower.value, FieldValue::Null) || matches!(upper.value, FieldValue::Null) {
++        return false;
++    }
++    match (lower.inclusive, upper.inclusive) {
++        (true, true) => less_than(upper.value, lower.value),
++        (true, false) | (false, true) => less_than_or_equal(upper.value, lower.value),
++        (false, false) => {
++            if let (Some(low), Some(high)) = (as_integer(lower.value), as_integer(upper.value)) {
++                high <= low + 1
++            } else {
++                less_than_or_equal(upper.value, lower.value)
++            }
++        }
++    }
++}
++
++/// Whether an operation needs no operand value to evaluate.
++fn unary(operation: &str) -> bool {
++    matches!(operation, "is_null" | "is_not_null")
++}
++
++/// Apply a filter to a concrete property value when doing so is possible:
++/// either the filter is unary, or its own operand value is known.
++fn try_accepts(
++    operation: &str,
++    property_value: &FieldValue,
++    operand: Option<&FieldValue>,
++) -> Option<bool> {
++    if unary(operation) {
++        return Some(accepts(operation, property_value, &FieldValue::Null));
++    }
++    operand.map(|operand| accepts(operation, property_value, operand))
++}
++
++/// Classify a pair of filters using whatever operand values are known.
++///
++/// An equality with a known value decides the pair outright whenever the
++/// other filter can be evaluated against that value: rejection means the pair
++/// is unsatisfiable, acceptance means the other filter is redundant. When
++/// both values are known, the pair is also unsatisfiable for two `one_of`
++/// filters with no common element or a pair of bounds with no value between
++/// them, and redundant when one filter's matches are a subset of the other's.
++pub(super) fn value_pair_verdict(
++    first_operation: &str,
++    first_value: Option<&FieldValue>,
++    second_operation: &str,
++    second_value: Option<&FieldValue>,
++) -> Option<LintKind> {
++    let equality_outcome = match (first_operation, first_value, second_operation, second_value) {
++        ("=", Some(value), other, operand) | (other, operand, "=", Some(value)) => {
++            try_accepts(other, value, operand)
++        }
++        _ => None,
++    };
++    if let Some(other_accepts_value) = equality_outcome {
++        return Some(if other_accepts_value {
++            LintKind::RedundantFilter
++        } else {
++            LintKind::UnsatisfiableFilters
++        });
++    }
++
++    let (Some(first_value), Some(second_value)) = (first_value, second_value) else {
++        return None;
++    };
++
++    if first_operation == "one_of" && second_operation == "one_of" {
++        if let (FieldValue::List(first_list), FieldValue::List(second_list)) =
++            (first_value, second_value)
++        {
++            let disjoint = first_list
++                .iter()
++                .all(|value| !second_list.iter().any(|other| equals(value, other)));
++            if disjoint {
++                return Some(LintKind::UnsatisfiableFilters);
++            }
++        }
++    }
++
++    let empty_range = [
++        (lower_bound(first_operation, first_value), upper_bound(second_operation, second_value)),
++        (lower_bound(second_operation, second_value), upper_bound(first_operation, first_value)),
++    ]
++    .into_iter()
++    .any(|(lower, upper)| match (lower, upper) {
++        (Some(lower), Some(upper)) => bounds_exclude_everything(&lower, &upper),
++        _ => false,
++    });
++    if empty_range {
++        return Some(LintKind::UnsatisfiableFilters);
++    }
++
++    let dominated = (first_operation == "="
++        && accepts(second_operation, first_value, second_value))
++        || (second_operation == "=" && accepts(first_operation, second_value, first_value))
++        || bound_implies(first_operation, first_value, second_operation, second_value)
++        || bound_implies(second_operation, second_value, first_operation, first_value)
++        || subset_implies(first_operation, first_value, second_operation, second_value)
++        || subset_implies(second_operation, second_value, first_operation, first_value);
++    dominated.then_some(LintKind::RedundantFilter)
++}
++
++/// Whether the first comparison filter admits only values the second also
++/// admits, making the second filter redundant. Both must bound the property
++/// from the same side: a tighter upper bound implies every looser one, and
++/// likewise for lower bounds. Equal bound values imply only from the strict
++/// comparison toward the inclusive one.
++fn bound_implies(
++    stronger_operation: &str,
++    stronger_value: &FieldValue,
++    weaker_operation: &str,
++    weaker_value: &FieldValue,
++) -> bool {
++    let pair = match (
++        upper_bound(stronger_operation, stronger_value),
++        upper_bound(weaker_operation, weaker_value),
++        lower_bound(stronger_operation, stronger_value),
++        lower_bound(weaker_operation, weaker_value),
++    ) {
++        (Some(stronger), Some(weaker), _, _) => Some((stronger, weaker, true)),
++        (_, _, Some(stronger), Some(weaker)) => Some((stronger, weaker, false)),
++        _ => None,
++    };
++    let Some((stronger, weaker, toward_smaller)) = pair else {
++        return false;
++    };
++    if matches!(stronger.value, FieldValue::Null) || matches!(weaker.value, FieldValue::Null) {
++        return false;
++    }
++    let strictly_tighter = if toward_smaller {
++        less_than(stronger.value, weaker.value)
++    } else {
++        greater_than(stronger.value, weaker.value)
++    };
++    strictly_tighter
++        || (equals(stronger.value, weaker.value) && (!stronger.inclusive || weaker.inclusive))
++}
++
++/// Whether the first filter's matches are a subset of the second's, for the
++/// set-shaped and string-shaped operations: a `one_of` over a subset of
++/// another's values, or a `has_prefix`/`has_suffix`/`has_substring` whose
++/// operand extends the other filter's operand.
++fn subset_implies(
++    stronger_operation: &str,
++    stronger_value: &FieldValue,
++    weaker_operation: &str,
++    weaker_value: &FieldValue,
++) -> bool {
++    if stronger_operation != weaker_operation {
++        return false;
++    }
++    match stronger_operation {
++        "one_of" => match (stronger_value, weaker_value) {
++            (FieldValue::List(stronger_list), FieldValue::List(weaker_list)) => stronger_list
++                .iter()
++                .all(|value| weaker_list.iter().any(|other| equals(value, other))),
++            _ => false,
++        },
++        "has_prefix" => has_prefix(stronger_value, weaker_value),
++        "has_suffix" => has_suffix(stronger_value, weaker_value),
++        "has_substring" => has_substring(stronger_value, weaker_value),
++        _ => false,
++    }
++}
+diff --git a/trustfall_core/src/lint/walk.rs b/trustfall_core/src/lint/walk.rs
+new file mode 100644
+index 0000000..10c6281
+--- /dev/null
++++ b/trustfall_core/src/lint/walk.rs
+@@ -0,0 +1,267 @@
++use std::collections::{BTreeMap, BTreeSet};
++use std::fmt::Debug;
++use std::sync::Arc;
++
++use crate::ir::{
++    Argument, Eid, FieldRef, FieldValue, IRQuery, IRQueryComponent, Operation, Vid,
++};
++
++use super::diagnostics::{LintDiagnostic, LintKind};
++use super::satisfiability::{pair_verdict, self_comparison_verdict};
++use super::values::{always_empty_filter, operand_value, value_pair_verdict};
++
++/// Identity of a filter operand, used to decide whether two filters
++/// compare against the same value.
++#[derive(Debug, Clone, PartialEq, Eq)]
++enum OperandKey {
++    Variable(Arc<str>),
++    TagProperty(Vid, Arc<str>),
++    TagFoldCount(Eid),
++}
++
++/// Tags whose values can be absent at filter time: tags defined on a vertex
++/// reached through an `@optional` edge, or fold counts of folds nested inside
++/// such a scope. Filters using these operands pass vacuously when the optional
++/// part of the query has no match, so no combination involving them is
++/// reported.
++pub(super) struct ExemptTagSources {
++    vids: BTreeSet<Vid>,
++    fold_eids: BTreeSet<Eid>,
++}
++
++pub(super) fn exempt_tag_sources(query: &IRQuery) -> ExemptTagSources {
++    let mut sources = ExemptTagSources { vids: BTreeSet::new(), fold_eids: BTreeSet::new() };
++    mark_component(&query.root_component, false, &mut sources);
++    sources
++}
++
++fn mark_component(
++    component: &IRQueryComponent,
++    entirely_optional: bool,
++    sources: &mut ExemptTagSources,
++) {
++    let mut marked: BTreeSet<Vid> = if entirely_optional {
++        component.vertices.keys().copied().collect()
++    } else {
++        BTreeSet::new()
++    };
++    if !entirely_optional {
++        for edge in component.edges.values() {
++            if edge.optional || marked.contains(&edge.from_vid) {
++                marked.insert(edge.to_vid);
++            }
++        }
++    }
++    for fold in component.folds.values() {
++        let fold_optional = entirely_optional || marked.contains(&fold.from_vid);
++        if fold_optional {
++            sources.fold_eids.insert(fold.eid);
++        }
++        mark_component(&fold.component, fold_optional, sources);
++    }
++    sources.vids.append(&mut marked);
++}
++
++fn operand_key(argument: &Argument) -> OperandKey {
++    match argument {
++        Argument::Variable(var) => OperandKey::Variable(var.variable_name.clone()),
++        Argument::Tag(FieldRef::ContextField(field)) => {
++            OperandKey::TagProperty(field.vertex_id, field.field_name.clone())
++        }
++        Argument::Tag(FieldRef::FoldSpecificField(field)) => {
++            OperandKey::TagFoldCount(field.fold_eid)
++        }
++    }
++}
++
++fn operand_nullable(argument: &Argument) -> bool {
++    match argument {
++        Argument::Variable(var) => var.variable_type.nullable(),
++        Argument::Tag(FieldRef::ContextField(field)) => field.field_type.nullable(),
++        Argument::Tag(FieldRef::FoldSpecificField(field)) => field.kind.field_type().nullable(),
++    }
++}
++
++fn exempt_operand(argument: &Argument, sources: &ExemptTagSources) -> bool {
++    match argument {
++        Argument::Variable(_) => false,
++        Argument::Tag(FieldRef::ContextField(field)) => sources.vids.contains(&field.vertex_id),
++        Argument::Tag(FieldRef::FoldSpecificField(field)) => {
++            sources.fold_eids.contains(&field.fold_eid)
++        }
++    }
++}
++
++/// Identifies the value a group of filters is applied to, so a filter whose
++/// operand is a tag of that very value can be recognized as a self-comparison.
++enum SelfKey<'a> {
++    Property(Vid, &'a Arc<str>),
++    FoldCount(Eid),
++}
++
++/// Whether the filter's operand is a tag of the same value the filter is
++/// applied to: the same property of the same vertex, or the same fold's count.
++fn is_self_comparison(key: &SelfKey<'_>, argument: &Argument) -> bool {
++    match (key, argument) {
++        (SelfKey::Property(vid, property), Argument::Tag(FieldRef::ContextField(field))) => {
++            field.vertex_id == *vid && field.field_name == **property
++        }
++        (SelfKey::FoldCount(eid), Argument::Tag(FieldRef::FoldSpecificField(field))) => {
++            field.fold_eid == *eid
++        }
++        _ => false,
++    }
++}
++
++pub(super) fn analyze_query(
++    query: &IRQuery,
++    sources: &ExemptTagSources,
++    variables: Option<&BTreeMap<Arc<str>, FieldValue>>,
++) -> Vec<LintDiagnostic> {
++    let mut found: Vec<(usize, usize, LintDiagnostic)> = vec![];
++    analyze_component(&query.root_component, sources, variables, &mut found);
++    found.sort_by(|(a_first, a_second, a), (b_first, b_second, b)| {
++        (a.vid, &a.property, a_first, a_second).cmp(&(b.vid, &b.property, b_first, b_second))
++    });
++    found.into_iter().map(|(_, _, diagnostic)| diagnostic).collect()
++}
++
++fn analyze_component(
++    component: &IRQueryComponent,
++    sources: &ExemptTagSources,
++    variables: Option<&BTreeMap<Arc<str>, FieldValue>>,
++    found: &mut Vec<(usize, usize, LintDiagnostic)>,
++) {
++    for vertex in component.vertices.values() {
++        let mut by_property: BTreeMap<&Arc<str>, Vec<(usize, OperandView<'_>)>> = BTreeMap::new();
++        for (position, filter) in vertex.filters.iter().enumerate() {
++            let property = &filter.left().field_name;
++            by_property
++                .entry(property)
++                .or_default()
++                .push((position, OperandView::of(filter)));
++        }
++        for (property, filters) in by_property {
++            let key = SelfKey::Property(vertex.vid, property);
++            analyze_property_filters(vertex.vid, property, &key, &filters, sources, variables, found);
++        }
++    }
++    for fold in component.folds.values() {
++        let count: Arc<str> = Arc::from("count");
++        let filters: Vec<(usize, OperandView<'_>)> = fold
++            .post_filters
++            .iter()
++            .enumerate()
++            .map(|(position, filter)| (position, OperandView::of(filter)))
++            .collect();
++        let key = SelfKey::FoldCount(fold.eid);
++        analyze_property_filters(fold.to_vid, &count, &key, &filters, sources, variables, found);
++        analyze_component(&fold.component, sources, variables, found);
++    }
++}
++
++/// The lint-relevant view of one filter: its operation name and operand,
++/// erasing the left-hand side type so vertex property filters and fold count
++/// filters share one analysis.
++struct OperandView<'a> {
++    operation: &'static str,
++    operand: Option<&'a Argument>,
++}
++
++impl<'a> OperandView<'a> {
++    fn of<LeftT>(filter: &'a Operation<LeftT, Argument>) -> Self
++    where
++        LeftT: Debug + Clone + PartialEq + Eq,
++    {
++        Self { operation: filter.operation_name(), operand: filter.right() }
++    }
++}
++
++fn analyze_property_filters(
++    vid: Vid,
++    property: &Arc<str>,
++    self_key: &SelfKey<'_>,
++    filters: &[(usize, OperandView<'_>)],
++    sources: &ExemptTagSources,
++    variables: Option<&BTreeMap<Arc<str>, FieldValue>>,
++    found: &mut Vec<(usize, usize, LintDiagnostic)>,
++) {
++    let mut always_empty: BTreeSet<usize> = BTreeSet::new();
++    for (position, view) in filters {
++        let exempt = view.operand.is_some_and(|operand| exempt_operand(operand, sources));
++        if exempt {
++            continue;
++        }
++        let self_comparing =
++            view.operand.is_some_and(|operand| is_self_comparison(self_key, operand));
++        if self_comparing {
++            if let Some(kind) = self_comparison_verdict(view.operation) {
++                found.push((*position, *position, diagnostic(vid, property, kind, view, view)));
++            }
++        }
++        if let Some(known) = variables.and_then(|values| operand_value(view.operand, values)) {
++            if always_empty_filter(view.operation, known) {
++                always_empty.insert(*position);
++                found.push((
++                    *position,
++                    *position,
++                    diagnostic(vid, property, LintKind::UnsatisfiableFilters, view, view),
++                ));
++            }
++        }
++    }
++
++    for (first_index, (first_position, first)) in filters.iter().enumerate() {
++        for (second_position, second) in &filters[first_index + 1..] {
++            let skipped = [first_position, second_position]
++                .into_iter()
++                .any(|position| always_empty.contains(position));
++            let exempt = [first, second].into_iter().any(|view| {
++                view.operand.is_some_and(|operand| exempt_operand(operand, sources))
++            });
++            if skipped || exempt {
++                continue;
++            }
++            let same_operand = first.operand.map(operand_key) == second.operand.map(operand_key);
++            let operand_nonnull = first
++                .operand
++                .or(second.operand)
++                .is_some_and(|operand| !operand_nullable(operand));
++            let verdict =
++                pair_verdict(first.operation, second.operation, same_operand, operand_nonnull)
++                    .or_else(|| {
++                        variables.and_then(|values| {
++                            value_pair_verdict(
++                                first.operation,
++                                operand_value(first.operand, values),
++                                second.operation,
++                                operand_value(second.operand, values),
++                            )
++                        })
++                    });
++            if let Some(kind) = verdict {
++                found.push((
++                    *first_position,
++                    *second_position,
++                    diagnostic(vid, property, kind, first, second),
++                ));
++            }
++        }
++    }
++}
++
++fn diagnostic(
++    vid: Vid,
++    property: &Arc<str>,
++    kind: LintKind,
++    first: &OperandView<'_>,
++    second: &OperandView<'_>,
++) -> LintDiagnostic {
++    LintDiagnostic {
++        vid,
++        property: property.clone(),
++        kind,
++        first_operation: first.operation.to_string(),
++        second_operation: second.operation.to_string(),
++    }
++}

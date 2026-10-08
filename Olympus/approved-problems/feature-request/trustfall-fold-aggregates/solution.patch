@@ -1,0 +1,848 @@
+diff --git a/trustfall_core/src/frontend/mod.rs b/trustfall_core/src/frontend/mod.rs
+index 5fb42c9..fdd005f 100644
+--- a/trustfall_core/src/frontend/mod.rs
++++ b/trustfall_core/src/frontend/mod.rs
+@@ -141,6 +141,47 @@ fn get_vertex_field_definitions<'a>(
+     }
+ }
+ 
++fn make_fold_aggregate_target(
++    schema: &Schema,
++    fold_root_vid: Vid,
++    fold_root_type: &str,
++    target: &str,
++) -> Result<ContextField, FrontendError> {
++    let non_existent_path = || {
++        FrontendError::ValidationError(ValidationError::NonExistentPath(vec![
++            fold_root_type.to_owned(),
++            target.to_owned(),
++        ]))
++    };
++
++    let defined_fields = get_vertex_field_definitions(schema, fold_root_type);
++    for defined_field in defined_fields {
++        if defined_field.node.name.node.as_ref() != target {
++            continue;
++        }
++
++        let field_raw_type = &defined_field.node.ty.node;
++        let underlying_type = get_underlying_named_type(field_raw_type);
++        if schema.vertex_types.contains_key(underlying_type.as_str()) {
++            // The target names an edge, not a property.
++            return Err(non_existent_path());
++        }
++
++        let field_type = Type::from_type(field_raw_type);
++        if field_type.is_list() || field_type.base_type() != "Int" {
++            return Err(non_existent_path());
++        }
++
++        return Ok(ContextField {
++            vertex_id: fold_root_vid,
++            field_name: defined_field.node.name.node.as_ref().to_owned().into(),
++            field_type,
++        });
++    }
++
++    Err(non_existent_path())
++}
++
+ fn make_edge_parameters(
+     edge_definition: &FieldDefinition,
+     specified_arguments: &BTreeMap<Arc<str>, FieldValue>,
+@@ -414,12 +455,10 @@ fn make_duplicated_output_names_error(
+                         }
+                         FieldRef::FoldSpecificField(field) => {
+                             let vid = field.fold_root_vid;
+-                            match field.kind {
+-                                FoldSpecificFieldKind::Count => (
+-                                    ir_vertices[&vid].type_name.to_string(),
+-                                    "fold count value".to_string(),
+-                                ),
+-                            }
++                            (
++                                ir_vertices[&vid].type_name.to_string(),
++                                format!("fold {} value", field.kind.transform_suffix()),
++                            )
+                         }
+                     })
+                     .collect();
+@@ -1109,7 +1148,7 @@ where
+         Some(parent_vid),
+         starting_vid,
+         starting_pre_coercion_type,
+-        starting_post_coercion_type,
++        starting_post_coercion_type.clone(),
+         starting_field,
+     )?;
+     component_path.pop(starting_vid);
+@@ -1129,13 +1168,59 @@ where
+             unimplemented!("re-transforming a @fold @transform value is currently not supported");
+         }
+ 
+-        let fold_specific_field = match transform_group.transform.kind {
+-            TransformationKind::Count => FoldSpecificField {
+-                fold_eid,
+-                fold_root_vid: starting_vid,
+-                kind: FoldSpecificFieldKind::Count,
+-            },
++        let aggregate_transform: Option<(&Arc<str>, fn(ContextField) -> FoldSpecificFieldKind)> =
++            match &transform_group.transform.kind {
++                TransformationKind::Count => None,
++                TransformationKind::Sum(target) => Some((target, FoldSpecificFieldKind::Sum)),
++                TransformationKind::Min(target) => Some((target, FoldSpecificFieldKind::Min)),
++                TransformationKind::Max(target) => Some((target, FoldSpecificFieldKind::Max)),
++                TransformationKind::Average(target) => {
++                    Some((target, FoldSpecificFieldKind::Average))
++                }
++                TransformationKind::Product(target) => {
++                    Some((target, FoldSpecificFieldKind::Product))
++                }
++                TransformationKind::Median(target) => Some((target, FoldSpecificFieldKind::Median)),
++                TransformationKind::Range(target) => Some((target, FoldSpecificFieldKind::Range)),
++                TransformationKind::DistinctCount(target) => {
++                    Some((target, FoldSpecificFieldKind::DistinctCount))
++                }
++                TransformationKind::Mode(target) => Some((target, FoldSpecificFieldKind::Mode)),
++                TransformationKind::Variance(target) => {
++                    Some((target, FoldSpecificFieldKind::Variance))
++                }
++                TransformationKind::Stddev(target) => Some((target, FoldSpecificFieldKind::Stddev)),
++                TransformationKind::First(target) => Some((target, FoldSpecificFieldKind::First)),
++                TransformationKind::Last(target) => Some((target, FoldSpecificFieldKind::Last)),
++                TransformationKind::CountNonNull(target) => {
++                    Some((target, FoldSpecificFieldKind::CountNonNull))
++                }
++                TransformationKind::SampleVariance(target) => {
++                    Some((target, FoldSpecificFieldKind::SampleVariance))
++                }
++                TransformationKind::Midrange(target) => {
++                    Some((target, FoldSpecificFieldKind::Midrange))
++                }
++            };
++        let fold_specific_kind = match aggregate_transform {
++            None => FoldSpecificFieldKind::Count,
++            Some((target, make_kind)) => {
++                match make_fold_aggregate_target(
++                    schema,
++                    starting_vid,
++                    starting_post_coercion_type.as_ref(),
++                    target,
++                ) {
++                    Ok(target_field) => make_kind(target_field),
++                    Err(e) => {
++                        errors.push(e);
++                        return Err(errors);
++                    }
++                }
++            }
+         };
++        let fold_specific_field =
++            FoldSpecificField { fold_eid, fold_root_vid: starting_vid, kind: fold_specific_kind };
+         let field_ref = FieldRef::FoldSpecificField(fold_specific_field.clone());
+ 
+         for filter_directive in &transform_group.filter {
+@@ -1144,7 +1229,7 @@ where
+                 component_path,
+                 tags,
+                 starting_vid,
+-                fold_specific_field.kind,
++                fold_specific_field.kind.clone(),
+                 filter_directive,
+             ) {
+                 Ok(filter) => post_filters.push(filter),
+@@ -1176,8 +1261,8 @@ where
+                 }
+             };
+ 
+-            let prior_output_by_that_name =
+-                fold_specific_outputs.insert(final_output_name.clone(), fold_specific_field.kind);
++            let prior_output_by_that_name = fold_specific_outputs
++                .insert(final_output_name.clone(), fold_specific_field.kind.clone());
+             if let Some(prior_output_kind) = prior_output_by_that_name {
+                 errors.push(FrontendError::MultipleOutputsWithSameName(DuplicatedNamesConflict {
+                     duplicates: btreemap! {
+diff --git a/trustfall_core/src/graphql_query/directives.rs b/trustfall_core/src/graphql_query/directives.rs
+index 7796538..71e6e42 100644
+--- a/trustfall_core/src/graphql_query/directives.rs
++++ b/trustfall_core/src/graphql_query/directives.rs
+@@ -292,23 +292,38 @@ impl TryFrom<&Positioned<Directive>> for TransformDirective {
+ 
+     fn try_from(value: &Positioned<Directive>) -> Result<Self, Self::Error> {
+         let mut seen_op: bool = false;
++        let mut seen_target: bool = false;
+         for (arg_name, _) in &value.node.arguments {
+-            if arg_name.node.as_ref() == "op" {
+-                if !seen_op {
+-                    seen_op = true;
+-                } else {
+-                    return Err(ParseError::DuplicatedDirectiveArgument(
++            match arg_name.node.as_ref() {
++                "op" => {
++                    if !seen_op {
++                        seen_op = true;
++                    } else {
++                        return Err(ParseError::DuplicatedDirectiveArgument(
++                            "@transform".to_owned(),
++                            arg_name.node.to_string(),
++                            arg_name.pos,
++                        ));
++                    }
++                }
++                "target" => {
++                    if !seen_target {
++                        seen_target = true;
++                    } else {
++                        return Err(ParseError::DuplicatedDirectiveArgument(
++                            "@transform".to_owned(),
++                            arg_name.node.to_string(),
++                            arg_name.pos,
++                        ));
++                    }
++                }
++                _ => {
++                    return Err(ParseError::UnrecognizedDirectiveArgument(
+                         "@transform".to_owned(),
+                         arg_name.node.to_string(),
+                         arg_name.pos,
+-                    ));
++                    ))
+                 }
+-            } else {
+-                return Err(ParseError::UnrecognizedDirectiveArgument(
+-                    "@transform".to_owned(),
+-                    arg_name.node.to_string(),
+-                    arg_name.pos,
+-                ));
+             }
+         }
+ 
+@@ -331,8 +346,62 @@ impl TryFrom<&Positioned<Directive>> for TransformDirective {
+             }
+         };
+ 
+-        let kind = match transform_argument.as_ref() {
+-            "count" => TransformationKind::Count,
++        let target_argument: Option<Arc<str>> = match value.node.get_argument("target") {
++            None => None,
++            Some(target_argument_node) => match &target_argument_node.node {
++                Value::String(s) => Some(s.to_owned().into()),
++                _ => {
++                    return Err(ParseError::InappropriateTypeForDirectiveArgument(
++                        "@transform".to_owned(),
++                        "target".to_owned(),
++                        target_argument_node.pos,
++                    ))
++                }
++            },
++        };
++
++        let aggregate_kind: Option<fn(Arc<str>) -> TransformationKind> =
++            match transform_argument.as_ref() {
++                "sum" => Some(TransformationKind::Sum),
++                "min" => Some(TransformationKind::Min),
++                "max" => Some(TransformationKind::Max),
++                "average" => Some(TransformationKind::Average),
++                "product" => Some(TransformationKind::Product),
++                "median" => Some(TransformationKind::Median),
++                "range" => Some(TransformationKind::Range),
++                "distinctCount" => Some(TransformationKind::DistinctCount),
++                "mode" => Some(TransformationKind::Mode),
++                "variance" => Some(TransformationKind::Variance),
++                "stddev" => Some(TransformationKind::Stddev),
++                "first" => Some(TransformationKind::First),
++                "last" => Some(TransformationKind::Last),
++                "countNonNull" => Some(TransformationKind::CountNonNull),
++                "sampleVariance" => Some(TransformationKind::SampleVariance),
++                "midrange" => Some(TransformationKind::Midrange),
++                _ => None,
++            };
++
++        let kind = match (transform_argument.as_ref(), aggregate_kind) {
++            ("count", _) => {
++                if seen_target {
++                    return Err(ParseError::UnrecognizedDirectiveArgument(
++                        "@transform".to_owned(),
++                        "target".to_owned(),
++                        value.pos,
++                    ));
++                }
++                TransformationKind::Count
++            }
++            (_, Some(make_kind)) => {
++                let target = target_argument.ok_or_else(|| {
++                    ParseError::MissingRequiredDirectiveArgument(
++                        "@transform".to_owned(),
++                        "target".to_owned(),
++                        value.pos,
++                    )
++                })?;
++                make_kind(target)
++            }
+             _ => {
+                 return Err(ParseError::UnsupportedTransformOperator(
+                     transform_argument.to_string(),
+diff --git a/trustfall_core/src/interpreter/execution.rs b/trustfall_core/src/interpreter/execution.rs
+index aa11119..a3c3fd9 100644
+--- a/trustfall_core/src/interpreter/execution.rs
++++ b/trustfall_core/src/interpreter/execution.rs
+@@ -412,6 +412,187 @@ fn collect_fold_elements<'query, Vertex: Clone + Debug + 'query>(
+ }
+ 
+ #[allow(unused_variables)]
++/// Every fold-specific aggregate over property values that anything in the query
++/// may observe for this fold: its own outputs and post-filters, plus tags on it
++/// referenced by filters in the parent component or imported by sibling folds.
++fn fold_aggregate_kinds(
++    parent_component: &IRQueryComponent,
++    fold: &IRFold,
++) -> Vec<FoldSpecificFieldKind> {
++    let mut kinds: Vec<FoldSpecificFieldKind> = vec![];
++    let mut add_kind = |kind: &FoldSpecificFieldKind| {
++        if kind.aggregate_target().is_some() && !kinds.contains(kind) {
++            kinds.push(kind.clone());
++        }
++    };
++
++    for kind in fold.fold_specific_outputs.values() {
++        add_kind(kind);
++    }
++    for filter in &fold.post_filters {
++        add_kind(filter.left());
++    }
++
++    let mut add_tagged_kind = |field_ref: &FieldRef| {
++        if let FieldRef::FoldSpecificField(fold_field) = field_ref {
++            if fold_field.fold_eid == fold.eid {
++                add_kind(&fold_field.kind);
++            }
++        }
++    };
++    for vertex in parent_component.vertices.values() {
++        for filter in &vertex.filters {
++            if let Some(Argument::Tag(field_ref)) = filter.right() {
++                add_tagged_kind(field_ref);
++            }
++        }
++    }
++    for sibling_fold in parent_component.folds.values() {
++        for imported_tag in &sibling_fold.imported_tags {
++            add_tagged_kind(imported_tag);
++        }
++        for filter in &sibling_fold.post_filters {
++            if let Some(Argument::Tag(field_ref)) = filter.right() {
++                add_tagged_kind(field_ref);
++            }
++        }
++    }
++
++    kinds
++}
++
++fn fold_aggregate_key(kind: &FoldSpecificFieldKind) -> Arc<str> {
++    let target = kind.aggregate_target().expect("kind does not aggregate a property");
++    format!("{}:{}", kind.transform_suffix(), target.field_name).into()
++}
++
++fn resolve_fold_aggregate_inputs<'query, AdapterT: Adapter<'query>>(
++    adapter: &AdapterT,
++    carrier: &mut QueryCarrier,
++    fold_component: &IRQueryComponent,
++    target: &ContextField,
++    elements: &[DataContext<AdapterT::Vertex>],
++) -> Vec<FieldValue> {
++    let vertex_id = target.vertex_id;
++    let moved_iterator: ContextIterator<'query, AdapterT::Vertex> =
++        Box::new(elements.to_vec().into_iter().map(move |element| {
++            let new_vertex = element.vertices[&vertex_id].clone();
++            element.move_to_vertex(new_vertex)
++        }));
++
++    let query = carrier.query.take().expect("query was not returned");
++    let resolve_info = ResolveInfo::new(query, vertex_id, true);
++    let value_iterator = adapter.resolve_property(
++        moved_iterator,
++        &fold_component.vertices[&vertex_id].type_name,
++        &target.field_name,
++        &resolve_info,
++    );
++    carrier.query = Some(resolve_info.into_inner());
++
++    value_iterator.map(|(_, value)| value).collect()
++}
++
++fn compute_fold_aggregate(kind: &FoldSpecificFieldKind, values: &[FieldValue]) -> FieldValue {
++    let mut ints: Vec<i64> = values.iter().filter_map(FieldValue::as_i64).collect();
++    let population_variance = |ints: &[i64]| -> Option<f64> {
++        if ints.is_empty() {
++            return None;
++        }
++        let mean = ints.iter().sum::<i64>() as f64 / ints.len() as f64;
++        let squared_deviations: f64 = ints
++            .iter()
++            .map(|value| {
++                let deviation = *value as f64 - mean;
++                deviation * deviation
++            })
++            .sum();
++        Some(squared_deviations / ints.len() as f64)
++    };
++
++    match kind {
++        FoldSpecificFieldKind::Count => {
++            unreachable!("count is computed from the fold's element count, not property values")
++        }
++        FoldSpecificFieldKind::Sum(..) => FieldValue::Int64(ints.iter().sum()),
++        FoldSpecificFieldKind::Min(..) => {
++            ints.iter().min().map_or(FieldValue::Null, |min| FieldValue::Int64(*min))
++        }
++        FoldSpecificFieldKind::Max(..) => {
++            ints.iter().max().map_or(FieldValue::Null, |max| FieldValue::Int64(*max))
++        }
++        FoldSpecificFieldKind::Average(..) => {
++            if ints.is_empty() {
++                FieldValue::Null
++            } else {
++                FieldValue::Float64(ints.iter().sum::<i64>() as f64 / ints.len() as f64)
++            }
++        }
++        FoldSpecificFieldKind::Product(..) => FieldValue::Int64(ints.iter().product()),
++        FoldSpecificFieldKind::Median(..) => {
++            if ints.is_empty() {
++                FieldValue::Null
++            } else {
++                ints.sort_unstable();
++                let middle = ints.len() / 2;
++                let median = if ints.len() % 2 == 1 {
++                    ints[middle] as f64
++                } else {
++                    (ints[middle - 1] + ints[middle]) as f64 / 2.0
++                };
++                FieldValue::Float64(median)
++            }
++        }
++        FoldSpecificFieldKind::Range(..) => match (ints.iter().min(), ints.iter().max()) {
++            (Some(min), Some(max)) => FieldValue::Int64(max - min),
++            _ => FieldValue::Null,
++        },
++        FoldSpecificFieldKind::DistinctCount(..) => {
++            FieldValue::Int64(ints.iter().collect::<BTreeSet<_>>().len() as i64)
++        }
++        FoldSpecificFieldKind::Mode(..) => {
++            let mut frequencies: BTreeMap<i64, usize> = Default::default();
++            for value in &ints {
++                *frequencies.entry(*value).or_default() += 1;
++            }
++            let mut mode: Option<(i64, usize)> = None;
++            for (value, frequency) in frequencies {
++                // Strictly-greater comparison over ascending keys resolves
++                // frequency ties toward the smallest value.
++                if mode.map_or(true, |(_, best)| frequency > best) {
++                    mode = Some((value, frequency));
++                }
++            }
++            mode.map_or(FieldValue::Null, |(value, _)| FieldValue::Int64(value))
++        }
++        FoldSpecificFieldKind::Variance(..) => {
++            population_variance(&ints).map_or(FieldValue::Null, FieldValue::Float64)
++        }
++        FoldSpecificFieldKind::Stddev(..) => population_variance(&ints)
++            .map_or(FieldValue::Null, |variance| FieldValue::Float64(variance.sqrt())),
++        FoldSpecificFieldKind::First(..) => {
++            ints.first().map_or(FieldValue::Null, |first| FieldValue::Int64(*first))
++        }
++        FoldSpecificFieldKind::Last(..) => {
++            ints.last().map_or(FieldValue::Null, |last| FieldValue::Int64(*last))
++        }
++        FoldSpecificFieldKind::CountNonNull(..) => FieldValue::Int64(ints.len() as i64),
++        FoldSpecificFieldKind::SampleVariance(..) => {
++            if ints.len() < 2 {
++                FieldValue::Null
++            } else {
++                let scale = ints.len() as f64 / (ints.len() - 1) as f64;
++                population_variance(&ints)
++                    .map_or(FieldValue::Null, |variance| FieldValue::Float64(variance * scale))
++            }
++        }
++        FoldSpecificFieldKind::Midrange(..) => match (ints.iter().min(), ints.iter().max()) {
++            (Some(min), Some(max)) => FieldValue::Float64((min + max) as f64 / 2.0),
++            _ => FieldValue::Null,
++        },
++    }
++}
++
+ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+     adapter: Arc<AdapterT>,
+     carrier: &mut QueryCarrier,
+@@ -497,6 +678,7 @@ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+     let mut cloned_carrier = carrier.clone();
+     let fold_component = fold.component.clone();
+     let fold_eid = fold.eid;
++    let aggregate_kinds = fold_aggregate_kinds(parent_component, fold.as_ref());
+     let max_fold_size = get_max_fold_count_limit(carrier, fold.as_ref());
+ 
+     // Queries that do not observe the fold count nor any fold contents may be able to
+@@ -508,23 +690,25 @@ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+     let min_fold_size =
+         if let Some(min_fold_size) = get_min_fold_count_limit(carrier, fold.as_ref()) {
+             let no_outputs_in_fold = fold.component.outputs.is_empty();
+-            let has_output_on_fold_count =
+-                fold.fold_specific_outputs.values().any(|x| *x == FoldSpecificFieldKind::Count);
+-            let has_tag_on_fold_count = parent_component.vertices.values().any(|vertex| {
++            let has_fold_specific_output = !fold.fold_specific_outputs.is_empty();
++            let has_tag_on_fold = parent_component.vertices.values().any(|vertex| {
+                 vertex.filters.iter().any(|filter| {
+-                    let Some(Argument::Tag(FieldRef::FoldSpecificField(tagged_fold_count))) =
++                    let Some(Argument::Tag(FieldRef::FoldSpecificField(tagged_fold_field))) =
+                         filter.right()
+                     else {
+                         return false;
+                     };
+ 
+-                    tagged_fold_count.fold_root_vid == fold.to_vid
+-                        && tagged_fold_count.fold_eid == fold.eid
+-                        && tagged_fold_count.kind == FoldSpecificFieldKind::Count
++                    tagged_fold_field.fold_root_vid == fold.to_vid
++                        && tagged_fold_field.fold_eid == fold.eid
+                 })
+             });
+ 
+-            if no_outputs_in_fold && !has_output_on_fold_count && !has_tag_on_fold_count {
++            if no_outputs_in_fold
++                && !has_fold_specific_output
++                && aggregate_kinds.is_empty()
++                && !has_tag_on_fold
++            {
+                 Some(min_fold_size)
+             } else {
+                 None
+@@ -561,7 +745,29 @@ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+             None
+         };
+ 
++        // Aggregates over the fold's property values must be computed here, while the adapter
++        // is still reachable: later consumers (outputs, post-filters, tags) only see contexts.
++        let mut aggregate_values: Vec<((Eid, Arc<str>), FieldValue)> = vec![];
++        if let Some(elements) = fold_elements.as_ref() {
++            let mut resolved_targets: BTreeMap<Arc<str>, Vec<FieldValue>> = Default::default();
++            for kind in &aggregate_kinds {
++                let target = kind.aggregate_target().expect("kind does not aggregate a property");
++                let values = resolved_targets.entry(target.field_name.clone()).or_insert_with(|| {
++                    resolve_fold_aggregate_inputs(
++                        cloned_adapter.as_ref(),
++                        &mut cloned_carrier,
++                        &fold_component,
++                        target,
++                        elements,
++                    )
++                });
++                aggregate_values
++                    .push(((fold_eid, fold_aggregate_key(kind)), compute_fold_aggregate(kind, values)));
++            }
++        }
++
+         context.folded_contexts.insert_or_error(fold_eid, fold_elements).unwrap();
++        context.folded_aggregates.extend(aggregate_values);
+ 
+         // Remove no-longer-needed imported tags.
+         for imported_tag in &moved_fold.imported_tags {
+@@ -612,6 +818,9 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
+                 FoldSpecificFieldKind::Count => {
+                     ValueOrVec::Value(FieldValue::Uint64(elements.len() as u64))
+                 }
++                aggregate => ValueOrVec::Value(
++                    ctx.folded_aggregates[&(fold_eid, fold_aggregate_key(aggregate))].clone(),
++                ),
+             });
+             ctx.folded_values
+                 .insert_or_error((fold_eid, output_name.clone()), value)
+@@ -848,6 +1057,16 @@ pub(super) fn compute_fold_specific_field_with_separate_value<
+             };
+             (ctx, value)
+         })),
++        aggregate => {
++            let key = (fold_eid, fold_aggregate_key(aggregate));
++            Box::new(iterator.map(move |ctx| {
++                let value = match ctx.folded_contexts[&fold_eid].as_ref() {
++                    None => TaggedValue::NonexistentOptional,
++                    Some(_) => TaggedValue::Some(ctx.folded_aggregates[&key].clone()),
++                };
++                (ctx, value)
++            }))
++        }
+     }
+ }
+ 
+diff --git a/trustfall_core/src/interpreter/mod.rs b/trustfall_core/src/interpreter/mod.rs
+index c4e4d43..01b175d 100644
+--- a/trustfall_core/src/interpreter/mod.rs
++++ b/trustfall_core/src/interpreter/mod.rs
+@@ -76,6 +76,7 @@ pub struct DataContext<Vertex> {
+     suspended_vertices: Vec<Option<Vertex>>,
+     folded_contexts: BTreeMap<Eid, Option<Vec<DataContext<Vertex>>>>,
+     folded_values: BTreeMap<(Eid, Arc<str>), Option<ValueOrVec>>,
++    folded_aggregates: BTreeMap<(Eid, Arc<str>), FieldValue>,
+     piggyback: Option<Vec<DataContext<Vertex>>>,
+     imported_tags: BTreeMap<FieldRef, TaggedValue>,
+ }
+@@ -136,6 +137,7 @@ impl<Vertex> DataContext<Vertex> {
+                 })
+                 .collect(),
+             folded_values: self.folded_values,
++            folded_aggregates: self.folded_aggregates,
+             piggyback: self
+                 .piggyback
+                 .map(|v| v.into_iter().map(|ctx| ctx.map(&mut *mapper)).collect()),
+@@ -175,6 +177,7 @@ impl<Vertex> DataContext<Vertex> {
+                 })
+                 .collect(),
+             folded_values: self.folded_values,
++            folded_aggregates: self.folded_aggregates,
+             piggyback: self
+                 .piggyback
+                 .map(|v| v.into_iter().map(|ctx| ctx.flat_map(&mut *mapper)).collect()),
+@@ -225,6 +228,9 @@ struct SerializableContext<Vertex> {
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+     folded_values: BTreeMap<(Eid, Arc<str>), Option<ValueOrVec>>,
+ 
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    folded_aggregates: BTreeMap<(Eid, Arc<str>), FieldValue>,
++
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     piggyback: Option<Vec<DataContext<Vertex>>>,
+ 
+@@ -242,6 +248,7 @@ impl<Vertex> From<SerializableContext<Vertex>> for DataContext<Vertex> {
+             suspended_vertices: context.suspended_vertices,
+             folded_contexts: context.folded_contexts,
+             folded_values: context.folded_values,
++            folded_aggregates: context.folded_aggregates,
+             piggyback: context.piggyback,
+             imported_tags: context.imported_tags,
+         }
+@@ -257,6 +264,7 @@ impl<Vertex> From<DataContext<Vertex>> for SerializableContext<Vertex> {
+             suspended_vertices: context.suspended_vertices,
+             folded_contexts: context.folded_contexts,
+             folded_values: context.folded_values,
++            folded_aggregates: context.folded_aggregates,
+             piggyback: context.piggyback,
+             imported_tags: context.imported_tags,
+         }
+@@ -273,6 +281,7 @@ impl<Vertex: Clone + Debug> DataContext<Vertex> {
+             suspended_vertices: Default::default(),
+             folded_contexts: Default::default(),
+             folded_values: Default::default(),
++            folded_aggregates: Default::default(),
+             imported_tags: Default::default(),
+         }
+     }
+@@ -289,6 +298,7 @@ impl<Vertex: Clone + Debug> DataContext<Vertex> {
+             suspended_vertices: self.suspended_vertices,
+             folded_contexts: self.folded_contexts,
+             folded_values: self.folded_values,
++            folded_aggregates: self.folded_aggregates,
+             piggyback: self.piggyback,
+             imported_tags: self.imported_tags,
+         }
+@@ -302,6 +312,7 @@ impl<Vertex: Clone + Debug> DataContext<Vertex> {
+             suspended_vertices: self.suspended_vertices.clone(),
+             folded_contexts: self.folded_contexts.clone(),
+             folded_values: self.folded_values.clone(),
++            folded_aggregates: self.folded_aggregates.clone(),
+             piggyback: None,
+             imported_tags: self.imported_tags.clone(),
+         }
+@@ -315,6 +326,7 @@ impl<Vertex: Clone + Debug> DataContext<Vertex> {
+             suspended_vertices: self.suspended_vertices,
+             folded_contexts: self.folded_contexts,
+             folded_values: self.folded_values,
++            folded_aggregates: self.folded_aggregates,
+             piggyback: self.piggyback,
+             imported_tags: self.imported_tags,
+         }
+@@ -330,6 +342,7 @@ impl<Vertex: Clone + Debug> DataContext<Vertex> {
+                 suspended_vertices: self.suspended_vertices,
+                 folded_contexts: self.folded_contexts,
+                 folded_values: self.folded_values,
++                folded_aggregates: self.folded_aggregates,
+                 piggyback: self.piggyback,
+                 imported_tags: self.imported_tags,
+             }
+@@ -349,6 +362,7 @@ impl<Vertex: Clone + Debug> DataContext<Vertex> {
+                     suspended_vertices: self.suspended_vertices,
+                     folded_contexts: self.folded_contexts,
+                     folded_values: self.folded_values,
++                    folded_aggregates: self.folded_aggregates,
+                     piggyback: self.piggyback,
+                     imported_tags: self.imported_tags,
+                 }
+diff --git a/trustfall_core/src/ir/mod.rs b/trustfall_core/src/ir/mod.rs
+index a3843e2..ff78dc6 100644
+--- a/trustfall_core/src/ir/mod.rs
++++ b/trustfall_core/src/ir/mod.rs
+@@ -217,33 +217,142 @@ pub struct IRFold {
+ }
+ 
+ #[non_exhaustive]
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum FoldSpecificFieldKind {
+     Count, // Represents the number of elements in an IRFold's component.
++    Sum(ContextField),
++    Min(ContextField),
++    Max(ContextField),
++    Average(ContextField),
++    Product(ContextField),
++    Median(ContextField),
++    Range(ContextField),
++    DistinctCount(ContextField),
++    Mode(ContextField),
++    Variance(ContextField),
++    Stddev(ContextField),
++    First(ContextField),
++    Last(ContextField),
++    CountNonNull(ContextField),
++    SampleVariance(ContextField),
++    Midrange(ContextField),
+ }
+ 
+ static NON_NULL_INT_TYPE: OnceLock<Type> = OnceLock::new();
++static NULLABLE_INT_TYPE: OnceLock<Type> = OnceLock::new();
++static NULLABLE_FLOAT_TYPE: OnceLock<Type> = OnceLock::new();
+ 
+ impl FoldSpecificFieldKind {
+     pub fn field_type(&self) -> &Type {
+         match self {
+             Self::Count => NON_NULL_INT_TYPE.get_or_init(|| Type::new_named_type("Int", false)),
++            Self::Sum(..)
++            | Self::Min(..)
++            | Self::Max(..)
++            | Self::Product(..)
++            | Self::Range(..)
++            | Self::DistinctCount(..)
++            | Self::Mode(..)
++            | Self::First(..)
++            | Self::Last(..)
++            | Self::CountNonNull(..) => {
++                NULLABLE_INT_TYPE.get_or_init(|| Type::new_named_type("Int", true))
++            }
++            Self::Average(..)
++            | Self::Median(..)
++            | Self::Variance(..)
++            | Self::Stddev(..)
++            | Self::SampleVariance(..)
++            | Self::Midrange(..) => {
++                NULLABLE_FLOAT_TYPE.get_or_init(|| Type::new_named_type("Float", true))
++            }
+         }
+     }
+ 
+     pub fn field_name(&self) -> &str {
+         match self {
+             FoldSpecificFieldKind::Count => "@fold.count",
++            FoldSpecificFieldKind::Sum(..) => "@fold.sum",
++            FoldSpecificFieldKind::Min(..) => "@fold.min",
++            FoldSpecificFieldKind::Max(..) => "@fold.max",
++            FoldSpecificFieldKind::Average(..) => "@fold.average",
++            FoldSpecificFieldKind::Product(..) => "@fold.product",
++            FoldSpecificFieldKind::Median(..) => "@fold.median",
++            FoldSpecificFieldKind::Range(..) => "@fold.range",
++            FoldSpecificFieldKind::DistinctCount(..) => "@fold.distinctCount",
++            FoldSpecificFieldKind::Mode(..) => "@fold.mode",
++            FoldSpecificFieldKind::Variance(..) => "@fold.variance",
++            FoldSpecificFieldKind::Stddev(..) => "@fold.stddev",
++            FoldSpecificFieldKind::First(..) => "@fold.first",
++            FoldSpecificFieldKind::Last(..) => "@fold.last",
++            FoldSpecificFieldKind::CountNonNull(..) => "@fold.countNonNull",
++            FoldSpecificFieldKind::SampleVariance(..) => "@fold.sampleVariance",
++            FoldSpecificFieldKind::Midrange(..) => "@fold.midrange",
+         }
+     }
+ 
+     pub fn transform_suffix(&self) -> &str {
+         match self {
+             FoldSpecificFieldKind::Count => "count",
++            FoldSpecificFieldKind::Sum(..) => "sum",
++            FoldSpecificFieldKind::Min(..) => "min",
++            FoldSpecificFieldKind::Max(..) => "max",
++            FoldSpecificFieldKind::Average(..) => "average",
++            FoldSpecificFieldKind::Product(..) => "product",
++            FoldSpecificFieldKind::Median(..) => "median",
++            FoldSpecificFieldKind::Range(..) => "range",
++            FoldSpecificFieldKind::DistinctCount(..) => "distinctCount",
++            FoldSpecificFieldKind::Mode(..) => "mode",
++            FoldSpecificFieldKind::Variance(..) => "variance",
++            FoldSpecificFieldKind::Stddev(..) => "stddev",
++            FoldSpecificFieldKind::First(..) => "first",
++            FoldSpecificFieldKind::Last(..) => "last",
++            FoldSpecificFieldKind::CountNonNull(..) => "countNonNull",
++            FoldSpecificFieldKind::SampleVariance(..) => "sampleVariance",
++            FoldSpecificFieldKind::Midrange(..) => "midrange",
++        }
++    }
++
++    /// The folded property over which this fold-specific field aggregates,
++    /// if it aggregates over property values at all: `Count` does not.
++    pub fn aggregate_target(&self) -> Option<&ContextField> {
++        match self {
++            FoldSpecificFieldKind::Count => None,
++            FoldSpecificFieldKind::Sum(target)
++            | FoldSpecificFieldKind::Min(target)
++            | FoldSpecificFieldKind::Max(target)
++            | FoldSpecificFieldKind::Average(target)
++            | FoldSpecificFieldKind::Product(target)
++            | FoldSpecificFieldKind::Median(target)
++            | FoldSpecificFieldKind::Range(target)
++            | FoldSpecificFieldKind::DistinctCount(target)
++            | FoldSpecificFieldKind::Mode(target)
++            | FoldSpecificFieldKind::Variance(target)
++            | FoldSpecificFieldKind::Stddev(target)
++            | FoldSpecificFieldKind::First(target)
++            | FoldSpecificFieldKind::Last(target)
++            | FoldSpecificFieldKind::CountNonNull(target)
++            | FoldSpecificFieldKind::SampleVariance(target)
++            | FoldSpecificFieldKind::Midrange(target) => Some(target),
+         }
+     }
+ }
+ 
++impl Ord for FoldSpecificFieldKind {
++    fn cmp(&self, other: &Self) -> Ordering {
++        let self_key = (self.transform_suffix(), self.aggregate_target().map(|t| &t.field_name));
++        let other_key =
++            (other.transform_suffix(), other.aggregate_target().map(|t| &t.field_name));
++        self_key.cmp(&other_key)
++    }
++}
++
++impl PartialOrd for FoldSpecificFieldKind {
++    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
++        Some(self.cmp(other))
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub struct FoldSpecificField {
+     // uniquely identifies the fold
+@@ -260,6 +369,22 @@ pub struct FoldSpecificField {
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum TransformationKind {
+     Count,
++    Sum(Arc<str>),
++    Min(Arc<str>),
++    Max(Arc<str>),
++    Average(Arc<str>),
++    Product(Arc<str>),
++    Median(Arc<str>),
++    Range(Arc<str>),
++    DistinctCount(Arc<str>),
++    Mode(Arc<str>),
++    Variance(Arc<str>),
++    Stddev(Arc<str>),
++    First(Arc<str>),
++    Last(Arc<str>),
++    CountNonNull(Arc<str>),
++    SampleVariance(Arc<str>),
++    Midrange(Arc<str>),
+ }
+ 
+ #[non_exhaustive]

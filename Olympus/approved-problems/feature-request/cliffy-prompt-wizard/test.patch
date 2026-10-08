@@ -1,0 +1,1288 @@
+diff --git a/prompt/test/wizard_test.ts b/prompt/test/wizard_test.ts
+new file mode 100644
+index 0000000..ad8043b
+--- /dev/null
++++ b/prompt/test/wizard_test.ts
+@@ -0,0 +1,1250 @@
++import { test } from "@cliffy/internal/testing/test";
++import { assertEquals, assertRejects, assertInstanceOf } from "@std/assert";
++import { wizard, injectWizard, WizardSkipError, WizardValidationError, WizardDependencyError, WizardCancelError } from "../wizard.ts";
++import { Input } from "../input.ts";
++import { Number } from "../number.ts";
++import { Confirm } from "../confirm.ts";
++
++test("wizard - when true shows prompt", async () => {
++  injectWizard({
++    name: "Alice",
++    age: "30",
++  });
++
++  const result = await wizard([{
++    name: "name",
++    message: "Enter name",
++    type: Input,
++  }, {
++    name: "age",
++    message: "Enter age",
++    type: Number,
++    when: () => true,
++  }]);
++
++  assertEquals(result.name, "Alice");
++  assertEquals(result.age, 30);
++});
++
++test("wizard - when false skips prompt", async () => {
++  injectWizard({
++    name: "Bob",
++  });
++
++  const result = await wizard([{
++    name: "name",
++    message: "Enter name",
++    type: Input,
++  }, {
++    name: "age",
++    message: "Enter age",
++    type: Number,
++    when: () => false,
++  }]);
++
++  assertEquals(result.name, "Bob");
++  assertEquals(result.age, undefined);
++});
++
++test("wizard - when receives accumulated result", async () => {
++  injectWizard({
++    wantDetails: "y",
++    details: "Some details",
++  });
++
++  let receivedResult: Record<string, unknown> | undefined;
++  const result = await wizard([{
++    name: "wantDetails",
++    message: "Want details?",
++    type: Confirm,
++  }, {
++    name: "details",
++    message: "Enter details",
++    type: Input,
++    when: (ctx) => {
++      receivedResult = { ...ctx };
++      return ctx.wantDetails === true;
++    },
++  }]);
++
++  assertEquals(result.wantDetails, true);
++  assertEquals(result.details, "Some details");
++  assertEquals(receivedResult?.wantDetails, true);
++});
++
++test("wizard - goto jumps to named prompt", async () => {
++  injectWizard({
++    choice: "skip",
++    final: "done",
++  });
++
++  const result = await wizard([{
++    name: "choice",
++    message: "Choose",
++    type: Input,
++    goto: "final",
++  }, {
++    name: "skipped",
++    message: "This should be skipped",
++    type: Input,
++  }, {
++    name: "final",
++    message: "Final step",
++    type: Input,
++  }]);
++
++  assertEquals(result.choice, "skip");
++  assertEquals(result.skipped, undefined);
++  assertEquals(result.final, "done");
++});
++
++test("wizard - goto to invalid name throws error", async () => {
++  injectWizard({
++    name: "test",
++  });
++
++  await assertRejects(
++    async () => {
++      await wizard([{
++        name: "name",
++        message: "Enter name",
++        type: Input,
++        goto: "nonexistent",
++      }]);
++    },
++    WizardSkipError,
++  );
++});
++
++test("wizard - cancellation throws WizardCancelError with partialResult", async () => {
++  injectWizard({
++    name: "Test",
++    age: "_cancel",
++  });
++
++  let thrownError: WizardCancelError | undefined;
++  try {
++    await wizard([{
++      name: "name",
++      message: "Name",
++      type: Input,
++    }, {
++      name: "age",
++      message: "Age",
++      type: Number,
++    }]);
++  } catch (e) {
++    if (e instanceof WizardCancelError) {
++      thrownError = e;
++    }
++  }
++
++  assertInstanceOf(thrownError, WizardCancelError);
++  assertEquals(thrownError?.partialResult.name, "Test");
++});
++
++test("wizard - depends skips when dependency skipped", async () => {
++  injectWizard({
++    name: "Test",
++  });
++
++  const result = await wizard([{
++    name: "name",
++    message: "Name",
++    type: Input,
++  }, {
++    name: "optional",
++    message: "Optional",
++    type: Input,
++    when: () => false,
++  }, {
++    name: "dependsOnOptional",
++    message: "Depends on optional",
++    type: Input,
++    depends: ["optional"],
++  }]);
++
++  assertEquals(result.name, "Test");
++  assertEquals(result.optional, undefined);
++  assertEquals(result.dependsOnOptional, undefined);
++});
++
++test("wizard - depends transitive resolution", async () => {
++  injectWizard({
++    a: "value",
++  });
++
++  const result = await wizard([{
++    name: "a",
++    message: "A",
++    type: Input,
++  }, {
++    name: "b",
++    message: "B",
++    type: Input,
++    when: () => false,
++  }, {
++    name: "c",
++    message: "C depends on B",
++    type: Input,
++    depends: ["b"],
++  }, {
++    name: "d",
++    message: "D depends on C",
++    type: Input,
++    depends: ["c"],
++  }]);
++
++  assertEquals(result.a, "value");
++  assertEquals(result.b, undefined);
++  assertEquals(result.c, undefined);
++  assertEquals(result.d, undefined);
++});
++
++test("wizard - depends circular dependency throws error", async () => {
++  injectWizard({});
++
++  await assertRejects(
++    async () => {
++      await wizard([{
++        name: "a",
++        message: "A",
++        type: Input,
++        depends: ["b"],
++      }, {
++        name: "b",
++        message: "B",
++        type: Input,
++        depends: ["a"],
++      }]);
++    },
++    WizardDependencyError,
++  );
++});
++
++test("wizard - repeat collects multiple values into array", async () => {
++  injectWizard({
++    items: ["item1", "item2", "item3", ""],
++  });
++
++  const result = await wizard([{
++    name: "items",
++    message: "Enter item (empty to stop)",
++    type: Input,
++    repeat: (value) => value !== "",
++  }]);
++
++  assertEquals(result.items, ["item1", "item2", "item3"]);
++});
++
++test("wizard - repeat with false exits loop", async () => {
++  injectWizard({
++    count: ["1", "2"],
++  });
++
++  let iterations = 0;
++  const result = await wizard([{
++    name: "count",
++    message: "Enter count",
++    type: Number,
++    repeat: () => {
++      iterations++;
++      return iterations < 2;
++    },
++  }]);
++
++  assertEquals(result.count, [1, 2]);
++});
++
++test("wizard - repeat respects maxRepeat limit", async () => {
++  injectWizard({
++    items: ["a", "b", "c", "d", "e"],
++  });
++
++  const result = await wizard([{
++    name: "items",
++    message: "Enter item",
++    type: Input,
++    repeat: () => true,
++    maxRepeat: 3,
++  }]);
++
++  assertEquals(result.items, ["a", "b", "c"]);
++});
++
++test("wizard - section groups prompts under same section name", async () => {
++  injectWizard({
++    email: "john@test.com",
++    phone: "555-1234",
++  });
++
++  const result = await wizard([{
++    name: "firstName",
++    message: "First name",
++    type: Input,
++    section: "Personal Info",
++    sectionWhen: () => false,
++  }, {
++    name: "lastName",
++    message: "Last name",
++    type: Input,
++    section: "Personal Info",
++  }, {
++    name: "email",
++    message: "Email",
++    type: Input,
++    section: "Contact",
++  }, {
++    name: "phone",
++    message: "Phone",
++    type: Input,
++    section: "Contact",
++  }]);
++
++  assertEquals(result.firstName, undefined);
++  assertEquals(result.lastName, undefined);
++  assertEquals(result.email, "john@test.com");
++  assertEquals(result.phone, "555-1234");
++});
++
++test("wizard - section when skips entire section", async () => {
++  injectWizard({
++    includeAddress: "n",
++  });
++
++  const result = await wizard([{
++    name: "includeAddress",
++    message: "Include address?",
++    type: Confirm,
++  }, {
++    name: "street",
++    message: "Street",
++    type: Input,
++    section: "Address",
++    sectionWhen: (ctx) => ctx.includeAddress === true,
++  }, {
++    name: "city",
++    message: "City",
++    type: Input,
++    section: "Address",
++  }]);
++
++  assertEquals(result.includeAddress, false);
++  assertEquals(result.street, undefined);
++  assertEquals(result.city, undefined);
++});
++
++test("wizard - crossValidate is called after all prompts", async () => {
++  injectWizard({
++    password: "secret",
++    confirmPassword: "secret",
++  });
++
++  let validationRan = false;
++  const result = await wizard([{
++    name: "password",
++    message: "Password",
++    type: Input,
++  }, {
++    name: "confirmPassword",
++    message: "Confirm password",
++    type: Input,
++  }], {
++    crossValidate: (ctx) => {
++      validationRan = true;
++      if (ctx.password !== ctx.confirmPassword) {
++        return { password: "Passwords must match" };
++      }
++      return null;
++    },
++  });
++
++  assertEquals(validationRan, true);
++  assertEquals(result.password, "secret");
++  assertEquals(result.confirmPassword, "secret");
++});
++
++test("wizard - crossValidate returns errors map", async () => {
++  injectWizard({
++    start: "2",
++    end: "10",
++  });
++
++  let errorsReturned: Record<string, string> | null = null;
++  const result = await wizard([{
++    name: "start",
++    message: "Start",
++    type: Number,
++  }, {
++    name: "end",
++    message: "End",
++    type: Number,
++  }], {
++    crossValidate: (ctx) => {
++      if ((ctx.start as number) > (ctx.end as number)) {
++        errorsReturned = { start: "Start must be less than end" };
++        return errorsReturned;
++      }
++      return null;
++    },
++  });
++
++  assertEquals(result.start, 2);
++  assertEquals(result.end, 10);
++  assertEquals(errorsReturned, null);
++});
++
++test("wizard - progress shows X of Y format", async () => {
++  injectWizard({
++    step1: "one",
++    step2: "two",
++    step3: "three",
++  });
++
++  let progressValues: string[] = [];
++  const result = await wizard([{
++    name: "step1",
++    message: "Step 1",
++    type: Input,
++  }, {
++    name: "step2",
++    message: "Step 2",
++    type: Input,
++  }, {
++    name: "step3",
++    message: "Step 3",
++    type: Input,
++  }], {
++    progress: true,
++    onProgress: (current, total) => {
++      progressValues.push(`${current}/${total}`);
++    },
++  });
++
++  assertEquals(result.step1, "one");
++  assertEquals(progressValues.includes("1/3"), true);
++  assertEquals(progressValues.includes("2/3"), true);
++  assertEquals(progressValues.includes("3/3"), true);
++});
++
++test("wizard - progress updates after skip", async () => {
++  injectWizard({
++    step1: "one",
++    step3: "three",
++  });
++
++  let progressCalls = 0;
++  await wizard([{
++    name: "step1",
++    message: "Step 1",
++    type: Input,
++  }, {
++    name: "step2",
++    message: "Step 2 (skipped)",
++    type: Input,
++    when: () => false,
++  }, {
++    name: "step3",
++    message: "Step 3",
++    type: Input,
++  }], {
++    progress: true,
++    onProgress: () => {
++      progressCalls++;
++    },
++  });
++
++  assertEquals(progressCalls, 2);
++});
++
++test("wizard - confirm shows summary of all values", async () => {
++  injectWizard({
++    name: "Alice",
++    age: "25",
++    _confirm: true,
++  });
++
++  let summaryShown = false;
++  const result = await wizard([{
++    name: "name",
++    message: "Name",
++    type: Input,
++  }, {
++    name: "age",
++    message: "Age",
++    type: Number,
++  }], {
++    confirm: true,
++    onConfirmRender: (values) => {
++      summaryShown = true;
++      assertEquals(values.name, "Alice");
++      assertEquals(values.age, 25);
++    },
++  });
++
++  assertEquals(summaryShown, true);
++  assertEquals(result.name, "Alice");
++});
++
++test("wizard - context available in message callback", async () => {
++  injectWizard({
++    firstName: "John",
++    greeting: "Hello",
++  });
++
++  let messageReceived = "";
++  const result = await wizard([{
++    name: "firstName",
++    message: "First name",
++    type: Input,
++  }, {
++    name: "greeting",
++    message: (ctx) => {
++      messageReceived = `Hello ${ctx.firstName}`;
++      return messageReceived;
++    },
++    type: Input,
++  }]);
++
++  assertEquals(result.firstName, "John");
++  assertEquals(messageReceived, "Hello John");
++});
++
++test("wizard - context available in validate callback", async () => {
++  injectWizard({
++    min: "10",
++    max: "20",
++  });
++
++  let validationContext: Record<string, unknown> | undefined;
++  const result = await wizard([{
++    name: "min",
++    message: "Min value",
++    type: Number,
++  }, {
++    name: "max",
++    message: "Max value",
++    type: Number,
++    validate: (value, ctx) => {
++      validationContext = ctx;
++      return parseInt(String(value), 10) > (ctx.min as number);
++    },
++  }]);
++
++  assertEquals(result.min, 10);
++  assertEquals(result.max, 20);
++  assertEquals(validationContext !== undefined, true);
++  assertEquals(validationContext?.min, 10);
++});
++
++test("wizard - context available in transform callback", async () => {
++  injectWizard({
++    multiplier: "2",
++    value: "5",
++  });
++
++  const result = await wizard([{
++    name: "multiplier",
++    message: "Multiplier",
++    type: Number,
++  }, {
++    name: "value",
++    message: "Value",
++    type: Number,
++    transform: (value, ctx) => {
++      return parseInt(String(value), 10) * (ctx.multiplier as number);
++    },
++  }]);
++
++  assertEquals(result.multiplier, 2);
++  assertEquals(result.value, 10);
++});
++
++test("wizard - mixed flow when goto back", async () => {
++  injectWizard({
++    choice: "advanced",
++    advancedOption: "custom",
++    final: "done",
++  });
++
++  const result = await wizard([{
++    name: "choice",
++    message: "Choose mode",
++    type: Input,
++    goto: (ctx) => ctx.choice === "advanced" ? "advancedOption" : "final",
++  }, {
++    name: "simpleOption",
++    message: "Simple option",
++    type: Input,
++  }, {
++    name: "advancedOption",
++    message: "Advanced option",
++    type: Input,
++  }, {
++    name: "final",
++    message: "Final",
++    type: Input,
++  }]);
++
++  assertEquals(result.choice, "advanced");
++  assertEquals(result.simpleOption, undefined);
++  assertEquals(result.advancedOption, "custom");
++  assertEquals(result.final, "done");
++});
++
++test("wizard - all prompts skipped returns empty result", async () => {
++  injectWizard({});
++
++  const result = await wizard([{
++    name: "a",
++    message: "A",
++    type: Input,
++    when: () => false,
++  }, {
++    name: "b",
++    message: "B",
++    type: Input,
++    when: () => false,
++  }]);
++
++  assertEquals(Object.keys(result).length, 0);
++});
++
++test("wizard - repeat inside section", async () => {
++  injectWizard({
++    items: ["x", "y", ""],
++  });
++
++  const result = await wizard([{
++    name: "items",
++    message: "Enter item",
++    type: Input,
++    section: "Items Section",
++    repeat: (value) => value !== "",
++  }]);
++
++  assertEquals(result.items, ["x", "y"]);
++});
++
++test("wizard - onCancel receives partial results on cancellation", async () => {
++  injectWizard({
++    name: "Test",
++    age: "_cancel",
++  });
++
++  let partialResult: Record<string, unknown> | undefined;
++  let cancelCalled = false;
++  try {
++    await wizard([{
++      name: "name",
++      message: "Name",
++      type: Input,
++    }, {
++      name: "age",
++      message: "Age",
++      type: Number,
++    }], {
++      onCancel: (partial) => {
++        cancelCalled = true;
++        partialResult = partial;
++      },
++    });
++  } catch (e) {
++    assertInstanceOf(e, WizardCancelError);
++  }
++
++  assertEquals(cancelCalled, true);
++  assertEquals(partialResult !== undefined, true);
++  assertEquals(partialResult?.name, "Test");
++});
++
++test("wizard - default value from context callback", async () => {
++  injectWizard({
++    prefix: "hello",
++    greeting: "custom",
++  });
++
++  const result = await wizard([{
++    name: "prefix",
++    message: "Prefix",
++    type: Input,
++  }, {
++    name: "greeting",
++    message: "Greeting",
++    type: Input,
++    default: (ctx: Record<string, unknown>) => `${ctx.prefix} world`,
++  }]);
++
++  assertEquals(result.prefix, "hello");
++  assertEquals(result.greeting, "custom");
++});
++
++test("wizard - section skip propagates to all prompts in section", async () => {
++  injectWizard({
++    skipSection: "y",
++  });
++
++  const result = await wizard([{
++    name: "skipSection",
++    message: "Skip section?",
++    type: Confirm,
++  }, {
++    name: "field1",
++    message: "Field 1",
++    type: Input,
++    section: "SkippableSection",
++    sectionWhen: (ctx) => !ctx.skipSection,
++  }, {
++    name: "field2",
++    message: "Field 2",
++    type: Input,
++    section: "SkippableSection",
++  }, {
++    name: "field3",
++    message: "Field 3",
++    type: Input,
++    section: "SkippableSection",
++  }]);
++
++  assertEquals(result.skipSection, true);
++  assertEquals(result.field1, undefined);
++  assertEquals(result.field2, undefined);
++  assertEquals(result.field3, undefined);
++});
++
++test("wizard - multiple prompts complete in sequence", async () => {
++  injectWizard({
++    a: "1",
++    b: "2",
++    c: "3",
++  });
++
++  const result = await wizard([{
++    name: "a",
++    message: "A",
++    type: Input,
++  }, {
++    name: "b",
++    message: "B",
++    type: Input,
++  }, {
++    name: "c",
++    message: "C",
++    type: Input,
++  }]);
++
++  assertEquals(result.a, "1");
++  assertEquals(result.b, "2");
++  assertEquals(result.c, "3");
++});
++
++test("wizard - back clears previous prompt result", async () => {
++  injectWizard({
++    first: "original",
++    second: "_back",
++    first_retry: "changed",
++    second_retry: "done",
++  });
++
++  const result = await wizard([{
++    name: "first",
++    message: "First",
++    type: Input,
++    back: true,
++  }, {
++    name: "second",
++    message: "Second",
++    type: Input,
++    back: true,
++  }]);
++
++  assertEquals(result.first, "changed");
++  assertEquals(result.second, "done");
++});
++
++test("wizard - onNavigate called on forward navigation", async () => {
++  injectWizard({
++    first: "a",
++    second: "b",
++  });
++
++  const navigations: Array<{ breadcrumbs: string[]; direction: string }> = [];
++  await wizard([{
++    name: "first",
++    message: "First",
++    type: Input,
++  }, {
++    name: "second",
++    message: "Second",
++    type: Input,
++  }], {
++    onNavigate: (breadcrumbs, direction) => {
++      navigations.push({ breadcrumbs: [...breadcrumbs], direction });
++    },
++  });
++
++  assertEquals(navigations.length, 2);
++  assertEquals(navigations[0].direction, "forward");
++  assertEquals(navigations[0].breadcrumbs, ["first"]);
++  assertEquals(navigations[1].direction, "forward");
++  assertEquals(navigations[1].breadcrumbs, ["first", "second"]);
++});
++
++test("wizard - onNavigate back includes correct breadcrumbs", async () => {
++  injectWizard({
++    first: "a",
++    second: "b",
++    third: "_back",
++    second_retry: "c",
++    third_retry: "d",
++  });
++
++  const navigations: Array<{ breadcrumbs: string[]; direction: string }> = [];
++  await wizard([{
++    name: "first",
++    message: "First",
++    type: Input,
++  }, {
++    name: "second",
++    message: "Second",
++    type: Input,
++    back: true,
++  }, {
++    name: "third",
++    message: "Third",
++    type: Input,
++    back: true,
++  }], {
++    onNavigate: (breadcrumbs, direction) => {
++      navigations.push({ breadcrumbs: [...breadcrumbs], direction });
++    },
++  });
++
++  const backNav = navigations.find(n => n.direction === "back");
++  assertEquals(backNav !== undefined, true);
++  assertEquals(backNav!.breadcrumbs.includes("second"), false);
++});
++
++test("wizard - onNavigate called on jump navigation", async () => {
++  injectWizard({
++    choice: "skip",
++    final: "done",
++  });
++
++  const navigations: Array<{ breadcrumbs: string[]; direction: string }> = [];
++  await wizard([{
++    name: "choice",
++    message: "Choose",
++    type: Input,
++    goto: "final",
++  }, {
++    name: "skipped",
++    message: "Skipped",
++    type: Input,
++  }, {
++    name: "final",
++    message: "Final",
++    type: Input,
++  }], {
++    onNavigate: (breadcrumbs, direction) => {
++      navigations.push({ breadcrumbs: [...breadcrumbs], direction });
++    },
++  });
++
++  const jumpNav = navigations.find(n => n.direction === "jump");
++  assertEquals(jumpNav !== undefined, true);
++});
++
++test("wizard - goto to repeat prompt resets repeat state", async () => {
++  injectWizard({
++    trigger: "go",
++    items: ["x", "y", ""],
++  });
++
++  const result = await wizard([{
++    name: "trigger",
++    message: "Trigger",
++    type: Input,
++    goto: "items",
++  }, {
++    name: "items",
++    message: "Items",
++    type: Input,
++    repeat: (val) => val !== "",
++  }]);
++
++  assertEquals(result.trigger, "go");
++  assertEquals(result.items, ["x", "y"]);
++});
++
++test("wizard - nested when depends section interaction", async () => {
++  injectWizard({
++    enableFeature: "y",
++    featureConfig: "config",
++    dependentOnConfig: "dependent",
++  });
++
++  const result = await wizard([{
++    name: "enableFeature",
++    message: "Enable feature?",
++    type: Confirm,
++  }, {
++    name: "featureConfig",
++    message: "Config",
++    type: Input,
++    section: "FeatureSection",
++    sectionWhen: (ctx) => ctx.enableFeature === true,
++    depends: ["enableFeature"],
++  }, {
++    name: "dependentOnConfig",
++    message: "Dependent",
++    type: Input,
++    depends: ["featureConfig"],
++    when: (ctx) => ctx.featureConfig !== undefined,
++  }]);
++
++  assertEquals(result.enableFeature, true);
++  assertEquals(result.featureConfig, "config");
++  assertEquals(result.dependentOnConfig, "dependent");
++});
++
++test("wizard - section skip with depends propagates correctly", async () => {
++  injectWizard({
++    skipAll: "y",
++    final: "done",
++  });
++
++  const result = await wizard([{
++    name: "skipAll",
++    message: "Skip all?",
++    type: Confirm,
++  }, {
++    name: "sectionField",
++    message: "Section field",
++    type: Input,
++    section: "Optional",
++    sectionWhen: (ctx) => ctx.skipAll !== true,
++  }, {
++    name: "dependsOnSection",
++    message: "Depends on section",
++    type: Input,
++    depends: ["sectionField"],
++  }, {
++    name: "final",
++    message: "Final",
++    type: Input,
++  }]);
++
++  assertEquals(result.skipAll, true);
++  assertEquals(result.sectionField, undefined);
++  assertEquals(result.dependsOnSection, undefined);
++  assertEquals(result.final, "done");
++});
++
++test("wizard - _back injected without back property is treated as value", async () => {
++  injectWizard({
++    first: "a",
++    second: "_back",
++  });
++
++  const navigations: Array<{ direction: string }> = [];
++  const result = await wizard([{
++    name: "first",
++    message: "First",
++    type: Input,
++  }, {
++    name: "second",
++    message: "Second",
++    type: Input,
++  }], {
++    onNavigate: (_breadcrumbs, direction) => {
++      navigations.push({ direction });
++    },
++  });
++
++  assertEquals(result.first, "a");
++  assertEquals(result.second, "_back");
++  assertEquals(navigations.filter(n => n.direction === "back").length, 0);
++});
++
++test("wizard - back from first prompt continues with retry", async () => {
++  injectWizard({
++    first: "_back",
++    first_retry: "value",
++    second: "done",
++  });
++
++  const result = await wizard([{
++    name: "first",
++    message: "First",
++    type: Input,
++    back: true,
++  }, {
++    name: "second",
++    message: "Second",
++    type: Input,
++  }]);
++
++  assertEquals(result.first, "value");
++  assertEquals(result.second, "done");
++});
++
++test("wizard - confirm false restarts wizard", async () => {
++  injectWizard({
++    name: "Alice",
++    _confirm: false,
++    _editPrompt: "name",
++    name_retry: "Bob",
++  });
++
++  const result = await wizard([{
++    name: "name",
++    message: "Name",
++    type: Input,
++  }], {
++    confirm: true,
++  });
++
++  assertEquals(result.name, "Bob");
++});
++
++test("wizard - crossValidate returns errors and re-prompts", async () => {
++  injectWizard({
++    password: "short",
++    password_retry: "longenough",
++    confirmPassword: "longenough",
++  });
++
++  let validateCalls = 0;
++  const result = await wizard([{
++    name: "password",
++    message: "Password",
++    type: Input,
++  }, {
++    name: "confirmPassword",
++    message: "Confirm",
++    type: Input,
++  }], {
++    crossValidate: (res) => {
++      validateCalls++;
++      if (res.password !== res.confirmPassword) {
++        return { password: "Passwords do not match" };
++      }
++      if ((res.password as string).length < 8) {
++        return { password: "Password too short" };
++      }
++      return null;
++    },
++  });
++
++  assertEquals(result.password, "longenough");
++  assertEquals(result.confirmPassword, "longenough");
++  assertEquals(validateCalls >= 2, true);
++});
++
++test("wizard - back after goto returns to prompt that triggered goto", async () => {
++  injectWizard({
++    a: "a",
++    b: "jump",
++    c: "c",
++    d: "_back",
++    b_retry: "stay",
++    d_retry: "done",
++  });
++
++  const navigations: Array<{ direction: string }> = [];
++  const result = await wizard([{
++    name: "a",
++    message: "A",
++    type: Input,
++  }, {
++    name: "b",
++    message: "B",
++    type: Input,
++    goto: (ctx) => ctx.b === "jump" ? "d" : undefined,
++  }, {
++    name: "c",
++    message: "C",
++    type: Input,
++  }, {
++    name: "d",
++    message: "D",
++    type: Input,
++    back: true,
++  }], {
++    onNavigate: (_breadcrumbs, direction) => {
++      navigations.push({ direction });
++    },
++  });
++
++  assertEquals(result.a, "a");
++  assertEquals(result.b, "stay");
++  assertEquals(result.c, "c");
++  assertEquals(result.d, "done");
++  const jumpNav = navigations.filter(n => n.direction === "jump");
++  assertEquals(jumpNav.length >= 1, true);
++  const backNav = navigations.filter(n => n.direction === "back");
++  assertEquals(backNav.length >= 1, true);
++});
++
++test("wizard - confirm decline emits jump navigation", async () => {
++  injectWizard({
++    name: "Alice",
++    age: "25",
++    _confirm: false,
++    _editPrompt: "name",
++    name_retry: "Bob",
++  });
++
++  const navigations: Array<{ direction: string }> = [];
++  const result = await wizard([{
++    name: "name",
++    message: "Name",
++    type: Input,
++  }, {
++    name: "age",
++    message: "Age",
++    type: Number,
++  }], {
++    confirm: true,
++    onNavigate: (_breadcrumbs, direction) => {
++      navigations.push({ direction });
++    },
++  });
++
++  assertEquals(result.name, "Bob");
++  assertEquals(result.age, 25);
++  const jumpNav = navigations.filter(n => n.direction === "jump");
++  assertEquals(jumpNav.length >= 1, true);
++});
++
++test("wizard - empty prompts array returns empty result", async () => {
++  injectWizard({});
++
++  const result = await wizard([]);
++
++  assertEquals(Object.keys(result).length, 0);
++});
++
++test("wizard - repeat with maxRepeat zero collects nothing", async () => {
++  injectWizard({
++    items: ["a", "b", "c"],
++  });
++
++  const result = await wizard([{
++    name: "items",
++    message: "Enter item",
++    type: Input,
++    repeat: () => true,
++    maxRepeat: 0,
++  }]);
++
++  assertEquals(result.items, []);
++});
++
++test("wizard - depends referencing non-existent prompt throws error", async () => {
++  injectWizard({});
++
++  await assertRejects(
++    async () => {
++      await wizard([{
++        name: "a",
++        message: "A",
++        type: Input,
++        depends: ["nonexistent"],
++      }]);
++    },
++    WizardDependencyError,
++  );
++});
++
++test("wizard - sectionWhen true shows all section prompts", async () => {
++  injectWizard({
++    toggle: "y",
++    field1: "val1",
++    field2: "val2",
++  });
++
++  const result = await wizard([{
++    name: "toggle",
++    message: "Show section?",
++    type: Confirm,
++  }, {
++    name: "field1",
++    message: "Field 1",
++    type: Input,
++    section: "ShowSection",
++    sectionWhen: (ctx) => ctx.toggle === true,
++  }, {
++    name: "field2",
++    message: "Field 2",
++    type: Input,
++    section: "ShowSection",
++  }]);
++
++  assertEquals(result.toggle, true);
++  assertEquals(result.field1, "val1");
++  assertEquals(result.field2, "val2");
++});
++
++test("wizard - goto callback returning undefined continues sequentially", async () => {
++  injectWizard({
++    first: "normal",
++    second: "next",
++    third: "end",
++  });
++
++  const result = await wizard([{
++    name: "first",
++    message: "First",
++    type: Input,
++    goto: () => undefined,
++  }, {
++    name: "second",
++    message: "Second",
++    type: Input,
++  }, {
++    name: "third",
++    message: "Third",
++    type: Input,
++  }]);
++
++  assertEquals(result.first, "normal");
++  assertEquals(result.second, "next");
++  assertEquals(result.third, "end");
++});
++
++test("wizard - WizardValidationError has field and message", async () => {
++  const err = new WizardValidationError("email", "invalid format");
++  assertInstanceOf(err, WizardValidationError);
++  assertInstanceOf(err, Error);
++  assertEquals(err.field, "email");
++  assertEquals(err.validationMessage, "invalid format");
++});
++
++test("wizard - confirm auto-accepts by default without _confirm", async () => {
++  injectWizard({
++    name: "Alice",
++    age: "30",
++  });
++
++  let renderCalled = false;
++  const result = await wizard([{
++    name: "name",
++    message: "Name",
++    type: Input,
++  }, {
++    name: "age",
++    message: "Age",
++    type: Number,
++  }], {
++    confirm: true,
++    onConfirmRender: () => {
++      renderCalled = true;
++    },
++  });
++
++  assertEquals(renderCalled, true);
++  assertEquals(result.name, "Alice");
++  assertEquals(result.age, 30);
++});
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..44d70a2
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,26 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++
++case "$1" in
++  base)
++    deno test --allow-run=deno --allow-env --allow-read --allow-write=./ --cached-only --parallel \
++      prompt/test/checkbox_test.ts \
++      prompt/test/confirm_test.ts \
++      prompt/test/input_test.ts \
++      prompt/test/list_test.ts \
++      prompt/test/number_test.ts \
++      prompt/test/prompt_list_test.ts \
++      prompt/test/secret_test.ts \
++      prompt/test/select_test.ts \
++      prompt/test/toggle_test.ts
++    ;;
++  new)
++    deno test --allow-run=deno --allow-env --allow-read --allow-write=./ --cached-only \
++      prompt/test/wizard_test.ts
++    ;;
++  *)
++    echo "Usage: ./test.sh {base|new}"
++    exit 1
++    ;;
++esac

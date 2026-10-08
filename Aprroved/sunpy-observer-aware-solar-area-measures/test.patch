@@ -1,0 +1,838 @@
+diff --git a/sunpy/map/tests/test_solar_areas_47fcdf.py b/sunpy/map/tests/test_solar_areas_47fcdf.py
+new file mode 100644
+index 000000000..8ee98866d
+--- /dev/null
++++ b/sunpy/map/tests/test_solar_areas_47fcdf.py
+@@ -0,0 +1,755 @@
++
++import numpy as np
++import pytest
++
++import astropy.units as u
++from astropy.coordinates import SkyCoord
++
++import sunpy.coordinates.utils
++import sunpy.map
++from sunpy.coordinates import (
++    HeliographicCarrington,
++    HeliographicStonyhurst,
++    Helioprojective,
++    HelioprojectiveRadial,
++    get_body_heliographic_stonyhurst,
++    get_earth,
++)
++from sunpy.map.header_helper import make_fitswcs_header
++
++OBSTIME = "2020-01-01"
++
++
++def earth():
++    return get_earth(OBSTIME)
++
++
++def build(shape=(64, 64), scale=40.0, centre=(0.0, 0.0), rotation=0.0, scale_y=None,
++          observer=None, data=None, obstime=OBSTIME):
++    watcher = observer if observer is not None else get_earth(obstime)
++    reference = SkyCoord(centre[0] * u.arcsec, centre[1] * u.arcsec,
++                         frame=Helioprojective(observer=watcher, obstime=obstime))
++    array = np.zeros(shape) if data is None else data
++    header = make_fitswcs_header(
++        array, reference,
++        scale=[scale, scale if scale_y is None else scale_y] * u.arcsec / u.pix,
++        rotation_angle=rotation * u.deg)
++    return sunpy.map.Map(array, header)
++
++
++def full_disc(shape=(64, 64), scale=40.0, **kwargs):
++    return build(shape=shape, scale=scale, **kwargs)
++
++
++def single(centre, scale=20.0, observer=None):
++    return build(shape=(1, 1), scale=scale, centre=centre, observer=observer)
++
++
++def geometry(smap):
++    distance = smap.observer_coordinate.transform_to(
++        HeliographicStonyhurst(obstime=smap.reference_date)).radius.to_value(u.m)
++    return distance, smap.rsun_meters.to_value(u.m)
++
++
++def visible_cap(smap):
++    distance, radius = geometry(smap)
++    return 2 * np.pi * radius**2 * (1 - radius / distance) * u.m**2
++
++
++def disc_solid_angle(smap):
++    distance, radius = geometry(smap)
++    return 2 * np.pi * (1 - np.sqrt(1 - (radius / distance)**2)) * u.sr
++
++
++def box(shape, rows, columns):
++    region = np.zeros(shape, dtype=bool)
++    region[rows, columns] = True
++    return region
++
++
++def corners_of(smap, row, column):
++    x = np.array([column - 0.5, column + 0.5, column + 0.5, column - 0.5])
++    y = np.array([row - 0.5, row - 0.5, row + 0.5, row + 0.5])
++    return smap.wcs.pixel_to_world(x, y)
++
++
++def on_disc_corner_longitudes(smap, region):
++    rows, columns = np.nonzero(region)
++    x = np.concatenate([columns - 0.5, columns + 0.5, columns + 0.5, columns - 0.5])
++    y = np.concatenate([rows - 0.5, rows - 0.5, rows + 0.5, rows + 0.5])
++    world = smap.wcs.pixel_to_world(x.astype(float), y.astype(float))
++    offset = np.hypot(world.Tx.to_value(u.arcsec), world.Ty.to_value(u.arcsec))
++    on_disc = world[offset < smap.rsun_obs.to_value(u.arcsec)]
++    surface = on_disc.transform_to(HeliographicStonyhurst(obstime=smap.reference_date))
++    return surface.lon.to_value(u.deg)
++
++
++def weighted_centre_direction(smap, region, weights=None):
++    rows, columns = np.nonzero(region)
++    world = smap.wcs.pixel_to_world(columns.astype(float), rows.astype(float))
++    offset = np.hypot(world.Tx.to_value(u.arcsec), world.Ty.to_value(u.arcsec))
++    keep = offset < smap.rsun_obs.to_value(u.arcsec)
++    surface = world[keep].transform_to(HeliographicStonyhurst(obstime=smap.reference_date))
++    vectors = np.stack([surface.cartesian.x.value, surface.cartesian.y.value,
++                        surface.cartesian.z.value], axis=-1)
++    if weights is None:
++        share = np.ones(vectors.shape[0])
++    else:
++        share = weights[rows[keep], columns[keep]]
++    total = (vectors * share[:, np.newaxis]).sum(axis=0)
++    total = total / np.linalg.norm(total)
++    return np.degrees(np.arctan2(total[1], total[0])), np.degrees(np.arcsin(total[2]))
++
++
++def sampled_surface_bounds(smap, region, steps=13):
++    rows, columns = np.nonzero(region)
++    offsets = np.linspace(-0.5, 0.5, steps)
++    across, down = np.meshgrid(offsets, offsets)
++    x = (columns[:, np.newaxis] + across.ravel()[np.newaxis, :]).ravel()
++    y = (rows[:, np.newaxis] + down.ravel()[np.newaxis, :]).ravel()
++    world = smap.wcs.pixel_to_world(x, y)
++    offset = np.hypot(world.Tx.to_value(u.arcsec), world.Ty.to_value(u.arcsec))
++    on_disc = world[offset < smap.rsun_obs.to_value(u.arcsec)]
++    surface = on_disc.transform_to(HeliographicStonyhurst(obstime=smap.reference_date))
++    longitude = surface.lon.to_value(u.deg)
++    latitude = surface.lat.to_value(u.deg)
++    return longitude.min(), longitude.max(), latitude.min(), latitude.max()
++
++
++MAP_MEASURES = ["pixel_solid_angles", "pixel_surface_areas", "pixel_visibility_fractions",
++                "observed_area", "corrected_area"]
++
++
++def watcher_at(longitude):
++    return SkyCoord(longitude * u.deg, 0 * u.deg, 1 * u.AU,
++                    frame=HeliographicStonyhurst(obstime=OBSTIME))
++
++
++def carrington_map():
++    data = np.zeros((10, 10))
++    reference = SkyCoord(0 * u.deg, 0 * u.deg,
++                         frame=HeliographicCarrington(observer=get_earth(OBSTIME),
++                                                      obstime=OBSTIME))
++    return sunpy.map.Map(data, make_fitswcs_header(data, reference,
++                                                   scale=[2, 2] * u.deg / u.pix,
++                                                   projection_code="CAR"))
++
++
++def radial_map():
++    data = np.zeros((10, 10))
++    reference = SkyCoord(0 * u.deg, -89 * u.deg,
++                         frame=HelioprojectiveRadial(observer=get_earth(OBSTIME),
++                                                     obstime=OBSTIME))
++    return sunpy.map.Map(data, make_fitswcs_header(data, reference,
++                                                   scale=[2, 2] * u.deg / u.pix,
++                                                   projection_code="CAR"))
++
++
++def galactic_map():
++    header = {"ctype1": "GLON-TAN", "ctype2": "GLAT-TAN", "crpix1": 5, "crpix2": 5,
++              "crval1": 10.0, "crval2": 20.0, "cdelt1": 0.01, "cdelt2": 0.01,
++              "cunit1": "deg", "cunit2": "deg", "date-obs": "2020-01-01T00:00:00",
++              "naxis": 2, "naxis1": 10, "naxis2": 10,
++              "hgln_obs": 0.0, "hglt_obs": 0.0, "dsun_obs": 1.496e11,
++              "rsun_ref": 6.957e8}
++    return sunpy.map.Map(np.zeros((10, 10)), header)
++
++
++def celestial_map():
++    header = {"ctype1": "RA---TAN", "ctype2": "DEC--TAN", "crpix1": 5, "crpix2": 5,
++              "crval1": 10.0, "crval2": 20.0, "cdelt1": 0.01, "cdelt2": 0.01,
++              "cunit1": "deg", "cunit2": "deg", "date-obs": "2020-01-01T00:00:00",
++              "naxis": 2, "naxis1": 10, "naxis2": 10,
++              "hgln_obs": 0.0, "hglt_obs": 0.0, "dsun_obs": 1.496e11,
++              "rsun_ref": 6.957e8}
++    return sunpy.map.Map(np.zeros((10, 10)), header)
++
++
++def swapped_axes_map(shape=(12, 12), scale=40.0, centre=(0.0, 0.0)):
++    plain = build(shape=shape, scale=scale, centre=centre)
++    header = dict(plain.meta)
++    header["ctype1"], header["ctype2"] = header["ctype2"], header["ctype1"]
++    return sunpy.map.Map(plain.data, header)
++
++
++def heliographic_map():
++    data = np.zeros((10, 10))
++    reference = SkyCoord(0 * u.deg, 0 * u.deg, frame=HeliographicStonyhurst(obstime=OBSTIME))
++    header = make_fitswcs_header(data, reference, scale=[2, 2] * u.deg / u.pix,
++                                 projection_code="CAR")
++    return sunpy.map.Map(data, header)
++
++
++def sampled_visible_share(smap, row=0, column=0, steps=600):
++    offsets = (np.arange(steps) + 0.5) / steps - 0.5
++    across, down = np.meshgrid(offsets, offsets)
++    world = smap.wcs.pixel_to_world(column + across.ravel(), row + down.ravel())
++    offset = np.hypot(world.Tx.to_value(u.arcsec), world.Ty.to_value(u.arcsec))
++    weight = np.cos(world.Ty.to_value(u.rad))
++    reaches = offset < smap.rsun_obs.to_value(u.arcsec)
++    return float((weight * reaches).sum() / weight.sum())
++
++
++def naive_flat_area(smap, row, column):
++    distance, radius = geometry(smap)
++    centre = smap.wcs.pixel_to_world(column, row)
++    mu = np.cos(sunpy.coordinates.utils.get_heliocentric_angle(centre))
++    solid = sunpy.map.pixel_solid_angles(smap)[row, column].to_value(u.sr)
++    return solid * (distance - radius)**2 / float(mu)
++
++
++def shares(smap):
++    return np.asarray(sunpy.map.pixel_visibility_fractions(smap), dtype=float)
++
++
++def assert_close(actual, expected, rtol=1e-9):
++    assert np.allclose(np.asarray(actual, dtype=float), np.asarray(expected, dtype=float),
++                       rtol=rtol, atol=0.0)
++
++
++def assert_relative(actual, expected, rtol):
++    assert abs(float(actual) - float(expected)) <= rtol * abs(float(expected))
++
++
++class TestReferenceAreas:
++    @pytest.mark.parametrize("watcher", ["earth", "mercury", "venus", "mars", "jupiter"])
++    def test_disc_solid_angle_matches_the_cap_it_subtends(self, watcher):
++        smap = full_disc(observer=get_body_heliographic_stonyhurst(watcher, OBSTIME))
++        got = sunpy.coordinates.utils.solar_disc_solid_angle(smap.observer_coordinate)
++        assert_close(got.to_value(u.sr), disc_solid_angle(smap).to_value(u.sr), rtol=1e-10)
++
++    @pytest.mark.parametrize("watcher", ["earth", "mercury", "venus", "mars", "jupiter"])
++    def test_visible_surface_area_matches_the_tangent_cap(self, watcher):
++        smap = full_disc(observer=get_body_heliographic_stonyhurst(watcher, OBSTIME))
++        got = sunpy.coordinates.utils.solar_visible_surface_area(smap.observer_coordinate)
++        assert_close(got.to_value(u.m**2), visible_cap(smap).to_value(u.m**2), rtol=1e-10)
++
++    def test_visible_surface_area_is_smaller_than_a_hemisphere(self):
++        smap = full_disc()
++        radius = smap.rsun_meters.to_value(u.m)
++        got = sunpy.coordinates.utils.solar_visible_surface_area(smap.observer_coordinate)
++        assert got.to_value(u.m**2) < 2 * np.pi * radius**2
++
++    def test_visible_surface_area_approaches_a_hemisphere_for_a_distant_observer(self):
++        near = sunpy.coordinates.utils.solar_visible_surface_area(
++            get_body_heliographic_stonyhurst("mercury", OBSTIME))
++        far = sunpy.coordinates.utils.solar_visible_surface_area(
++            get_body_heliographic_stonyhurst("jupiter", OBSTIME))
++        assert far > near
++
++    def test_disc_solid_angle_shrinks_with_distance(self):
++        near = sunpy.coordinates.utils.solar_disc_solid_angle(
++            get_body_heliographic_stonyhurst("mercury", OBSTIME))
++        far = sunpy.coordinates.utils.solar_disc_solid_angle(
++            get_body_heliographic_stonyhurst("jupiter", OBSTIME))
++        assert far < near
++
++    @pytest.mark.parametrize("utility", ["solar_disc_solid_angle", "solar_visible_surface_area"])
++    def test_reference_areas_reject_an_observer_without_a_time(self, utility):
++        watcher = SkyCoord(0 * u.deg, 0 * u.deg, 1 * u.AU, frame=HeliographicStonyhurst)
++        with pytest.raises(ValueError):
++            getattr(sunpy.coordinates.utils, utility)(watcher)
++
++    @pytest.mark.parametrize("utility", ["solar_disc_solid_angle", "solar_visible_surface_area"])
++    @pytest.mark.parametrize("fraction", [0.0, 0.001, 0.25, 0.5, 0.9, 0.999, 1.0])
++    def test_reference_areas_reject_an_observer_inside_the_sun(self, utility, fraction):
++        radius = full_disc().rsun_meters.to_value(u.m)
++        watcher = SkyCoord(0 * u.deg, 0 * u.deg, fraction * radius * u.m,
++                           frame=HeliographicStonyhurst(obstime=OBSTIME))
++        with pytest.raises(ValueError):
++            getattr(sunpy.coordinates.utils, utility)(watcher)
++
++    @pytest.mark.parametrize("measure", MAP_MEASURES)
++    @pytest.mark.parametrize("fraction", [0.0, 0.5, 0.9, 1.0])
++    def test_a_map_observer_inside_the_sun_is_rejected(self, measure, fraction):
++        smap = full_disc(shape=(8, 8), scale=300.0)
++        smap.meta["dsun_obs"] = fraction * smap.rsun_meters.to_value(u.m)
++        with pytest.raises(ValueError):
++            getattr(sunpy.map, measure)(smap)
++
++class TestObserverFrames:
++    @pytest.mark.parametrize("body", ["earth", "mars", "venus"])
++    def test_a_map_measures_the_same_however_its_observer_is_written(self, body):
++        watcher = get_body_heliographic_stonyhurst(body, OBSTIME)
++        elsewhere = watcher.transform_to(
++            HeliographicCarrington(obstime=OBSTIME, observer=watcher))
++        here = full_disc(shape=(24, 24), scale=100.0, observer=watcher)
++        there = full_disc(shape=(24, 24), scale=100.0, observer=elsewhere)
++        assert_close(sunpy.map.pixel_solid_angles(there).to_value(u.sr),
++                     sunpy.map.pixel_solid_angles(here).to_value(u.sr), rtol=1e-9)
++        assert_close(sunpy.map.pixel_surface_areas(there).to_value(u.m**2),
++                     sunpy.map.pixel_surface_areas(here).to_value(u.m**2), rtol=1e-9)
++        assert_close(np.asarray(sunpy.map.pixel_visibility_fractions(there)),
++                     np.asarray(sunpy.map.pixel_visibility_fractions(here)), rtol=1e-9)
++        assert_relative(sunpy.map.observed_area(there).to_value(u.sr),
++                        sunpy.map.observed_area(here).to_value(u.sr), 1e-9)
++        assert_relative(sunpy.map.corrected_area(there).to_value(u.m**2),
++                        sunpy.map.corrected_area(here).to_value(u.m**2), 1e-9)
++
++    @pytest.mark.parametrize("measure", ["solar_disc_solid_angle", "solar_visible_surface_area"])
++    @pytest.mark.parametrize("body", ["earth", "mars", "venus"])
++    def test_the_same_observer_reads_the_same_in_any_frame(self, measure, body):
++        watcher = get_body_heliographic_stonyhurst(body, OBSTIME)
++        elsewhere = watcher.transform_to(
++            HeliographicCarrington(obstime=OBSTIME, observer=watcher))
++        area = getattr(sunpy.coordinates.utils, measure)
++        assert_relative(area(elsewhere).value, area(watcher).value, 1e-9)
++
++
++class TestPixelSolidAngles:
++    @pytest.mark.parametrize(("shape", "scale"), [((12, 30), 80.0), ((7, 19), 90.0),
++                                              ((1, 8), 50.0), ((23, 5), 120.0)])
++    def test_shape_follows_the_data(self, shape, scale):
++        smap = build(shape=shape, scale=scale)
++        assert sunpy.map.pixel_solid_angles(smap).shape == smap.data.shape
++
++    def test_result_is_an_angular_area(self):
++        smap = build(shape=(4, 4), scale=80.0)
++        assert sunpy.map.pixel_solid_angles(smap).unit.is_equivalent(u.sr)
++
++    def test_every_pixel_has_a_positive_angular_area(self):
++        smap = full_disc()
++        assert bool((sunpy.map.pixel_solid_angles(smap).value > 0).all())
++
++    def test_off_disc_pixels_still_subtend_an_angle(self):
++        smap = single((1400.0, 0.0))
++        assert sunpy.map.pixel_solid_angles(smap)[0, 0].to_value(u.sr) > 0
++
++    @pytest.mark.parametrize("centre", [(300.0, 120.0), (0.0, 0.0), (-600.0, 400.0),
++                                        (1500.0, -900.0)])
++    def test_subdividing_a_pixel_preserves_the_angular_area(self, centre):
++        coarse = single(centre, scale=240.0)
++        fine = build(shape=(6, 6), scale=40.0, centre=centre)
++        assert_relative(sunpy.map.pixel_solid_angles(fine).sum().to_value(u.sr),
++                        sunpy.map.pixel_solid_angles(coarse).sum().to_value(u.sr), 1e-10)
++
++    @pytest.mark.parametrize("rotation", [23.5, 90.0, 137.0, 180.0, -61.0])
++    def test_rotating_the_grid_preserves_the_total_angular_area(self, rotation):
++        upright = full_disc(scale=45.0)
++        turned = full_disc(scale=45.0, rotation=rotation)
++        assert_relative(sunpy.map.pixel_solid_angles(turned).sum().to_value(u.sr),
++                        sunpy.map.pixel_solid_angles(upright).sum().to_value(u.sr), 1e-10)
++
++    @pytest.mark.parametrize(("scale", "ceiling"),
++                             [(7200.0, 0.9), (10800.0, 0.8), (14400.0, 0.7)])
++    def test_wide_field_pixels_are_not_the_product_of_the_plate_scales(self, scale, ceiling):
++        smap = build(shape=(16, 16), scale=scale)
++        plate = ((scale * u.arcsec)**2).to_value(u.sr)
++        corner = sunpy.map.pixel_solid_angles(smap)[0, 0].to_value(u.sr)
++        assert corner < ceiling * plate
++
++    @pytest.mark.parametrize("scale", [10.0, 30.0, 60.0, 120.0])
++    def test_a_pixel_at_the_reference_point_is_close_to_the_plate_scales(self, scale):
++        smap = build(shape=(9, 9), scale=scale)
++        plate = ((scale * u.arcsec)**2).to_value(u.sr)
++        assert_relative(sunpy.map.pixel_solid_angles(smap)[4, 4].to_value(u.sr), plate, 1e-4)
++
++    @pytest.mark.parametrize(("scale_x", "scale_y"),
++                             [(120.0, 30.0), (30.0, 120.0), (200.0, 10.0), (15.0, 45.0)])
++    def test_rectangular_pixels_are_handled(self, scale_x, scale_y):
++        smap = build(shape=(8, 8), scale=scale_x, scale_y=scale_y)
++        plate = ((scale_x * u.arcsec) * (scale_y * u.arcsec)).to_value(u.sr)
++        assert_relative(sunpy.map.pixel_solid_angles(smap)[4, 4].to_value(u.sr), plate, 1e-4)
++
++    def test_a_mirrored_grid_gives_positive_areas(self):
++        smap = full_disc(scale=45.0, rotation=180.0)
++        assert bool((sunpy.map.pixel_solid_angles(smap).value > 0).all())
++
++
++class TestPixelSurfaceAreas:
++    @pytest.mark.parametrize(("shape", "scale"), [((12, 30), 80.0), ((7, 19), 90.0),
++                                              ((1, 8), 50.0), ((23, 5), 120.0)])
++    def test_shape_follows_the_data(self, shape, scale):
++        smap = build(shape=shape, scale=scale)
++        assert sunpy.map.pixel_surface_areas(smap).shape == smap.data.shape
++
++    def test_result_is_a_physical_area(self):
++        smap = build(shape=(4, 4), scale=80.0)
++        assert sunpy.map.pixel_surface_areas(smap).unit.is_equivalent(u.m**2)
++
++    @pytest.mark.parametrize("scale", [2.0, 5.0, 10.0, 20.0])
++    def test_a_pixel_at_disc_centre_is_almost_flat_and_face_on(self, scale):
++        smap = single((0.0, 0.0), scale=scale)
++        distance, radius = geometry(smap)
++        solid = sunpy.map.pixel_solid_angles(smap)[0, 0].to_value(u.sr)
++        flat = solid * (distance - radius)**2
++        assert_relative(sunpy.map.pixel_surface_areas(smap)[0, 0].to_value(u.m**2), flat, 1e-4)
++
++    def test_the_same_pixel_covers_more_surface_nearer_the_limb(self):
++        centre = sunpy.map.pixel_surface_areas(single((0.0, 0.0)))[0, 0]
++        middle = sunpy.map.pixel_surface_areas(single((600.0, 0.0)))[0, 0]
++        edge = sunpy.map.pixel_surface_areas(single((940.0, 0.0)))[0, 0]
++        assert centre < middle < edge
++
++    @pytest.mark.parametrize("centre", [(450.0, -260.0), (0.0, 0.0), (-300.0, 300.0),
++                                        (700.0, 500.0)])
++    def test_subdividing_a_pixel_preserves_the_surface_area(self, centre):
++        coarse = single(centre, scale=160.0)
++        fine = build(shape=(8, 8), scale=20.0, centre=centre)
++        assert_relative(sunpy.map.pixel_surface_areas(fine).sum().to_value(u.m**2),
++                        sunpy.map.pixel_surface_areas(coarse)[0, 0].to_value(u.m**2), 1e-9)
++
++    @pytest.mark.parametrize("values", [np.arange(256, dtype=float).reshape(16, 16),
++                                        np.full((16, 16), -7.5),
++                                        np.zeros((16, 16)),
++                                        np.linspace(-1e6, 1e6, 256).reshape(16, 16)])
++    def test_data_values_do_not_change_the_geometry(self, values):
++        plain = build(shape=(16, 16), scale=90.0)
++        noisy = build(shape=(16, 16), scale=90.0, data=values)
++        assert_close(sunpy.map.pixel_surface_areas(noisy).to_value(u.m**2),
++                     sunpy.map.pixel_surface_areas(plain).to_value(u.m**2), rtol=0)
++
++    def test_areas_are_never_negative(self):
++        smap = full_disc()
++        assert bool((sunpy.map.pixel_surface_areas(smap).value >= 0).all())
++
++    @pytest.mark.parametrize(("scale", "scale_y"), [(60.0, 34.0), (34.0, 60.0),
++                                                    (40.0, 90.0), (90.0, 40.0)])
++    def test_a_rectangular_grid_still_tiles_the_visible_surface(self, scale, scale_y):
++        smap = full_disc(shape=(64, 64), scale=scale, scale_y=scale_y)
++        assert_relative(sunpy.map.pixel_surface_areas(smap).sum().to_value(u.m**2),
++                        visible_cap(smap).to_value(u.m**2), 1e-9)
++
++
++class TestLimb:
++    @pytest.mark.parametrize("centre", [(1010.0, 0.0), (-1010.0, 0.0), (0.0, 1010.0),
++                                        (0.0, -1010.0), (760.0, 760.0)])
++    def test_a_pixel_just_outside_the_disc_is_exactly_zero(self, centre):
++        smap = single(centre)
++        assert sunpy.map.pixel_surface_areas(smap)[0, 0].to_value(u.m**2) == 0.0
++
++    @pytest.mark.parametrize("centre", [(1600.0, 400.0), (-2000.0, -900.0)])
++    def test_a_pixel_far_outside_the_disc_is_exactly_zero(self, centre):
++        smap = single(centre, scale=60.0)
++        assert sunpy.map.pixel_surface_areas(smap)[0, 0].to_value(u.m**2) == 0.0
++
++    @pytest.mark.parametrize(("past", "scale"),
++                             [(0.015, 0.02), (0.02, 0.02), (0.018, 0.01),
++                              (0.05, 0.03), (0.2, 0.05)])
++    def test_a_pixel_a_hair_past_the_limb_is_exactly_zero(self, past, scale):
++        limb = full_disc().rsun_obs.to_value(u.arcsec)
++        smap = single((limb + past, 0.0), scale=scale)
++        assert sunpy.map.pixel_surface_areas(smap).to_value(u.m**2)[0, 0] == 0.0
++        assert np.asarray(sunpy.map.pixel_visibility_fractions(smap))[0, 0] == 0.0
++        assert sunpy.map.corrected_area(smap).to_value(u.m**2) == 0.0
++
++    @pytest.mark.parametrize(("inside", "scale"),
++                             [(0.015, 0.02), (0.05, 0.03), (0.5, 0.05)])
++    def test_a_pixel_a_hair_inside_the_limb_still_reaches_the_sun(self, inside, scale):
++        limb = full_disc().rsun_obs.to_value(u.arcsec)
++        smap = single((limb - inside, 0.0), scale=scale)
++        assert sunpy.map.pixel_surface_areas(smap).to_value(u.m**2)[0, 0] > 0.0
++        assert np.asarray(sunpy.map.pixel_visibility_fractions(smap))[0, 0] == 1.0
++
++    def test_a_region_off_the_disc_still_subtends_an_angle(self):
++        smap = build(shape=(6, 6), scale=40.0, centre=(1500.0, 0.0))
++        region = box(smap.data.shape, slice(1, 4), slice(1, 4))
++        assert_relative(sunpy.map.observed_area(smap, region).to_value(u.sr),
++                        sunpy.map.pixel_solid_angles(smap)[region].sum().to_value(u.sr), 1e-12)
++        assert sunpy.map.observed_area(smap, region).to_value(u.sr) > 0.0
++        assert sunpy.map.corrected_area(smap, region).to_value(u.m**2) == 0.0
++
++    @pytest.mark.parametrize("centre", [(179.9 * 3600.0, 0.0), (180.0 * 3600.0, 0.0),
++                                        (179.95 * 3600.0, 0.05 * 3600.0)])
++    def test_a_map_looking_away_from_the_sun_reaches_no_surface(self, centre):
++        smap = build(shape=(4, 4), scale=20.0, centre=centre)
++        assert sunpy.map.pixel_surface_areas(smap).to_value(u.m**2).max() == 0.0
++        assert np.asarray(sunpy.map.pixel_visibility_fractions(smap)).max() == 0.0
++        assert sunpy.map.corrected_area(smap).to_value(u.m**2) == 0.0
++        assert sunpy.map.observed_area(smap).to_value(u.sr) > 0.0
++
++    def test_a_region_entirely_off_the_disc_covers_no_surface(self):
++        smap = build(shape=(6, 6), scale=40.0, centre=(1500.0, 0.0))
++        assert sunpy.map.corrected_area(smap).to_value(u.m**2) == 0.0
++
++    def test_a_pixel_the_limb_crosses_covers_part_of_the_surface(self):
++        smap = single((972.0, 0.0), scale=30.0)
++        area = sunpy.map.pixel_surface_areas(smap)[0, 0].to_value(u.m**2)
++        assert 0.0 < area < visible_cap(smap).to_value(u.m**2)
++
++    @pytest.mark.parametrize("centre", [(972.0, 0.0), (0.0, -972.0), (687.31, 687.31),
++                                        (-841.78, 486.0)])
++    def test_a_pixel_the_limb_crosses_is_far_below_the_flat_estimate(self, centre):
++        smap = single(centre, scale=30.0)
++        exact = sunpy.map.pixel_surface_areas(smap)[0, 0].to_value(u.m**2)
++        assert exact < 0.7 * naive_flat_area(smap, 0, 0)
++
++    @pytest.mark.parametrize("centre", [(972.0, 0.0), (0.0, -972.0), (687.31, 687.31),
++                                        (-960.0, 250.0)])
++    def test_a_pixel_the_limb_crosses_survives_subdivision(self, centre):
++        coarse = single(centre, scale=30.0)
++        fine = build(shape=(6, 6), scale=5.0, centre=centre)
++        assert_relative(sunpy.map.pixel_surface_areas(fine).sum().to_value(u.m**2),
++                        sunpy.map.pixel_surface_areas(coarse)[0, 0].to_value(u.m**2), 1e-6)
++
++    @pytest.mark.parametrize("centre", [(975.5, 0.0), (0.0, 975.5), (-975.5, 0.0),
++                                        (689.8, -689.8)])
++    def test_a_pixel_centred_on_the_limb_survives_subdivision(self, centre):
++        coarse = single(centre, scale=20.0)
++        fine = build(shape=(4, 4), scale=5.0, centre=centre)
++        assert_relative(sunpy.map.pixel_surface_areas(fine).sum().to_value(u.m**2),
++                        sunpy.map.pixel_surface_areas(coarse)[0, 0].to_value(u.m**2), 1e-6)
++
++    def test_the_surface_stops_short_of_a_full_hemisphere(self):
++        smap = full_disc()
++        radius = smap.rsun_meters.to_value(u.m)
++        total = sunpy.map.pixel_surface_areas(smap).sum().to_value(u.m**2)
++        assert total < 2 * np.pi * radius**2
++        assert_relative(total, visible_cap(smap).to_value(u.m**2), 1e-9)
++
++
++class TestTiling:
++    @pytest.mark.parametrize(("shape", "scale"),
++                             [((64, 64), 40.0), ((80, 80), 35.0), ((51, 51), 55.0)])
++    def test_a_map_of_the_whole_disc_tiles_the_visible_surface(self, shape, scale):
++        smap = full_disc(shape=shape, scale=scale)
++        assert_relative(sunpy.map.pixel_surface_areas(smap).sum().to_value(u.m**2),
++                        visible_cap(smap).to_value(u.m**2), 1e-9)
++
++    @pytest.mark.parametrize("rotation", [13.0, 45.0, 137.0])
++    def test_tiling_survives_a_rotated_grid(self, rotation):
++        smap = full_disc(shape=(64, 64), scale=45.0, rotation=rotation)
++        assert_relative(sunpy.map.pixel_surface_areas(smap).sum().to_value(u.m**2),
++                        visible_cap(smap).to_value(u.m**2), 1e-9)
++
++    @pytest.mark.parametrize("centre", [(300.0, -200.0), (-350.0, 250.0),
++                                        (400.0, 0.0), (0.0, -380.0)])
++    def test_tiling_survives_an_off_centre_reference_pixel(self, centre):
++        smap = full_disc(shape=(72, 72), scale=40.0, centre=centre)
++        assert_relative(sunpy.map.pixel_surface_areas(smap).sum().to_value(u.m**2),
++                        visible_cap(smap).to_value(u.m**2), 1e-9)
++
++    @pytest.mark.parametrize("body", ["mercury", "venus", "mars", "jupiter"])
++    def test_tiling_holds_for_other_observers(self, body):
++        watcher = get_body_heliographic_stonyhurst(body, OBSTIME)
++        smap = full_disc(shape=(48, 48), scale=4000.0, observer=watcher)
++        assert_relative(sunpy.map.pixel_surface_areas(smap).sum().to_value(u.m**2),
++                        visible_cap(smap).to_value(u.m**2), 1e-9)
++
++
++class TestVisibilityFractions:
++    @pytest.mark.parametrize(("shape", "scale"), [((12, 30), 80.0), ((7, 19), 90.0),
++                                              ((1, 8), 50.0), ((23, 5), 120.0)])
++    def test_shape_follows_the_data(self, shape, scale):
++        smap = build(shape=shape, scale=scale)
++        assert shares(smap).shape == smap.data.shape
++
++    @pytest.mark.parametrize("centre", [(0.0, 0.0), (600.0, 300.0), (-700.0, -200.0)])
++    def test_a_pixel_on_the_disc_is_fully_visible(self, centre):
++        assert shares(single(centre))[0, 0] == 1.0
++
++    @pytest.mark.parametrize("centre", [(1400.0, 0.0), (-1400.0, 0.0), (0.0, 1400.0)])
++    def test_a_pixel_off_the_disc_is_not_visible_at_all(self, centre):
++        assert shares(single(centre))[0, 0] == 0.0
++
++    @pytest.mark.parametrize("centre", [(972.0, 0.0), (0.0, -972.0), (690.0, 690.0)])
++    def test_a_pixel_the_limb_crosses_is_partly_visible(self, centre):
++        assert 0.0 < shares(single(centre, scale=30.0))[0, 0] < 1.0
++
++    @pytest.mark.parametrize(("centre", "scale"),
++                             [((972.0, 0.0), 30.0), ((0.0, -972.0), 30.0),
++                              ((687.31, 687.31), 30.0), ((975.5, 0.0), 20.0),
++                              ((960.0, -250.0), 60.0)])
++    def test_the_share_a_limb_pixel_reports_is_the_share_that_reaches_the_sun(self, centre, scale):
++        smap = single(centre, scale=scale)
++        assert_relative(shares(smap)[0, 0], sampled_visible_share(smap), 0.003)
++
++    @pytest.mark.parametrize(("shape", "scale"), [((64, 64), 40.0), ((40, 40), 70.0),
++                                                  ((96, 96), 28.0), ((51, 51), 55.0)])
++    def test_fractions_weight_the_map_down_to_the_disc(self, shape, scale):
++        smap = full_disc(shape=shape, scale=scale)
++        fractions = shares(smap)
++        solid = sunpy.map.pixel_solid_angles(smap)
++        assert_relative((fractions * solid).sum().to_value(u.sr),
++                        disc_solid_angle(smap).to_value(u.sr), 1e-9)
++
++    def test_a_map_of_the_whole_disc_has_partly_visible_pixels(self):
++        fractions = shares(full_disc())
++        assert ((fractions > 0.0) & (fractions < 1.0)).sum() > 0
++
++    def test_fractions_never_leave_the_unit_interval(self):
++        fractions = shares(full_disc())
++        assert bool(((fractions >= 0.0) & (fractions <= 1.0)).all())
++
++
++class TestRegions:
++    @pytest.mark.parametrize(("measure", "unit"),
++                             [("observed_area", u.sr), ("corrected_area", u.m**2)])
++    def test_no_region_means_every_pixel(self, measure, unit):
++        smap = full_disc(shape=(40, 40), scale=60.0)
++        everything = np.ones(smap.data.shape, dtype=bool)
++        half = box(smap.data.shape, slice(None), slice(20, None))
++        area = getattr(sunpy.map, measure)
++        assert_relative(area(smap, everything).to_value(unit), area(smap).to_value(unit), 1e-12)
++        assert area(smap).to_value(unit) > area(smap, half).to_value(unit)
++
++    @pytest.mark.parametrize(("rows", "columns"),
++                             [(slice(30, 34), slice(30, 34)), (slice(2, 9), slice(50, 60)),
++                              (slice(None), slice(None)), (slice(44, 45), slice(20, 21))])
++    def test_a_region_selects_the_pixels_marked_true(self, rows, columns):
++        smap = full_disc()
++        region = box(smap.data.shape, rows, columns)
++        chosen = sunpy.map.pixel_surface_areas(smap)[region].sum()
++        assert_relative(sunpy.map.corrected_area(smap, region).to_value(u.m**2),
++                        chosen.to_value(u.m**2), 1e-12)
++
++    def test_disjoint_regions_add_up(self):
++        smap = full_disc()
++        first = box(smap.data.shape, slice(20, 30), slice(20, 30))
++        second = box(smap.data.shape, slice(40, 50), slice(30, 45))
++        total = sunpy.map.corrected_area(smap, first) + sunpy.map.corrected_area(smap, second)
++        assert_relative(sunpy.map.corrected_area(smap, first | second).to_value(u.m**2),
++                        total.to_value(u.m**2), 1e-12)
++
++    def test_an_empty_region_covers_nothing(self):
++        smap = full_disc()
++        empty = np.zeros(smap.data.shape, dtype=bool)
++        assert sunpy.map.corrected_area(smap, empty).to_value(u.m**2) == 0.0
++        assert sunpy.map.observed_area(smap, empty).to_value(u.sr) == 0.0
++
++    @pytest.mark.parametrize("measure", ["corrected_area", "observed_area"])
++    @pytest.mark.parametrize("container", [
++        [[True] * 20 for _ in range(20)],
++        tuple(tuple([True] * 20) for _ in range(20)),
++    ])
++    def test_a_region_that_is_not_an_array_is_rejected(self, measure, container):
++        smap = full_disc(shape=(20, 20), scale=100.0)
++        with pytest.raises(ValueError):
++            getattr(sunpy.map, measure)(smap, container)
++
++    @pytest.mark.parametrize("measure", ["corrected_area", "observed_area"])
++    @pytest.mark.parametrize("values", [np.zeros((20, 20), dtype=int),
++                                        np.ones((20, 20), dtype=int),
++                                        np.full((20, 20), 0.5),
++                                        np.ones((20, 20), dtype=np.uint8)])
++    def test_a_region_that_is_not_boolean_is_rejected(self, measure, values):
++        smap = full_disc(shape=(20, 20), scale=100.0)
++        with pytest.raises(ValueError):
++            getattr(sunpy.map, measure)(smap, values)
++
++    @pytest.mark.parametrize("measure", ["corrected_area", "observed_area"])
++    @pytest.mark.parametrize("shape", [(5, 5), (10, 40), (40, 10), (20, 21), (400,), (1, 400)])
++    def test_a_region_of_the_wrong_shape_is_rejected(self, measure, shape):
++        smap = full_disc(shape=(20, 20), scale=100.0)
++        with pytest.raises(ValueError):
++            getattr(sunpy.map, measure)(smap, np.ones(shape, dtype=bool))
++
++    def test_a_mask_moves_every_regional_measure(self):
++        plain = full_disc(shape=(32, 32), scale=60.0)
++        masked = full_disc(shape=(32, 32), scale=60.0)
++        flags = np.zeros(masked.data.shape, dtype=bool)
++        flags[:, :16] = True
++        masked.mask = flags
++        kept = box(plain.data.shape, slice(None), slice(16, None))
++        assert_relative(sunpy.map.observed_area(masked).to_value(u.sr),
++                        sunpy.map.observed_area(plain, kept).to_value(u.sr), 1e-12)
++        assert_relative(sunpy.map.corrected_area(masked).to_value(u.m**2),
++                        sunpy.map.corrected_area(plain, kept).to_value(u.m**2), 1e-12)
++        assert_close(np.asarray(sunpy.map.pixel_visibility_fractions(masked))[:, 16:],
++                     np.asarray(sunpy.map.pixel_visibility_fractions(plain))[:, 16:], rtol=1e-12)
++
++    def test_masked_pixels_are_left_out(self):
++        smap = full_disc(shape=(32, 32), scale=60.0)
++        whole = sunpy.map.corrected_area(smap)
++        masked = full_disc(shape=(32, 32), scale=60.0)
++        flags = np.zeros(masked.data.shape, dtype=bool)
++        flags[:16] = True
++        masked.mask = flags
++        kept = sunpy.map.corrected_area(masked)
++        assert kept < whole
++        assert_relative(kept.to_value(u.m**2),
++                        sunpy.map.pixel_surface_areas(smap)[16:].sum().to_value(u.m**2), 1e-12)
++
++    def test_a_mask_narrows_an_explicit_region(self):
++        smap = full_disc(shape=(32, 32), scale=60.0)
++        region = box(smap.data.shape, slice(None), slice(None))
++        flags = np.zeros(smap.data.shape, dtype=bool)
++        flags[:, :16] = True
++        smap.mask = flags
++        assert_relative(sunpy.map.corrected_area(smap, region).to_value(u.m**2),
++                        sunpy.map.pixel_surface_areas(smap)[:, 16:].sum().to_value(u.m**2), 1e-12)
++        assert_relative(sunpy.map.observed_area(smap, region).to_value(u.sr),
++                        sunpy.map.pixel_solid_angles(smap)[:, 16:].sum().to_value(u.sr), 1e-12)
++
++    @pytest.mark.parametrize(("rows", "columns"),
++                             [(slice(None), slice(8, 24)), (slice(4, 28), slice(None)),
++                              (slice(None), slice(None))])
++    def test_a_mask_narrows_an_explicit_region_for_observed_area(self, rows, columns):
++        smap = full_disc(shape=(32, 32), scale=60.0)
++        flags = np.zeros(smap.data.shape, dtype=bool)
++        flags[:, :16] = True
++        smap.mask = flags
++        region = box(smap.data.shape, rows, columns)
++        both = region & ~flags
++        assert_relative(sunpy.map.observed_area(smap, region).to_value(u.sr),
++                        sunpy.map.pixel_solid_angles(smap)[both].sum().to_value(u.sr), 1e-12)
++        assert_relative(sunpy.map.corrected_area(smap, region).to_value(u.m**2),
++                        sunpy.map.pixel_surface_areas(smap)[both].sum().to_value(u.m**2), 1e-12)
++
++    @pytest.mark.parametrize(("rows", "columns"),
++                             [(slice(10, 20), slice(10, 25)), (slice(None), slice(None)),
++                              (slice(0, 1), slice(0, 1)), (slice(55, 64), slice(55, 64))])
++    def test_observed_area_sums_the_angular_areas(self, rows, columns):
++        smap = full_disc()
++        region = box(smap.data.shape, rows, columns)
++        expected = sunpy.map.pixel_solid_angles(smap)[region].sum()
++        assert_relative(sunpy.map.observed_area(smap, region).to_value(u.sr),
++                        expected.to_value(u.sr), 1e-12)
++
++class TestEdgeCases:
++    @pytest.mark.parametrize("measure", MAP_MEASURES)
++    @pytest.mark.parametrize("other", ["heliographic_map", "carrington_map", "radial_map", "celestial_map",
++                              "galactic_map"])
++    def test_a_map_in_another_frame_is_rejected(self, measure, other):
++        with pytest.raises(ValueError):
++            getattr(sunpy.map, measure)(globals()[other]())
++
++    @pytest.mark.parametrize(("shape", "scale"), [((12, 12), 40.0), ((9, 9), 90.0),
++                                                  ((21, 21), 25.0)])
++    def test_the_axis_order_does_not_change_what_a_map_measures(self, shape, scale):
++        plain = build(shape=shape, scale=scale)
++        swapped = swapped_axes_map(shape=shape, scale=scale)
++        assert_close(sunpy.map.pixel_surface_areas(swapped).to_value(u.m**2),
++                     sunpy.map.pixel_surface_areas(plain).to_value(u.m**2).T, rtol=1e-12)
++        assert_close(sunpy.map.pixel_solid_angles(swapped).to_value(u.sr),
++                     sunpy.map.pixel_solid_angles(plain).to_value(u.sr).T, rtol=1e-12)
++        assert_close(np.asarray(sunpy.map.pixel_visibility_fractions(swapped)),
++                     np.asarray(sunpy.map.pixel_visibility_fractions(plain)).T, rtol=1e-12)
++        assert_relative(sunpy.map.corrected_area(swapped).to_value(u.m**2),
++                        sunpy.map.corrected_area(plain).to_value(u.m**2), 1e-12)
++        assert_relative(sunpy.map.observed_area(swapped).to_value(u.sr),
++                        sunpy.map.observed_area(plain).to_value(u.sr), 1e-12)
++
++    def test_a_single_pixel_map_works(self):
++        smap = single((0.0, 0.0))
++        assert sunpy.map.pixel_surface_areas(smap).shape == (1, 1)
++        assert sunpy.map.pixel_surface_areas(smap)[0, 0].to_value(u.m**2) > 0
++
++    @pytest.mark.parametrize(("shape", "scale"), [((1, 32), 60.0), ((32, 1), 60.0),
++                                                  ((1, 1), 60.0), ((1, 9), 200.0)])
++    def test_a_single_row_map_works(self, shape, scale):
++        smap = build(shape=shape, scale=scale)
++        areas = sunpy.map.pixel_surface_areas(smap)
++        assert areas.shape == shape
++        assert_relative(sunpy.map.corrected_area(smap).to_value(u.m**2),
++                        areas.to_value(u.m**2).sum(), 1e-12)
++        assert np.all(np.isfinite(areas.to_value(u.m**2)))
++
++    @pytest.mark.parametrize("dtype", [int, np.int16, np.uint8, np.float32, bool])
++    def test_integer_data_is_handled(self, dtype):
++        smap = build(shape=(8, 8), scale=100.0, data=np.zeros((8, 8), dtype=dtype))
++        plain = build(shape=(8, 8), scale=100.0)
++        assert_close(sunpy.map.pixel_surface_areas(smap).to_value(u.m**2),
++                     sunpy.map.pixel_surface_areas(plain).to_value(u.m**2), rtol=0)
++
++    def test_data_that_is_not_finite_does_not_matter(self):
++        data = np.full((8, 8), np.nan)
++        smap = build(shape=(8, 8), scale=100.0, data=data)
++        assert np.isfinite(sunpy.map.pixel_surface_areas(smap).value).all()
++
++    def test_measures_return_quantities(self):
++        smap = build(shape=(8, 8), scale=100.0)
++        assert isinstance(sunpy.map.pixel_solid_angles(smap), u.Quantity)
++        assert isinstance(sunpy.map.pixel_surface_areas(smap), u.Quantity)
++        assert isinstance(sunpy.map.observed_area(smap), u.Quantity)
++        assert isinstance(sunpy.map.corrected_area(smap), u.Quantity)
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..d39ba4fc5
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,71 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++
++cd "$(dirname "$0")"
++
++NEW_TESTS="sunpy/map/tests/test_solar_areas_47fcdf.py"
++
++# The area measures live in sunpy.map and sunpy.coordinates.utils, so the
++# regression run covers those two packages rather than all of sunpy.
++SCOPE="sunpy/map sunpy/coordinates"
++
++# A few tests in those packages fetch data over the network when they run, so
++# they cannot pass without internet access. None of them touch the area
++# measures, and every other test in the three packages still runs.
++NEEDS_NETWORK=(
++  --ignore=sunpy/map/tests/test_reproject_to.py
++  --deselect sunpy/map/tests/test_mapbase.py::test_resample_rotated_map_cd
++  --deselect sunpy/map/tests/test_mapbase.py::test_resample_rotated_map_pc
++  --deselect sunpy/coordinates/tests/test_metaframes.py::test_rotatedsun_transforms
++  --deselect sunpy/coordinates/tests/test_offset_frame.py::test_transform
++)
++
++if [ -n "$OUTPUT_PATH" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")"
++  JUNIT_ARG="--junitxml=$OUTPUT_PATH"
++else
++  JUNIT_ARG=""
++fi
++
++RUN_LOG="$(mktemp)"
++trap 'rm -f "$RUN_LOG"' EXIT
++
++if [ "$MODE" = "new" ]; then
++  python -m pytest "$NEW_TESTS" -p no:cacheprovider $JUNIT_ARG 2>&1 | tee "$RUN_LOG"
++  EXIT_CODE=${PIPESTATUS[0]}
++else
++  python -m pytest $SCOPE --ignore="$NEW_TESTS" "${NEEDS_NETWORK[@]}" \
++    -p no:cacheprovider $JUNIT_ARG 2>&1 | tee "$RUN_LOG"
++  EXIT_CODE=${PIPESTATUS[0]}
++fi
++
++# pytest can fail before it writes a single result, for instance when the
++# interpreter or collection breaks. Carry its own output into the report so the
++# cause is visible rather than replaced by a generic message.
++if [ -n "$OUTPUT_PATH" ] && ! grep -q '<testcase' "$OUTPUT_PATH" 2>/dev/null; then
++  DETAIL="$(tail -c 8000 "$RUN_LOG" \
++    | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' \
++    | tr -d '\000-\010\013\014\016-\037')"
++  {
++    printf '<?xml version="1.0" encoding="utf-8"?>\n'
++    printf '<testsuites><testsuite name="pytest" errors="1" failures="0" tests="1" time="0">\n'
++    printf '<testcase classname="test_solar_areas" name="collection" time="0">\n'
++    printf '<error message="pytest produced no results">pytest exited %s before writing any result.\n' "$EXIT_CODE"
++    printf '%s\n' "$DETAIL"
++    printf '</error></testcase></testsuite></testsuites>\n'
++  } > "$OUTPUT_PATH"
++fi
++
++exit $EXIT_CODE

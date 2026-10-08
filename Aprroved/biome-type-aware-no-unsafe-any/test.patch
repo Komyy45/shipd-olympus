@@ -1,0 +1,1321 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000000..0094d6420f
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,139 @@
++#!/usr/bin/env bash
++# Test runner for the no-unsafe-any nursery lint rules.
++#
++# Usage: test.sh [--output_path <file>] [base|new]
++#
++#   base - run a stable subset of pre-existing sibling specs as a regression
++#          baseline (none of the new no-unsafe-any specs).
++#   new  - run only the new no-unsafe-any specs, one filter per rule.
++#
++# When --output_path is given, a JUnit XML report with one entry per test is
++# written there.
++set -uo pipefail
++
++mode="new"
++output_path=""
++
++while [ $# -gt 0 ]; do
++    case "$1" in
++        --output_path)
++            output_path="${2:-}"
++            shift 2
++            ;;
++        --output_path=*)
++            output_path="${1#*=}"
++            shift
++            ;;
++        base | new)
++            mode="$1"
++            shift
++            ;;
++        *)
++            # Ignore unrecognized arguments rather than aborting.
++            shift
++            ;;
++    esac
++done
++
++# Snake-case spec-test names for the five rules under test. The spec-test
++# harness derives these from each rule's directory name.
++rules=(
++    no_unsafe_member_access
++    no_unsafe_call
++    no_unsafe_return
++    no_unsafe_argument
++    no_unsafe_assignment
++)
++
++# Compare against the committed snapshots without rewriting them, so a missing
++# implementation fails deterministically instead of silently updating.
++export INSTA_UPDATE=no
++
++raw_output="$(mktemp)"
++trap 'rm -f "$raw_output"' EXIT
++
++status=0
++
++case "$mode" in
++    base)
++        # Run a stable subset of pre-existing sibling specs as a regression
++        # baseline. This is a different set than new mode (none of the new rules
++        # are included) and avoids unrelated specs that are flaky in some
++        # environments. One filter per rule to sidestep libtest AND semantics.
++        base_rules=(
++            no_unsafe_plus_operands
++            no_unsafe_finally
++            no_unsafe_optional_chaining
++        )
++        for rule in "${base_rules[@]}"; do
++            cargo test -p biome_js_analyze --test spec_tests -- "$rule" 2>&1 | tee -a "$raw_output"
++            if [ "${PIPESTATUS[0]}" -ne 0 ]; then
++                status=1
++            fi
++        done
++        ;;
++    new)
++        # Run one filter per rule. Passing several filters at once is combined
++        # with AND by some libtest versions and would select nothing, so each
++        # rule's specs are selected on their own and the output is collected.
++        for rule in "${rules[@]}"; do
++            cargo test -p biome_js_analyze --test spec_tests -- "$rule" 2>&1 | tee -a "$raw_output"
++            if [ "${PIPESTATUS[0]}" -ne 0 ]; then
++                status=1
++            fi
++        done
++
++        # Beyond the analyzer, the rules must be integrated into the
++        # configuration subsystem: each name has to resolve to a known nursery
++        # rule. This exercises the configuration crate rather than the analyzer.
++        cargo test -p biome_configuration --test no_unsafe_any_rules 2>&1 | tee -a "$raw_output"
++        if [ "${PIPESTATUS[0]}" -ne 0 ]; then
++            status=1
++        fi
++        ;;
++esac
++
++if [ -n "$output_path" ]; then
++    mkdir -p "$(dirname "$output_path")"
++    awk -v suite="biome_js_analyze::spec_tests::$mode" '
++        # A per-test line looks like: test <name> ... <ok|FAILED|ignored>
++        $1 == "test" && $(NF - 1) == "..." {
++            name = $2
++            result = $NF
++            names[++count] = name
++            results[count] = result
++            if (result == "FAILED") failures++
++            else if (result == "ignored") skipped++
++        }
++        END {
++            print "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
++            printf "<testsuites>\n"
++            printf "  <testsuite name=\"%s\" tests=\"%d\" failures=\"%d\" errors=\"0\" skipped=\"%d\">\n", \
++                suite, count, failures + 0, skipped + 0
++            for (i = 1; i <= count; i++) {
++                full = names[i]
++                classname = full
++                testname = full
++                pos = 0
++                for (j = length(full) - 1; j >= 1; j--) {
++                    if (substr(full, j, 2) == "::") { pos = j; break }
++                }
++                if (pos > 0) {
++                    classname = substr(full, 1, pos - 1)
++                    testname = substr(full, pos + 2)
++                }
++                if (results[i] == "FAILED") {
++                    printf "    <testcase classname=\"%s\" name=\"%s\"><failure message=\"test failed\"/></testcase>\n", classname, testname
++                } else if (results[i] == "ignored") {
++                    printf "    <testcase classname=\"%s\" name=\"%s\"><skipped/></testcase>\n", classname, testname
++                } else {
++                    printf "    <testcase classname=\"%s\" name=\"%s\"/>\n", classname, testname
++                }
++            }
++            printf "  </testsuite>\n"
++            printf "</testsuites>\n"
++        }
++    ' "$raw_output" > "$output_path"
++fi
++
++exit "$status"
+diff --git a/crates/biome_configuration/tests/no_unsafe_any_rules.rs b/crates/biome_configuration/tests/no_unsafe_any_rules.rs
+new file mode 100644
+index 0000000000..8d61d77c25
+--- /dev/null
++++ b/crates/biome_configuration/tests/no_unsafe_any_rules.rs
+@@ -0,0 +1,26 @@
++use biome_configuration::analyzer::linter::{RuleGroup, RuleName};
++use std::str::FromStr;
++
++/// The five no-unsafe-any rules must be registered on the configuration surface,
++/// so each name resolves to a known rule in the nursery group. Before the rules
++/// are wired into the configuration, `RuleName::from_str` returns an error for
++/// these names and this fails.
++#[test]
++fn no_unsafe_any_rules_are_registered_in_the_nursery_group() {
++    for name in [
++        "noUnsafeMemberAccess",
++        "noUnsafeCall",
++        "noUnsafeReturn",
++        "noUnsafeArgument",
++        "noUnsafeAssignment",
++    ] {
++        let rule = RuleName::from_str(name)
++            .unwrap_or_else(|_| panic!("`{name}` should be a recognized rule name"));
++
++        assert_eq!(
++            rule.group(),
++            RuleGroup::Nursery,
++            "`{name}` should belong to the nursery group",
++        );
++    }
++}
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/invalid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/invalid_e0feac.ts
+new file mode 100644
+index 0000000000..2ec0fc9c00
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/invalid_e0feac.ts
+@@ -0,0 +1,22 @@
++/* should generate diagnostics */
++
++declare const value: any;
++
++function single(parameter: string) {}
++single(value);
++
++function multiple(first: number, second: string) {}
++multiple(value, value);
++
++function rest(...parameters: number[]) {}
++rest(1, value, 3);
++
++function mixed(first: boolean, ...rest: string[]) {}
++mixed(true, value, value);
++
++declare const Box: new (size: number) => object;
++new Box(value);
++
++declare const numbers: number[];
++function beforeSpread(label: string, ...counts: number[]) {}
++beforeSpread(value, ...numbers);
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/invalid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/invalid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..8efbf8a908
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/invalid_e0feac.ts.snap
+@@ -0,0 +1,175 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: invalid_e0feac.ts
++---
++# Input
++```ts
++/* should generate diagnostics */
++
++declare const value: any;
++
++function single(parameter: string) {}
++single(value);
++
++function multiple(first: number, second: string) {}
++multiple(value, value);
++
++function rest(...parameters: number[]) {}
++rest(1, value, 3);
++
++function mixed(first: boolean, ...rest: string[]) {}
++mixed(true, value, value);
++
++declare const Box: new (size: number) => object;
++new Box(value);
++
++declare const numbers: number[];
++function beforeSpread(label: string, ...counts: number[]) {}
++beforeSpread(value, ...numbers);
++
++```
++
++# Diagnostics
++```
++invalid_e0feac.ts:6:8 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++    5 │ function single(parameter: string) {}
++  > 6 │ single(value);
++      │        ^^^^^
++    7 │ 
++    8 │ function multiple(first: number, second: string) {}
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:9:10 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++     8 │ function multiple(first: number, second: string) {}
++   > 9 │ multiple(value, value);
++       │          ^^^^^
++    10 │ 
++    11 │ function rest(...parameters: number[]) {}
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:9:17 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++     8 │ function multiple(first: number, second: string) {}
++   > 9 │ multiple(value, value);
++       │                 ^^^^^
++    10 │ 
++    11 │ function rest(...parameters: number[]) {}
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:12:9 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++    11 │ function rest(...parameters: number[]) {}
++  > 12 │ rest(1, value, 3);
++       │         ^^^^^
++    13 │ 
++    14 │ function mixed(first: boolean, ...rest: string[]) {}
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:15:13 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++    14 │ function mixed(first: boolean, ...rest: string[]) {}
++  > 15 │ mixed(true, value, value);
++       │             ^^^^^
++    16 │ 
++    17 │ declare const Box: new (size: number) => object;
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:15:20 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++    14 │ function mixed(first: boolean, ...rest: string[]) {}
++  > 15 │ mixed(true, value, value);
++       │                    ^^^^^
++    16 │ 
++    17 │ declare const Box: new (size: number) => object;
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:18:9 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++    17 │ declare const Box: new (size: number) => object;
++  > 18 │ new Box(value);
++       │         ^^^^^
++    19 │ 
++    20 │ declare const numbers: number[];
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:22:14 lint/nursery/noUnsafeArgument ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe argument typed any passed to a parameter with a more specific type.
++  
++    20 │ declare const numbers: number[];
++    21 │ function beforeSpread(label: string, ...counts: number[]) {}
++  > 22 │ beforeSpread(value, ...numbers);
++       │              ^^^^^
++    23 │ 
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/valid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/valid_e0feac.ts
+new file mode 100644
+index 0000000000..f98c1243ca
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/valid_e0feac.ts
+@@ -0,0 +1,30 @@
++/* should not generate diagnostics */
++
++declare const value: any;
++declare const text: string;
++
++// The parameter is `any`, so passing `any` changes nothing.
++function acceptsAny(parameter: any) {}
++acceptsAny(value);
++
++// The parameter is `unknown`, which safely accepts anything.
++function acceptsUnknown(parameter: unknown) {}
++acceptsUnknown(value);
++
++// A typed argument passed to a typed parameter is fine.
++function acceptsString(parameter: string) {}
++acceptsString(text);
++
++// Rest parameter typed `any[]`.
++function restAny(...parameters: any[]) {}
++restAny(value, value);
++
++// Spreading a typed array into matching parameters is fine.
++declare const counts: number[];
++function takesNumbers(...parameters: number[]) {}
++takesNumbers(...counts);
++
++// The parameter has no annotation, so its type is the internal unknown fallback
++// rather than something more specific, and passing `any` is not reported.
++function inferredParameter(parameter) {}
++inferredParameter(value);
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/valid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/valid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..edc63be3ee
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeArgument/valid_e0feac.ts.snap
+@@ -0,0 +1,38 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: valid_e0feac.ts
++---
++# Input
++```ts
++/* should not generate diagnostics */
++
++declare const value: any;
++declare const text: string;
++
++// The parameter is `any`, so passing `any` changes nothing.
++function acceptsAny(parameter: any) {}
++acceptsAny(value);
++
++// The parameter is `unknown`, which safely accepts anything.
++function acceptsUnknown(parameter: unknown) {}
++acceptsUnknown(value);
++
++// A typed argument passed to a typed parameter is fine.
++function acceptsString(parameter: string) {}
++acceptsString(text);
++
++// Rest parameter typed `any[]`.
++function restAny(...parameters: any[]) {}
++restAny(value, value);
++
++// Spreading a typed array into matching parameters is fine.
++declare const counts: number[];
++function takesNumbers(...parameters: number[]) {}
++takesNumbers(...counts);
++
++// The parameter has no annotation, so its type is the internal unknown fallback
++// rather than something more specific, and passing `any` is not reported.
++function inferredParameter(parameter) {}
++inferredParameter(value);
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/invalid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/invalid_e0feac.ts
+new file mode 100644
+index 0000000000..aea4a2d641
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/invalid_e0feac.ts
+@@ -0,0 +1,15 @@
++/* should generate diagnostics */
++
++declare const value: any;
++
++const text: string = value;
++
++let count = 0;
++count = value;
++
++function inParameter(parameter: any) {
++    const flag: boolean = parameter;
++}
++
++let total: number;
++total = value;
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/invalid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/invalid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..9e2ae8a62c
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/invalid_e0feac.ts.snap
+@@ -0,0 +1,96 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: invalid_e0feac.ts
++---
++# Input
++```ts
++/* should generate diagnostics */
++
++declare const value: any;
++
++const text: string = value;
++
++let count = 0;
++count = value;
++
++function inParameter(parameter: any) {
++    const flag: boolean = parameter;
++}
++
++let total: number;
++total = value;
++
++```
++
++# Diagnostics
++```
++invalid_e0feac.ts:5:22 lint/nursery/noUnsafeAssignment ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe assignment of a value typed any to a more specific type.
++  
++    3 │ declare const value: any;
++    4 │ 
++  > 5 │ const text: string = value;
++      │                      ^^^^^
++    6 │ 
++    7 │ let count = 0;
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:8:9 lint/nursery/noUnsafeAssignment ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe assignment of a value typed any to a more specific type.
++  
++     7 │ let count = 0;
++   > 8 │ count = value;
++       │         ^^^^^
++     9 │ 
++    10 │ function inParameter(parameter: any) {
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:11:27 lint/nursery/noUnsafeAssignment ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe assignment of a value typed any to a more specific type.
++  
++    10 │ function inParameter(parameter: any) {
++  > 11 │     const flag: boolean = parameter;
++       │                           ^^^^^^^^^
++    12 │ }
++    13 │ 
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:15:9 lint/nursery/noUnsafeAssignment ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe assignment of a value typed any to a more specific type.
++  
++    14 │ let total: number;
++  > 15 │ total = value;
++       │         ^^^^^
++    16 │ 
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/valid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/valid_e0feac.ts
+new file mode 100644
+index 0000000000..631547cd67
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/valid_e0feac.ts
+@@ -0,0 +1,26 @@
++/* should not generate diagnostics */
++
++declare const value: any;
++
++// The target is `any`, so nothing is relabeled.
++const passthrough: any = value;
++
++let loose: any;
++loose = value;
++
++// A typed value assigned to a typed target is fine.
++declare const text: string;
++const copy: string = text;
++
++// Compound assignment coerces rather than relabeling.
++let message = "";
++message += value;
++
++// Assigning an explicit `unknown` is safe; `unknown` is not `any`.
++declare const unknownValue: unknown;
++const fromUnknown: string = unknownValue;
++
++// The target has no annotation, so its type is the internal unknown fallback
++// rather than something more specific, and assigning `any` is not reported.
++let inferredTarget;
++inferredTarget = value;
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/valid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/valid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..8a55da9642
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeAssignment/valid_e0feac.ts.snap
+@@ -0,0 +1,34 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: valid_e0feac.ts
++---
++# Input
++```ts
++/* should not generate diagnostics */
++
++declare const value: any;
++
++// The target is `any`, so nothing is relabeled.
++const passthrough: any = value;
++
++let loose: any;
++loose = value;
++
++// A typed value assigned to a typed target is fine.
++declare const text: string;
++const copy: string = text;
++
++// Compound assignment coerces rather than relabeling.
++let message = "";
++message += value;
++
++// Assigning an explicit `unknown` is safe; `unknown` is not `any`.
++declare const unknownValue: unknown;
++const fromUnknown: string = unknownValue;
++
++// The target has no annotation, so its type is the internal unknown fallback
++// rather than something more specific, and assigning `any` is not reported.
++let inferredTarget;
++inferredTarget = value;
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/invalid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/invalid_e0feac.ts
+new file mode 100644
+index 0000000000..d58edd5226
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/invalid_e0feac.ts
+@@ -0,0 +1,18 @@
++/* should generate diagnostics */
++
++declare const value: any;
++
++value();
++
++value(1, 2, 3);
++
++new value();
++
++value`template`;
++
++function fromParameter(callback: any) {
++    callback();
++}
++
++declare const holder: { method: any };
++holder.method();
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/invalid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/invalid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..2d280603d5
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/invalid_e0feac.ts.snap
+@@ -0,0 +1,138 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: invalid_e0feac.ts
++---
++# Input
++```ts
++/* should generate diagnostics */
++
++declare const value: any;
++
++value();
++
++value(1, 2, 3);
++
++new value();
++
++value`template`;
++
++function fromParameter(callback: any) {
++    callback();
++}
++
++declare const holder: { method: any };
++holder.method();
++
++```
++
++# Diagnostics
++```
++invalid_e0feac.ts:5:1 lint/nursery/noUnsafeCall ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe call of a value typed any.
++  
++    3 │ declare const value: any;
++    4 │ 
++  > 5 │ value();
++      │ ^^^^^
++    6 │ 
++    7 │ value(1, 2, 3);
++  
++  i Give the callee a callable type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:7:1 lint/nursery/noUnsafeCall ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe call of a value typed any.
++  
++    5 │ value();
++    6 │ 
++  > 7 │ value(1, 2, 3);
++      │ ^^^^^
++    8 │ 
++    9 │ new value();
++  
++  i Give the callee a callable type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:9:5 lint/nursery/noUnsafeCall ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe construction of a value typed any.
++  
++     7 │ value(1, 2, 3);
++     8 │ 
++   > 9 │ new value();
++       │     ^^^^^
++    10 │ 
++    11 │ value`template`;
++  
++  i Give the callee a callable type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:11:1 lint/nursery/noUnsafeCall ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe tagged template invocation of a value typed any.
++  
++     9 │ new value();
++    10 │ 
++  > 11 │ value`template`;
++       │ ^^^^^
++    12 │ 
++    13 │ function fromParameter(callback: any) {
++  
++  i Give the callee a callable type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:14:5 lint/nursery/noUnsafeCall ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe call of a value typed any.
++  
++    13 │ function fromParameter(callback: any) {
++  > 14 │     callback();
++       │     ^^^^^^^^
++    15 │ }
++    16 │ 
++  
++  i Give the callee a callable type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:18:1 lint/nursery/noUnsafeCall ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe call of a value typed any.
++  
++    17 │ declare const holder: { method: any };
++  > 18 │ holder.method();
++       │ ^^^^^^^^^^^^^
++    19 │ 
++  
++  i Give the callee a callable type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/valid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/valid_e0feac.ts
+new file mode 100644
+index 0000000000..6b715a68c0
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/valid_e0feac.ts
+@@ -0,0 +1,24 @@
++/* should not generate diagnostics */
++
++declare const fn: () => void;
++fn();
++
++declare const Ctor: new () => object;
++new Ctor();
++
++declare const tag: (strings: TemplateStringsArray) => string;
++tag`template`;
++
++// Calling an explicit `unknown` is not an unsafe call; `unknown` is not `any`.
++declare const unknownValue: unknown;
++unknownValue();
++
++function fromTypedParameter(callback: () => number) {
++    callback();
++}
++
++// An unannotated parameter is the internal unknown fallback, not `any`, so
++// calling it is not reported.
++function fromInferredUnknown(callback) {
++    callback();
++}
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/valid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/valid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..6afeba1fb9
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeCall/valid_e0feac.ts.snap
+@@ -0,0 +1,32 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: valid_e0feac.ts
++---
++# Input
++```ts
++/* should not generate diagnostics */
++
++declare const fn: () => void;
++fn();
++
++declare const Ctor: new () => object;
++new Ctor();
++
++declare const tag: (strings: TemplateStringsArray) => string;
++tag`template`;
++
++// Calling an explicit `unknown` is not an unsafe call; `unknown` is not `any`.
++declare const unknownValue: unknown;
++unknownValue();
++
++function fromTypedParameter(callback: () => number) {
++    callback();
++}
++
++// An unannotated parameter is the internal unknown fallback, not `any`, so
++// calling it is not reported.
++function fromInferredUnknown(callback) {
++    callback();
++}
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/invalid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/invalid_e0feac.ts
+new file mode 100644
+index 0000000000..adf58b48af
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/invalid_e0feac.ts
+@@ -0,0 +1,17 @@
++/* should generate diagnostics */
++
++declare const value: any;
++
++value.property;
++
++value["property"];
++
++value?.property;
++
++function fromParameter(parameter: any) {
++    return parameter.field;
++}
++
++declare const key: any;
++declare const record: Record<string, number>;
++record[key];
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/invalid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/invalid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..e4860b9881
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/invalid_e0feac.ts.snap
+@@ -0,0 +1,119 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: invalid_e0feac.ts
++---
++# Input
++```ts
++/* should generate diagnostics */
++
++declare const value: any;
++
++value.property;
++
++value["property"];
++
++value?.property;
++
++function fromParameter(parameter: any) {
++    return parameter.field;
++}
++
++declare const key: any;
++declare const record: Record<string, number>;
++record[key];
++
++```
++
++# Diagnostics
++```
++invalid_e0feac.ts:5:7 lint/nursery/noUnsafeMemberAccess ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe member access on a value typed any.
++  
++    3 │ declare const value: any;
++    4 │ 
++  > 5 │ value.property;
++      │       ^^^^^^^^
++    6 │ 
++    7 │ value["property"];
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:7:7 lint/nursery/noUnsafeMemberAccess ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe member access on a value typed any.
++  
++    5 │ value.property;
++    6 │ 
++  > 7 │ value["property"];
++      │       ^^^^^^^^^^
++    8 │ 
++    9 │ value?.property;
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:9:8 lint/nursery/noUnsafeMemberAccess ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe member access on a value typed any.
++  
++     7 │ value["property"];
++     8 │ 
++   > 9 │ value?.property;
++       │        ^^^^^^^^
++    10 │ 
++    11 │ function fromParameter(parameter: any) {
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:12:22 lint/nursery/noUnsafeMemberAccess ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe member access on a value typed any.
++  
++    11 │ function fromParameter(parameter: any) {
++  > 12 │     return parameter.field;
++       │                      ^^^^^
++    13 │ }
++    14 │ 
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:17:8 lint/nursery/noUnsafeMemberAccess ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe computed member access with a key typed any.
++  
++    15 │ declare const key: any;
++    16 │ declare const record: Record<string, number>;
++  > 17 │ record[key];
++       │        ^^^
++    18 │ 
++  
++  i Give the key a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/valid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/valid_e0feac.ts
+new file mode 100644
+index 0000000000..2783c06b09
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/valid_e0feac.ts
+@@ -0,0 +1,26 @@
++/* should not generate diagnostics */
++
++declare const typed: { property: number; nested: { deep: string } };
++typed.property;
++typed.nested.deep;
++
++declare const record: Record<string, number>;
++declare const key: string;
++record[key];
++
++// Reading from an explicit `unknown` is not unsafe access; `unknown` is not `any`.
++declare const unknownValue: unknown;
++unknownValue.property;
++
++declare const maybe: { property?: number };
++maybe?.property;
++
++function fromTypedParameter(parameter: { field: number }) {
++    return parameter.field;
++}
++
++// The parameter has no annotation, so inference leaves its type as the internal
++// unknown fallback rather than `any`, and accessing a member is not reported.
++function fromInferredUnknown(parameter) {
++    return parameter.field;
++}
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/valid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/valid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..9b2b77ad42
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeMemberAccess/valid_e0feac.ts.snap
+@@ -0,0 +1,34 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: valid_e0feac.ts
++---
++# Input
++```ts
++/* should not generate diagnostics */
++
++declare const typed: { property: number; nested: { deep: string } };
++typed.property;
++typed.nested.deep;
++
++declare const record: Record<string, number>;
++declare const key: string;
++record[key];
++
++// Reading from an explicit `unknown` is not unsafe access; `unknown` is not `any`.
++declare const unknownValue: unknown;
++unknownValue.property;
++
++declare const maybe: { property?: number };
++maybe?.property;
++
++function fromTypedParameter(parameter: { field: number }) {
++    return parameter.field;
++}
++
++// The parameter has no annotation, so inference leaves its type as the internal
++// unknown fallback rather than `any`, and accessing a member is not reported.
++function fromInferredUnknown(parameter) {
++    return parameter.field;
++}
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/invalid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/invalid_e0feac.ts
+new file mode 100644
+index 0000000000..9e2817732a
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/invalid_e0feac.ts
+@@ -0,0 +1,18 @@
++/* should generate diagnostics */
++
++declare const value: any;
++
++function returnsString(): string {
++    return value;
++}
++
++const arrowReturnsNumber = (): number => value;
++
++async function returnsPromiseString(): Promise<string> {
++    return value;
++}
++
++function nested(): string {
++    const inner = (): string => value;
++    return inner();
++}
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/invalid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/invalid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..3ddf2c94fe
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/invalid_e0feac.ts.snap
+@@ -0,0 +1,100 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: invalid_e0feac.ts
++---
++# Input
++```ts
++/* should generate diagnostics */
++
++declare const value: any;
++
++function returnsString(): string {
++    return value;
++}
++
++const arrowReturnsNumber = (): number => value;
++
++async function returnsPromiseString(): Promise<string> {
++    return value;
++}
++
++function nested(): string {
++    const inner = (): string => value;
++    return inner();
++}
++
++```
++
++# Diagnostics
++```
++invalid_e0feac.ts:6:12 lint/nursery/noUnsafeReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe return of a value typed any.
++  
++    5 │ function returnsString(): string {
++  > 6 │     return value;
++      │            ^^^^^
++    7 │ }
++    8 │ 
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:9:42 lint/nursery/noUnsafeReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe return of a value typed any.
++  
++     7 │ }
++     8 │ 
++   > 9 │ const arrowReturnsNumber = (): number => value;
++       │                                          ^^^^^
++    10 │ 
++    11 │ async function returnsPromiseString(): Promise<string> {
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:12:12 lint/nursery/noUnsafeReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe return of a value typed any.
++  
++    11 │ async function returnsPromiseString(): Promise<string> {
++  > 12 │     return value;
++       │            ^^^^^
++    13 │ }
++    14 │ 
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
++
++```
++invalid_e0feac.ts:16:33 lint/nursery/noUnsafeReturn ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
++
++  i Unsafe return of a value typed any.
++  
++    15 │ function nested(): string {
++  > 16 │     const inner = (): string => value;
++       │                                 ^^^^^
++    17 │     return inner();
++    18 │ }
++  
++  i Give the value a more specific type.
++  
++  i This rule belongs to the nursery group, which means it is not yet stable and may change in the future. Visit https://biomejs.dev/linter/#nursery for more information.
++  
++
++```
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/valid_e0feac.ts b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/valid_e0feac.ts
+new file mode 100644
+index 0000000000..082d92b6b7
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/valid_e0feac.ts
+@@ -0,0 +1,27 @@
++/* should not generate diagnostics */
++
++declare const value: any;
++
++// The function already returns `any`, so nothing is laundered.
++function returnsAny(): any {
++    return value;
++}
++
++const arrowReturnsAny = (): any => value;
++
++// Returning a typed value is fine.
++declare const typed: string;
++function returnsString(): string {
++    return typed;
++}
++
++// No return type to launder into and inference cannot narrow it.
++function inferred() {
++    return value;
++}
++
++// Returning an explicit `unknown` is safe; `unknown` is not `any`.
++declare const unknownValue: unknown;
++function returnsUnknown(): string {
++    return unknownValue;
++}
+diff --git a/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/valid_e0feac.ts.snap b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/valid_e0feac.ts.snap
+new file mode 100644
+index 0000000000..986ee3fe06
+--- /dev/null
++++ b/crates/biome_js_analyze/tests/specs/nursery/noUnsafeReturn/valid_e0feac.ts.snap
+@@ -0,0 +1,35 @@
++---
++source: crates/biome_js_analyze/tests/spec_tests.rs
++expression: valid_e0feac.ts
++---
++# Input
++```ts
++/* should not generate diagnostics */
++
++declare const value: any;
++
++// The function already returns `any`, so nothing is laundered.
++function returnsAny(): any {
++    return value;
++}
++
++const arrowReturnsAny = (): any => value;
++
++// Returning a typed value is fine.
++declare const typed: string;
++function returnsString(): string {
++    return typed;
++}
++
++// No return type to launder into and inference cannot narrow it.
++function inferred() {
++    return value;
++}
++
++// Returning an explicit `unknown` is safe; `unknown` is not `any`.
++declare const unknownValue: unknown;
++function returnsUnknown(): string {
++    return unknownValue;
++}
++
++```

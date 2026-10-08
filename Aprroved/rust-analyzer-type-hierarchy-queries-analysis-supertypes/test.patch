@@ -1,0 +1,1083 @@
+diff --git a/crates/ide/tests/type_hierarchy_new_b8d3f1.rs b/crates/ide/tests/type_hierarchy_new_b8d3f1.rs
+new file mode 100644
+index 0000000000..f09dd6ab27
+--- /dev/null
++++ b/crates/ide/tests/type_hierarchy_new_b8d3f1.rs
+@@ -0,0 +1,925 @@
++use ide::{
++    Analysis, AnalysisHost, RangeInfo, TypeHierarchyConfig, TypeHierarchyItem, TypeHierarchyMode,
++};
++use ide_db::FilePosition;
++
++fn position(ra_fixture: &str) -> (Analysis, FilePosition) {
++    let mut host = AnalysisHost::default();
++    let cf = test_fixture::ChangeFixture::parse(ra_fixture);
++    host.raw_database_mut().enable_proc_attr_macros();
++    host.apply_change(cf.change);
++    let (file_id, roo) = cf.file_position.expect("the fixture needs a $0 marker");
++    (host.analysis(), FilePosition { file_id: file_id.file_id(), offset: roo.expect_offset() })
++}
++
++fn cfg(mode: TypeHierarchyMode) -> TypeHierarchyConfig {
++    TypeHierarchyConfig { default_mode: mode, include_auto_traits: false }
++}
++
++fn full(mode: TypeHierarchyMode, auto: bool) -> TypeHierarchyConfig {
++    TypeHierarchyConfig { default_mode: mode, include_auto_traits: auto }
++}
++
++fn kind_str(it: &TypeHierarchyItem) -> String {
++    it.target.kind.map(|k| format!("{k:?}")).unwrap_or_else(|| "None".to_owned())
++}
++
++/// `display Kind rel` per item, sorted, so assertions do not depend on the feature's own order.
++fn render(items: &[TypeHierarchyItem]) -> Vec<String> {
++    let mut v: Vec<String> = items
++        .iter()
++        .map(|it| format!("{} {} {}", it.display, kind_str(it), it.relationship.label()))
++        .collect();
++    v.sort();
++    v
++}
++
++fn sup(f: &str, m: TypeHierarchyMode, c: &TypeHierarchyConfig) -> Vec<String> {
++    let (a, p) = position(f);
++    render(&a.supertypes(c, p, m).unwrap().unwrap_or_default())
++}
++fn sub(f: &str, m: TypeHierarchyMode, c: &TypeHierarchyConfig) -> Vec<String> {
++    let (a, p) = position(f);
++    render(&a.subtypes(c, p, m).unwrap().unwrap_or_default())
++}
++fn prepared(f: &str) -> Option<RangeInfo<Vec<TypeHierarchyItem>>> {
++    let (a, p) = position(f);
++    a.prepare_type_hierarchy(&cfg(TypeHierarchyMode::Traits), p).unwrap()
++}
++
++const T: TypeHierarchyMode = TypeHierarchyMode::Traits;
++const F: TypeHierarchyMode = TypeHierarchyMode::Fields;
++
++#[test]
++fn prepare_reports_display_and_kind_per_declaration() {
++    let s = prepared("struct Fo$0o;").unwrap();
++    assert_eq!(s.info.len(), 1);
++    assert_eq!(s.info[0].display, "Foo");
++    assert_eq!(kind_str(&s.info[0]), "Struct");
++    assert_eq!(s.info[0].relationship.label(), "root");
++    assert_eq!(s.info[0].mode, TypeHierarchyMode::Traits);
++
++    assert_eq!(kind_str(&prepared("trait B$0ar {}").unwrap().info[0]), "Trait");
++    assert_eq!(kind_str(&prepared("enum E$0n { A }").unwrap().info[0]), "Enum");
++    assert_eq!(kind_str(&prepared("union U$0n { a: u8 }").unwrap().info[0]), "Union");
++}
++
++#[test]
++fn prepare_follows_type_alias() {
++    let s = prepared("struct Foo; type Ba$0r = Foo;").unwrap();
++    assert_eq!(s.info[0].display, "Foo");
++    assert_eq!(kind_str(&s.info[0]), "Struct");
++}
++
++#[test]
++fn prepare_not_applicable_off_a_type() {
++    assert!(prepared("fn ma$0in() {}").is_none());
++    let (a, p) = position("fn ma$0in() {}");
++    assert!(a.supertypes(&cfg(T), p, T).unwrap().is_none());
++    assert!(a.subtypes(&cfg(T), p, T).unwrap().is_none());
++}
++
++#[test]
++fn distinct_generic_argument_lists_are_distinct_supertypes() {
++    let f = r#"
++//- minicore: from
++struct Foo$0;
++impl From<i32> for Foo { fn from(_: i32) -> Foo { Foo } }
++impl From<bool> for Foo { fn from(_: bool) -> Foo { Foo } }
++"#;
++    assert_eq!(
++        sup(f, T, &cfg(T)),
++        vec!["From<bool> Trait impl".to_owned(), "From<i32> Trait impl".to_owned()]
++    );
++}
++
++#[test]
++fn subtypes_of_a_trait_are_argument_filtered() {
++    // Cursor on `From<i32>` in the impl: only the `From<i32>` implementor, not `From<bool>`.
++    let f = r#"
++//- minicore: from
++struct A; struct B;
++impl Fro$0m<i32> for A { fn from(_: i32) -> A { A } }
++impl From<bool> for B { fn from(_: bool) -> B { B } }
++"#;
++    assert_eq!(sub(f, T, &cfg(T)), vec!["A Struct impl".to_owned()]);
++}
++
++#[test]
++fn auto_and_sized_markers_hidden_unless_requested() {
++    let f = r#"
++//- minicore: from
++struct Foo$0;
++impl From<i32> for Foo { fn from(_: i32) -> Foo { Foo } }
++"#;
++    // Default: only the written impl; Sized-family and auto traits suppressed.
++    assert_eq!(sup(f, T, &cfg(T)), vec!["From<i32> Trait impl".to_owned()]);
++    // With auto traits on, the Sized family shows up as supertraits.
++    let with = sup(f, T, &full(T, true));
++    assert!(with.iter().any(|s| s.starts_with("Sized ")), "Sized shown: {with:?}");
++    assert!(with.len() > 1);
++}
++
++#[test]
++fn derive_generated_impls_are_flagged() {
++    let f = r#"
++//- minicore: clone, derive
++#[derive(Clone)]
++struct De$0r;
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    let clone = items.iter().find(|it| it.display == "Clone").expect("Clone impl");
++    assert_eq!(clone.relationship.label(), "impl");
++    assert!(clone.detail.contains("derived"), "detail = {:?}", clone.detail);
++}
++
++#[test]
++fn concrete_type_has_no_trait_subtypes() {
++    let f = r#"
++trait Tr {}
++struct Fo$0o;
++impl Tr for Foo {}
++"#;
++    assert!(sub(f, T, &cfg(T)).is_empty());
++    assert!(!sup(f, T, &cfg(T)).is_empty());
++}
++
++#[test]
++fn trait_subtypes_are_implementors_and_subtraits() {
++    let f = r#"
++struct X; struct Y;
++trait Ba$0se {}
++trait Ext: Base {}
++impl Base for X {}
++impl Base for Y {}
++"#;
++    assert_eq!(
++        sub(f, T, &cfg(T)),
++        vec![
++            "Ext Trait subtrait".to_owned(),
++            "X Struct impl".to_owned(),
++            "Y Struct impl".to_owned(),
++        ]
++    );
++}
++
++#[test]
++fn type_parameter_supertypes_are_its_bounds() {
++    let f = r#"
++trait A {}
++trait B {}
++fn f<T$0: A + B>() {}
++"#;
++    assert_eq!(sup(f, T, &cfg(T)), vec!["A Trait bound".to_owned(), "B Trait bound".to_owned()]);
++}
++
++#[test]
++fn fields_walk_the_full_type_grammar() {
++    let f = r#"
++//- minicore: phantom_data
++struct A; struct B; struct C; struct D; struct E; struct G;
++struct Grid$0 {
++    r: &'static A,
++    p: *const B,
++    arr: [C; 3],
++    tup: (D, E),
++    ph: core::marker::PhantomData<G>,
++}
++"#;
++    assert_eq!(
++        sup(f, F, &cfg(F)),
++        vec![
++            "A Struct embeds".to_owned(),
++            "B Struct embeds".to_owned(),
++            "C Struct embeds".to_owned(),
++            "D Struct embeds".to_owned(),
++            "E Struct embeds".to_owned(),
++            "G Struct embeds".to_owned(),
++        ]
++    );
++}
++
++#[test]
++fn fields_look_through_containers_but_not_opaque_wrappers() {
++    // Uses real std container identities from minicore (Option, PhantomData) so the behaviour is
++    // unambiguous: a genuine standard container is looked through, an arbitrary user wrapper is not.
++    let f = r#"
++//- minicore: option, phantom_data
++use core::marker::PhantomData;
++struct S; struct MyBox<T>(T);
++struct Ho$0lder { a: PhantomData<S>, b: Option<S>, c: MyBox<S> }
++"#;
++    let s = sup(f, F, &cfg(F));
++    assert!(s.contains(&"S Struct embeds".to_owned()), "container looked through: {s:?}");
++    assert!(s.contains(&"MyBox Struct embeds".to_owned()), "wrapper opaque: {s:?}");
++}
++
++#[test]
++fn fields_recursive_type_terminates_by_definition() {
++    let f = r#"
++struct Payload;
++struct No$0de { next: &'static Node, val: Payload }
++"#;
++    let s = sup(f, F, &cfg(F));
++    assert!(s.contains(&"Payload Struct embeds".to_owned()), "non-recursive field: {s:?}");
++    assert!(!s.iter().any(|x| x.starts_with("Node ")), "self excluded: {s:?}");
++}
++
++#[test]
++fn fields_subtypes_are_embedders() {
++    let f = r#"
++struct Lea$0f;
++struct Mid { l: Leaf }
++struct Top { m: Mid }
++"#;
++    assert_eq!(
++        sub(f, F, &cfg(F)),
++        vec!["Mid Struct embedded-by".to_owned(), "Top Struct embedded-by".to_owned()]
++    );
++}
++
++#[test]
++fn supertypes_are_transitive() {
++    let f = r#"
++trait C {}
++trait B: C {}
++trait A$0: B {}
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    assert_eq!(
++        render(&items),
++        vec!["B Trait supertrait".to_owned(), "C Trait supertrait".to_owned()]
++    );
++}
++
++#[test]
++fn ordering_is_deterministic_by_display() {
++    let f = r#"
++trait Ba$0se {}
++struct Zeta; impl Base for Zeta {}
++struct Alpha; impl Base for Alpha {}
++struct Mid; impl Base for Mid {}
++"#;
++    let (a, p) = position(f);
++    let items = a.subtypes(&cfg(T), p, T).unwrap().unwrap();
++    let names: Vec<String> = items.iter().map(|it| it.display.clone()).collect();
++    assert_eq!(names, vec!["Alpha".to_owned(), "Mid".to_owned(), "Zeta".to_owned()]);
++}
++
++#[test]
++fn where_clause_supertraits_are_included() {
++    let f = r#"
++trait Base {}
++trait Ex$0t where Self: Base {}
++"#;
++    assert_eq!(sup(f, T, &cfg(T)), vec!["Base Trait supertrait".to_owned()]);
++}
++
++#[test]
++fn const_generic_argument_lists_are_distinct() {
++    let f = r#"
++struct Ar$0r;
++trait Holds<const N: usize> {}
++impl Holds<3> for Arr {}
++impl Holds<4> for Arr {}
++"#;
++    assert_eq!(
++        sup(f, T, &cfg(T)),
++        vec!["Holds<3> Trait impl".to_owned(), "Holds<4> Trait impl".to_owned()]
++    );
++}
++
++#[test]
++fn detail_reports_the_module_path() {
++    let f = r#"
++mod m { pub trait Base {} }
++struct Fo$0o;
++impl m::Base for Foo {}
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    let base = items.iter().find(|it| it.display == "Base").unwrap();
++    assert!(base.detail.contains("crate::m"), "detail = {:?}", base.detail);
++    assert!(base.detail.contains("impl"), "detail = {:?}", base.detail);
++}
++
++#[test]
++fn fields_look_through_slices_fn_pointers_and_trait_objects() {
++    let f = r#"
++struct S; struct A; struct B;
++trait Tr {}
++struct Ho$0lder {
++    sl: &'static [S],
++    f: fn(A) -> B,
++    d: &'static dyn Tr,
++}
++"#;
++    let s = sup(f, F, &cfg(F));
++    assert!(s.contains(&"S Struct embeds".to_owned()), "slice element: {s:?}");
++    assert!(s.contains(&"A Struct embeds".to_owned()), "fn param: {s:?}");
++    assert!(s.contains(&"B Struct embeds".to_owned()), "fn return: {s:?}");
++    assert!(s.contains(&"Tr Trait embeds".to_owned()), "dyn principal: {s:?}");
++}
++
++#[test]
++fn supertypes_follow_a_type_alias() {
++    // A cursor on a type alias resolves the query to the aliased type for supertypes too.
++    let f = r#"
++trait Base {}
++struct Foo;
++impl Base for Foo {}
++type Ali$0as = Foo;
++"#;
++    assert_eq!(sup(f, T, &cfg(T)), vec!["Base Trait impl".to_owned()]);
++}
++
++#[test]
++fn prepare_range_covers_the_cursor_name() {
++    let (a, p) = position("struct Fo$0o;");
++    let info = a.prepare_type_hierarchy(&cfg(T), p).unwrap().unwrap();
++    let text = a.file_text(p.file_id).unwrap();
++    let r = info.range;
++    assert_eq!(&text[usize::from(r.start())..usize::from(r.end())], "Foo");
++}
++
++#[test]
++fn prepare_resolves_a_type_parameter_root() {
++    let f = r#"
++trait A {}
++fn f<T$0: A>() {}
++"#;
++    let s = prepared(f).unwrap();
++    assert_eq!(s.info.len(), 1);
++    assert_eq!(s.info[0].display, "T");
++    assert_eq!(s.info[0].relationship.label(), "root");
++    assert_eq!(s.info[0].mode, TypeHierarchyMode::Traits);
++}
++
++#[test]
++fn supertypes_are_transitive_in_fields_mode() {
++    let f = r#"
++struct Leaf;
++struct Mid { l: Leaf }
++struct To$0p { m: Mid }
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(F), p, F).unwrap().unwrap();
++    assert_eq!(
++        render(&items),
++        vec!["Leaf Struct embeds".to_owned(), "Mid Struct embeds".to_owned()]
++    );
++}
++
++#[test]
++fn subtypes_follow_a_type_alias() {
++    // An alias root is followed to the type it names for subtype queries too, not just prepare.
++    let f = r#"
++struct Leaf;
++struct Holder { l: Leaf }
++type Ali$0as = Leaf;
++"#;
++    let s = sub(f, F, &cfg(F));
++    assert!(s.contains(&"Holder Struct embedded-by".to_owned()), "{s:?}");
++}
++
++#[test]
++fn detail_labels_a_supertrait_relation() {
++    let f = r#"
++trait Sup {}
++trait Su$0b: Sup {}
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    let sup = items.iter().find(|it| it.display == "Sup").unwrap();
++    assert!(sup.detail.contains("supertrait"), "detail = {:?}", sup.detail);
++}
++
++#[test]
++fn real_auto_traits_are_hidden_unless_requested() {
++    // `Send` is a genuine `auto trait`, reached here as a supertrait of a written impl. It must be
++    // governed by include_auto_traits just like the Sized family.
++    let f = r#"
++//- minicore: send
++struct Fo$0o;
++trait Marker: Send {}
++impl Marker for Foo {}
++"#;
++    // Only the config gate is pinned: `Send` is absent by default and present when opted in. The
++    // relationship it arrives under is not asserted, since an auto trait can be reached by more
++    // than one edge.
++    let off = sup(f, T, &cfg(T));
++    assert!(!off.iter().any(|x| x.starts_with("Send ")), "auto trait hidden: {off:?}");
++    assert!(off.contains(&"Marker Trait impl".to_owned()), "written impl kept: {off:?}");
++    let on = sup(f, T, &full(T, true));
++    assert!(on.iter().any(|x| x.starts_with("Send ")), "auto trait shown: {on:?}");
++}
++
++#[test]
++fn fields_keep_nonstandard_named_wrappers_opaque() {
++    let f = r#"
++struct Payload;
++struct MyBox<T>(T);
++struct Ho$0lder { value: MyBox<Payload> }
++"#;
++    assert_eq!(sup(f, F, &cfg(F)), vec!["MyBox Struct embeds".to_owned()]);
++}
++
++#[test]
++fn fields_walk_enum_variant_and_union_fields() {
++    let e = r#"
++struct A; struct B;
++enum E$0 { A(A), B { value: B } }
++"#;
++    assert_eq!(
++        sup(e, F, &cfg(F)),
++        vec!["A Struct embeds".to_owned(), "B Struct embeds".to_owned()]
++    );
++
++    // Union fields must be Copy (or ManuallyDrop); Copy structs keep the case about walking union
++    // fields, without depending on looking through any particular wrapper type.
++    let u = r#"
++//- minicore: copy, clone, derive
++#[derive(Clone, Copy)] struct A;
++#[derive(Clone, Copy)] struct B;
++union U$0 { a: A, b: B }
++"#;
++    assert_eq!(
++        sup(u, F, &cfg(F)),
++        vec!["A Struct embeds".to_owned(), "B Struct embeds".to_owned()]
++    );
++}
++
++#[test]
++fn field_subtypes_exclude_root_reached_through_cycle() {
++    let f = r#"
++struct A$0 { b: B }
++struct B { a: A }
++"#;
++    assert_eq!(sub(f, F, &cfg(F)), vec!["B Struct embedded-by".to_owned()]);
++}
++
++#[test]
++fn fields_compose_nested_transparent_type_grammar() {
++    let super_fixture = r#"
++//- minicore: option
++struct Payload;
++struct Ho$0lder { value: Option<&'static [Payload]> }
++"#;
++    assert_eq!(sup(super_fixture, F, &cfg(F)), vec!["Payload Struct embeds".to_owned()]);
++
++    let sub_fixture = r#"
++//- minicore: option
++struct Pay$0load;
++struct Holder { value: Option<&'static [Payload]> }
++"#;
++    assert_eq!(sub(sub_fixture, F, &cfg(F)), vec!["Holder Struct embedded-by".to_owned()]);
++}
++
++#[test]
++fn detail_labels_non_trait_relationships() {
++    // The detail string carries the relationship label for a non-trait relation (an embedded field
++    // type in Fields mode), just as it does for trait relations.
++    let f = r#"
++struct B;
++struct A$0 { b: B }
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(F), p, F).unwrap().unwrap();
++    assert_eq!(items.len(), 1);
++    assert!(items[0].detail.contains("embeds"), "detail = {:?}", items[0].detail);
++}
++
++#[test]
++fn queries_resolve_concrete_type_use_sites_and_keep_cursor_range() {
++    let f = "trait Base {} struct Foo; impl Base for Foo {} fn takes(_: Fo$0o) {}";
++    let (a, p) = position(f);
++    let prepared = a.prepare_type_hierarchy(&cfg(T), p).unwrap().unwrap();
++    assert_eq!(prepared.info[0].display, "Foo");
++    let text = a.file_text(p.file_id).unwrap();
++    assert_eq!(
++        &text[usize::from(prepared.range.start())..usize::from(prepared.range.end())],
++        "Foo"
++    );
++    let supers = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    assert_eq!(supers.iter().map(|it| it.display.as_str()).collect::<Vec<_>>(), vec!["Base"]);
++}
++
++#[test]
++fn empty_subtype_result_is_some_for_a_valid_symbol() {
++    let (a, p) = position("struct Fo$0o;");
++    let result = a.subtypes(&cfg(T), p, T).unwrap();
++    assert!(matches!(result, Some(items) if items.is_empty()));
++}
++
++#[test]
++fn flat_subtypes_include_indirect_subtraits() {
++    let f = "trait Ba$0se {} trait Mid: Base {} trait Leaf: Mid {}";
++    let (a, p) = position(f);
++    let items = a.subtypes(&cfg(T), p, T).unwrap().unwrap();
++    assert_eq!(items.iter().map(|it| it.display.as_str()).collect::<Vec<_>>(), vec!["Leaf", "Mid"]);
++}
++
++#[test]
++fn negative_impl_is_not_a_supertype() {
++    let f = "#![feature(negative_impls)] trait No {} struct Fo$0o; impl !No for Foo {}";
++    let (a, p) = position(f);
++    let result = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    assert!(result.is_empty(), "a negative impl is not an implemented trait: {result:?}");
++}
++
++#[test]
++fn trait_subtypes_exclude_negative_impls() {
++    // The subtype-side mirror of the case above: a negative `impl !No for Foo` states that `Foo` does
++    // not implement `No`, so it is not one of `No`'s implementing types.
++    let f = "#![feature(negative_impls)] trait N$0o {} struct Foo; impl !No for Foo {}";
++    let (a, p) = position(f);
++    let result = a.subtypes(&cfg(T), p, T).unwrap().unwrap();
++    assert!(
++        !result.iter().any(|it| it.display == "Foo"),
++        "a negative impl is not a subtype: {result:?}"
++    );
++}
++
++#[test]
++fn flat_supertypes_are_returned_in_display_order() {
++    let f = "trait Z {} trait A {} struct Fo$0o; impl Z for Foo {} impl A for Foo {}";
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    assert_eq!(items.iter().map(|it| it.display.as_str()).collect::<Vec<_>>(), vec!["A", "Z"]);
++}
++
++#[test]
++fn prepared_root_detail_is_its_module_path_without_a_relation_label() {
++    let prepared = prepared("mod m { pub struct Fo$0o; }").unwrap();
++    assert_eq!(prepared.info[0].detail, "crate::m");
++    assert!(!prepared.info[0].detail.contains("root"));
++}
++
++#[test]
++fn prepared_root_uses_non_traits_default_mode() {
++    let (a, p) = position("struct Fo$0o;");
++    let info = a.prepare_type_hierarchy(&cfg(F), p).unwrap().unwrap();
++    assert_eq!(info.info[0].mode, F);
++}
++
++#[test]
++fn fields_walk_library_vec() {
++    let f = r#"
++//- /dep.rs crate:dep new_source_root:library
++pub struct Vec<T>(pub T);
++//- /main.rs crate:main deps:dep new_source_root:local
++struct Payload;
++struct Ho$0lder { value: dep::Vec<Payload> }
++"#;
++    assert_eq!(sup(f, F, &cfg(F)), vec!["Payload Struct embeds".to_owned()]);
++}
++
++#[test]
++fn subtype_items_record_explicit_query_mode() {
++    let f = "struct Lea$0f; struct Holder { value: Leaf }";
++    let (a, p) = position(f);
++    let items = a.subtypes(&cfg(T), p, F).unwrap().unwrap();
++    assert!(!items.is_empty());
++    assert!(items.iter().all(|item| item.mode == F), "items = {items:?}");
++}
++
++#[test]
++fn flat_type_parameter_supertypes_include_bound_supertraits() {
++    let f = "trait Base {} trait Bound: Base {} fn f<T$0: Bound>() {}";
++    assert_eq!(
++        sup(f, T, &cfg(T)),
++        vec!["Base Trait supertrait".to_owned(), "Bound Trait bound".to_owned()]
++    );
++}
++
++#[test]
++fn subtype_argument_filter_compares_the_entire_list() {
++    let f = r#"
++trait Pair<A, B> {}
++struct X; struct Y;
++impl Pair<i32, bool> for X {}
++impl Pair<i32, u8> for Y {}
++fn need<T: Pa$0ir<i32, bool>>() {}
++"#;
++    assert_eq!(sub(f, T, &cfg(T)), vec!["X Struct impl".to_owned()]);
++}
++
++#[test]
++fn subtype_const_generic_arguments_are_filtered() {
++    // Exact-list subtype filtering compares const-generic arguments, not only type arguments: a
++    // cursor on Holds<3> keeps only the Holds<3> implementor.
++    let f = r#"
++struct X; struct Y;
++trait Holds<const N: usize> {}
++impl Holds<3> for X {}
++impl Holds<4> for Y {}
++fn need<A: Hol$0ds<3>>() {}
++"#;
++    assert_eq!(sub(f, T, &cfg(T)), vec!["X Struct impl".to_owned()]);
++}
++
++#[test]
++fn subtype_lifetime_arguments_are_filtered() {
++    // Exact-list subtype filtering compares lifetime arguments too: a cursor on Borrow<'static>
++    // keeps only the 'static implementor, not the one generic over its lifetime.
++    let f = r#"
++struct X; struct Y;
++trait Borrow<'a> {}
++impl Borrow<'static> for X {}
++impl<'a> Borrow<'a> for Y {}
++fn need<A: Bor$0row<'static>>() {}
++"#;
++    assert_eq!(sub(f, T, &cfg(T)), vec!["X Struct impl".to_owned()]);
++}
++
++#[test]
++fn derived_detail_uses_semicolon_suffix() {
++    let f = r#"
++//- minicore: clone, derive
++#[derive(Clone)] struct Fo$0o;
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    let clone = items.iter().find(|item| item.display == "Clone").unwrap();
++    assert!(clone.detail.ends_with("; derived"), "detail = {:?}", clone.detail);
++}
++
++#[test]
++fn fields_walk_dependency_result_all_arguments() {
++    let f = r#"
++//- /dep.rs crate:dep new_source_root:library
++pub enum Result<T, E> { Ok(T), Err(E) }
++//- /main.rs crate:main deps:dep new_source_root:local
++struct Good; struct Bad; struct Ho$0lder { value: dep::Result<Good, Bad> }
++"#;
++    assert_eq!(
++        sup(f, F, &cfg(F)),
++        vec!["Bad Struct embeds".to_owned(), "Good Struct embeds".to_owned()]
++    );
++}
++
++#[test]
++fn field_subtypes_include_enum_and_union_embedders() {
++    let f = r#"
++//- minicore: copy, clone, derive
++#[derive(Clone, Copy)] struct Lea$0f;
++enum E { One(Leaf) }
++union U { one: Leaf }
++"#;
++    assert_eq!(
++        sub(f, F, &cfg(F)),
++        vec!["E Enum embedded-by".to_owned(), "U Union embedded-by".to_owned()]
++    );
++}
++
++#[test]
++fn type_parameter_where_clause_bounds_are_supertypes() {
++    let f = "trait Bound {} fn f<T$0>() where T: Bound {}";
++    assert_eq!(sup(f, T, &cfg(T)), vec!["Bound Trait bound".to_owned()]);
++}
++
++#[test]
++fn type_parameter_subtypes_satisfy_all_bounds() {
++    let f = r#"
++trait A {} trait B {}
++struct Yes; struct OnlyA;
++impl A for Yes {} impl B for Yes {}
++impl A for OnlyA {}
++fn f<T$0: A + B>() {}
++"#;
++    assert_eq!(sub(f, T, &cfg(T)), vec!["Yes Struct impl".to_owned()]);
++}
++
++#[test]
++fn valid_trait_wrong_mode_returns_some_empty() {
++    let (a, p) = position("trait T$0 {}");
++    let result = a.supertypes(&cfg(F), p, F).unwrap();
++    assert!(matches!(result, Some(items) if items.is_empty()));
++}
++
++#[test]
++fn fields_keep_unlisted_dependency_wrapper_opaque() {
++    let f = r#"
++//- /dep.rs crate:dep new_source_root:library
++pub struct Wrapper<T>(pub T);
++//- /main.rs crate:main deps:dep new_source_root:local
++struct Payload;
++struct Ho$0lder { value: dep::Wrapper<Payload> }
++"#;
++    assert_eq!(sup(f, F, &cfg(F)), vec!["Wrapper Struct embeds".to_owned()]);
++}
++
++#[test]
++fn trait_subtypes_include_enum_and_union_implementors() {
++    let f = r#"
++trait Mark$0er {}
++enum E { A }
++union U { value: u8 }
++impl Marker for E {}
++impl Marker for U {}
++"#;
++    assert_eq!(sub(f, T, &cfg(T)), vec!["E Enum impl".to_owned(), "U Union impl".to_owned()]);
++}
++
++#[test]
++fn navigation_target_keeps_declaration_name() {
++    let f = "trait Pair<A> {} struct Fo$0o; impl Pair<i32> for Foo {}";
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    assert_eq!(items.len(), 1);
++    assert_eq!(items[0].display, "Pair<i32>");
++    assert_eq!(items[0].target.name.as_str(), "Pair");
++}
++
++#[test]
++fn derived_implementor_detail_is_flagged() {
++    let f = r#"
++//- minicore: clone, derive
++#[derive(Clone)] struct Foo;
++fn need<T: Cl$0one>() {}
++"#;
++    let (a, p) = position(f);
++    let items = a.subtypes(&cfg(T), p, T).unwrap().unwrap();
++    let foo = items.iter().find(|item| item.display == "Foo").expect("derived implementor");
++    assert!(foo.detail.ends_with("; derived"), "detail = {:?}", foo.detail);
++}
++
++#[test]
++fn fields_look_through_common_smart_pointers() {
++    // Box, Rc, and Arc are standard-library containers matched by name from a dependency crate, so
++    // their arguments must be embedded rather than the wrapper itself.
++    let f = r#"
++//- /dep.rs crate:dep new_source_root:library
++pub struct Box<T>(pub T);
++pub struct Rc<T>(pub T);
++pub struct Arc<T>(pub T);
++//- /main.rs crate:main deps:dep new_source_root:local
++struct A; struct B; struct C;
++struct Ho$0lder { x: dep::Box<A>, y: dep::Rc<B>, z: dep::Arc<C> }
++"#;
++    assert_eq!(
++        sup(f, F, &cfg(F)),
++        vec![
++            "A Struct embeds".to_owned(),
++            "B Struct embeds".to_owned(),
++            "C Struct embeds".to_owned()
++        ]
++    );
++}
++
++#[test]
++fn alias_prepare_range_is_the_cursor_name() {
++    // Following an alias (including an alias chain) changes the item, but not the cursor range.
++    let f = "struct Foo; type First = Foo; type Sec$0ond = First;";
++    let (a, p) = position(f);
++    let info = a.prepare_type_hierarchy(&cfg(T), p).unwrap().unwrap();
++    let text = a.file_text(p.file_id).unwrap();
++    assert_eq!(info.info[0].display, "Foo");
++    assert_eq!(&text[usize::from(info.range.start())..usize::from(info.range.end())], "Second");
++}
++
++#[test]
++fn self_type_positions_resolve_like_the_named_type() {
++    let f = "trait Mark {} struct Foo; impl Mark for Foo {} impl Foo { fn f() { let _: Sel$0f; } }";
++    assert_eq!(sup(f, T, &cfg(T)), vec!["Mark Trait impl".to_owned()]);
++}
++
++#[test]
++fn include_auto_traits_includes_sized_supertraits() {
++    let f = r#"
++//- minicore: from
++struct Fo$0o;
++impl From<i32> for Foo { fn from(_: i32) -> Foo { Foo } }
++"#;
++    let items = sup(f, T, &full(T, true));
++    assert!(items.iter().any(|item| item.starts_with("Sized ")), "Sized shown: {items:?}");
++    // "Sized with its supertraits": Sized and at least one of its supertraits are included. Their
++    // exact names are an internal standard-library detail, so only the closure size is checked.
++    assert!(
++        items.iter().filter(|item| item.ends_with("Trait supertrait")).count() >= 2,
++        "Sized family closure (Sized plus a supertrait): {items:?}"
++    );
++}
++
++#[test]
++fn self_in_trait_impl_resolves_to_the_concrete_type() {
++    // `Self` in `impl Mark for Foo` is a use of the concrete `Foo`, not the implemented trait.
++    let f = "trait Mark {} struct Foo; impl Mark for Foo { fn f() { let _: Sel$0f; } }";
++    assert_eq!(sup(f, T, &cfg(T)), vec!["Mark Trait impl".to_owned()]);
++}
++
++#[test]
++fn detail_module_path_keeps_all_ancestor_segments() {
++    // detail is the full crate-qualified module path, not just the innermost segment.
++    let s = prepared("mod outer { pub mod inner { pub struct Fo$0o; } }").unwrap();
++    assert_eq!(s.info[0].detail, "crate::outer::inner");
++}
++
++#[test]
++fn display_preserves_written_lifetime_arguments() {
++    // A written trait argument list includes lifetimes, so `impl Borrow<'static>` renders with the
++    // lifetime, not as the bare trait name.
++    let f = r#"
++trait Borrow<'a> {}
++struct Fo$0o;
++impl Borrow<'static> for Foo {}
++"#;
++    assert_eq!(sup(f, T, &cfg(T)), vec!["Borrow<'static> Trait impl".to_owned()]);
++}
++
++#[test]
++fn supertype_items_record_explicit_query_mode() {
++    // The mirror of `subtype_items_record_explicit_query_mode` for supertypes: every returned item
++    // carries the query's mode. default_mode (T) deliberately differs from the query mode (F), so an
++    // item that echoes default_mode rather than the query mode is caught too.
++    let f = "struct Leaf; struct Ho$0lder { l: Leaf }";
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, F).unwrap().unwrap();
++    assert!(!items.is_empty());
++    assert!(items.iter().all(|item| item.mode == F), "items = {items:?}");
++}
++
++#[test]
++fn ordering_keys_on_display_not_target_name() {
++    // Two impls of the same trait with different arguments share a nav-target name ("From") but have
++    // distinct displays; ordering is by display ("From<bool>" before "From<i32>"), not by the name.
++    let f = r#"
++//- minicore: from
++struct Fo$0o;
++impl From<i32> for Foo { fn from(_: i32) -> Foo { Foo } }
++impl From<bool> for Foo { fn from(_: bool) -> Foo { Foo } }
++"#;
++    let (a, p) = position(f);
++    let items = a.supertypes(&cfg(T), p, T).unwrap().unwrap();
++    let order: Vec<&str> = items.iter().map(|item| item.display.as_str()).collect();
++    assert_eq!(order, vec!["From<bool>", "From<i32>"]);
++}
++
++#[test]
++fn prepared_param_root_uses_default_mode() {
++    // A prepared type-parameter root takes default_mode, like any other prepared root.
++    let (a, p) = position("trait A {} fn f<T$0: A>() {}");
++    let info = a.prepare_type_hierarchy(&cfg(F), p).unwrap().unwrap();
++    assert_eq!(info.info[0].mode, F);
++}
++
++#[test]
++fn prepared_param_root_detail_is_the_module_path() {
++    // A prepared type-parameter root carries its module path as detail, like any other prepared root
++    // (and without a relation label).
++    let s = prepared("mod m { pub trait A {} pub fn f<T$0: A>() {} }").unwrap();
++    assert_eq!(s.info[0].detail, "crate::m");
++    assert!(!s.info[0].detail.contains("root"));
++}
++
++#[test]
++fn prepare_reports_self_as_the_named_type() {
++    // A direct prepare on a `Self` token resolves to the named concrete type, carries root metadata,
++    // and reports a range that still covers the written `Self`.
++    let f = "trait Mark {} struct Foo; impl Mark for Foo { fn f() { let _: Sel$0f; } }";
++    let (a, p) = position(f);
++    let info = a.prepare_type_hierarchy(&cfg(T), p).unwrap().unwrap();
++    assert_eq!(info.info.len(), 1);
++    assert_eq!(info.info[0].display, "Foo");
++    assert_eq!(kind_str(&info.info[0]), "Struct");
++    assert_eq!(info.info[0].relationship.label(), "root");
++    let text = a.file_text(p.file_id).unwrap();
++    let r = info.range;
++    assert_eq!(&text[usize::from(r.start())..usize::from(r.end())], "Self");
++}
++
++#[test]
++fn fields_look_through_raw_mut_pointer() {
++    // Raw pointers of both kinds are transparent; `*const` is exercised elsewhere, this pins `*mut`.
++    let f = r#"
++struct A;
++struct Ho$0lder { p: *mut A }
++"#;
++    assert_eq!(sup(f, F, &cfg(F)), vec!["A Struct embeds".to_owned()]);
++}
++
++#[test]
++fn resolves_enum_union_and_trait_use_sites() {
++    // Resolution works at use sites, not only declarations, for every supported kind: an enum and a
++    // union used as a parameter type, and a trait named in a bound.
++    let e = "trait Tr {} enum E { A } impl Tr for E {} fn f(_: E$0) {}";
++    let ep = prepared(e).unwrap();
++    assert_eq!(ep.info[0].display, "E");
++    assert_eq!(kind_str(&ep.info[0]), "Enum");
++    assert_eq!(sup(e, T, &cfg(T)), vec!["Tr Trait impl".to_owned()]);
++
++    let u = "trait Tr {} union U { a: u8 } impl Tr for U {} fn f(_: U$0) {}";
++    let up = prepared(u).unwrap();
++    assert_eq!(up.info[0].display, "U");
++    assert_eq!(kind_str(&up.info[0]), "Union");
++    assert_eq!(sup(u, T, &cfg(T)), vec!["Tr Trait impl".to_owned()]);
++
++    let t = "trait Sup {} trait Tr: Sup {} fn f<X: T$0r>() {}";
++    let tp = prepared(t).unwrap();
++    assert_eq!(tp.info[0].display, "Tr");
++    assert_eq!(kind_str(&tp.info[0]), "Trait");
++    assert_eq!(tp.info[0].relationship.label(), "root");
++    assert_eq!(sup(t, T, &cfg(T)), vec!["Sup Trait supertrait".to_owned()]);
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000000..c0069261c0
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,146 @@
++#!/usr/bin/env bash
++# Repository-root runner for the type-hierarchy problem. Supports:
++#   test.sh base|new
++#   test.sh --output_path <p> base|new
++# Emits a JUnit XML report and propagates the runner exit code. Runs fully offline against the
++# pre-warmed build cache. Prefers cargo-nextest and falls back to plain `cargo test`.
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++    case "$1" in
++        --output_path) OUTPUT_PATH="$2"; shift 2;;
++        --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++        base|new) MODE="$1"; shift;;
++        *) echo "unknown arg: $1" >&2; exit 2;;
++    esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <p>] base|new" >&2; exit 2; }
++
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="./type_hierarchy_report.xml"
++
++CARGO=""
++for cand in cargo /usr/local/bin/cargo /usr/local/cargo/bin/cargo "$HOME/.cargo/bin/cargo"; do
++    if command -v "$cand" >/dev/null 2>&1; then CARGO="$cand"; break; fi
++    [ -x "$cand" ] && { CARGO="$cand"; break; }
++done
++if [ -z "$CARGO" ]; then
++    cat > "$OUTPUT_PATH" <<'EOF'
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites><testsuite name="type_hierarchy" tests="1" failures="0" errors="1">
++<testcase name="toolchain"><error message="cargo not found">no rust toolchain</error></testcase>
++</testsuite></testsuites>
++EOF
++    echo "cargo toolchain not found" >&2
++    exit 127
++fi
++
++export CARGO_TERM_COLOR=never
++export CARGO_INCREMENTAL=0
++
++# Base mode is a regression guard: it runs pre-existing `ide` library unit tests, which must pass on
++# both the clean and the patched tree. These ship with the repository and are not added by this patch.
++# All three live in the `file_structure::tests` module (see crates/ide/src/file_structure.rs), so the
++# `file_structure::tests` selector below runs exactly this set on both `cargo test` and `cargo nextest`
++# (both treat the trailing argument as a substring match over each test's fully-qualified path, so
++# `test_negative_trait_bound` is included via its module prefix even though its own name does not
++# contain "file_structure"). Keep this list in sync with that module.
++BASE_TESTS="test_negative_trait_bound test_file_structure test_file_structure_include_locals"
++NEW_IDE_TESTS="prepare_reports_display_and_kind_per_declaration prepare_follows_type_alias prepare_not_applicable_off_a_type distinct_generic_argument_lists_are_distinct_supertypes subtypes_of_a_trait_are_argument_filtered auto_and_sized_markers_hidden_unless_requested derive_generated_impls_are_flagged concrete_type_has_no_trait_subtypes trait_subtypes_are_implementors_and_subtraits type_parameter_supertypes_are_its_bounds fields_walk_the_full_type_grammar fields_look_through_containers_but_not_opaque_wrappers fields_recursive_type_terminates_by_definition fields_subtypes_are_embedders supertypes_are_transitive ordering_is_deterministic_by_display where_clause_supertraits_are_included const_generic_argument_lists_are_distinct detail_reports_the_module_path fields_look_through_slices_fn_pointers_and_trait_objects supertypes_follow_a_type_alias prepare_range_covers_the_cursor_name prepare_resolves_a_type_parameter_root supertypes_are_transitive_in_fields_mode subtypes_follow_a_type_alias detail_labels_a_supertrait_relation real_auto_traits_are_hidden_unless_requested fields_keep_nonstandard_named_wrappers_opaque fields_walk_enum_variant_and_union_fields field_subtypes_exclude_root_reached_through_cycle fields_compose_nested_transparent_type_grammar detail_labels_non_trait_relationships queries_resolve_concrete_type_use_sites_and_keep_cursor_range empty_subtype_result_is_some_for_a_valid_symbol flat_subtypes_include_indirect_subtraits negative_impl_is_not_a_supertype trait_subtypes_exclude_negative_impls flat_supertypes_are_returned_in_display_order prepared_root_detail_is_its_module_path_without_a_relation_label prepared_root_uses_non_traits_default_mode fields_walk_library_vec subtype_items_record_explicit_query_mode flat_type_parameter_supertypes_include_bound_supertraits subtype_argument_filter_compares_the_entire_list subtype_const_generic_arguments_are_filtered subtype_lifetime_arguments_are_filtered derived_detail_uses_semicolon_suffix fields_walk_dependency_result_all_arguments field_subtypes_include_enum_and_union_embedders type_parameter_where_clause_bounds_are_supertypes type_parameter_subtypes_satisfy_all_bounds valid_trait_wrong_mode_returns_some_empty fields_keep_unlisted_dependency_wrapper_opaque trait_subtypes_include_enum_and_union_implementors navigation_target_keeps_declaration_name derived_implementor_detail_is_flagged fields_look_through_common_smart_pointers alias_prepare_range_is_the_cursor_name self_type_positions_resolve_like_the_named_type include_auto_traits_includes_sized_supertraits self_in_trait_impl_resolves_to_the_concrete_type detail_module_path_keeps_all_ancestor_segments display_preserves_written_lifetime_arguments supertype_items_record_explicit_query_mode ordering_keys_on_display_not_target_name prepared_param_root_uses_default_mode prepared_param_root_detail_is_the_module_path prepare_reports_self_as_the_named_type fields_look_through_raw_mut_pointer resolves_enum_union_and_trait_use_sites"
++
++# Each target is "crate|test-target|space-separated test names". A "lib:<filter>" target runs the
++# crate's library unit tests filtered by <filter> (used by base mode for pre-existing repo tests); a
++# plain name runs an integration test file of that name (used by new mode).
++if [ "$MODE" = "base" ]; then
++    TARGETS="ide|lib:file_structure::tests|$BASE_TESTS"
++else
++    TARGETS="ide|type_hierarchy_new_b8d3f1|$NEW_IDE_TESTS"
++fi
++
++rm -f "$OUTPUT_PATH"
++
++HAVE_NEXTEST=0
++"$CARGO" nextest --version >/dev/null 2>&1 && HAVE_NEXTEST=1
++
++# Per-test outcomes are recovered from the runner's own output so a single failing case does not
++# mark the whole target failed. If the output cannot be parsed at all (for example the target failed
++# to compile), fall back to the target-level result so a passing run is never misreported as failed.
++# Emits one bare test name per passing case. nextest prints the name as the last field, either bare
++# ("<binary-id> <name>") or qualified ("<binary-id>$<name>"); plain cargo test prints "test <name> ...
++# ok". Any module/binary prefix is stripped so the names match those listed above, which is what the
++# report below compares against.
++parse_passed() {
++    awk '
++        /^[[:space:]]*PASS[[:space:]]*\[/ { n = $NF; sub(/.*[:$]/, "", n); print n; next }
++        /^test .* \.\.\. ok$/             { n = $2;  sub(/.*[:$]/, "", n); print n; next }
++    ' "$1"
++}
++
++RUN_STATUS=0
++PASSED=""
++ALL_TESTS=""
++while IFS='|' read -r CRATE TARGET TESTS; do
++    [ -z "$TARGET" ] && continue
++    ALL_TESTS="$ALL_TESTS $TESTS"
++    RAW="$(mktemp)"
++    # "lib:<filter>" selects filtered library unit tests; a bare name selects an integration target.
++    case "$TARGET" in
++        lib:*) SELECT="--lib ${TARGET#lib:}";;
++        *)     SELECT="--test $TARGET";;
++    esac
++    if [ "$HAVE_NEXTEST" = "1" ]; then
++        "$CARGO" nextest run -p "$CRATE" $SELECT --no-fail-fast --color never >"$RAW" 2>&1
++        st=$?
++    else
++        "$CARGO" test -p "$CRATE" $SELECT --no-fail-fast --color never >"$RAW" 2>&1
++        st=$?
++    fi
++    cat "$RAW"
++    # Newlines must become spaces: the report below matches names space-delimited.
++    P="$(parse_passed "$RAW" | tr '\n' ' ')"
++    # Did the runner report at least one passing test? (cargo: "N passed"; nextest: "N passed".)
++    RAN_OK=0
++    grep -Eq '[1-9][0-9]* passed' "$RAW" && RAN_OK=1
++    rm -f "$RAW"
++    # If parsing found no names but the run exited cleanly, trust the listed names only when the
++    # runner actually reported passing tests we failed to parse (output-format drift). A clean exit
++    # with zero passing tests means the selection matched nothing, which must fail loudly rather than
++    # be reported as an all-green run.
++    if [ -z "$P" ] && [ "$st" -eq 0 ]; then
++        if [ "$RAN_OK" = "1" ]; then
++            P="$TESTS"
++        else
++            RUN_STATUS=1
++        fi
++    fi
++    PASSED="$PASSED $P"
++    [ "$st" -ne 0 ] && RUN_STATUS="$st"
++done <<EOF
++$TARGETS
++EOF
++
++total=0
++failures=0
++body=""
++for t in $ALL_TESTS; do
++    total=$((total + 1))
++    case " $PASSED " in
++        *" $t "*)
++            body="$body<testcase name=\"$t\"/>"$'\n'
++            ;;
++        *)
++            failures=$((failures + 1))
++            body="$body<testcase name=\"$t\"><failure message=\"failed or not run\">see runner output</failure></testcase>"$'\n'
++            ;;
++    esac
++done
++{
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites><testsuite name=\"type_hierarchy_$MODE\" tests=\"$total\" failures=\"$failures\" errors=\"0\">"
++    printf '%s' "$body"
++    echo "</testsuite></testsuites>"
++} > "$OUTPUT_PATH"
++
++exit $RUN_STATUS

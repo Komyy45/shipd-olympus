@@ -1,0 +1,705 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..c6de9601
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,32 @@
++#!/bin/sh
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++MOCHA="./node_modules/.bin/mocha"
++
++if [ "$MODE" = "base" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    $MOCHA test/unit/query/builder.js --exit --reporter mocha-junit-reporter --reporter-options mochaFile="$OUTPUT_PATH" 2>&1
++  else
++    $MOCHA test/unit/query/builder.js --exit 2>&1
++  fi
++elif [ "$MODE" = "new" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    $MOCHA test/unit/query/fts.js --exit --reporter mocha-junit-reporter --reporter-options mochaFile="$OUTPUT_PATH" 2>&1
++  else
++    $MOCHA test/unit/query/fts.js --exit 2>&1
++  fi
++else
++  echo "Usage: $0 [--output_path <path>] {base|new}"
++  exit 1
++fi
+diff --git a/test/unit/query/fts.js b/test/unit/query/fts.js
+new file mode 100644
+index 00000000..0cb622c3
+--- /dev/null
++++ b/test/unit/query/fts.js
+@@ -0,0 +1,661 @@
++'use strict';
++
++const { expect } = require('chai');
++const MySQL_Client = require('../../../lib/dialects/mysql');
++const PG_Client = require('../../../lib/dialects/postgres');
++const Redshift_Client = require('../../../lib/dialects/redshift');
++const Oracledb_Client = require('../../../lib/dialects/oracledb');
++const SQLite3_Client = require('../../../lib/dialects/sqlite3');
++const MSSQL_Client = require('../../../lib/dialects/mssql');
++const CockroachDB_Client = require('../../../lib/dialects/cockroachdb');
++
++const clients = {
++  mysql: new MySQL_Client({ client: 'mysql' }),
++  pg: new PG_Client({ client: 'pg' }),
++  'pg-redshift': new Redshift_Client({ client: 'redshift' }),
++  oracledb: new Oracledb_Client({ client: 'oracledb' }),
++  sqlite3: new SQLite3_Client({ client: 'sqlite3' }),
++  mssql: new MSSQL_Client({ client: 'mssql' }),
++  cockroachdb: new CockroachDB_Client({ client: 'cockroachdb' }),
++};
++
++function qb() {
++  return clients.pg.queryBuilder();
++}
++
++function verifySqlResult(dialect, expectedObj, sqlObj) {
++  Object.keys(expectedObj).forEach((key) => {
++    if (typeof expectedObj[key] === 'function') {
++      expectedObj[key](sqlObj[key]);
++    } else {
++      try {
++        expect(sqlObj[key]).to.deep.equal(expectedObj[key]);
++      } catch (e) {
++        e.stack = dialect + ': ' + e.stack;
++        throw e;
++      }
++    }
++  });
++}
++
++function testsql(chain, valuesToCheck, selectedClients) {
++  selectedClients = selectedClients || clients;
++  Object.keys(valuesToCheck).forEach((key) => {
++    const newChain = chain.clone();
++    newChain.client = selectedClients[key];
++    const sqlAndBindings = newChain.toSQL();
++    const checkValue = valuesToCheck[key];
++    if (typeof checkValue === 'string') {
++      verifySqlResult(key, { sql: checkValue }, sqlAndBindings);
++    } else {
++      verifySqlResult(key, checkValue, sqlAndBindings);
++    }
++  });
++}
++
++describe('Full Text Search', () => {
++  describe('fullTextSearch', () => {
++    it('basic full text search - single column', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'hello world'),
++        {
++          mysql: {
++            sql: 'select * from `articles` where match(`title`) against(?)',
++            bindings: ['hello world'],
++          },
++          pg: {
++            sql: 'select * from "articles" where to_tsvector(?, "title") @@ plainto_tsquery(?, ?)',
++            bindings: ['english', 'english', 'hello world'],
++          },
++          sqlite3: {
++            sql: 'select * from `articles` where `articles` match ?',
++            bindings: ['hello world'],
++          },
++          mssql: {
++            sql: 'select * from [articles] where contains(([title]), ?)',
++            bindings: ['hello world'],
++          },
++          oracledb: {
++            sql: 'select * from "articles" where contains("title", ?, 1) > 0',
++            bindings: ['hello world'],
++          },
++          cockroachdb: {
++            sql: 'select * from "articles" where to_tsvector(?, "title") @@ plainto_tsquery(?, ?)',
++            bindings: ['english', 'english', 'hello world'],
++          },
++        }
++      );
++    });
++
++    it('full text search - multiple columns', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch(['title', 'body'], 'test query'),
++        {
++          mysql: {
++            sql: 'select * from `articles` where match(`title`, `body`) against(?)',
++            bindings: ['test query'],
++          },
++          pg: {
++            sql: "select * from \"articles\" where to_tsvector(?, \"title\" || ' ' || \"body\") @@ plainto_tsquery(?, ?)",
++            bindings: ['english', 'english', 'test query'],
++          },
++          mssql: {
++            sql: 'select * from [articles] where contains(([title], [body]), ?)',
++            bindings: ['test query'],
++          },
++        }
++      );
++    });
++
++    it('full text search with existing where clause', () => {
++      testsql(
++        qb().select('*').from('articles').where('active', true).fullTextSearch('title', 'search term'),
++        {
++          mysql: {
++            sql: 'select * from `articles` where `active` = ? and match(`title`) against(?)',
++            bindings: [true, 'search term'],
++          },
++          pg: {
++            sql: 'select * from "articles" where "active" = ? and to_tsvector(?, "title") @@ plainto_tsquery(?, ?)',
++            bindings: [true, 'english', 'english', 'search term'],
++          },
++          mssql: {
++            sql: 'select * from [articles] where [active] = ? and contains(([title]), ?)',
++            bindings: [true, 'search term'],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - raw mode uses to_tsquery', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'cat & dog', { mode: 'raw' }),
++        {
++          pg: {
++            sql: 'select * from "articles" where to_tsvector(?, "title") @@ to_tsquery(?, ?)',
++            bindings: ['english', 'english', 'cat & dog'],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - phrase mode uses phraseto_tsquery', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('body', 'exact phrase', { mode: 'phrase' }),
++        {
++          pg: {
++            sql: 'select * from "articles" where to_tsvector(?, "body") @@ phraseto_tsquery(?, ?)',
++            bindings: ['english', 'english', 'exact phrase'],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - websearch mode uses websearch_to_tsquery', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('body', '"hello world" OR cat', { mode: 'websearch' }),
++        {
++          pg: {
++            sql: 'select * from "articles" where to_tsvector(?, "body") @@ websearch_to_tsquery(?, ?)',
++            bindings: ['english', 'english', '"hello world" OR cat'],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - custom language configuration', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('body', 'suche', { language: 'german' }),
++        {
++          pg: {
++            sql: 'select * from "articles" where to_tsvector(?, "body") @@ plainto_tsquery(?, ?)',
++            bindings: ['german', 'german', 'suche'],
++          },
++          cockroachdb: {
++            sql: 'select * from "articles" where to_tsvector(?, "body") @@ plainto_tsquery(?, ?)',
++            bindings: ['german', 'german', 'suche'],
++          },
++        }
++      );
++    });
++
++    it('MySQL - boolean mode', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', '+hello -world', { mode: 'boolean' }),
++        {
++          mysql: {
++            sql: 'select * from `articles` where match(`title`) against(? in boolean mode)',
++            bindings: ['+hello -world'],
++          },
++        }
++      );
++    });
++
++    it('MySQL - natural language mode', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'hello world', { mode: 'natural' }),
++        {
++          mysql: {
++            sql: 'select * from `articles` where match(`title`) against(? in natural language mode)',
++            bindings: ['hello world'],
++          },
++        }
++      );
++    });
++
++    it('MySQL - query expansion mode', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'database', { mode: 'expansion' }),
++        {
++          mysql: {
++            sql: 'select * from `articles` where match(`title`) against(? in natural language mode with query expansion)',
++            bindings: ['database'],
++          },
++        }
++      );
++    });
++
++    it('MSSQL - freetext mode', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'hello world', { mode: 'freetext' }),
++        {
++          mssql: {
++            sql: 'select * from [articles] where freetext(([title]), ?)',
++            bindings: ['hello world'],
++          },
++        }
++      );
++    });
++
++    it('MSSQL - contains with language', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'hello', { mode: 'contains', language: 1033 }),
++        {
++          mssql: {
++            sql: 'select * from [articles] where contains(([title]), ?, language ?)',
++            bindings: ['hello', 1033],
++          },
++        }
++      );
++    });
++
++    it('Oracle - contains with custom label', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'hello', { label: 5 }),
++        {
++          oracledb: {
++            sql: 'select * from "articles" where contains("title", ?, 5) > 0',
++            bindings: ['hello'],
++          },
++        }
++      );
++    });
++
++    it('Oracle - catsearch mode', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextSearch('title', 'hello world', { mode: 'catsearch' }),
++        {
++          oracledb: {
++            sql: 'select * from "articles" where catsearch("title", ?, null) > 0',
++            bindings: ['hello world'],
++          },
++        }
++      );
++    });
++
++    it('Redshift - throws error for full text search', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello');
++      const chain = builder.clone();
++      chain.client = clients['pg-redshift'];
++      expect(() => chain.toSQL()).to.throw('Full text search is not supported by Redshift');
++    });
++
++    it('clone isolation - FTS state should not leak', () => {
++      const base = qb().select('*').from('articles');
++      const withFts = base.clone().fullTextSearch('title', 'hello');
++      const withoutFts = base.clone();
++
++      const withFtsResult = withFts.clone();
++      withFtsResult.client = clients.pg;
++      const withFtsSql = withFtsResult.toSQL();
++
++      const withoutFtsResult = withoutFts.clone();
++      withoutFtsResult.client = clients.pg;
++      const withoutFtsSql = withoutFtsResult.toSQL();
++
++      expect(withFtsSql.sql).to.include('to_tsvector');
++      expect(withoutFtsSql.sql).to.not.include('to_tsvector');
++      expect(withoutFtsSql.sql).to.not.include('where');
++    });
++
++    it('PostgreSQL - throws on unsupported mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello', { mode: 'boolean' });
++      const chain = builder.clone();
++      chain.client = clients.pg;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('MySQL - throws on unsupported mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello', { mode: 'phrase' });
++      const chain = builder.clone();
++      chain.client = clients.mysql;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('MSSQL - throws on unsupported mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello', { mode: 'boolean' });
++      const chain = builder.clone();
++      chain.client = clients.mssql;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('SQLite - throws on unsupported mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello', { mode: 'boolean' });
++      const chain = builder.clone();
++      chain.client = clients.sqlite3;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('SQLite - rejects match mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello', { mode: 'match' });
++      const chain = builder.clone();
++      chain.client = clients.sqlite3;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('toSQL includes fullTextSearch and fullTextSearchOptions properties', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello', { mode: 'phrase' });
++      const chain = builder.clone();
++      chain.client = clients.pg;
++      const sql = chain.toSQL();
++      expect(sql.fullTextSearch).to.equal(true);
++      expect(sql.fullTextSearchOptions).to.deep.equal({
++        columns: ['title'],
++        query: 'hello',
++        mode: 'phrase',
++      });
++    });
++
++    it('CockroachDB - only supports plain mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextSearch('title', 'hello', { mode: 'phrase' });
++      const chain = builder.clone();
++      chain.client = clients.cockroachdb;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('validates query is a string', () => {
++      expect(() => qb().fullTextSearch('title', 123)).to.throw(
++        'fullTextSearch query must be a string'
++      );
++    });
++
++    it('validates columns are provided', () => {
++      expect(() => qb().fullTextSearch(null, 'hello')).to.throw(
++        'fullTextSearch requires columns'
++      );
++    });
++  });
++
++  describe('fullTextRank', () => {
++    it('PostgreSQL - basic rank with ts_rank', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello'),
++        {
++          pg: {
++            sql: 'select *, ts_rank(to_tsvector(?, "title"), plainto_tsquery(?, ?)) as "rank" from "articles"',
++            bindings: ['english', 'english', 'hello'],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - rank with ts_rank_cd', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello', { rankFunction: 'cd' }),
++        {
++          pg: {
++            sql: 'select *, ts_rank_cd(to_tsvector(?, "title"), plainto_tsquery(?, ?)) as "rank" from "articles"',
++            bindings: ['english', 'english', 'hello'],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - rank with custom alias', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello', { alias: 'relevance' }),
++        {
++          pg: {
++            sql: 'select *, ts_rank(to_tsvector(?, "title"), plainto_tsquery(?, ?)) as "relevance" from "articles"',
++            bindings: ['english', 'english', 'hello'],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - rank with normalization', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello', { rankNormalization: 32 }),
++        {
++          pg: {
++            sql: 'select *, ts_rank(to_tsvector(?, "title"), plainto_tsquery(?, ?), ?) as "rank" from "articles"',
++            bindings: ['english', 'english', 'hello', 32],
++          },
++        }
++      );
++    });
++
++    it('PostgreSQL - fullTextRank throws on unsupported mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextRank('title', 'hello', { mode: 'boolean' });
++      const chain = builder.clone();
++      chain.client = clients.pg;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('PostgreSQL - multi-column rank', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank(['title', 'body'], 'hello'),
++        {
++          pg: {
++            sql: "select *, ts_rank(to_tsvector(?, \"title\" || ' ' || \"body\"), plainto_tsquery(?, ?)) as \"rank\" from \"articles\"",
++            bindings: ['english', 'english', 'hello'],
++          },
++        }
++      );
++    });
++
++    it('MySQL - rank via MATCH AGAINST in select', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank(['title', 'body'], 'hello', { mode: 'boolean' }),
++        {
++          mysql: {
++            sql: 'select *, match(`title`, `body`) against(? in boolean mode) as `rank` from `articles`',
++            bindings: ['hello'],
++          },
++        }
++      );
++    });
++
++    it('MySQL - rank with no explicit mode omits suffix', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello'),
++        {
++          mysql: {
++            sql: 'select *, match(`title`) against(?) as `rank` from `articles`',
++            bindings: ['hello'],
++          },
++        }
++      );
++    });
++
++    it('SQLite - rank with bm25 (default)', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello'),
++        {
++          sqlite3: {
++            sql: 'select *, bm25(`articles`) as `rank` from `articles`',
++            bindings: [],
++          },
++        }
++      );
++    });
++
++    it('SQLite - rank with highlight function', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello', { rankFunction: 'highlight' }),
++        {
++          sqlite3: {
++            sql: 'select *, highlight(`articles`, 0, ?, ?) as `rank` from `articles`',
++            bindings: ['<b>', '</b>'],
++          },
++        }
++      );
++    });
++
++    it('SQLite - rank with snippet function and custom tags', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello', {
++          rankFunction: 'snippet',
++          highlightTags: ['<em>', '</em>'],
++        }),
++        {
++          sqlite3: {
++            sql: 'select *, snippet(`articles`, 0, ?, ?, ?, 64) as `rank` from `articles`',
++            bindings: ['<em>', '</em>', '...'],
++          },
++        }
++      );
++    });
++
++    it('SQLite - snippet with default tags', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello', {
++          rankFunction: 'snippet',
++        }),
++        {
++          sqlite3: {
++            sql: 'select *, snippet(`articles`, 0, ?, ?, ?, 64) as `rank` from `articles`',
++            bindings: ['<b>', '</b>', '...'],
++          },
++        }
++      );
++    });
++
++    it('Oracle - rank via SCORE function', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello', { label: 3 }),
++        {
++          oracledb: {
++            sql: 'select *, score(3) "rank" from "articles"',
++            bindings: [],
++          },
++        }
++      );
++    });
++
++    it('Oracle - rank with default label', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello'),
++        {
++          oracledb: {
++            sql: 'select *, score(1) "rank" from "articles"',
++            bindings: [],
++          },
++        }
++      );
++    });
++
++    it('MSSQL - rank via cast/case', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello'),
++        {
++          mssql: {
++            sql: 'select *, cast(case when contains(([title]), ?) then 1 else 0 end as int) as [rank] from [articles]',
++            bindings: ['hello'],
++          },
++        }
++      );
++    });
++
++    it('combined fullTextSearch + fullTextRank', () => {
++      testsql(
++        qb()
++          .select('*')
++          .from('articles')
++          .fullTextSearch('title', 'hello', { mode: 'boolean' })
++          .fullTextRank('title', 'hello', { mode: 'boolean', alias: 'score' }),
++        {
++          mysql: {
++            sql: 'select *, match(`title`) against(? in boolean mode) as `score` from `articles` where match(`title`) against(? in boolean mode)',
++            bindings: ['hello', 'hello'],
++          },
++        }
++      );
++    });
++
++    it('rank with fullTextSearch and where clause', () => {
++      testsql(
++        qb()
++          .select('id', 'title')
++          .from('articles')
++          .where('published', true)
++          .fullTextSearch(['title', 'body'], 'search')
++          .fullTextRank(['title', 'body'], 'search', { alias: 'relevance' }),
++        {
++          mysql: {
++            sql: 'select `id`, `title`, match(`title`, `body`) against(?) as `relevance` from `articles` where `published` = ? and match(`title`, `body`) against(?)',
++            bindings: ['search', true, 'search'],
++          },
++        }
++      );
++    });
++
++    it('CockroachDB - fullTextRank with ts_rank', () => {
++      testsql(
++        qb().select('*').from('articles').fullTextRank('title', 'hello'),
++        {
++          cockroachdb: {
++            sql: 'select *, ts_rank(to_tsvector(?, "title"), plainto_tsquery(?, ?)) as "rank" from "articles"',
++            bindings: ['english', 'english', 'hello'],
++          },
++        }
++      );
++    });
++
++    it('CockroachDB - fullTextRank throws on unsupported mode', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextRank('title', 'hello', { mode: 'phrase' });
++      const chain = builder.clone();
++      chain.client = clients.cockroachdb;
++      expect(() => chain.toSQL()).to.throw('Unsupported full text search mode');
++    });
++
++    it('clone isolation - fullTextRank state should not leak', () => {
++      const base = qb().select('*').from('articles');
++      const withRank = base.clone().fullTextRank('title', 'hello');
++      const withoutRank = base.clone();
++
++      const withRankResult = withRank.clone();
++      withRankResult.client = clients.pg;
++      const withRankSql = withRankResult.toSQL();
++
++      const withoutRankResult = withoutRank.clone();
++      withoutRankResult.client = clients.pg;
++      const withoutRankSql = withoutRankResult.toSQL();
++
++      expect(withRankSql.sql).to.include('ts_rank');
++      expect(withoutRankSql.sql).to.not.include('ts_rank');
++    });
++
++    it('Redshift - fullTextRank throws error', () => {
++      const builder = qb()
++        .select('*')
++        .from('articles')
++        .fullTextRank('title', 'hello');
++      const chain = builder.clone();
++      chain.client = clients['pg-redshift'];
++      expect(() => chain.toSQL()).to.throw('Full text search ranking is not supported by Redshift');
++    });
++
++    it('fullTextRank validates query is a string', () => {
++      expect(() => qb().fullTextRank('title', 42)).to.throw(
++        'fullTextRank query must be a string'
++      );
++    });
++
++    it('fullTextRank validates columns are provided', () => {
++      expect(() => qb().fullTextRank(null, 'hello')).to.throw(
++        'fullTextRank requires columns'
++      );
++    });
++  });
++});

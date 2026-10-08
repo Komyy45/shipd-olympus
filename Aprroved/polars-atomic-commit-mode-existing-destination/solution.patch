@@ -1,0 +1,1142 @@
+diff --git a/crates/polars-io/src/utils/atomic_commit.rs b/crates/polars-io/src/utils/atomic_commit.rs
+new file mode 100644
+index 0000000000..92ffdb8df1
+--- /dev/null
++++ b/crates/polars-io/src/utils/atomic_commit.rs
+@@ -0,0 +1,577 @@
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, LazyLock};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++use polars_error::{PolarsResult, polars_bail, polars_err, to_compute_err};
++use polars_utils::pl_path::PlRefPath;
++
++/// Every directory a sink stages into is named with this prefix, so that the
++/// scratch space of a run in progress is distinguishable from its output.
++pub const STAGING_DIR_PREFIX: &str = ".polars-commit-";
++
++static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
++
++static PROCESS_TAG: LazyLock<String> = LazyLock::new(|| {
++    let nanos = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map_or(0, |x| x.as_nanos() as u64);
++
++    format!("{:x}{:x}", std::process::id(), nanos)
++});
++
++/// Names this run's staging space so that it is nobody else's. A failed run
++/// removes what it created and leaves alone what was already there, and a
++/// directory carrying the scratch prefix is no exception -- so a run has to be
++/// able to tell its own scratch from anything it found, including what an
++/// earlier run left behind.
++fn new_staging_token() -> String {
++    format!(
++        "{}-{:x}",
++        &*PROCESS_TAG,
++        STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
++    )
++}
++
++/// Rejects destinations that cannot be staged and moved into place on the local
++/// filesystem.
++pub fn ensure_stageable(path: &PlRefPath) -> PolarsResult<()> {
++    if let Some(scheme) = path.scheme() {
++        polars_bail!(
++            InvalidOperation:
++            "atomic sink commit is only supported for local filesystem paths, \
++             got a path with scheme '{}': {}",
++            scheme.as_str(),
++            path,
++        );
++    }
++
++    Ok(())
++}
++
++/// Splits `path` into the directory holding it and its file name.
++fn split_parent(path: &PlRefPath) -> PolarsResult<(&str, &str)> {
++    let s = path.as_str();
++    let as_path = std::path::Path::new(s);
++
++    // `Path` reads a trailing separator as naming the directory itself, which
++    // a destination may not do: there would be no file to stage or publish.
++    // That case is caught here rather than left to `file_name`.
++    let names_a_file = !s.is_empty() && !s.ends_with('/') && !s.ends_with('\\');
++
++    let Some(name) = names_a_file
++        .then(|| as_path.file_name().and_then(std::ffi::OsStr::to_str))
++        .flatten()
++    else {
++        polars_bail!(
++            InvalidOperation:
++            "atomic sink commit needs a destination that names a file, got: {}",
++            path,
++        );
++    };
++
++    // A destination naming no directory at all is staged where it sits.
++    let dir = match as_path.parent().and_then(std::path::Path::to_str) {
++        None | Some("") => ".",
++        Some(dir) => dir,
++    };
++
++    Ok((dir, name))
++}
++
++/// Whether anything at all sits at `path`.
++///
++/// The name is inspected as it stands, without asking what it may point at:
++/// whatever is there is what publishing would have to replace.
++pub fn destination_exists(path: &PlRefPath) -> PolarsResult<bool> {
++    match std::fs::symlink_metadata(path.as_std_path()) {
++        Ok(_) => Ok(true),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
++        Err(e) => Err(to_compute_err(format!(
++            "could not inspect sink destination {path}: {e}"
++        ))),
++    }
++}
++
++/// Fails when `path` is occupied.
++///
++/// The message carries the word `exists` so that an occupied destination can be
++/// told apart from any other write failure.
++pub fn ensure_destination_absent(path: &PlRefPath) -> PolarsResult<()> {
++    if path.scheme().is_some() {
++        // Whether a remote object exists is not knowable without IO, and the
++        // caller is responsible for refusing those destinations earlier.
++        return Ok(());
++    }
++
++    if destination_exists(path)? {
++        polars_bail!(
++            InvalidOperation:
++            "sink destination already exists: {}",
++            path,
++        );
++    }
++
++    Ok(())
++}
++
++/// Creates `dir` and any missing ancestor, returning the ones that did not
++/// exist, deepest last, so that they can be taken back if the run fails.
++fn create_dir_all_tracked(dir: &str) -> PolarsResult<Vec<String>> {
++    let path = std::path::Path::new(dir);
++
++    if path.is_dir() {
++        return Ok(Vec::new());
++    }
++
++    let mut missing = Vec::new();
++    let mut cursor = Some(path);
++
++    while let Some(p) = cursor {
++        if p.is_dir() {
++            break;
++        }
++        missing.push(p.to_path_buf());
++        cursor = p.parent().filter(|parent| !parent.as_os_str().is_empty());
++    }
++
++    missing.reverse();
++
++    let mut created = Vec::with_capacity(missing.len());
++
++    for p in missing {
++        match std::fs::create_dir(&p) {
++            Ok(()) => created.push(p.to_string_lossy().into_owned()),
++            // Another writer got there first; not ours to take back.
++            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
++            Err(e) => {
++                // Undo what this call made before giving up.
++                for c in created.iter().rev() {
++                    let _ = std::fs::remove_dir(c);
++                }
++                return Err(to_compute_err(format!(
++                    "could not create sink directory {}: {e}",
++                    p.display()
++                )));
++            },
++        }
++    }
++
++    Ok(created)
++}
++
++/// Gives back the directories a run brought into existence, deepest first.
++///
++/// A directory only goes if it is empty, so anything that arrived independently
++/// keeps its parents alive.
++fn remove_created_dirs(dirs: &[String]) {
++    for dir in dirs.iter().rev() {
++        let _ = std::fs::remove_dir(dir);
++    }
++}
++
++/// How long to wait between attempts at removing a staging directory, and how
++/// many attempts to make before and after the work is handed to a background
++/// sweep. A directory whose files have just been closed can still be held open
++/// briefly by the platform, so a first attempt failing does not mean the
++/// directory is going to stay: it means somebody is still letting go of it.
++const STAGING_REMOVAL_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
++const STAGING_REMOVAL_ATTEMPTS: usize = 100;
++const STAGING_SWEEP_ATTEMPTS: usize = 3000;
++
++/// Removes a staging directory whose files have just been deleted.
++///
++/// A deleted file keeps its directory entry until the last handle on it closes
++/// on some platforms, so the directory can briefly still count as non-empty even
++/// though nothing is left to remove. The handles in question belong to writers
++/// the query has not torn down yet, so the wait is short but not bounded by
++/// anything this call can see. It waits a little, and hands what is left to a
++/// sweep that outlives the query rather than stalling it.
++///
++/// Both paths cost nothing where the first attempt succeeds, which is every
++/// attempt on a platform that does not hold entries open.
++fn remove_staging_dir(dir: &str) {
++    if try_remove_staging_dir(dir, STAGING_REMOVAL_ATTEMPTS) {
++        return;
++    }
++
++    let dir = dir.to_owned();
++
++    let _ = std::thread::Builder::new()
++        .name("polars-commit-sweep".to_owned())
++        .spawn(move || {
++            try_remove_staging_dir(&dir, STAGING_SWEEP_ATTEMPTS);
++        });
++}
++
++/// Whether the staging directory is gone, having tried `attempts` times.
++fn try_remove_staging_dir(dir: &str, attempts: usize) -> bool {
++    for attempt in 0..attempts {
++        match std::fs::remove_dir_all(dir) {
++            Ok(()) => return true,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
++            Err(_) if attempt + 1 < attempts => {
++                std::thread::sleep(STAGING_REMOVAL_PAUSE);
++            },
++            Err(_) => return false,
++        }
++    }
++
++    false
++}
++
++/// One output file that has been staged but not yet published.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct StagedFile {
++    pub staging: PlRefPath,
++    pub destination: PlRefPath,
++}
++
++#[derive(Default)]
++struct LedgerState {
++    files: Vec<StagedFile>,
++    /// Directory holding a destination -> the staging directory serving it.
++    staging_dirs: Vec<(String, String)>,
++    /// Directories this run created, shallowest first.
++    created_dirs: Vec<String>,
++    seq: u64,
++}
++
++struct LedgerInner {
++    token: String,
++    state: Mutex<LedgerState>,
++    settled: AtomicBool,
++    /// Every staging directory this run has made, kept past settling so that the
++    /// last one to let go of the ledger can make sure they are gone.
++    staging_dirs_ever: Mutex<Vec<String>>,
++    /// Likewise every directory it brought into existence. A directory holding a
++    /// staging directory that could not go yet cannot go either, so these need
++    /// the same second look.
++    created_dirs_ever: Mutex<Vec<String>>,
++}
++
++impl LedgerInner {
++    /// Removes the staged files, the staging directories, and finally the
++    /// directories this run brought into existence, without touching any
++    /// destination.
++    fn discard(&self) {
++        let state = std::mem::take(&mut *self.state.lock().unwrap());
++
++        for StagedFile { staging, .. } in &state.files {
++            let _ = std::fs::remove_file(staging.as_std_path());
++        }
++
++        for (_, staging_dir) in &state.staging_dirs {
++            remove_staging_dir(staging_dir);
++        }
++
++        // Deepest first: a directory only goes if it is empty, so anything that
++        // arrived independently keeps its parents alive.
++        for dir in state.created_dirs.iter().rev() {
++            let _ = std::fs::remove_dir(dir);
++        }
++    }
++}
++
++impl Drop for LedgerInner {
++    fn drop(&mut self) {
++        // Covers the paths that reach neither `publish` nor `abort`: a panic, or
++        // a query dropped while its sinks are still staged.
++        if !self.settled.swap(true, Ordering::AcqRel) {
++            self.discard();
++        }
++
++        // A run settles while the query still holds its writers, and a staging
++        // directory cannot go while one of its files is held open. The ledger
++        // outlives that: the last thing to let go of it is the sink itself, so
++        // by here nothing can be holding them and one plain attempt does what a
++        // wait before this point could only hope to.
++        for dir in std::mem::take(&mut *self.staging_dirs_ever.lock().unwrap()) {
++            let _ = std::fs::remove_dir_all(&dir);
++        }
++
++        // Only now can a directory that was holding one of those be empty. The
++        // deepest go first, and a directory with anything else in it stays, so a
++        // run that published keeps the directories its output sits in.
++        let mut created = std::mem::take(&mut *self.created_dirs_ever.lock().unwrap());
++        created.sort_by_key(|d| std::cmp::Reverse(d.len()));
++
++        for dir in created {
++            let _ = std::fs::remove_dir(&dir);
++        }
++    }
++}
++
++/// Records what one sink has staged, so that it can all be moved into place
++/// together or all be taken back together.
++#[derive(Clone)]
++pub struct CommitLedger {
++    inner: Arc<LedgerInner>,
++}
++
++impl Default for CommitLedger {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl CommitLedger {
++    pub fn new() -> Self {
++        Self {
++            inner: Arc::new(LedgerInner {
++                token: new_staging_token(),
++                state: Mutex::new(LedgerState::default()),
++                settled: AtomicBool::new(false),
++                staging_dirs_ever: Mutex::new(Vec::new()),
++                created_dirs_ever: Mutex::new(Vec::new()),
++            }),
++        }
++    }
++
++    /// Reserves a path to write `destination` to.
++    ///
++    /// The reserved path lives in a staging directory beside the destination, so
++    /// publishing is a rename within one filesystem and nothing partial is ever
++    /// visible under the destination's own name.
++    pub fn stage(&self, destination: &PlRefPath, create_parents: bool) -> PolarsResult<PlRefPath> {
++        ensure_stageable(destination)?;
++
++
++        let (parent, name) = split_parent(destination)?;
++
++        // Once the run has settled there is nobody left to clean up after a
++        // late writer, so refuse rather than leave its file behind.
++        if self.inner.settled.load(Ordering::Acquire) {
++            polars_bail!(
++                ComputeError:
++                "sink commit has already settled; refusing to stage {}",
++                destination,
++            );
++        }
++
++        let mut state = self.inner.state.lock().unwrap();
++
++        // Two files of one run publishing to one path would silently lose the
++        // first of them.
++        if create_parents {
++            let created = create_dir_all_tracked(parent)?;
++            self.inner
++                .created_dirs_ever
++                .lock()
++                .unwrap()
++                .extend(created.iter().cloned());
++            state.created_dirs.extend(created);
++        } else if !std::path::Path::new(parent).is_dir() {
++            // Without directory creation the sink must fail rather than bring
++            // the destination's directory into existence for its staging space.
++            polars_bail!(
++                ComputeError:
++                "sink destination directory does not exist: {}",
++                parent,
++            );
++        }
++
++        let staging_dir = match state.staging_dirs.iter().find(|(p, _)| p == parent) {
++            Some((_, d)) => d.clone(),
++            None => {
++                let d = format!("{parent}/{STAGING_DIR_PREFIX}{}", self.inner.token);
++                let created = create_dir_all_tracked(&d)?;
++                self.inner
++                    .created_dirs_ever
++                    .lock()
++                    .unwrap()
++                    .extend(created.iter().cloned());
++                state.created_dirs.extend(created);
++                state.staging_dirs.push((parent.to_owned(), d.clone()));
++                self.inner.staging_dirs_ever.lock().unwrap().push(d.clone());
++                d
++            },
++        };
++
++        // Every staged file gets a name of its own inside the staging directory,
++        // whatever names the destinations themselves carry.
++        let seq = state.seq;
++        state.seq += 1;
++
++        let staging = PlRefPath::new(format!("{staging_dir}/{seq:08x}-{name}"));
++
++        state.files.push(StagedFile {
++            staging: staging.clone(),
++            destination: destination.clone(),
++        });
++
++        Ok(staging)
++    }
++
++    /// Moves every staged file onto its destination.
++    ///
++    /// Destinations are published in a stable order. Anything a destination
++    /// already held is moved aside first rather than replaced in place, so that
++    /// a publish which fails part way through can put every destination back the
++    /// way it was and then report the failure.
++    pub fn publish(&self) -> PolarsResult<PublishedRun> {
++        if self.inner.settled.swap(true, Ordering::AcqRel) {
++            return Ok(PublishedRun::default());
++        }
++
++        let mut state = std::mem::take(&mut *self.inner.state.lock().unwrap());
++
++        state
++            .files
++            .sort_by(|a, b| PlRefPath::cmp(&a.destination, &b.destination));
++
++        let mut txn = PublishTxn::default();
++        let result = run_publish(&mut state, &mut txn);
++
++        match result {
++            Ok(()) => {
++                // The staging directories still hold what was displaced. They
++                // are kept until every sink in the run has published, so that a
++                // later failure can still put this one back.
++                Ok(PublishedRun {
++                    txn,
++                    staging_dirs: state.staging_dirs.iter().map(|(_, d)| d.clone()).collect(),
++                    created_dirs: state.created_dirs.clone(),
++                })
++            },
++            Err(e) => {
++                txn.roll_back();
++                for StagedFile { staging, .. } in &state.files {
++                    let _ = std::fs::remove_file(staging.as_std_path());
++                }
++                for (_, staging_dir) in &state.staging_dirs {
++                    remove_staging_dir(staging_dir);
++                }
++                remove_created_dirs(&state.created_dirs);
++                Err(e)
++            },
++        }
++    }
++
++    /// Removes everything this run staged without touching any destination.
++    pub fn abort(&self) {
++        if !self.inner.settled.swap(true, Ordering::AcqRel) {
++            self.inner.discard();
++        }
++    }
++}
++
++/// A publish that has happened but is not yet final.
++///
++/// Holding one keeps the copies of whatever it replaced, so the run can still be
++/// put back if a later sink fails to publish.
++#[derive(Default)]
++pub struct PublishedRun {
++    txn: PublishTxn,
++    staging_dirs: Vec<String>,
++    /// Kept so that a rollback can hand back the directories too, not just the
++    /// files.
++    created_dirs: Vec<String>,
++}
++
++impl PublishedRun {
++    /// Makes it final and drops what it displaced.
++    pub fn commit(self) {
++        for dir in &self.staging_dirs {
++            remove_staging_dir(dir);
++        }
++    }
++
++    /// Puts every destination back the way this run found it.
++    pub fn roll_back(mut self) {
++        self.txn.roll_back();
++        for dir in &self.staging_dirs {
++            remove_staging_dir(dir);
++        }
++        remove_created_dirs(&self.created_dirs);
++    }
++}
++
++/// What a publish has done so far, so that it can be undone.
++/// What tells one file at a path from another that replaced it: its size and
++/// when it was last written. A path holding nothing has no identity at all.
++type FileIdentity = (u64, std::time::SystemTime);
++
++fn file_identity(path: &std::path::Path) -> Option<FileIdentity> {
++    let metadata = std::fs::metadata(path).ok()?;
++    Some((metadata.len(), metadata.modified().ok()?))
++}
++
++#[derive(Default)]
++struct PublishTxn {
++    /// Destinations that now hold this run's output, newest last, each with the
++    /// identity of the file this run put there.
++    published: Vec<(PlRefPath, Option<FileIdentity>)>,
++    /// What a destination held before, moved aside rather than overwritten.
++    displaced: Vec<(String, PlRefPath)>,
++}
++
++impl PublishTxn {
++    /// Moves whatever occupies `destination` into the staging directory.
++    fn displace(&mut self, destination: &PlRefPath, staging_dir: &str, seq: usize) -> PolarsResult<()> {
++        match std::fs::symlink_metadata(destination.as_std_path()) {
++            // A directory sitting where a file belongs is not the sink's to move
++            // aside; the publish below reports it instead.
++            Ok(md) if md.is_dir() => return Ok(()),
++            Ok(_) => {},
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
++            Err(e) => {
++                return Err(to_compute_err(format!(
++                    "could not inspect sink destination {destination}: {e}"
++                )));
++            },
++        }
++
++        let aside = format!("{staging_dir}/{seq:08x}.displaced");
++
++        std::fs::rename(destination.as_std_path(), &aside).map_err(|e| {
++            polars_err!(
++                ComputeError:
++                "could not move the existing {destination} aside: {e}"
++            )
++        })?;
++
++        self.displaced.push((aside, destination.clone()));
++        Ok(())
++    }
++
++    /// Puts every destination back the way it was found.
++    fn roll_back(&mut self) {
++        for (destination, _) in std::mem::take(&mut self.published).into_iter().rev() {
++            let _ = std::fs::remove_file(destination.as_std_path());
++        }
++        for (aside, destination) in self.displaced.drain(..).rev() {
++            let _ = std::fs::rename(&aside, destination.as_std_path());
++        }
++    }
++}
++
++fn run_publish(state: &mut LedgerState, txn: &mut PublishTxn) -> PolarsResult<()> {
++    let staging_dir_for = |dir: &str| -> String {
++        state
++            .staging_dirs
++            .iter()
++            .find(|(p, _)| p == dir)
++            .map(|(_, d)| d.clone())
++            .unwrap_or_else(|| dir.to_owned())
++    };
++
++    for (seq, StagedFile { staging, destination }) in state.files.iter().enumerate() {
++        let (parent, _) = split_parent(destination)?;
++        let staging_dir = staging_dir_for(parent);
++
++        txn.displace(destination, &staging_dir, seq)?;
++
++        std::fs::rename(staging.as_std_path(), destination.as_std_path()).map_err(|e| {
++            polars_err!(
++                ComputeError:
++                "could not publish sink output to {destination}: {e}"
++            )
++        })?;
++
++        txn.published
++            .push((destination.clone(), file_identity(destination.as_std_path())));
++    }
++
++    Ok(())
++}
+diff --git a/crates/polars-io/src/utils/mod.rs b/crates/polars-io/src/utils/mod.rs
+index eb08cddd66..8ad6b7ec06 100644
+--- a/crates/polars-io/src/utils/mod.rs
++++ b/crates/polars-io/src/utils/mod.rs
+@@ -1,3 +1,4 @@
++pub mod atomic_commit;
+ pub mod bytes_bufferer;
+ pub mod compression;
+ mod other;
+diff --git a/crates/polars-lazy/src/frame/mod.rs b/crates/polars-lazy/src/frame/mod.rs
+index b1cb58544c..23ff1cac30 100644
+--- a/crates/polars-lazy/src/frame/mod.rs
++++ b/crates/polars-lazy/src/frame/mod.rs
+@@ -902,6 +902,8 @@ impl LazyFrame {
+             InvalidOperation: "cannot create a sink on top of another sink"
+         );
+ 
++        unified_sink_args.validate_destination(&sink_type)?;
++
+         self.logical_plan = DslPlan::Sink {
+             input: Arc::new(self.logical_plan),
+             payload: match sink_type {
+diff --git a/crates/polars-plan/src/dsl/options/mod.rs b/crates/polars-plan/src/dsl/options/mod.rs
+index 1b62773a1a..3b29970757 100644
+--- a/crates/polars-plan/src/dsl/options/mod.rs
++++ b/crates/polars-plan/src/dsl/options/mod.rs
+@@ -30,9 +30,9 @@ use polars_utils::pl_str::PlSmallStr;
+ #[cfg(feature = "serde")]
+ use serde::{Deserialize, Serialize};
+ pub use sink::{
+-    CallbackSinkType, FileSinkOptions, PartitionStrategy, PartitionStrategyIR,
+-    PartitionedSinkOptions, PartitionedSinkOptionsIR, SinkDestination, SinkTarget, SinkType,
+-    SinkTypeIR, UnifiedSinkArgs,
++    CallbackSinkType, CommitMode, FileSinkOptions, OnExisting, PartitionStrategy,
++    PartitionStrategyIR, PartitionedSinkOptions, PartitionedSinkOptionsIR, SinkDestination,
++    SinkTarget, SinkType, SinkTypeIR, UnifiedSinkArgs,
+ };
+ use strum_macros::IntoStaticStr;
+ 
+diff --git a/crates/polars-plan/src/dsl/options/sink.rs b/crates/polars-plan/src/dsl/options/sink.rs
+index c938574c34..4112e670de 100644
+--- a/crates/polars-plan/src/dsl/options/sink.rs
++++ b/crates/polars-plan/src/dsl/options/sink.rs
+@@ -8,7 +8,7 @@ use polars_core::error::PolarsResult;
+ use polars_core::frame::DataFrame;
+ use polars_core::prelude::PlIndexSet;
+ use polars_core::schema::Schema;
+-use polars_error::feature_gated;
++use polars_error::{feature_gated, polars_bail};
+ use polars_io::cloud::CloudOptions;
+ use polars_io::metrics::IOMetrics;
+ use polars_io::utils::file::Writable;
+@@ -30,6 +30,32 @@ use crate::prelude::PlanCallback;
+ 
+ type DynSinkTarget = SpecialEq<Arc<std::sync::Mutex<Option<Writable>>>>;
+ 
++/// When the files a sink produces become visible at their destinations.
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
++#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
++pub enum CommitMode {
++    /// Write straight to the destinations. Whatever was written before a failure
++    /// stays on disk.
++    #[default]
++    Direct,
++    /// Write elsewhere first and move everything into place once the whole query
++    /// has finished. A failure leaves the destinations untouched.
++    Atomic,
++}
++
++/// What a sink does when something already occupies a path it is about to write.
++#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
++#[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
++#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
++pub enum OnExisting {
++    /// Replace it.
++    #[default]
++    Overwrite,
++    /// Fail the sink.
++    Error,
++}
++
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+ #[cfg_attr(feature = "dsl-schema", derive(schemars::JsonSchema))]
+ #[derive(Clone, Debug, Hash, PartialEq)]
+@@ -39,6 +65,8 @@ pub struct UnifiedSinkArgs {
+     pub sync_on_close: SyncOnCloseType,
+     pub cloud_options: Option<Arc<CloudOptions>>,
+     pub sinked_paths_callback: Option<SinkedPathsCallback>,
++    pub commit_mode: CommitMode,
++    pub on_existing: OnExisting,
+ }
+ 
+ impl Default for UnifiedSinkArgs {
+@@ -49,6 +77,44 @@ impl Default for UnifiedSinkArgs {
+             sync_on_close: SyncOnCloseType::None,
+             cloud_options: None,
+             sinked_paths_callback: None,
++            commit_mode: CommitMode::default(),
++            on_existing: OnExisting::default(),
++        }
++    }
++}
++
++impl UnifiedSinkArgs {
++    pub fn is_atomic(&self) -> bool {
++        matches!(self.commit_mode, CommitMode::Atomic)
++    }
++
++    /// Rejects the destinations that cannot carry an atomic commit.
++    ///
++    /// Staging and publishing rely on a rename within a single directory of the
++    /// local filesystem, so anything addressed by a URI scheme and anything that
++    /// is not addressed by a path at all is refused here, before a single row is
++    /// written.
++    pub fn validate_destination(&self, destination: &SinkDestination) -> PolarsResult<()> {
++        if !self.is_atomic() {
++            return Ok(());
++        }
++
++        match destination {
++            SinkDestination::File {
++                target: SinkTarget::Path(path),
++            } => polars_io::utils::atomic_commit::ensure_stageable(path),
++            SinkDestination::File {
++                target: SinkTarget::Dyn(_),
++            } => {
++                polars_bail!(
++                    InvalidOperation:
++                    "atomic sink commit is only supported for local filesystem paths, \
++                     got a writer object"
++                )
++            },
++            SinkDestination::Partitioned { base_path, .. } => {
++                polars_io::utils::atomic_commit::ensure_stageable(base_path)
++            },
+         }
+     }
+ }
+diff --git a/crates/polars-python/src/io/sink_options.rs b/crates/polars-python/src/io/sink_options.rs
+index 515ba15b0e..c9dd1d5b6d 100644
+--- a/crates/polars-python/src/io/sink_options.rs
++++ b/crates/polars-python/src/io/sink_options.rs
+@@ -59,6 +59,10 @@ impl PySinkOptions<'_> {
+                     PythonObject(x),
+                 ))))
+             }),
++            // The commit mode and existing-destination policy are Rust-side
++            // sink options; nothing here offers them to Python, so each run gets
++            // the default it would have had before they existed.
++            ..Default::default()
+         };
+ 
+         Ok(unified_sink_args)
+diff --git a/crates/polars-stream/src/nodes/io_sinks/components/commit.rs b/crates/polars-stream/src/nodes/io_sinks/components/commit.rs
+new file mode 100644
+index 0000000000..68822fb78f
+--- /dev/null
++++ b/crates/polars-stream/src/nodes/io_sinks/components/commit.rs
+@@ -0,0 +1,92 @@
++use polars_error::PolarsResult;
++use polars_io::utils::atomic_commit::{CommitLedger, ensure_destination_absent};
++use polars_plan::dsl::sink::SinkedPathsCallback;
++use polars_plan::dsl::{OnExisting, UnifiedSinkArgs};
++use polars_utils::pl_path::PlRefPath;
++
++use crate::nodes::io_sinks::components::sinked_path_info_list::{
++    SinkedPathInfoList, call_sinked_paths_callback,
++};
++
++/// Per-sink view of the commit machinery.
++///
++/// A sink asks this for the path each of its output files should be written to,
++/// and it either hands back the destination itself or a staged path that only
++/// becomes visible once the sink publishes.
++#[derive(Clone)]
++pub struct SinkCommit {
++    ledger: Option<CommitLedger>,
++    on_existing: OnExisting,
++}
++
++impl SinkCommit {
++    pub fn new(unified_sink_args: &UnifiedSinkArgs) -> Self {
++        Self {
++            ledger: unified_sink_args.is_atomic().then(CommitLedger::new),
++            on_existing: unified_sink_args.on_existing,
++        }
++    }
++
++    pub fn is_atomic(&self) -> bool {
++        self.ledger.is_some()
++    }
++
++    /// Applies the existing-destination policy and returns the path to open.
++    ///
++    /// The check happens here, right before the file is opened, so that a
++    /// destination which is refused is never truncated.
++    ///
++    /// `create_parents` asks for the destination's directory to be created,
++    /// which has to happen before the staging directory beside it can be made.
++    pub fn prepare(
++        &self,
++        destination: &PlRefPath,
++        create_parents: bool,
++    ) -> PolarsResult<PlRefPath> {
++        if matches!(self.on_existing, OnExisting::Error) {
++            ensure_destination_absent(destination)?;
++        }
++
++        let Some(ledger) = &self.ledger else {
++            return Ok(destination.clone());
++        };
++
++        ledger.stage(destination, create_parents)
++    }
++
++    /// Publishes everything this sink staged, then reports it.
++    ///
++    /// The path callback runs while the publish can still be undone: a callback
++    /// that fails is a failure of the sink like any other, and a sink that
++    /// fails leaves every destination as it found it. Only once the callback
++    /// has accepted the paths is the publish made final. Dispatch goes through
++    /// the same helper as the direct path, which sorts the paths and calls the
++    /// callback off the executor thread.
++    pub async fn finish(
++        &self,
++        paths_callback: Option<(SinkedPathsCallback, SinkedPathInfoList)>,
++    ) -> PolarsResult<()> {
++        let Some(ledger) = &self.ledger else {
++            return Ok(());
++        };
++
++        let run = ledger.publish()?;
++
++        if let Some((callback, path_info_list)) = paths_callback {
++            if let Err(e) = call_sinked_paths_callback(callback, path_info_list).await {
++                run.roll_back();
++                return Err(e);
++            }
++        }
++
++        run.commit();
++        Ok(())
++    }
++
++    /// Aborts this sink's staged files without waiting for anything else.
++    pub fn abort(&self) {
++        if let Some(ledger) = &self.ledger {
++            ledger.abort();
++        }
++    }
++}
+diff --git a/crates/polars-stream/src/nodes/io_sinks/components/file_provider.rs b/crates/polars-stream/src/nodes/io_sinks/components/file_provider.rs
+index 0bf18095f6..0ba69f38c7 100644
+--- a/crates/polars-stream/src/nodes/io_sinks/components/file_provider.rs
++++ b/crates/polars-stream/src/nodes/io_sinks/components/file_provider.rs
+@@ -11,6 +11,7 @@ use polars_plan::dsl::sink::SinkedPathInfo;
+ use polars_plan::prelude::file_provider::FileProviderArgs;
+ use polars_utils::pl_path::PlRefPath;
+ 
++use crate::nodes::io_sinks::components::commit::SinkCommit;
+ use crate::nodes::io_sinks::components::sinked_path_info_list::SinkedPathInfoList;
+ 
+ pub struct FileProvider {
+@@ -21,6 +22,7 @@ pub struct FileProvider {
+     pub upload_max_concurrency: NonZeroUsize,
+     pub io_metrics: Option<Arc<IOMetrics>>,
+     pub sinked_path_info_list: Option<SinkedPathInfoList>,
++    pub commit: SinkCommit,
+ }
+ 
+ impl FileProvider {
+@@ -48,6 +50,19 @@ impl FileProvider {
+                 return Err(v.non_path_error());
+             }
+ 
++
++            // An atomic commit stages its output beside the destination and
++            // publishes it at the end. A writer handed in from outside has no
++            // destination to stage beside and is already open, so there is
++            // nothing to publish and nothing to take back: refused, wherever it
++            // came from.
++            polars_ensure!(
++                !self.commit.is_atomic(),
++                InvalidOperation:
++                "atomic sink commit is only supported for local filesystem paths, \
++                 got a writer object"
++            );
++
+             return Ok(provided_writable);
+         };
+ 
+@@ -71,7 +86,8 @@ impl FileProvider {
+             "provided path '{provided_path}' contained parent dir component '..'"
+         );
+ 
+-        if !path.has_scheme()
++        if !self.commit.is_atomic()
++            && !path.has_scheme()
+             && let Some(path) = path.parent()
+         {
+             // Ignore errors from directory creation - the `Writable::try_new()` below will raise
+@@ -82,6 +98,13 @@ impl FileProvider {
+                 .await;
+         }
+ 
++        // Applies the existing-destination policy and, for an atomic sink, swaps
++        // in a staged path inside a staging directory beside the destination.
++        // An atomic sink creates the directory through the commit so that a
++        // directory it brought into existence is taken back if the run fails.
++        // The reported path stays the destination either way.
++        let open_path = self.commit.prepare(&path, self.commit.is_atomic())?;
++
+         if let Some(v) = &self.sinked_path_info_list {
+             v.path_info_list
+                 .lock()
+@@ -89,7 +112,7 @@ impl FileProvider {
+         }
+ 
+         Writable::try_new(
+-            path,
++            open_path,
+             self.cloud_options.as_deref(),
+             self.upload_chunk_size,
+             self.upload_max_concurrency.get(),
+diff --git a/crates/polars-stream/src/nodes/io_sinks/components/mod.rs b/crates/polars-stream/src/nodes/io_sinks/components/mod.rs
+index bd8ef01845..47975e147c 100644
+--- a/crates/polars-stream/src/nodes/io_sinks/components/mod.rs
++++ b/crates/polars-stream/src/nodes/io_sinks/components/mod.rs
+@@ -1,3 +1,4 @@
++pub mod commit;
+ pub mod df_with_offset;
+ pub mod error_capture;
+ pub mod exclude_keys_projection;
+diff --git a/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/partition_by.rs b/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/partition_by.rs
+index e42765192d..cebc7b3bd9 100644
+--- a/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/partition_by.rs
++++ b/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/partition_by.rs
+@@ -11,6 +11,7 @@ use polars_utils::pl_str::PlSmallStr;
+ 
+ use crate::execute::StreamingExecutionState;
+ use crate::morsel::Morsel;
++use crate::nodes::io_sinks::components::commit::SinkCommit;
+ use crate::nodes::io_sinks::components::error_capture::ErrorCapture;
+ use crate::nodes::io_sinks::components::file_provider::FileProvider;
+ use crate::nodes::io_sinks::components::partition_distributor::PartitionDistributor;
+@@ -42,6 +43,8 @@ pub fn start_partition_sink_pipeline(
+     let upload_max_concurrency = config.partitioned_upload_concurrency();
+     let bytes_bufferer_config = config.bytes_bufferer_config();
+ 
++    let commit = SinkCommit::new(&config.unified_sink_args);
++
+     let IOSinkNodeConfig {
+         file_format,
+         target: IOSinkTarget::Partitioned(target),
+@@ -52,6 +55,8 @@ pub fn start_partition_sink_pipeline(
+                 sync_on_close,
+                 cloud_options,
+                 sinked_paths_callback,
++                commit_mode: _,
++                on_existing: _,
+             },
+         input_schema: _,
+     } = config
+@@ -85,6 +90,16 @@ pub fn start_partition_sink_pipeline(
+         .is_some()
+         .then(SinkedPathInfoList::default);
+ 
++    let publish_on_finish = commit.is_atomic();
++    let deferred_paths_callback = publish_on_finish
++        .then(|| {
++            sinked_paths_callback
++                .clone()
++                .zip(sinked_path_info_list.clone())
++        })
++        .flatten();
++    let finish_commit = commit.clone();
++
+     let file_provider = Arc::new(FileProvider {
+         base_path,
+         cloud_options,
+@@ -93,6 +108,7 @@ pub fn start_partition_sink_pipeline(
+         upload_max_concurrency,
+         io_metrics,
+         sinked_path_info_list: sinked_path_info_list.clone(),
++        commit,
+     });
+ 
+     let file_writer_starter: Arc<dyn FileWriterStarter> =
+@@ -198,20 +214,37 @@ pub fn start_partition_sink_pipeline(
+         .run(),
+     ));
+ 
++    let abort_commit = finish_commit.clone();
+     let handle = executor::AbortOnDropHandle::new(executor::spawn(TaskPriority::Low, async move {
+-        partitioner_handle.await;
+-        partition_distributor_handle.await?;
+-
+-        if let Some(sinked_paths_callback) = sinked_paths_callback {
+-            if verbose {
+-                eprintln!("{node_name}: Call sinked path info callback");
++        let body = async move {
++            partitioner_handle.await;
++            partition_distributor_handle.await?;
++
++            // An atomic sink publishes here, once every file it wrote is
++            // closed, and only then reports its paths: nothing is announced
++            // before it is visible at its destination.
++            if publish_on_finish {
++                finish_commit.finish(deferred_paths_callback).await?;
++            } else if let Some(sinked_paths_callback) = sinked_paths_callback {
++                if verbose {
++                    eprintln!("{node_name}: Call sinked path info callback");
++                }
++
++                call_sinked_paths_callback(sinked_paths_callback, sinked_path_info_list.unwrap())
++                    .await?;
+             }
+ 
+-            call_sinked_paths_callback(sinked_paths_callback, sinked_path_info_list.unwrap())
+-                .await?;
+-        }
++            PolarsResult::Ok(())
++        };
+ 
+-        Ok(())
++        // A sink that fails is taken back here, before its error is let out,
++        // so the caller never sees the failure ahead of the cleanup. Settling
++        // is idempotent, so this is free on the success path.
++        let out = body.await;
++        if out.is_err() {
++            abort_commit.abort();
++        }
++        out
+     }));
+ 
+     Ok(handle)
+diff --git a/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/single_file.rs b/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/single_file.rs
+index 71bf2eaad4..8c5cd90592 100644
+--- a/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/single_file.rs
++++ b/crates/polars-stream/src/nodes/io_sinks/pipeline_initialization/single_file.rs
+@@ -12,6 +12,7 @@ use polars_utils::pl_str::PlSmallStr;
+ 
+ use crate::execute::StreamingExecutionState;
+ use crate::morsel::Morsel;
++use crate::nodes::io_sinks::components::commit::SinkCommit;
+ use crate::nodes::io_sinks::components::morsel_resize_pipeline::MorselResizePipeline;
+ use crate::nodes::io_sinks::components::sinked_path_info_list::{
+     SinkedPathInfoList, call_sinked_paths_callback,
+@@ -36,6 +37,8 @@ pub fn start_single_file_sink_pipeline(
+     let upload_max_concurrency = config.upload_concurrency();
+     let bytes_bufferer_config = config.bytes_bufferer_config();
+ 
++    let commit = SinkCommit::new(&config.unified_sink_args);
++
+     let IOSinkNodeConfig {
+         file_format,
+         target: IOSinkTarget::File(target),
+@@ -46,6 +49,8 @@ pub fn start_single_file_sink_pipeline(
+                 sync_on_close,
+                 cloud_options,
+                 sinked_paths_callback,
++                commit_mode: _,
++                on_existing: _,
+             },
+         input_schema,
+     } = config
+@@ -72,10 +77,33 @@ pub fn start_single_file_sink_pipeline(
+     let file_schema = input_schema;
+     let verbose = polars_core::config::verbose();
+ 
++    // Applies the existing-destination policy, and for an atomic sink returns the
++    // staged path the writer should use instead of the destination. The staging
++    // directory sits beside the destination, so an atomic sink asks the commit
++    // to create the destination directory rather than leaving it to the open.
++    let open_target = match &target {
++        SinkTarget::Path(path) => {
++            SinkTarget::Path(commit.prepare(path, mkdir && commit.is_atomic())?)
++        },
++        SinkTarget::Dyn(_) => target.clone(),
++    };
++
++    let deferred_paths_callback = commit
++        .is_atomic()
++        .then(|| {
++            sinked_paths_callback
++                .clone()
++                .zip(sinked_path_info_list.clone())
++        })
++        .flatten();
++
++    let publish_on_finish = commit.is_atomic();
++    let finish_commit = commit.clone();
++
+     let file_open_task = {
+         let io_metrics = io_metrics.clone();
+         tokio_handle_ext::AbortOnDropHandle(ASYNC.spawn(async move {
+-            target
++            open_target
+                 .open_into_writable_async(
+                     cloud_options.as_deref(),
+                     mkdir,
+@@ -133,25 +161,45 @@ pub fn start_single_file_sink_pipeline(
+         resize_pipeline.run(),
+     ));
+ 
++    let abort_commit = commit.clone();
+     let handle =
+         executor::AbortOnDropHandle::new(executor::spawn(TaskPriority::High, async move {
+-            writer_handle.await?;
+-            let sent_size = resize_pipeline_handle.await?;
++            let body = async move {
++                writer_handle.await?;
++                let sent_size = resize_pipeline_handle.await?;
+ 
+-            if verbose {
+-                eprintln!("{node_name}: Statistics: total_size: {sent_size:?}");
+-            }
+-
+-            if let Some(sinked_paths_callback) = sinked_paths_callback {
+                 if verbose {
+-                    eprintln!("{node_name}: Call sinked path info callback");
++                    eprintln!("{node_name}: Statistics: total_size: {sent_size:?}");
+                 }
+ 
+-                call_sinked_paths_callback(sinked_paths_callback, sinked_path_info_list.unwrap())
++                // An atomic sink publishes here, once everything it wrote is
++                // closed, and only then reports its paths: nothing is announced
++                // before it is visible at its destination.
++                if publish_on_finish {
++                    finish_commit.finish(deferred_paths_callback).await?;
++                } else if let Some(sinked_paths_callback) = sinked_paths_callback {
++                    if verbose {
++                        eprintln!("{node_name}: Call sinked path info callback");
++                    }
++
++                    call_sinked_paths_callback(
++                        sinked_paths_callback,
++                        sinked_path_info_list.unwrap(),
++                    )
+                     .await?;
+-            }
++                }
+ 
+-            Ok(())
++                PolarsResult::Ok(())
++            };
++
++            // A sink that fails is taken back here, before its error is let
++            // out, so the caller never sees the failure ahead of the cleanup.
++            // Settling is idempotent, so this is free on the success path.
++            let out = body.await;
++            if out.is_err() {
++                abort_commit.abort();
++            }
++            out
+         }));
+ 
+     Ok(handle)

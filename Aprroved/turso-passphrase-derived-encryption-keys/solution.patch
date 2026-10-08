@@ -1,0 +1,634 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6088641..e96f6de 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7370,6 +7370,7 @@ dependencies = [
+  "ryu",
+  "serde",
+  "serde_json",
++ "sha2 0.10.9",
+  "shuttle",
+  "simdutf8",
+  "simsimd",
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index 91f4eac..f1d604f 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -118,6 +118,7 @@ pack1 = { version = "1.0.0", features = ["bytemuck"] }
+ bytemuck = "1.23.1"
+ aes-gcm = { version = "0.10.3" }
+ aes = { version = "0.8.4" }
++sha2 = { version = "0.10.9" }
+ turso_parser = { workspace = true }
+ twox-hash = "2.1.1"
+ intrusive-collections = "0.9.7"
+diff --git a/core/connection.rs b/core/connection.rs
+index f2c19a4..42cbed1 100644
+--- a/core/connection.rs
++++ b/core/connection.rs
+@@ -6,7 +6,8 @@ use crate::statement::StatementOrigin;
+ use crate::storage::{journal_mode, pager::SavepointResult};
+ use crate::sync::{
+     atomic::{
+-        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU64, AtomicU8, Ordering,
++        AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU32, AtomicU64, AtomicU8,
++        Ordering,
+     },
+     Arc, RwLock,
+ };
+@@ -26,9 +27,9 @@ use crate::{
+     vdbe, AllViewsTxState, AtomicCipherMode, AtomicSyncMode, AtomicTempStore, BusyHandler,
+     BusyHandlerCallback, CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd,
+     Completion, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
+-    EncryptionKey, EncryptionOpts, IOResult, IndexMethod, LimboError, MvStore, OpenFlags, PageSize,
+-    Pager, Program, QueryMode, QueryRunner, Result, Schema, Statement, SyncMode, TransactionMode,
+-    Trigger, Value, VirtualTable, WalAutoActions,
++    EncryptionKey, EncryptionOpts, IOResult, IndexMethod, LimboError, MvStore,
++    OpenFlags, PageSize, Pager, Program, QueryMode, QueryRunner, Result, Schema, Statement,
++    SyncMode, TransactionMode, Trigger, Value, VirtualTable, WalAutoActions,
+ };
+ use crate::{is_memory_like, turso_assert};
+ use crate::{MAIN_DB_ID, TEMP_DB_ID};
+@@ -342,6 +343,9 @@ pub enum SyncRowStep {
+     Upsert { stmt: Box<Statement> },
+ }
+ 
++/// Default PBKDF2 iteration count for passphrase key derivation when PRAGMA kdf_iter is unset.
++pub(super) const DEFAULT_KDF_ITER: u32 = 200_000;
++
+ /// Database connection handle.
+ ///
+ /// If you add a setting that affects SQL compilation or execution, call
+@@ -455,6 +459,12 @@ pub struct Connection {
+     pub(super) executing_triggers: RwLock<Vec<Arc<Trigger>>>,
+     pub(crate) encryption_key: RwLock<Option<EncryptionKey>>,
+     pub(super) encryption_cipher_mode: AtomicCipherMode,
++    /// Pending passphrase for the derived-key path (PRAGMA key), before the raw key is derived.
++    pub(super) encryption_passphrase: RwLock<Option<Vec<u8>>>,
++    /// Pending PBKDF2 salt for the derived-key path (PRAGMA kdf_salt).
++    pub(super) encryption_kdf_salt: RwLock<Option<[u8; 16]>>,
++    /// PBKDF2 iteration count (PRAGMA kdf_iter); 0 means unset and selects the default.
++    pub(super) encryption_kdf_iter: AtomicU32,
+     pub(super) sync_mode: AtomicSyncMode,
+     pub(super) temp_store: AtomicTempStore,
+     pub(super) data_sync_retry: AtomicBool,
+@@ -561,6 +571,13 @@ impl Drop for Connection {
+                 .n_connections
+                 .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
+         }
++        // Wipe any staged passphrase that was never consumed by derivation (e.g. a connection
++        // dropped before a cipher was set) so plaintext passphrase bytes do not linger in memory.
++        if let Some(mut passphrase) = self.encryption_passphrase.write().take() {
++            for byte in passphrase.iter_mut() {
++                unsafe { std::ptr::write_volatile(byte, 0) };
++            }
++        }
+     }
+ }
+ 
+@@ -4530,6 +4547,11 @@ impl Connection {
+     pub fn set_encryption_key(&self, key: EncryptionKey) -> Result<()> {
+         tracing::trace!("setting encryption key for connection");
+         self.ensure_can_change_encryption_settings()?;
++        if self.encryption_passphrase.read().is_some() {
++            return Err(LimboError::InvalidArgument(
++                "cannot combine PRAGMA hexkey with PRAGMA key on the same connection".to_string(),
++            ));
++        }
+         *self.encryption_key.write() = Some(key);
+         self.bump_prepare_context_generation();
+         self.set_encryption_context()
+@@ -4540,7 +4562,121 @@ impl Connection {
+         self.ensure_can_change_encryption_settings()?;
+         self.encryption_cipher_mode.set(cipher_mode);
+         self.bump_prepare_context_generation();
+-        self.set_encryption_context()
++        self.refresh_encryption_context()
++    }
++
++    /// Set the passphrase for the derived-key path (PRAGMA key). The raw key is derived with
++    /// PBKDF2 over the selected HMAC (SHA-256 or SHA-512) once the cipher and salt are also present.
++    pub fn set_encryption_passphrase(&self, passphrase: Vec<u8>) -> Result<()> {
++        tracing::trace!("setting encryption passphrase for connection");
++        self.ensure_can_change_encryption_settings()?;
++        if self.encryption_key.read().is_some() {
++            return Err(LimboError::InvalidArgument(
++                "cannot combine PRAGMA key with PRAGMA hexkey on the same connection".to_string(),
++            ));
++        }
++        {
++            // Wipe any previously staged passphrase before replacing it, so overwritten plaintext
++            // passphrase bytes do not linger in memory (successful derivation wipes its own copy).
++            let mut guard = self.encryption_passphrase.write();
++            if let Some(old) = guard.as_mut() {
++                for byte in old.iter_mut() {
++                    unsafe { std::ptr::write_volatile(byte, 0) };
++                }
++            }
++            *guard = Some(passphrase);
++        }
++        self.bump_prepare_context_generation();
++        self.try_derive_encryption_key()
++    }
++
++    /// Set the PBKDF2 salt for the derived-key path (PRAGMA kdf_salt). The value is hexadecimal
++    /// and must decode to exactly 16 bytes.
++    pub fn set_kdf_salt(&self, hex_salt: &str) -> Result<()> {
++        self.ensure_can_change_encryption_settings()?;
++        let bytes = hex::decode(hex_salt.trim())
++            .map_err(|e| LimboError::InvalidArgument(format!("Invalid hex string: {e}")))?;
++        let salt: [u8; 16] = bytes.as_slice().try_into().map_err(|_| {
++            LimboError::InvalidArgument(format!(
++                "kdf_salt must decode to exactly 16 bytes, got {}",
++                bytes.len()
++            ))
++        })?;
++        *self.encryption_kdf_salt.write() = Some(salt);
++        self.bump_prepare_context_generation();
++        self.try_derive_encryption_key()
++    }
++
++    /// Set the PBKDF2 iteration count for the derived-key path (PRAGMA kdf_iter).
++    pub fn set_kdf_iter(&self, iterations: u32) -> Result<()> {
++        self.ensure_can_change_encryption_settings()?;
++        self.encryption_kdf_iter.store(iterations, Ordering::SeqCst);
++        self.bump_prepare_context_generation();
++        self.try_derive_encryption_key()
++    }
++
++    /// Install the encryption context, deriving the raw key from a passphrase when the raw-key
++    /// path is not in use.
++    fn refresh_encryption_context(&self) -> Result<()> {
++        if self.encryption_key.read().is_some() {
++            self.set_encryption_context()
++        } else {
++            self.try_derive_encryption_key()
++        }
++    }
++
++    /// Derive the raw key from the pending passphrase once a cipher and passphrase are both present,
++    /// then install the encryption context. A no-op until both are available, or if a raw key has
++    /// already been supplied.
++    ///
++    /// The salt is resolved in order: an explicit `PRAGMA kdf_salt` wins; otherwise it is the salt
++    /// recovered from the page-1 header of an existing database; otherwise a new salt is generated
++    /// for a database being created, and recorded so page 1 persists it.
++    fn try_derive_encryption_key(&self) -> Result<()> {
++        if self.encryption_key.read().is_some() {
++            return Ok(());
++        }
++        let Some(cipher_mode) = self.get_encryption_cipher_mode() else {
++            return Ok(());
++        };
++        let pager = self.pager.load();
++        let derived = {
++            let passphrase_guard = self.encryption_passphrase.read();
++            let Some(passphrase) = passphrase_guard.as_ref() else {
++                return Ok(());
++            };
++            let salt: [u8; 16] = if let Some(explicit) = *self.encryption_kdf_salt.read() {
++                explicit
++            } else if let Some(on_disk) = pager.get_kdf_salt() {
++                on_disk
++            } else {
++                crate::storage::encryption::generate_kdf_salt()
++            };
++            let iterations = match self.encryption_kdf_iter.load(Ordering::SeqCst) {
++                0 => DEFAULT_KDF_ITER,
++                n => n,
++            };
++            let key = crate::storage::encryption::derive_encryption_key(
++                passphrase,
++                &salt,
++                iterations,
++                cipher_mode.required_key_size(),
++            )?;
++            // Record the salt ONLY when creating a new database (page 1 not yet on disk), so it persists into the fresh header; never on a passphrase attempt against an already-initialized database, whose header is authoritative and, if it carries no KDF salt, must keep reading back as none.
++            if pager.get_kdf_salt().is_none() && !pager.db_initialized() { pager.set_kdf_salt(salt); }
++            key
++        };
++        *self.encryption_key.write() = Some(derived);
++        self.bump_prepare_context_generation();
++        let result = self.set_encryption_context();
++        // The passphrase is no longer needed once the key is derived and installed; wipe the
++        // plaintext bytes so they do not linger in memory (the derived key zeroizes itself on drop).
++        if let Some(mut passphrase) = self.encryption_passphrase.write().take() {
++            for byte in passphrase.iter_mut() {
++                unsafe { std::ptr::write_volatile(byte, 0) };
++            }
++        }
++        result
+     }
+ 
+     pub fn set_reserved_bytes(&self, reserved_bytes: u8) -> Result<()> {
+diff --git a/core/database.rs b/core/database.rs
+index 0966515..cac0382 100644
+--- a/core/database.rs
++++ b/core/database.rs
+@@ -38,8 +38,8 @@ use crate::{
+     sync::{
+         self,
+         atomic::{
+-            AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU64, AtomicU8,
+-            AtomicUsize, Ordering,
++            AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU16, AtomicU32, AtomicU64,
++            AtomicU8, AtomicUsize, Ordering,
+         },
+         Arc, LazyLock, Mutex, RwLock, Weak,
+     },
+@@ -2375,6 +2375,9 @@ impl Database {
+             executing_triggers: RwLock::new(Vec::new()),
+             encryption_key: RwLock::new(encryption_key),
+             encryption_cipher_mode: AtomicCipherMode::new(encryption_cipher),
++            encryption_passphrase: RwLock::new(None),
++            encryption_kdf_salt: RwLock::new(None),
++            encryption_kdf_iter: AtomicU32::new(0),
+             sync_mode: AtomicSyncMode::new(SyncMode::Full),
+             temp_store: AtomicTempStore::new(TempStore::Default),
+             data_sync_retry: AtomicBool::new(false),
+@@ -2890,8 +2893,16 @@ impl Database {
+         // For an existing (initialized) database, read the 512-byte header
+         // once (non-blocking) and recover both the reserved-space byte and the
+         // on-disk page size from it.
++        let mut on_disk_kdf_salt: Option<[u8; 16]> = None;
+         let (header_reserved_bytes, header_page_size) = if self.initialized() {
+             let buf = return_if_io!(self.read_db_header_buf(hdr_st));
++            // The passphrase key-derivation salt lives at header offset 72..88, inside the region
++            // that stays plaintext on disk, so it is readable here before any key is derived. The
++            // byte at offset 88 marks whether a salt is present, so an all-zero salt is recovered
++            // rather than mistaken for none.
++            if buf.as_slice().len() >= 89 && buf.as_slice()[88] != 0 {
++                on_disk_kdf_salt = Some(buf.as_slice()[72..88].try_into().unwrap());
++            }
+             if let Some(codec) = page_codec {
+                 let header_info = codec.bootstrap_page_info(buf.as_slice())?;
+                 let page_size_u32 = u32::try_from(header_info.page_size).map_err(|_| {
+@@ -2976,6 +2987,9 @@ impl Database {
+             self.init_page_1.clone(),
+         )?;
+         pager.set_page_size(page_size);
++        if let Some(salt) = on_disk_kdf_salt {
++            pager.set_kdf_salt(salt);
++        }
+         if let Some(reserved_bytes) = reserved_bytes {
+             pager.set_reserved_space_bytes(reserved_bytes);
+         }
+diff --git a/core/pragma.rs b/core/pragma.rs
+index 93f8d71..0d9a812 100644
+--- a/core/pragma.rs
++++ b/core/pragma.rs
+@@ -178,6 +178,18 @@ pub fn pragma_for(pragma: &PragmaName) -> Pragma {
+             PragmaFlags::Result0 | PragmaFlags::SchemaReq | PragmaFlags::NoColumns1,
+             &["cipher"],
+         ),
++        EncryptionPassphrase => Pragma::new(
++            PragmaFlags::Result0 | PragmaFlags::SchemaReq | PragmaFlags::NoColumns1,
++            &["key"],
++        ),
++        KdfSalt => Pragma::new(
++            PragmaFlags::Result0 | PragmaFlags::SchemaReq | PragmaFlags::NoColumns1,
++            &["kdf_salt"],
++        ),
++        KdfIter => Pragma::new(
++            PragmaFlags::Result0 | PragmaFlags::SchemaReq | PragmaFlags::NoColumns1,
++            &["kdf_iter"],
++        ),
+         PragmaName::MvccCheckpointThreshold => Pragma::new(
+             PragmaFlags::NoColumns1 | PragmaFlags::Result0,
+             &["mvcc_checkpoint_threshold"],
+diff --git a/core/storage/encryption.rs b/core/storage/encryption.rs
+index 1a65522..e96ec4d 100644
+--- a/core/storage/encryption.rs
++++ b/core/storage/encryption.rs
+@@ -12,6 +12,7 @@ use aes_gcm::{
+     aead::{Aead, AeadCore, AeadInPlace, KeyInit, OsRng},
+     Aes128Gcm, Aes256Gcm, Key, Nonce,
+ };
++use sha2::{Digest, Sha256};
+ use turso_macros::{match_ignore_ascii_case, AtomicEnum};
+ 
+ /// Encryption Scheme
+@@ -170,6 +171,119 @@ impl Drop for EncryptionKey {
+     }
+ }
+ 
++/// A 16-byte PBKDF2 salt for a newly created passphrase-encrypted database.
++pub fn generate_kdf_salt() -> [u8; 16] {
++    generate_secure_nonce::<16>()
++}
++
++// Key stretching is implemented directly on top of the already-vendored `sha2` digests rather than
++// pulling in a `pbkdf2`/`hmac` crate: the test image builds and runs offline (`--network none`), so
++// adding dependencies that are not already in `Cargo.lock` is avoided. HMAC follows RFC 2104 and
++// PBKDF2 follows RFC 8018; both are covered by exact published-vector tests.
++
++/// SHA-256 HMAC block and output sizes (64-byte block, 32-byte output), so the derivation can run
++/// on stack buffers with no per-iteration allocation.
++const MAX_HMAC_BLOCK: usize = 64;
++const MAX_HMAC_OUTPUT: usize = 32;
++
++/// HMAC (RFC 2104) with digest `D` over the concatenation of `message_parts`, keyed by `key`,
++/// written into `out` (whose length must equal `D`'s output size).
++fn hmac<D: Digest>(block_size: usize, key: &[u8], message_parts: &[&[u8]], out: &mut [u8]) {
++    let mut ipad = [0x36u8; MAX_HMAC_BLOCK];
++    let mut opad = [0x5cu8; MAX_HMAC_BLOCK];
++    if key.len() > block_size {
++        let digest = D::digest(key);
++        for (i, &b) in digest.iter().enumerate() {
++            ipad[i] ^= b;
++            opad[i] ^= b;
++        }
++    } else {
++        for (i, &b) in key.iter().enumerate() {
++            ipad[i] ^= b;
++            opad[i] ^= b;
++        }
++    }
++    let mut inner = D::new();
++    inner.update(&ipad[..block_size]);
++    for part in message_parts {
++        inner.update(part);
++    }
++    let inner_digest = inner.finalize();
++    let mut outer = D::new();
++    outer.update(&opad[..block_size]);
++    outer.update(&inner_digest);
++    out.copy_from_slice(&outer.finalize());
++}
++
++/// PBKDF2 (RFC 8018) with the given PRF, writing exactly `output.len()` derived bytes. The inner
++/// stretching loop reuses stack buffers, so no memory is allocated per iteration.
++fn pbkdf2<D: Digest>(
++    block_size: usize,
++    output_size: usize,
++    password: &[u8],
++    salt: &[u8],
++    iterations: u32,
++    output: &mut [u8],
++) {
++    debug_assert!(iterations >= 1);
++    let mut u = [0u8; MAX_HMAC_OUTPUT];
++    let mut next = [0u8; MAX_HMAC_OUTPUT];
++    let mut acc = [0u8; MAX_HMAC_OUTPUT];
++    let mut block_index: u32 = 1;
++    let mut written = 0;
++    while written < output.len() {
++        // U_1 = PRF(password, salt || INT_32_BE(block_index))
++        hmac::<D>(
++            block_size,
++            password,
++            &[salt, &block_index.to_be_bytes()],
++            &mut u[..output_size],
++        );
++        acc[..output_size].copy_from_slice(&u[..output_size]);
++        for _ in 1..iterations {
++            hmac::<D>(block_size, password, &[&u[..output_size]], &mut next[..output_size]);
++            u[..output_size].copy_from_slice(&next[..output_size]);
++            for i in 0..output_size {
++                acc[i] ^= u[i];
++            }
++        }
++        let take = core::cmp::min(output_size, output.len() - written);
++        output[written..written + take].copy_from_slice(&acc[..take]);
++        written += take;
++        block_index += 1;
++    }
++}
++
++/// Derive a raw [`EncryptionKey`] from a passphrase using PBKDF2 over the chosen HMAC. The output
++/// length is the key size the cipher requires (16 or 32 bytes).
++pub fn derive_encryption_key(
++    passphrase: &[u8],
++    salt: &[u8; 16],
++    iterations: u32,
++    key_len: usize,
++) -> Result<EncryptionKey> {
++    // Fixed PBKDF2-HMAC-SHA256 (SHA-256: 64-byte block, 32-byte output).
++    let (block_size, output_size) = (64usize, 32usize);
++    let derive = |out: &mut [u8]| {
++        pbkdf2::<Sha256>(block_size, output_size, passphrase, salt, iterations, out)
++    };
++    match key_len {
++        16 => {
++            let mut out = [0u8; 16];
++            derive(&mut out);
++            Ok(EncryptionKey::new_128(out))
++        }
++        32 => {
++            let mut out = [0u8; 32];
++            derive(&mut out);
++            Ok(EncryptionKey::new_256(out))
++        }
++        other => Err(LimboError::InvalidArgument(format!(
++            "cannot derive a {other}-byte key"
++        ))),
++    }
++}
++
+ macro_rules! define_aegis_cipher {
+     ($struct_name:ident, $cipher_type:ty, key128, $nonce_size:literal, $name:literal) => {
+         define_aegis_cipher!(@impl $struct_name, $cipher_type, $nonce_size, $name, 16, as_128);
+diff --git a/core/storage/pager.rs b/core/storage/pager.rs
+index 0d3514d..a287e18 100644
+--- a/core/storage/pager.rs
++++ b/core/storage/pager.rs
+@@ -1382,6 +1382,11 @@ pub struct Pager {
+     /// to change it.
+     pub(crate) page_size: AtomicU32,
+     reserved_space: AtomicU16,
++    /// PBKDF2 salt for passphrase key derivation. On opening an existing passphrase-encrypted
++    /// database this holds the salt recovered from the page-1 header; on creating one it holds the
++    /// salt (generated or supplied) that page 1 must persist. `None` for unencrypted or raw-keyed
++    /// databases.
++    kdf_salt: RwLock<Option<[u8; 16]>>,
+     /// Schema cookie cache.
+     ///
+     /// Note that schema cookie is 32-bits, but we use 64-bit field so we can
+@@ -1678,6 +1683,7 @@ impl Pager {
+             allocate_page1_state,
+             page_size: AtomicU32::new(0), // 0 means not set
+             reserved_space: AtomicU16::new(RESERVED_SPACE_NOT_SET),
++            kdf_salt: RwLock::new(None),
+             schema_cookie: AtomicU64::new(Self::SCHEMA_COOKIE_NOT_SET),
+             free_page_state: RwLock::new(FreePageState::Start),
+             spill_state: RwLock::new(SpillState::Idle),
+@@ -2911,6 +2917,18 @@ impl Pager {
+         self.reserved_space.store(space as u16, Ordering::SeqCst);
+     }
+ 
++    /// The PBKDF2 salt associated with this database, if any: recovered from the page-1 header on
++    /// open, or supplied before creation so page 1 can persist it. `None` for an unencrypted or
++    /// raw-keyed database; a stored salt is returned even when it is all-zero.
++    pub fn get_kdf_salt(&self) -> Option<[u8; 16]> {
++        *self.kdf_salt.read()
++    }
++
++    /// Record the salt to persist into page 1 when this database is first created.
++    pub fn set_kdf_salt(&self, salt: [u8; 16]) {
++        *self.kdf_salt.write() = Some(salt);
++    }
++
+     /// Schema cookie sentinel value that represents value not set.
+     const SCHEMA_COOKIE_NOT_SET: u64 = u64::MAX;
+ 
+@@ -5312,6 +5330,15 @@ impl Pager {
+                     default_header.page_size = size;
+                 }
+ 
++                // Persist the passphrase key-derivation salt into the page-1 header so the database
++                // can be reopened from the passphrase alone. Only set for passphrase-derived keys;
++                // unencrypted and raw-keyed databases leave the salt absent. The present flag marks
++                // a stored salt so an all-zero salt is not mistaken for none.
++                if let Some(salt) = self.get_kdf_salt() {
++                    default_header.kdf_salt = salt;
++                    default_header.kdf_salt_present = 1;
++                }
++
+                 tracing::debug!(
+                     "allocate_page1(Start) page_size = {:?}, reserved_space = {}",
+                     default_header.page_size,
+diff --git a/core/storage/sqlite3_ondisk.rs b/core/storage/sqlite3_ondisk.rs
+index fe9c06a..484421c 100644
+--- a/core/storage/sqlite3_ondisk.rs
++++ b/core/storage/sqlite3_ondisk.rs
+@@ -358,8 +358,15 @@ pub struct DatabaseHeader {
+     pub incremental_vacuum_enabled: U32BE,
+     /// The "Application ID" set by PRAGMA application_id.
+     pub application_id: I32BE,
++    /// PBKDF2 salt for passphrase key derivation. Zero on databases that are unencrypted or keyed
++    /// with a raw key; on a passphrase-encrypted database it holds the 16-byte salt the key was
++    /// derived from. It lives in the page-1 header region alongside the other header fields.
++    pub kdf_salt: [u8; 16],
++    /// Non-zero when a passphrase-derived salt is stored above. This distinguishes a stored salt
++    /// that happens to be all-zero from the absence of a salt (an unencrypted or raw-keyed header).
++    pub kdf_salt_present: u8,
+     /// Reserved for expansion. Must be zero.
+-    _padding: [u8; 20],
++    _padding: [u8; 3],
+     /// The version-valid-for number.
+     pub version_valid_for: U32BE,
+     /// SQLITE_VERSION_NUMBER
+@@ -402,7 +409,9 @@ impl Default for DatabaseHeader {
+             user_version: I32BE::new(0),
+             incremental_vacuum_enabled: U32BE::new(0),
+             application_id: I32BE::new(0),
+-            _padding: [0; 20],
++            kdf_salt: [0; 16],
++            kdf_salt_present: 0,
++            _padding: [0; 3],
+             version_valid_for: U32BE::new(3047000),
+             version_number: U32BE::new(3047000),
+         }
+diff --git a/core/translate/pragma.rs b/core/translate/pragma.rs
+index 8762b11..b1c54ad 100644
+--- a/core/translate/pragma.rs
++++ b/core/translate/pragma.rs
+@@ -644,6 +644,29 @@ fn update_pragma(
+             connection.set_encryption_cipher(cipher)?;
+             Ok(TransactionMode::None)
+         }
++        PragmaName::EncryptionPassphrase => {
++            let value = parse_string(&value)?;
++            if value.trim().is_empty() {
++                bail_parse_error!("PRAGMA key passphrase must not be blank");
++            }
++            connection.set_encryption_passphrase(value.into_bytes())?;
++            Ok(TransactionMode::None)
++        }
++        PragmaName::KdfSalt => {
++            let value = parse_string(&value)?;
++            connection.set_kdf_salt(&value)?;
++            Ok(TransactionMode::None)
++        }
++        PragmaName::KdfIter => {
++            let iterations: u32 = match parse_signed_number(&value)? {
++                Value::Numeric(Numeric::Integer(n)) if n >= 1 => n.try_into().map_err(|_| {
++                    crate::LimboError::InvalidArgument("kdf_iter is too large".to_string())
++                })?,
++                _ => bail_parse_error!("kdf_iter must be a positive integer"),
++            };
++            connection.set_kdf_iter(iterations)?;
++            Ok(TransactionMode::None)
++        }
+         PragmaName::Synchronous => {
+             use crate::SyncMode;
+             let mode = if let Expr::Literal(Literal::Numeric(n)) = &value {
+@@ -1600,6 +1623,19 @@ fn query_pragma(
+             }
+             Ok(TransactionMode::None)
+         }
++        PragmaName::EncryptionPassphrase | PragmaName::KdfIter => {
++            // The passphrase and iteration-count pragmas are write-only; the query form yields no rows.
++            Ok(TransactionMode::None)
++        }
++        PragmaName::KdfSalt => {
++            if let Some(salt) = connection.pager.load().get_kdf_salt() {
++                let register = program.alloc_register();
++                program.emit_string8(hex::encode(salt), register);
++                program.emit_result_row(register, 1);
++                program.add_pragma_result_column(pragma.to_string());
++            }
++            Ok(TransactionMode::None)
++        }
+         PragmaName::Synchronous => {
+             let mode = connection.get_sync_mode();
+             let register = program.alloc_register();
+diff --git a/docs/manual.md b/docs/manual.md
+index 9eef24a..bf2c6e8 100644
+--- a/docs/manual.md
++++ b/docs/manual.md
+@@ -670,6 +670,31 @@ $ cargo run -- --experimental-encryption \
+    "file:database.db?cipher=aegis256hexkey=2d7a30108d3eb3e45c90a732041fe54778bdcf707c76749fab7da335d1b39c1d"
+ ```
+ 
++### Passphrase keys
++
++Instead of supplying the raw key with `PRAGMA hexkey`, you can supply a human passphrase with `PRAGMA key` and let Turso derive the key from it with PBKDF2:
++
++```shell
++$ cargo run -- --experimental-encryption database.db
++
++PRAGMA cipher = 'aegis256';
++PRAGMA key = 'correct horse battery staple';
++```
++
++A 16-byte salt is generated when the database is created and stored in its header, so the same passphrase reopens the database with no salt to carry:
++
++```shell
++PRAGMA cipher = 'aegis256';
++PRAGMA key = 'correct horse battery staple';
++```
++
++The derivation uses PBKDF2-HMAC-SHA256 and is controlled by two further pragmas. They may be set in any order before the key is derived, which happens once both the cipher and the passphrase are present:
++
++- `PRAGMA kdf_iter = 200000;` sets the PBKDF2 iteration count (this is the default).
++- `PRAGMA kdf_salt = '000102030405060708090a0b0c0d0e0f';` supplies an explicit 16-byte salt instead of a generated one.
++
++Reading `PRAGMA kdf_salt` returns the stored salt as hex. `PRAGMA key` and `PRAGMA hexkey` are mutually exclusive on one connection.
++
+ 
+ ## Vector search
+ 
+diff --git a/sqlite/parser/src/ast.rs b/sqlite/parser/src/ast.rs
+index e90741a..f91b6a1 100644
+--- a/sqlite/parser/src/ast.rs
++++ b/sqlite/parser/src/ast.rs
+@@ -1842,6 +1842,18 @@ pub enum PragmaName {
+     #[strum(serialize = "hexkey")]
+     #[cfg_attr(feature = "serde", serde(rename = "hexkey"))]
+     EncryptionKey,
++    /// encryption passphrase; the raw key is derived from it with PBKDF2-HMAC-SHA256.
++    #[strum(serialize = "key")]
++    #[cfg_attr(feature = "serde", serde(rename = "key"))]
++    EncryptionPassphrase,
++    /// salt for passphrase key derivation, given as a hexadecimal string (16 bytes).
++    #[strum(serialize = "kdf_salt")]
++    #[cfg_attr(feature = "serde", serde(rename = "kdf_salt"))]
++    KdfSalt,
++    /// PBKDF2 iteration count for passphrase key derivation.
++    #[strum(serialize = "kdf_iter")]
++    #[cfg_attr(feature = "serde", serde(rename = "kdf_iter"))]
++    KdfIter,
+     /// Noop as per SQLite docs
+     LegacyFileFormat,
+     /// Set or get the maximum number of pages in the database file.

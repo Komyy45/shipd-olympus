@@ -1,0 +1,703 @@
+diff --git a/parsing/csv/csv.go b/parsing/csv/csv.go
+index 363fa1e..5721a33 100644
+--- a/parsing/csv/csv.go
++++ b/parsing/csv/csv.go
+@@ -2,6 +2,7 @@ package csv
+ 
+ import (
+ 	"fmt"
++
+ 	"github.com/tomwright/dasel/v3/model"
+ 	"github.com/tomwright/dasel/v3/parsing"
+ )
+@@ -17,20 +18,6 @@ func init() {
+ 	parsing.RegisterWriter(CSV, newCSVWriter)
+ }
+ 
+-func newCSVWriter(options parsing.WriterOptions) (parsing.Writer, error) {
+-	w := &csvWriter{
+-		separator: ',',
+-	}
+-	if v, ok := options.Ext["csv-delimiter"]; ok && v != "" {
+-		w.separator = rune(v[0])
+-	}
+-	return w, nil
+-}
+-
+-func valueFromString(s string) (*model.Value, error) {
+-	return model.NewStringValue(s), nil
+-}
+-
+ func valueToString(v *model.Value) (string, error) {
+ 	if v.IsNull() {
+ 		return "", nil
+diff --git a/parsing/csv/detect.go b/parsing/csv/detect.go
+new file mode 100644
+index 0000000..5929a31
+--- /dev/null
++++ b/parsing/csv/detect.go
+@@ -0,0 +1,70 @@
++package csv
++
++import (
++	"bufio"
++	"bytes"
++	"strings"
++)
++
++func detectSeparator(data []byte, comment rune) rune {
++	scanner := bufio.NewScanner(bytes.NewReader(data))
++
++	for scanner.Scan() {
++		line := scanner.Text()
++
++		if comment != 0 && len(line) > 0 && rune(line[0]) == comment {
++			continue
++		}
++
++		line = strings.TrimSpace(line)
++		if line == "" {
++			continue
++		}
++
++		return detectSeparatorFromLine(line)
++	}
++
++	return ','
++}
++
++func detectSeparatorFromLine(line string) rune {
++	unquoted := stripQuotedContent(line)
++	hasComma := strings.ContainsRune(unquoted, ',')
++	hasSemicolon := strings.ContainsRune(unquoted, ';')
++	hasTab := strings.ContainsRune(unquoted, '\t')
++	hasPipe := strings.ContainsRune(unquoted, '|')
++
++	if hasComma {
++		return ','
++	}
++	if hasSemicolon {
++		return ';'
++	}
++	if hasTab {
++		return '\t'
++	}
++	if hasPipe {
++		return '|'
++	}
++
++	return ','
++}
++
++func stripQuotedContent(line string) string {
++	var result strings.Builder
++	inQuotes := false
++	for _, ch := range line {
++		if ch == '"' {
++			inQuotes = !inQuotes
++			continue
++		}
++		if !inQuotes {
++			result.WriteRune(ch)
++		}
++	}
++	return result.String()
++}
++
++func normalizeCRLF(data []byte) []byte {
++	return bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
++}
+diff --git a/parsing/csv/options.go b/parsing/csv/options.go
+new file mode 100644
+index 0000000..e0cac06
+--- /dev/null
++++ b/parsing/csv/options.go
+@@ -0,0 +1,194 @@
++package csv
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++)
++
++type quoteMode string
++
++const (
++	quoteModeAlways  quoteMode = "always"
++	quoteModeMinimal quoteMode = "minimal"
++	quoteModeNever   quoteMode = "never"
++)
++
++type escapeMode string
++
++const (
++	escapeModeDouble    escapeMode = "double"
++	escapeModeBackslash escapeMode = "backslash"
++)
++
++type csvOptions struct {
++	separator    rune
++	header       bool
++	quote        quoteMode
++	comment      rune
++	nullValue    string
++	escape       escapeMode
++	strict       bool
++	separatorSet bool
++}
++
++func defaultCSVOptions() csvOptions {
++	return csvOptions{
++		separator:    ',',
++		header:       true,
++		quote:        quoteModeMinimal,
++		comment:      0,
++		nullValue:    "",
++		escape:       escapeModeDouble,
++		strict:       false,
++		separatorSet: false,
++	}
++}
++
++func parseCSVOptions(ext map[string]string) (csvOptions, error) {
++	opts := defaultCSVOptions()
++
++	if v, ok := ext["csv-separator"]; ok && v != "" {
++		if len(v) != 1 {
++			return opts, errors.New("csv-separator must be a single character")
++		}
++		r := rune(v[0])
++		opts.separator = r
++		opts.separatorSet = true
++	} else if v, ok := ext["csv-delimiter"]; ok && v != "" {
++		if len(v) != 1 {
++			return opts, errors.New("csv-delimiter must be a single character")
++		}
++		r := rune(v[0])
++		opts.separator = r
++		opts.separatorSet = true
++	}
++
++	if v, ok := ext["csv-header"]; ok {
++		switch strings.ToLower(v) {
++		case "true", "1", "yes":
++			opts.header = true
++		case "false", "0", "no":
++			opts.header = false
++		default:
++			return opts, fmt.Errorf("csv-header must be true or false, got %q", v)
++		}
++	}
++
++	if v, ok := ext["csv-quote"]; ok && v != "" {
++		switch strings.ToLower(v) {
++		case "always":
++			opts.quote = quoteModeAlways
++		case "minimal":
++			opts.quote = quoteModeMinimal
++		case "never":
++			opts.quote = quoteModeNever
++		default:
++			return opts, fmt.Errorf("csv-quote must be always, minimal, or never, got %q", v)
++		}
++	}
++
++	if v, ok := ext["csv-comment"]; ok && v != "" {
++		if len(v) != 1 {
++			return opts, errors.New("csv-comment must be a single character")
++		}
++		opts.comment = rune(v[0])
++	}
++
++	if v, ok := ext["csv-null"]; ok {
++		opts.nullValue = v
++	}
++
++	if v, ok := ext["csv-escape"]; ok && v != "" {
++		switch strings.ToLower(v) {
++		case "double":
++			opts.escape = escapeModeDouble
++		case "backslash":
++			opts.escape = escapeModeBackslash
++		default:
++			return opts, fmt.Errorf("csv-escape must be double or backslash, got %q", v)
++		}
++	}
++
++	if v, ok := ext["csv-strict"]; ok {
++		switch strings.ToLower(v) {
++		case "true", "1", "yes":
++			opts.strict = true
++		case "false", "0", "no":
++			opts.strict = false
++		default:
++			return opts, fmt.Errorf("csv-strict must be true or false, got %q", v)
++		}
++	}
++
++	if opts.separator == '"' {
++		return opts, errors.New("csv-separator must not be the quote character")
++	}
++	if opts.comment != 0 && opts.comment == opts.separator {
++		return opts, errors.New("csv-comment must not be the same as csv-separator")
++	}
++
++	return opts, nil
++}
++
++func (opts csvOptions) validateFieldForWrite(value string, row, col int) error {
++	if opts.strict && strings.ContainsAny(value, "\n\r") {
++		return fmt.Errorf("field contains newline at row %d, column %d in strict mode: %q", row, col, value)
++	}
++	if opts.quote == quoteModeNever {
++		if strings.ContainsRune(value, opts.separator) {
++			return fmt.Errorf("field contains separator %q at row %d, column %d: %q", string(opts.separator), row, col, value)
++		}
++		if !opts.strict && strings.ContainsAny(value, "\n\r") {
++			return fmt.Errorf("field contains newline at row %d, column %d: %q", row, col, value)
++		}
++		if strings.ContainsRune(value, '"') {
++			return fmt.Errorf("field contains quote character at row %d, column %d: %q", row, col, value)
++		}
++		if opts.comment != 0 && len(value) > 0 && rune(value[0]) == opts.comment {
++			return fmt.Errorf("field starts with comment character at row %d, column %d: %q", row, col, value)
++		}
++	}
++	return nil
++}
++
++func (opts csvOptions) needsQuoting(value string) bool {
++	switch opts.quote {
++	case quoteModeAlways:
++		return true
++	case quoteModeNever:
++		return false
++	case quoteModeMinimal:
++		if strings.ContainsRune(value, opts.separator) {
++			return true
++		}
++		if strings.ContainsAny(value, "\n\r\"") {
++			return true
++		}
++		if opts.comment != 0 && len(value) > 0 && rune(value[0]) == opts.comment {
++			return true
++		}
++		return false
++	}
++	return false
++}
++
++func (opts csvOptions) escapeField(value string) string {
++	if opts.escape == escapeModeBackslash {
++		value = strings.ReplaceAll(value, "\\", "\\\\")
++		value = strings.ReplaceAll(value, "\"", "\\\"")
++	} else {
++		value = strings.ReplaceAll(value, "\"", "\"\"")
++	}
++	return value
++}
++
++type raggedRowError struct {
++	row      int
++	expected int
++	actual   int
++}
++
++func (e *raggedRowError) Error() string {
++	return fmt.Sprintf("row %d has %d columns, expected %d", e.row, e.actual, e.expected)
++}
+diff --git a/parsing/csv/reader.go b/parsing/csv/reader.go
+index 65e63fc..c15111a 100644
+--- a/parsing/csv/reader.go
++++ b/parsing/csv/reader.go
+@@ -1,62 +1,100 @@
+ package csv
+ 
+ import (
+-	"bytes"
+-	"encoding/csv"
+-	"errors"
+ 	"fmt"
++	"strings"
++
+ 	"github.com/tomwright/dasel/v3/model"
+ 	"github.com/tomwright/dasel/v3/parsing"
+-	"io"
+ )
+ 
+ func newCSVReader(options parsing.ReaderOptions) (parsing.Reader, error) {
+-	r := &csvReader{
+-		separator: ',',
+-	}
+-	if v, ok := options.Ext["csv-delimiter"]; ok && v != "" {
+-		r.separator = rune(v[0])
++	opts, err := parseCSVOptions(options.Ext)
++	if err != nil {
++		return nil, fmt.Errorf("invalid csv options: %w", err)
+ 	}
+-	return r, nil
++	return &csvReader{opts: opts}, nil
++}
++
++type parsedField struct {
++	value  string
++	quoted bool
+ }
+ 
+ type csvReader struct {
+-	separator rune
++	opts csvOptions
+ }
+ 
+ // Read reads a value from a byte slice.
+-func (j *csvReader) Read(data []byte) (*model.Value, error) {
+-	r := csv.NewReader(bytes.NewReader(data))
+-	r.Comma = j.separator
++func (r *csvReader) Read(data []byte) (*model.Value, error) {
++	data = normalizeCRLF(data)
+ 
+-	res := model.NewSliceValue()
++	if !r.opts.separatorSet {
++		r.opts.separator = detectSeparator(data, r.opts.comment)
++	}
++
++	records, err := r.parseRecords(data)
++	if err != nil {
++		return nil, err
++	}
++
++	toStringSlice := func(fields []parsedField) []string {
++		res := make([]string, len(fields))
++		for i, f := range fields {
++			res[i] = f.value
++		}
++		return res
++	}
++	if len(records) == 0 {
++		return model.NewSliceValue(), nil
++	}
+ 
+ 	var headers []string
++	var dataStartIndex int
+ 
+-	for rowI := 0; ; rowI++ {
+-		record, err := r.Read()
+-		if err != nil {
+-			if errors.Is(err, io.EOF) {
+-				break
+-			}
+-			return nil, err
++	if r.opts.header {
++		headers = toStringSlice(records[0])
++		dataStartIndex = 1
++	} else {
++		headers = make([]string, len(records[0]))
++		for i := range records[0] {
++			headers[i] = fmt.Sprintf("%d", i)
+ 		}
++		dataStartIndex = 0
++	}
+ 
+-		if headers == nil {
+-			headers = append(headers, record...)
+-			continue
++	expectedCols := len(headers)
++	res := model.NewSliceValue()
++
++	for i := dataStartIndex; i < len(records); i++ {
++		record := records[i]
++		rowNum := i + 1
++
++		if len(record) > expectedCols {
++			if r.opts.strict {
++				return nil, &raggedRowError{row: rowNum, expected: expectedCols, actual: len(record)}
++			}
++			record = record[:expectedCols]
++		} else if len(record) < expectedCols {
++			if r.opts.strict {
++				return nil, &raggedRowError{row: rowNum, expected: expectedCols, actual: len(record)}
++			}
+ 		}
+ 
+ 		row := model.NewMapValue()
+-		for colI, field := range record {
+-			if colI >= len(headers) {
+-				return nil, fmt.Errorf("row %d has more columns than headers", rowI)
+-			}
++		for colI := 0; colI < expectedCols; colI++ {
+ 			headerKey := headers[colI]
+ 
+-			colV, err := valueFromString(field)
+-			if err != nil {
+-				return nil, fmt.Errorf("failed reading column %q for row %d: %w", field, colI, err)
++			var colV *model.Value
++			if colI >= len(record) {
++				colV = model.NewNullValue()
++			} else {
++				pf := record[colI]
++				if !pf.quoted && pf.value == r.opts.nullValue {
++					colV = model.NewNullValue()
++				} else {
++					colV = model.NewStringValue(pf.value)
++				}
+ 			}
+ 
+ 			if err := row.SetMapKey(headerKey, colV); err != nil {
+@@ -65,9 +103,111 @@ func (j *csvReader) Read(data []byte) (*model.Value, error) {
+ 		}
+ 
+ 		if err := res.Append(row); err != nil {
+-			return nil, fmt.Errorf("failed to append row %d: %w", rowI, err)
++			return nil, fmt.Errorf("failed to append row %d: %w", rowNum, err)
+ 		}
+ 	}
+ 
+ 	return res, nil
+ }
++
++func (r *csvReader) parseRecords(data []byte) ([][]parsedField, error) {
++	var records [][]parsedField
++	var fields []parsedField
++	var current strings.Builder
++	inQuotes := false
++	fieldQuoted := false
++	firstFieldQuoted := false
++	recordLine := 1
++	fieldStartLine := 1
++	chars := []rune(string(data))
++
++	for i := 0; i < len(chars); i++ {
++		ch := chars[i]
++
++		if inQuotes {
++			if r.opts.escape == escapeModeBackslash && ch == '\\' {
++				if i+1 < len(chars) {
++					next := chars[i+1]
++					if next == '"' || next == '\\' {
++						current.WriteRune(next)
++						i++
++						continue
++					}
++				}
++			}
++			if ch == '"' {
++				if r.opts.escape == escapeModeDouble && i+1 < len(chars) && chars[i+1] == '"' {
++					current.WriteRune('"')
++					i++
++					continue
++				}
++				inQuotes = false
++				for i+1 < len(chars) && chars[i+1] != r.opts.separator && chars[i+1] != '\n' {
++					i++
++				}
++				continue
++			}
++			if ch == '\n' {
++				if r.opts.strict {
++					return nil, fmt.Errorf("multi-line quoted field at line %d is not allowed in strict mode", fieldStartLine)
++				}
++				current.WriteRune(ch)
++				recordLine++
++				continue
++			}
++			current.WriteRune(ch)
++			continue
++		}
++
++		if ch == '"' && !fieldQuoted {
++			pre := current.String()
++			if strings.TrimSpace(pre) == "" {
++				current.Reset()
++			}
++			inQuotes = true
++			fieldQuoted = true
++			if len(fields) == 0 {
++				firstFieldQuoted = true
++			}
++			fieldStartLine = recordLine
++			continue
++		}
++
++		if ch == '\n' {
++			fields = append(fields, parsedField{value: current.String(), quoted: fieldQuoted})
++			current.Reset()
++			r.commitRecord(&records, fields, firstFieldQuoted)
++			fields = nil
++			fieldQuoted = false
++			firstFieldQuoted = false
++			recordLine++
++			continue
++		}
++
++		if ch == r.opts.separator {
++			fields = append(fields, parsedField{value: current.String(), quoted: fieldQuoted})
++			current.Reset()
++			fieldQuoted = false
++			continue
++		}
++
++		current.WriteRune(ch)
++	}
++
++	if len(fields) > 0 || current.Len() > 0 {
++		fields = append(fields, parsedField{value: current.String(), quoted: fieldQuoted})
++		r.commitRecord(&records, fields, firstFieldQuoted)
++	}
++
++	return records, nil
++}
++
++func (r *csvReader) commitRecord(records *[][]parsedField, fields []parsedField, firstFieldQuoted bool) {
++	if len(fields) == 1 && strings.TrimSpace(fields[0].value) == "" {
++		return
++	}
++	if !firstFieldQuoted && r.opts.comment != 0 && len(fields) > 0 && len(fields[0].value) > 0 && rune(fields[0].value[0]) == r.opts.comment {
++		return
++	}
++	*records = append(*records, fields)
++}
+diff --git a/parsing/csv/writer.go b/parsing/csv/writer.go
+index 340d33b..9652d85 100644
+--- a/parsing/csv/writer.go
++++ b/parsing/csv/writer.go
+@@ -2,65 +2,123 @@ package csv
+ 
+ import (
+ 	"bytes"
+-	"encoding/csv"
+ 	"fmt"
++	"strings"
++
+ 	"github.com/tomwright/dasel/v3/model"
++	"github.com/tomwright/dasel/v3/parsing"
+ )
+ 
++func newCSVWriter(options parsing.WriterOptions) (parsing.Writer, error) {
++	opts, err := parseCSVOptions(options.Ext)
++	if err != nil {
++		return nil, fmt.Errorf("invalid csv options: %w", err)
++	}
++	return &csvWriter{opts: opts}, nil
++}
++
+ type csvWriter struct {
+-	separator rune
++	opts csvOptions
+ }
+ 
+ // Write writes a value to a byte slice.
+-func (j *csvWriter) Write(value *model.Value) ([]byte, error) {
++func (w *csvWriter) Write(value *model.Value) ([]byte, error) {
+ 	if !value.IsSlice() {
+ 		return nil, fmt.Errorf("csv writer expects root output to be a slice/array, got %s", value.Type())
+ 	}
+ 
+-	buf := new(bytes.Buffer)
+-	w := csv.NewWriter(buf)
+-	w.Comma = j.separator
++	sliceLen, err := value.SliceLen()
++	if err != nil {
++		return nil, fmt.Errorf("error getting slice length: %w", err)
++	}
++	if sliceLen == 0 {
++		return []byte{}, nil
++	}
+ 
++	buf := new(bytes.Buffer)
+ 	var headers []string
++	rowNum := 0
+ 
+ 	if err := value.RangeSlice(func(i int, row *model.Value) error {
++		rowNum = i + 1
++
+ 		if i == 0 {
+ 			var err error
+ 			headers, err = row.MapKeys()
+ 			if err != nil {
+ 				return fmt.Errorf("error getting map keys: %w", err)
+ 			}
+-			if err := w.Write(headers); err != nil {
+-				return fmt.Errorf("error writing headers: %w", err)
++
++			if w.opts.header {
++				headerLine := w.formatRecord(headers)
++				buf.WriteString(headerLine)
++				buf.WriteByte('\n')
++			}
++		} else if w.opts.strict {
++			rowKeys, err := row.MapKeys()
++			if err != nil {
++				return fmt.Errorf("error getting map keys: %w", err)
++			}
++			if len(rowKeys) != len(headers) {
++				return fmt.Errorf("row %d has %d columns, expected %d", rowNum, len(rowKeys), len(headers))
+ 			}
+ 		}
+ 
+ 		var values []string
+-
+-		for _, headerKey := range headers {
++		for colIdx, headerKey := range headers {
+ 			colV, err := row.GetMapKey(headerKey)
+ 			if err != nil {
+ 				return fmt.Errorf("error getting map key %q: %w", headerKey, err)
+ 			}
+ 
+-			csvVal, err := valueToString(colV)
++			csvVal, err := w.valueToStringWithNull(colV)
+ 			if err != nil {
+ 				return fmt.Errorf("error converting value to string: %w", err)
+ 			}
+ 
++			if err := w.opts.validateFieldForWrite(csvVal, rowNum, colIdx); err != nil {
++				return err
++			}
++
+ 			values = append(values, csvVal)
+ 		}
+ 
+-		if err := w.Write(values); err != nil {
+-			return fmt.Errorf("error writing row: %w", err)
+-		}
++		recordLine := w.formatRecord(values)
++		buf.WriteString(recordLine)
++		buf.WriteByte('\n')
+ 
+ 		return nil
+ 	}); err != nil {
+ 		return nil, fmt.Errorf("error ranging slice: %w", err)
+ 	}
+ 
+-	w.Flush()
+-
+ 	return buf.Bytes(), nil
+ }
++
++func (w *csvWriter) formatRecord(fields []string) string {
++	var parts []string
++	for _, field := range fields {
++		parts = append(parts, w.formatField(field))
++	}
++	return strings.Join(parts, string(w.opts.separator))
++}
++
++func (w *csvWriter) formatField(value string) string {
++	if w.opts.quote == quoteModeNever {
++		return value
++	}
++
++	if w.opts.needsQuoting(value) {
++		escaped := w.opts.escapeField(value)
++		return "\"" + escaped + "\""
++	}
++
++	return value
++}
++
++func (w *csvWriter) valueToStringWithNull(v *model.Value) (string, error) {
++	if v.IsNull() {
++		return w.opts.nullValue, nil
++	}
++	return valueToString(v)
++}

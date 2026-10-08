@@ -1,0 +1,2002 @@
+diff --git a/cmd_snapdelta_4e9b17_test.go b/cmd_snapdelta_4e9b17_test.go
+new file mode 100644
+index 0000000..0f931a1
+--- /dev/null
++++ b/cmd_snapdelta_4e9b17_test.go
+@@ -0,0 +1,244 @@
++//go:build snapshotdelta
++
++package main
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"testing"
++
++	"github.com/hdt3213/rdb/encoder"
++	"github.com/hdt3213/rdb/helper"
++	"github.com/hdt3213/rdb/model"
++)
++
++func writeStringDump4e9b17(t *testing.T, pairs ...string) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "dump.rdb")
++	file, err := os.Create(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	enc := encoder.NewEncoder(file)
++	if err := enc.WriteHeader(); err != nil {
++		t.Fatal(err)
++	}
++	if err := enc.WriteDBHeader(0, uint64(len(pairs)/2), 0); err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i+1 < len(pairs); i += 2 {
++		if err := enc.WriteStringObject(pairs[i], []byte(pairs[i+1])); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := enc.WriteEnd(); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func readCommands4e9b17(t *testing.T, path string) [][]string {
++	t.Helper()
++	data, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatalf("delta output not written: %v", err)
++	}
++	var cmds [][]string
++	lines := strings.Split(string(data), "\r\n")
++	for i := 0; i < len(lines); i++ {
++		if !strings.HasPrefix(lines[i], "*") {
++			continue
++		}
++		n, err := strconv.Atoi(lines[i][1:])
++		if err != nil {
++			t.Fatalf("malformed RESP header %q", lines[i])
++		}
++		var args []string
++		for j := 0; j < n; j++ {
++			args = append(args, lines[i+2+2*j])
++		}
++		i += 2 * n
++		cmds = append(cmds, args)
++	}
++	return cmds
++}
++
++func replayStrings4e9b17(t *testing.T, state map[string]string, cmds [][]string) {
++	t.Helper()
++	for _, cmd := range cmds {
++		switch strings.ToUpper(cmd[0]) {
++		case "SELECT":
++			if len(cmd) != 2 || cmd[1] != "0" {
++				t.Fatalf("unexpected database switch %v", cmd)
++			}
++		case "SET":
++			if len(cmd) != 3 {
++				t.Fatalf("unsupported form of command %v", cmd)
++			}
++			state[cmd[1]] = cmd[2]
++		case "DEL":
++			for _, key := range cmd[1:] {
++				delete(state, key)
++			}
++		default:
++			t.Fatalf("unexpected command %v for keys without expirations", cmd)
++		}
++	}
++}
++
++func assertUntouched4e9b17(t *testing.T, cmds [][]string, keys ...string) {
++	t.Helper()
++	for _, cmd := range cmds {
++		for _, arg := range cmd[1:] {
++			for _, key := range keys {
++				if arg == key {
++					t.Errorf("key %q should not appear, got %v", key, cmd)
++				}
++			}
++		}
++	}
++}
++
++func writeRichDump4e9b17(t *testing.T, variant int) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "dump.rdb")
++	file, err := os.Create(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	enc := encoder.NewEncoder(file)
++	v := strconv.Itoa(variant)
++	expireAt := uint64(4102444800000 + variant)
++	list := [][]byte{[]byte("a"), []byte("b")}
++	if variant == 1 {
++		list = append(list, []byte("c"), []byte("d"))
++	}
++	steps := []error{
++		enc.WriteHeader(),
++		enc.WriteDBHeader(0, 3, 2),
++		enc.WriteStringObject("s", []byte("value-"+v), encoder.WithTTL(expireAt)),
++		enc.WriteListObject("l", list),
++		enc.WriteHashMapObjectEx("h", map[string][]byte{"f1": []byte("1"), "f2": []byte(v), "g" + v: []byte("x")},
++			map[string]int64{"f1": int64(expireAt), "f2": 0, "g" + v: 0}, encoder.WithTTL(4102444800000)),
++		enc.WriteDBHeader(2, 2, 0),
++		enc.WriteSetObject("set", [][]byte{[]byte("keep"), []byte("m" + v)}),
++		enc.WriteZSetObject("z", []*model.ZSetEntry{{Member: "a", Score: float64(variant)}, {Member: "z" + v, Score: 2.5}}),
++		enc.WriteEnd(),
++	}
++	for _, err := range steps {
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	return path
++}
++
++func runDeltaCommand4e9b17(t *testing.T, args ...string) []byte {
++	t.Helper()
++	out := filepath.Join(t.TempDir(), "cli.aof")
++	os.Args = append([]string{"", "-c", "delta", "-o", out}, args...)
++	main()
++	data, err := os.ReadFile(out)
++	if err != nil {
++		t.Fatalf("delta output not written: %v", err)
++	}
++	return data
++}
++
++func runDeltaLibrary4e9b17(t *testing.T, oldPath, newPath string, options ...interface{}) []byte {
++	t.Helper()
++	out := filepath.Join(t.TempDir(), "lib.aof")
++	if err := helper.DeltaToAOF(oldPath, newPath, out, options...); err != nil {
++		t.Fatal(err)
++	}
++	data, err := os.ReadFile(out)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return data
++}
++
++func TestSnapshotDeltaCommandLineMatchesLibrary(t *testing.T) {
++	oldPath := writeRichDump4e9b17(t, 0)
++	newPath := writeRichDump4e9b17(t, 1)
++	cli := runDeltaCommand4e9b17(t, oldPath, newPath)
++	lib := runDeltaLibrary4e9b17(t, oldPath, newPath)
++	if len(lib) == 0 || !bytes.Equal(cli, lib) {
++		t.Fatalf("rdb -c delta wrote %q, the library call wrote %q", cli, lib)
++	}
++}
++
++func TestSnapshotDeltaCommandLineMatchesLibraryWithRegex(t *testing.T) {
++	oldPath := writeRichDump4e9b17(t, 0)
++	newPath := writeRichDump4e9b17(t, 1)
++	cli := runDeltaCommand4e9b17(t, "-regex", "^(l|set)$", oldPath, newPath)
++	lib := runDeltaLibrary4e9b17(t, oldPath, newPath, helper.WithRegexOption("^(l|set)$"))
++	all := runDeltaLibrary4e9b17(t, oldPath, newPath)
++	if len(lib) == 0 || bytes.Equal(lib, all) {
++		t.Fatalf("the library call with a regex wrote %q, without one %q", lib, all)
++	}
++	if !bytes.Equal(cli, lib) {
++		t.Fatalf("rdb -c delta -regex wrote %q, the library call wrote %q", cli, lib)
++	}
++}
++
++func TestSnapshotDeltaCommandLineMatchesLibraryForIdenticalDumps(t *testing.T) {
++	oldPath := writeRichDump4e9b17(t, 1)
++	newPath := writeRichDump4e9b17(t, 1)
++	cli := runDeltaCommand4e9b17(t, oldPath, newPath)
++	lib := runDeltaLibrary4e9b17(t, oldPath, newPath)
++	if len(cli) != 0 || len(lib) != 0 {
++		t.Fatalf("identical dumps: rdb -c delta wrote %q, the library call wrote %q", cli, lib)
++	}
++}
++
++func TestSnapshotDeltaCommandLine(t *testing.T) {
++	oldPath := writeStringDump4e9b17(t, "a", "1", "c", "3", "d", "4")
++	newPath := writeStringDump4e9b17(t, "a", "2", "b", "x", "d", "4")
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	os.Args = []string{"", "-c", "delta", "-o", out, oldPath, newPath}
++	main()
++	cmds := readCommands4e9b17(t, out)
++	state := map[string]string{"a": "1", "c": "3", "d": "4"}
++	replayStrings4e9b17(t, state, cmds)
++	if len(state) != 3 || state["a"] != "2" || state["b"] != "x" || state["d"] != "4" {
++		t.Fatalf("replaying rdb -c delta output gave %v", state)
++	}
++	assertUntouched4e9b17(t, cmds, "d")
++}
++
++func TestSnapshotDeltaCommandLineIgnoresOtherFilters(t *testing.T) {
++	long := strings.Repeat("v", 20)
++	oldPath := writeStringDump4e9b17(t, "a", long+"1", "c", long+"3", "d", long+"4")
++	newPath := writeStringDump4e9b17(t, "a", long+"2", "b", long+"x", "d", long+"4")
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	os.Args = []string{"", "-c", "delta", "-o", out, "-size", "1~2", "-expire", "anyexpire", "-no-expired", oldPath, newPath}
++	main()
++	cmds := readCommands4e9b17(t, out)
++	state := map[string]string{"a": long + "1", "c": long + "3", "d": long + "4"}
++	replayStrings4e9b17(t, state, cmds)
++	if len(state) != 3 || state["a"] != long+"2" || state["b"] != long+"x" || state["d"] != long+"4" {
++		t.Fatalf("replaying rdb -c delta output with other filters gave %v", state)
++	}
++	assertUntouched4e9b17(t, cmds, "d")
++}
++
++func TestSnapshotDeltaCommandLineRegex(t *testing.T) {
++	oldPath := writeStringDump4e9b17(t, "user:1", "a", "order:1", "a")
++	newPath := writeStringDump4e9b17(t, "user:1", "b", "order:1", "b")
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	os.Args = []string{"", "-c", "delta", "-o", out, "-regex", "^user:", oldPath, newPath}
++	main()
++	cmds := readCommands4e9b17(t, out)
++	state := map[string]string{"user:1": "a", "order:1": "a"}
++	replayStrings4e9b17(t, state, cmds)
++	if state["user:1"] != "b" || state["order:1"] != "a" {
++		t.Fatalf("replaying rdb -c delta -regex output gave %v", state)
++	}
++	assertUntouched4e9b17(t, cmds, "order:1")
++}
+diff --git a/helper/snapdelta_4e9b17_test.go b/helper/snapdelta_4e9b17_test.go
+new file mode 100644
+index 0000000..4a91145
+--- /dev/null
++++ b/helper/snapdelta_4e9b17_test.go
+@@ -0,0 +1,1616 @@
++//go:build snapshotdelta
++
++package helper_test
++
++import (
++	"bufio"
++	"bytes"
++	"encoding/binary"
++	"io"
++	"math"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/hdt3213/rdb/core"
++	"github.com/hdt3213/rdb/encoder"
++	"github.com/hdt3213/rdb/helper"
++	"github.com/hdt3213/rdb/model"
++)
++
++const sdBase = int64(4102444800000)
++
++type sdKey struct {
++	db       int
++	key      string
++	kind     string
++	str      []byte
++	items    [][]byte
++	scores   map[string]float64
++	hash     map[string][]byte
++	fieldTTL map[string]int64
++	stream   *model.StreamObject
++	ttl      int64
++}
++
++func sdModule(key string) sdKey {
++	return sdKey{key: key, kind: "module"}
++}
++
++func sdWriteModule(t *testing.T, w io.Writer, k sdKey) {
++	t.Helper()
++	var raw []byte
++	if k.ttl > 0 {
++		ttl := make([]byte, 8)
++		binary.LittleEndian.PutUint64(ttl, uint64(k.ttl))
++		raw = append(append(raw, 0xfc), ttl...)
++	}
++	var id uint64
++	for _, c := range "rdbdelta1" {
++		id = id<<6 | uint64(strings.IndexRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", c))
++	}
++	moduleID := make([]byte, 8)
++	binary.BigEndian.PutUint64(moduleID, id<<10|1)
++	raw = append(raw, 7, byte(len(k.key)))
++	raw = append(raw, k.key...)
++	raw = append(append(raw, 0x81), moduleID...)
++	raw = append(raw, 5, 1, 'v', 0)
++	if _, err := w.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func sdStream(key string, stream *model.StreamObject) sdKey {
++	return sdKey{key: key, kind: model.StreamType, stream: stream}
++}
++
++func sdCaseStream(t *testing.T) *model.StreamObject {
++	t.Helper()
++	file, err := os.Open(filepath.Join("..", "cases", "stream_listpacks_1.rdb"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	var stream *model.StreamObject
++	err = core.NewDecoder(file).Parse(func(object model.RedisObject) bool {
++		if s, ok := object.(*model.StreamObject); ok && stream == nil {
++			stream = s
++		}
++		return true
++	})
++	if err != nil || stream == nil {
++		t.Fatalf("no stream read from the case dump: %v", err)
++	}
++	return stream
++}
++
++func sdStr(key, value string) sdKey {
++	return sdKey{key: key, kind: model.StringType, str: []byte(value)}
++}
++
++func sdList(key string, values ...string) sdKey {
++	return sdKey{key: key, kind: model.ListType, items: sdBytes(values)}
++}
++
++func sdSet(key string, members ...string) sdKey {
++	return sdKey{key: key, kind: model.SetType, items: sdBytes(members)}
++}
++
++func sdZSet(key string, scores map[string]float64) sdKey {
++	return sdKey{key: key, kind: model.ZSetType, scores: scores}
++}
++
++func sdHash(key string, pairs ...string) sdKey {
++	hash := make(map[string][]byte)
++	for i := 0; i+1 < len(pairs); i += 2 {
++		hash[pairs[i]] = []byte(pairs[i+1])
++	}
++	return sdKey{key: key, kind: model.HashType, hash: hash}
++}
++
++func (k sdKey) inDB(db int) sdKey {
++	k.db = db
++	return k
++}
++
++func (k sdKey) expireAt(ms int64) sdKey {
++	k.ttl = ms
++	return k
++}
++
++func (k sdKey) hashEx() sdKey {
++	k.fieldTTL = make(map[string]int64)
++	for field := range k.hash {
++		k.fieldTTL[field] = 0
++	}
++	return k
++}
++
++func (k sdKey) fieldExpireAt(field string, ms int64) sdKey {
++	if k.fieldTTL == nil {
++		k = k.hashEx()
++	}
++	ttl := make(map[string]int64, len(k.fieldTTL))
++	for f, v := range k.fieldTTL {
++		ttl[f] = v
++	}
++	ttl[field] = ms
++	k.fieldTTL = ttl
++	return k
++}
++
++func sdBytes(values []string) [][]byte {
++	out := make([][]byte, len(values))
++	for i, v := range values {
++		out[i] = []byte(v)
++	}
++	return out
++}
++
++func sdWriteDump(t *testing.T, wide bool, keys ...sdKey) string {
++	t.Helper()
++	return sdWriteDumpWith(t, func(enc *encoder.Encoder) {
++		if wide {
++			enc.SetListZipListOpt(1, 1).SetHashZipListOpt(1, 1).SetZSetZipListOpt(1, 1)
++		}
++	}, keys...)
++}
++
++func sdWriteDumpWith(t *testing.T, configure func(*encoder.Encoder), keys ...sdKey) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "dump.rdb")
++	file, err := os.Create(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	enc := encoder.NewEncoder(file)
++	configure(enc)
++	sdMust(t, enc.WriteHeader())
++	byDB := make(map[int][]sdKey)
++	for _, k := range keys {
++		byDB[k.db] = append(byDB[k.db], k)
++	}
++	dbs := make([]int, 0, len(byDB))
++	for db := range byDB {
++		dbs = append(dbs, db)
++	}
++	sort.Ints(dbs)
++	for _, db := range dbs {
++		ttlCount := 0
++		for _, k := range byDB[db] {
++			if k.ttl > 0 {
++				ttlCount++
++			}
++		}
++		sdMust(t, enc.WriteDBHeader(uint(db), uint64(len(byDB[db])), uint64(ttlCount)))
++		for _, k := range byDB[db] {
++			var opts []interface{}
++			if k.ttl > 0 {
++				opts = append(opts, encoder.WithTTL(uint64(k.ttl)))
++			}
++			switch k.kind {
++			case model.StringType:
++				sdMust(t, enc.WriteStringObject(k.key, k.str, opts...))
++			case model.ListType:
++				sdMust(t, enc.WriteListObject(k.key, k.items, opts...))
++			case model.SetType:
++				sdMust(t, enc.WriteSetObject(k.key, k.items, opts...))
++			case model.ZSetType:
++				members := make([]string, 0, len(k.scores))
++				for m := range k.scores {
++					members = append(members, m)
++				}
++				sort.Strings(members)
++				entries := make([]*model.ZSetEntry, 0, len(members))
++				for _, m := range members {
++					entries = append(entries, &model.ZSetEntry{Member: m, Score: k.scores[m]})
++				}
++				sdMust(t, enc.WriteZSetObject(k.key, entries, opts...))
++			case model.StreamType:
++				sdMust(t, enc.WriteStreamObject(k.key, k.stream, opts...))
++			case "module":
++				sdWriteModule(t, file, k)
++			case model.HashType:
++				if k.fieldTTL != nil {
++					sdMust(t, enc.WriteHashMapObjectEx(k.key, k.hash, k.fieldTTL, opts...))
++				} else {
++					sdMust(t, enc.WriteHashMapObject(k.key, k.hash, opts...))
++				}
++			}
++		}
++	}
++	sdMust(t, enc.WriteEnd())
++	return path
++}
++
++func sdDump(t *testing.T, keys ...sdKey) string {
++	t.Helper()
++	return sdWriteDump(t, false, keys...)
++}
++
++func sdMust(t *testing.T, err error) {
++	t.Helper()
++	if err != nil {
++		t.Fatal(err)
++	}
++}
++
++type sdValue struct {
++	kind     string
++	str      string
++	list     []string
++	set      map[string]bool
++	zset     map[string]float64
++	hash     map[string]string
++	fieldTTL map[string]int64
++	expireAt int64
++}
++
++type sdState map[int]map[string]*sdValue
++
++func sdLoad(t *testing.T, path string) (sdState, map[int]map[string]bool) {
++	t.Helper()
++	file, err := os.Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	state := make(sdState)
++	streams := make(map[int]map[string]bool)
++	err = core.NewDecoder(file).Parse(func(object model.RedisObject) bool {
++		db := object.GetDBIndex()
++		if object.GetType() == model.StreamType {
++			if streams[db] == nil {
++				streams[db] = make(map[string]bool)
++			}
++			streams[db][object.GetKey()] = true
++			return true
++		}
++		v := &sdValue{kind: object.GetType()}
++		if exp := object.GetExpiration(); exp != nil {
++			v.expireAt = exp.UnixNano() / int64(time.Millisecond)
++		}
++		switch o := object.(type) {
++		case *model.StringObject:
++			v.str = string(o.Value)
++		case *model.ListObject:
++			for _, item := range o.Values {
++				v.list = append(v.list, string(item))
++			}
++		case *model.SetObject:
++			v.set = make(map[string]bool)
++			for _, m := range o.Members {
++				v.set[string(m)] = true
++			}
++		case *model.ZSetObject:
++			v.zset = make(map[string]float64)
++			for _, e := range o.Entries {
++				v.zset[e.Member] = e.Score
++			}
++		case *model.HashObject:
++			v.hash = make(map[string]string)
++			v.fieldTTL = make(map[string]int64)
++			for f, val := range o.Hash {
++				v.hash[f] = string(val)
++			}
++			for f, ms := range o.FieldExpirations {
++				if ms > 0 {
++					v.fieldTTL[f] = ms
++				}
++			}
++		case *model.ModuleTypeObject:
++			v.kind = "module " + o.ModuleType
++		default:
++			return true
++		}
++		if state[db] == nil {
++			state[db] = make(map[string]*sdValue)
++		}
++		state[db][object.GetKey()] = v
++		return true
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return state, streams
++}
++
++type sdCmd []string
++
++func sdRunDelta(t *testing.T, oldPath, newPath string, opts ...interface{}) []sdCmd {
++	t.Helper()
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	if err := helper.DeltaToAOF(oldPath, newPath, out, opts...); err != nil {
++		t.Fatalf("DeltaToAOF returned error: %v", err)
++	}
++	data, err := os.ReadFile(out)
++	if err != nil {
++		t.Fatalf("output not written: %v", err)
++	}
++	cmds := sdParseResp(t, data)
++	sdAssertBatchLimit(t, cmds)
++	return cmds
++}
++
++func sdAssertBatchLimit(t *testing.T, cmds []sdCmd) {
++	t.Helper()
++	for _, cmd := range cmds {
++		items := 0
++		switch strings.ToUpper(cmd[0]) {
++		case "RPUSH", "LPUSH", "SADD", "SREM", "ZREM", "HDEL":
++			items = len(cmd) - 2
++		case "HSET", "HMSET", "ZADD":
++			items = (len(cmd) - 2) / 2
++		case "HPEXPIREAT":
++			if len(cmd) > 4 {
++				items, _ = strconv.Atoi(cmd[4])
++			}
++		case "HPERSIST":
++			if len(cmd) > 3 {
++				items, _ = strconv.Atoi(cmd[3])
++			}
++		}
++		if items > 100 {
++			t.Errorf("command %s on %q carries %d items, more than 100", cmd[0], cmd[1], items)
++		}
++	}
++}
++
++func sdSeq(prefix string, from, to int) []string {
++	out := make([]string, 0, to-from)
++	for i := from; i < to; i++ {
++		out = append(out, prefix+strconv.Itoa(i))
++	}
++	return out
++}
++
++func sdParseResp(t *testing.T, data []byte) []sdCmd {
++	t.Helper()
++	reader := bufio.NewReader(bytes.NewReader(data))
++	var cmds []sdCmd
++	for {
++		header, err := reader.ReadString('\n')
++		if err == io.EOF && header == "" {
++			return cmds
++		}
++		if err != nil || !strings.HasPrefix(header, "*") || !strings.HasSuffix(header, "\r\n") {
++			t.Fatalf("malformed RESP array header %q", header)
++		}
++		n, err := strconv.Atoi(header[1 : len(header)-2])
++		if err != nil || n <= 0 {
++			t.Fatalf("malformed RESP array length %q", header)
++		}
++		cmd := make(sdCmd, n)
++		for i := 0; i < n; i++ {
++			bulk, err := reader.ReadString('\n')
++			if err != nil || !strings.HasPrefix(bulk, "$") || !strings.HasSuffix(bulk, "\r\n") {
++				t.Fatalf("malformed RESP bulk header %q", bulk)
++			}
++			size, err := strconv.Atoi(bulk[1 : len(bulk)-2])
++			if err != nil || size < 0 {
++				t.Fatalf("malformed RESP bulk length %q", bulk)
++			}
++			buf := make([]byte, size+2)
++			if _, err := io.ReadFull(reader, buf); err != nil || string(buf[size:]) != "\r\n" {
++				t.Fatalf("malformed RESP bulk body for %q", bulk)
++			}
++			cmd[i] = string(buf[:size])
++		}
++		cmds = append(cmds, cmd)
++	}
++}
++
++type sdServer struct {
++	t     *testing.T
++	db    int
++	state sdState
++}
++
++func (s *sdServer) keys() map[string]*sdValue {
++	if s.state[s.db] == nil {
++		s.state[s.db] = make(map[string]*sdValue)
++	}
++	return s.state[s.db]
++}
++
++func (s *sdServer) lookup(cmd sdCmd, kind string) *sdValue {
++	v := s.keys()[cmd[1]]
++	if v != nil && v.kind != kind {
++		s.t.Fatalf("WRONGTYPE: %v applied to a %s", cmd, v.kind)
++	}
++	return v
++}
++
++func (s *sdServer) create(cmd sdCmd, kind string) *sdValue {
++	v := s.lookup(cmd, kind)
++	if v == nil {
++		v = &sdValue{kind: kind, set: map[string]bool{}, zset: map[string]float64{}, hash: map[string]string{}, fieldTTL: map[string]int64{}}
++		s.keys()[cmd[1]] = v
++	}
++	return v
++}
++
++func (s *sdServer) dropIfEmpty(key string, v *sdValue) {
++	if len(v.list) == 0 && len(v.set) == 0 && len(v.zset) == 0 && len(v.hash) == 0 {
++		delete(s.keys(), key)
++	}
++}
++
++func (s *sdServer) arity(cmd sdCmd, ok bool) {
++	if !ok {
++		s.t.Fatalf("unsupported form of command %v", cmd)
++	}
++}
++
++func (s *sdServer) integer(cmd sdCmd, arg string) int64 {
++	n, err := strconv.ParseInt(arg, 10, 64)
++	if err != nil {
++		s.t.Fatalf("value is not an integer in %v", cmd)
++	}
++	return n
++}
++
++func (s *sdServer) fields(cmd sdCmd, at int) []string {
++	s.arity(cmd, len(cmd) > at+1 && strings.EqualFold(cmd[at], "FIELDS"))
++	n := s.integer(cmd, cmd[at+1])
++	s.arity(cmd, n > 0 && int(n) == len(cmd)-at-2)
++	return cmd[at+2:]
++}
++
++func sdScore(arg string) (float64, bool) {
++	body := strings.ToLower(strings.TrimLeft(arg, "+-"))
++	if body == "inf" || body == "infinity" {
++		if strings.HasPrefix(arg, "-") {
++			return math.Inf(-1), true
++		}
++		return math.Inf(1), true
++	}
++	f, err := strconv.ParseFloat(arg, 64)
++	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
++		return 0, false
++	}
++	return f, true
++}
++
++func (s *sdServer) apply(cmd sdCmd) {
++	name := strings.ToUpper(cmd[0])
++	switch name {
++	case "SELECT":
++		s.arity(cmd, len(cmd) == 2)
++		s.db = int(s.integer(cmd, cmd[1]))
++	case "DEL":
++		s.arity(cmd, len(cmd) >= 2)
++		for _, key := range cmd[1:] {
++			delete(s.keys(), key)
++		}
++	case "SET":
++		s.arity(cmd, len(cmd) == 3)
++		s.keys()[cmd[1]] = &sdValue{kind: model.StringType, str: cmd[2]}
++	case "RPUSH", "LPUSH":
++		s.arity(cmd, len(cmd) >= 3)
++		v := s.create(cmd, model.ListType)
++		for _, item := range cmd[2:] {
++			if name == "RPUSH" {
++				v.list = append(v.list, item)
++			} else {
++				v.list = append([]string{item}, v.list...)
++			}
++		}
++	case "LTRIM":
++		s.arity(cmd, len(cmd) == 4)
++		v := s.lookup(cmd, model.ListType)
++		if v == nil {
++			return
++		}
++		n := int64(len(v.list))
++		start, stop := s.integer(cmd, cmd[2]), s.integer(cmd, cmd[3])
++		if start < 0 {
++			start += n
++		}
++		if stop < 0 {
++			stop += n
++		}
++		if start < 0 {
++			start = 0
++		}
++		if stop >= n {
++			stop = n - 1
++		}
++		if start > stop || start >= n {
++			v.list = nil
++		} else {
++			v.list = append([]string(nil), v.list[start:stop+1]...)
++		}
++		s.dropIfEmpty(cmd[1], v)
++	case "HSET", "HMSET":
++		s.arity(cmd, len(cmd) >= 4 && len(cmd)%2 == 0)
++		v := s.create(cmd, model.HashType)
++		for i := 2; i < len(cmd); i += 2 {
++			v.hash[cmd[i]] = cmd[i+1]
++			delete(v.fieldTTL, cmd[i])
++		}
++	case "HDEL":
++		s.arity(cmd, len(cmd) >= 3)
++		if v := s.lookup(cmd, model.HashType); v != nil {
++			for _, f := range cmd[2:] {
++				delete(v.hash, f)
++				delete(v.fieldTTL, f)
++			}
++			s.dropIfEmpty(cmd[1], v)
++		}
++	case "SADD":
++		s.arity(cmd, len(cmd) >= 3)
++		v := s.create(cmd, model.SetType)
++		for _, m := range cmd[2:] {
++			v.set[m] = true
++		}
++	case "SREM":
++		s.arity(cmd, len(cmd) >= 3)
++		if v := s.lookup(cmd, model.SetType); v != nil {
++			for _, m := range cmd[2:] {
++				delete(v.set, m)
++			}
++			s.dropIfEmpty(cmd[1], v)
++		}
++	case "ZADD":
++		s.arity(cmd, len(cmd) >= 4 && len(cmd)%2 == 0)
++		v := s.create(cmd, model.ZSetType)
++		for i := 2; i < len(cmd); i += 2 {
++			score, ok := sdScore(cmd[i])
++			if !ok {
++				s.t.Fatalf("value is not a valid float in %v", cmd)
++			}
++			v.zset[cmd[i+1]] = score
++		}
++	case "ZREM":
++		s.arity(cmd, len(cmd) >= 3)
++		if v := s.lookup(cmd, model.ZSetType); v != nil {
++			for _, m := range cmd[2:] {
++				delete(v.zset, m)
++			}
++			s.dropIfEmpty(cmd[1], v)
++		}
++	case "PEXPIREAT":
++		s.arity(cmd, len(cmd) == 3)
++		ms := s.integer(cmd, cmd[2])
++		if v := s.keys()[cmd[1]]; v != nil {
++			v.expireAt = ms
++		}
++	case "PERSIST":
++		s.arity(cmd, len(cmd) == 2)
++		if v := s.keys()[cmd[1]]; v != nil {
++			v.expireAt = 0
++		}
++	case "HPEXPIREAT":
++		s.arity(cmd, len(cmd) >= 6)
++		ms := s.integer(cmd, cmd[2])
++		fields := s.fields(cmd, 3)
++		if v := s.lookup(cmd, model.HashType); v != nil {
++			for _, f := range fields {
++				if _, ok := v.hash[f]; ok {
++					v.fieldTTL[f] = ms
++				}
++			}
++		}
++	case "HPERSIST":
++		s.arity(cmd, len(cmd) >= 5)
++		fields := s.fields(cmd, 2)
++		if v := s.lookup(cmd, model.HashType); v != nil {
++			for _, f := range fields {
++				delete(v.fieldTTL, f)
++			}
++		}
++	default:
++		s.t.Fatalf("unsupported command %v", cmd)
++	}
++}
++
++func sdReplay(t *testing.T, oldPath string, cmds []sdCmd) sdState {
++	t.Helper()
++	state, _ := sdLoad(t, oldPath)
++	server := &sdServer{t: t, state: state}
++	for _, cmd := range cmds {
++		server.apply(cmd)
++	}
++	return server.state
++}
++
++func sdDescribe(v *sdValue) string {
++	if v == nil {
++		return "<missing>"
++	}
++	var b strings.Builder
++	b.WriteString(v.kind)
++	switch v.kind {
++	case model.StringType:
++		b.WriteString(" " + strconv.Quote(v.str))
++	case model.ListType:
++		b.WriteString(" " + strconv.Quote(strings.Join(v.list, "|")))
++	case model.SetType:
++		b.WriteString(" " + sdSortedJoin(v.set))
++	case model.ZSetType:
++		members := make([]string, 0, len(v.zset))
++		for m, score := range v.zset {
++			members = append(members, m+"="+strconv.FormatFloat(score, 'g', -1, 64))
++		}
++		sort.Strings(members)
++		b.WriteString(" " + strconv.Quote(strings.Join(members, "|")))
++	case model.HashType:
++		fields := make([]string, 0, len(v.hash))
++		for f, val := range v.hash {
++			entry := f + "=" + val
++			if ms := v.fieldTTL[f]; ms > 0 {
++				entry += "@" + strconv.FormatInt(ms, 10)
++			}
++			fields = append(fields, entry)
++		}
++		sort.Strings(fields)
++		b.WriteString(" " + strconv.Quote(strings.Join(fields, "|")))
++	}
++	b.WriteString(" expireAt=" + strconv.FormatInt(v.expireAt, 10))
++	return b.String()
++}
++
++func sdSortedJoin(set map[string]bool) string {
++	members := make([]string, 0, len(set))
++	for m := range set {
++		members = append(members, m)
++	}
++	sort.Strings(members)
++	return strconv.Quote(strings.Join(members, "|"))
++}
++
++func sdAssertState(t *testing.T, got, want sdState, skip map[int]map[string]bool) {
++	t.Helper()
++	dbs := make(map[int]bool)
++	for db := range got {
++		dbs[db] = true
++	}
++	for db := range want {
++		dbs[db] = true
++	}
++	for db := range dbs {
++		keys := make(map[string]bool)
++		for k := range got[db] {
++			keys[k] = true
++		}
++		for k := range want[db] {
++			keys[k] = true
++		}
++		for key := range keys {
++			if skip[db][key] {
++				continue
++			}
++			g, w := sdDescribe(got[db][key]), sdDescribe(want[db][key])
++			if g != w {
++				t.Errorf("db %d key %q after replay: got %s, want %s", db, key, g, w)
++			}
++		}
++	}
++}
++
++func sdCheck(t *testing.T, oldPath, newPath string, opts ...interface{}) []sdCmd {
++	t.Helper()
++	cmds := sdRunDelta(t, oldPath, newPath, opts...)
++	want, newStreams := sdLoad(t, newPath)
++	_, oldStreams := sdLoad(t, oldPath)
++	skip := make(map[int]map[string]bool)
++	for _, streams := range []map[int]map[string]bool{oldStreams, newStreams} {
++		for db, keys := range streams {
++			if skip[db] == nil {
++				skip[db] = make(map[string]bool)
++			}
++			for k := range keys {
++				skip[db][k] = true
++			}
++		}
++	}
++	sdAssertState(t, sdReplay(t, oldPath, cmds), want, skip)
++	return cmds
++}
++
++func sdReplayCheck(t *testing.T, oldKeys, newKeys []sdKey) []sdCmd {
++	t.Helper()
++	return sdCheck(t, sdDump(t, oldKeys...), sdDump(t, newKeys...))
++}
++
++func sdKeyCmds(cmds []sdCmd, db int, key string) []sdCmd {
++	current := 0
++	var out []sdCmd
++	for _, cmd := range cmds {
++		if strings.EqualFold(cmd[0], "SELECT") {
++			current, _ = strconv.Atoi(cmd[1])
++			continue
++		}
++		if current != db {
++			continue
++		}
++		if strings.EqualFold(cmd[0], "DEL") {
++			for _, k := range cmd[1:] {
++				if k == key {
++					out = append(out, cmd)
++					break
++				}
++			}
++			continue
++		}
++		if len(cmd) > 1 && cmd[1] == key {
++			out = append(out, cmd)
++		}
++	}
++	return out
++}
++
++func sdAssertUntouched(t *testing.T, cmds []sdCmd, db int, keys ...string) {
++	t.Helper()
++	for _, key := range keys {
++		if kc := sdKeyCmds(cmds, db, key); len(kc) > 0 {
++			t.Errorf("unchanged key %q in db %d received commands %v", key, db, kc)
++		}
++	}
++}
++
++func sdAssertNotMentioned(t *testing.T, cmds []sdCmd, key string, tokens ...string) {
++	t.Helper()
++	for _, cmd := range sdKeyCmds(cmds, 0, key) {
++		for _, arg := range cmd[2:] {
++			for _, token := range tokens {
++				if arg == token {
++					t.Errorf("unchanged %q of key %q appears in %v", token, key, cmd)
++				}
++			}
++		}
++	}
++}
++
++func sdAssertOnlyExpiration(t *testing.T, cmds []sdCmd, key string) {
++	t.Helper()
++	kc := sdKeyCmds(cmds, 0, key)
++	if len(kc) == 0 {
++		t.Errorf("key %q with a changed expiration received no command", key)
++	}
++	for _, cmd := range kc {
++		name := strings.ToUpper(cmd[0])
++		if name != "PEXPIREAT" && name != "PERSIST" {
++			t.Errorf("key %q only changed its expiration but received %v", key, cmd)
++		}
++	}
++}
++
++func sdAssertPushedExactly(t *testing.T, cmds []sdCmd, key string, pushed ...string) {
++	t.Helper()
++	var got []string
++	for _, cmd := range sdKeyCmds(cmds, 0, key) {
++		switch strings.ToUpper(cmd[0]) {
++		case "RPUSH", "LPUSH":
++			got = append(got, cmd[2:]...)
++		case "PEXPIREAT", "PERSIST":
++		default:
++			t.Errorf("list %q that only grew at one end received %v", key, cmd)
++		}
++	}
++	sort.Strings(got)
++	want := append([]string(nil), pushed...)
++	sort.Strings(want)
++	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
++		t.Errorf("list %q pushed %q, want exactly %q", key, got, want)
++	}
++}
++
++func sdAllTypes(ttl int64) []sdKey {
++	return []sdKey{
++		sdStr("s", "value").expireAt(ttl),
++		sdList("l", "a", "b", "c").expireAt(ttl),
++		sdSet("set", "x", "y", "z").expireAt(ttl),
++		sdZSet("z", map[string]float64{"m1": 1, "m2": 2.5}).expireAt(ttl),
++		sdHash("h", "f1", "v1", "f2", "v2").expireAt(ttl),
++	}
++}
++
++func TestSnapshotDeltaIdenticalDumpsWriteNothing(t *testing.T) {
++	keys := append(sdAllTypes(sdBase+5000),
++		sdHash("hx", "a", "1", "b", "2").fieldExpireAt("a", sdBase+7000),
++		sdStr("other", "v").inDB(3),
++		sdList("deep", "q").inDB(9).expireAt(sdBase),
++	)
++	cmds := sdCheck(t, sdDump(t, keys...), sdDump(t, keys...))
++	if len(cmds) != 0 {
++		t.Fatalf("identical dumps produced commands: %v", cmds)
++	}
++}
++
++func TestSnapshotDeltaIdenticalDumpsLeaveEmptyFile(t *testing.T) {
++	keys := sdAllTypes(0)
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	if err := helper.DeltaToAOF(sdDump(t, keys...), sdDump(t, keys...), out); err != nil {
++		t.Fatal(err)
++	}
++	info, err := os.Stat(out)
++	if err != nil {
++		t.Fatalf("output file missing: %v", err)
++	}
++	if info.Size() != 0 {
++		t.Fatalf("output file has %d bytes, want 0", info.Size())
++	}
++}
++
++func TestSnapshotDeltaCreatesKeysOfEveryType(t *testing.T) {
++	newKeys := append(sdAllTypes(0), sdHash("hx", "a", "1", "b", "2").fieldExpireAt("b", sdBase+11))
++	sdReplayCheck(t, []sdKey{sdStr("keep", "1")}, append(newKeys, sdStr("keep", "1")))
++}
++
++func TestSnapshotDeltaCreatesKeysWithExpirations(t *testing.T) {
++	newKeys := append(sdAllTypes(sdBase+123456),
++		sdHash("hx", "a", "1", "b", "2").fieldExpireAt("a", sdBase+1).fieldExpireAt("b", sdBase+2).expireAt(sdBase+3))
++	sdReplayCheck(t, nil, newKeys)
++}
++
++func TestSnapshotDeltaDeletesRemovedKeys(t *testing.T) {
++	cmds := sdReplayCheck(t, append(sdAllTypes(sdBase), sdStr("stay", "1")), []sdKey{sdStr("stay", "1")})
++	sdAssertUntouched(t, cmds, 0, "stay")
++}
++
++func TestSnapshotDeltaStringValueChange(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdStr("a", "old"), sdStr("b", "same")},
++		[]sdKey{sdStr("a", "new"), sdStr("b", "same")})
++	sdAssertUntouched(t, cmds, 0, "b")
++}
++
++func TestSnapshotDeltaStringValueChangeKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdStr("a", "old").expireAt(sdBase + 60000)},
++		[]sdKey{sdStr("a", "new").expireAt(sdBase + 60000)})
++}
++
++func TestSnapshotDeltaStringValueChangeDropsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdStr("a", "old").expireAt(sdBase + 60000)},
++		[]sdKey{sdStr("a", "new")})
++}
++
++func TestSnapshotDeltaStringValueAndExpirationChange(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdStr("a", "old").expireAt(sdBase + 1)},
++		[]sdKey{sdStr("a", "new").expireAt(sdBase + 2)})
++}
++
++func TestSnapshotDeltaTypeChangeRecreatesKey(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdStr("a", "x"), sdList("b", "1", "2"), sdHash("c", "f", "v"), sdSet("d", "m"), sdZSet("e", map[string]float64{"m": 1})},
++		[]sdKey{sdHash("a", "f", "v"), sdSet("b", "1", "2"), sdZSet("c", map[string]float64{"f": 3}), sdList("d", "m"), sdStr("e", "m")})
++}
++
++func TestSnapshotDeltaTypeChangeKeepsExpiration(t *testing.T) {
++	ttl := sdBase + 424242
++	sdReplayCheck(t,
++		[]sdKey{sdStr("a", "x").expireAt(ttl), sdSet("b", "1", "2").expireAt(ttl), sdHash("c", "f", "v").expireAt(ttl)},
++		[]sdKey{sdList("a", "x").expireAt(ttl), sdHash("b", "1", "2").expireAt(ttl), sdStr("c", "v").expireAt(ttl)})
++}
++
++func TestSnapshotDeltaListTailGrowthPushesOnlyNewElements(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdList("l", "a", "b", "c").expireAt(sdBase)},
++		[]sdKey{sdList("l", "a", "b", "c", "d", "e").expireAt(sdBase)})
++	sdAssertPushedExactly(t, cmds, "l", "d", "e")
++}
++
++func TestSnapshotDeltaListHeadGrowthPushesOnlyNewElements(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdList("l", "d", "e").expireAt(sdBase)},
++		[]sdKey{sdList("l", "a", "b", "c", "d", "e").expireAt(sdBase)})
++	sdAssertPushedExactly(t, cmds, "l", "a", "b", "c")
++}
++
++func TestSnapshotDeltaListSingleHeadElement(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdList("l", "y", "z")},
++		[]sdKey{sdList("l", "x", "y", "z")})
++	sdAssertPushedExactly(t, cmds, "l", "x")
++}
++
++func TestSnapshotDeltaListGrowthWithRepeatedElements(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdList("l", "x", "x")},
++		[]sdKey{sdList("l", "x", "x", "x")})
++	sdAssertPushedExactly(t, cmds, "l", "x")
++}
++
++func TestSnapshotDeltaListHeadGrowthThatLooksLikeTailGrowth(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdList("l", "b", "a", "b")},
++		[]sdKey{sdList("l", "a", "b", "b", "a", "b")})
++	sdAssertPushedExactly(t, cmds, "l", "a", "b")
++}
++
++func TestSnapshotDeltaListRewriteKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdList("l", "a", "b", "c").expireAt(sdBase + 99)},
++		[]sdKey{sdList("l", "a", "x", "c").expireAt(sdBase + 99)})
++}
++
++func TestSnapshotDeltaListShrinkKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdList("l", "a", "b", "c", "d").expireAt(sdBase + 7)},
++		[]sdKey{sdList("l", "b", "c").expireAt(sdBase + 7)})
++}
++
++func TestSnapshotDeltaListGrowthAtBothEnds(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdList("l", "b").expireAt(sdBase)},
++		[]sdKey{sdList("l", "a", "b", "c").expireAt(sdBase)})
++}
++
++func TestSnapshotDeltaListReversed(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdList("l", "1", "2", "3")},
++		[]sdKey{sdList("l", "3", "2", "1").expireAt(sdBase)})
++}
++
++func TestSnapshotDeltaLargeListTailGrowthIsBatched(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdList("l", sdSeq("e", 0, 10)...).expireAt(sdBase)},
++		[]sdKey{sdList("l", sdSeq("e", 0, 260)...).expireAt(sdBase)})
++	sdAssertPushedExactly(t, cmds, "l", sdSeq("e", 10, 260)...)
++}
++
++func TestSnapshotDeltaLargeListHeadGrowthIsBatched(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdList("l", sdSeq("x", 0, 10)...)},
++		[]sdKey{sdList("l", append(sdSeq("h", 0, 250), sdSeq("x", 0, 10)...)...)})
++	sdAssertPushedExactly(t, cmds, "l", sdSeq("h", 0, 250)...)
++}
++
++func TestSnapshotDeltaLargeListRewriteKeepsExpiration(t *testing.T) {
++	values := sdSeq("v", 0, 260)
++	changed := append([]string(nil), values...)
++	changed[130] = "replaced"
++	sdReplayCheck(t,
++		[]sdKey{sdList("l", values...).expireAt(sdBase + 8)},
++		[]sdKey{sdList("l", changed...).expireAt(sdBase + 8)})
++}
++
++func TestSnapshotDeltaLargeKeysAreCreatedInBatches(t *testing.T) {
++	hash := sdHash("h")
++	for i, f := range sdSeq("f", 0, 230) {
++		hash.hash[f] = []byte("v" + strconv.Itoa(i))
++	}
++	for i, f := range sdSeq("f", 0, 230) {
++		hash = hash.fieldExpireAt(f, sdBase+int64(i%2))
++	}
++	scores := map[string]float64{}
++	for i, m := range sdSeq("z", 0, 201) {
++		scores[m] = float64(i) / 4
++	}
++	sdReplayCheck(t, nil, []sdKey{
++		sdList("l", sdSeq("e", 0, 333)...).expireAt(sdBase + 1),
++		sdSet("s", sdSeq("m", 0, 305)...).expireAt(sdBase + 2),
++		sdZSet("z", scores),
++		hash.expireAt(sdBase + 3),
++	})
++}
++
++func TestSnapshotDeltaLargeSetReplacedEntirelyKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdSet("s", sdSeq("old", 0, 250)...).expireAt(sdBase + 9)},
++		[]sdKey{sdSet("s", sdSeq("new", 0, 250)...).expireAt(sdBase + 9)})
++}
++
++func TestSnapshotDeltaLargeHashChangesAreBatched(t *testing.T) {
++	oldHash, newHash := sdHash("h"), sdHash("h")
++	for i, f := range sdSeq("f", 0, 240) {
++		oldHash.hash[f] = []byte("a" + strconv.Itoa(i))
++		if i < 150 {
++			newHash.hash[f] = []byte("b" + strconv.Itoa(i))
++		} else if i < 200 {
++			newHash.hash[f] = []byte("a" + strconv.Itoa(i))
++		}
++	}
++	for i, f := range sdSeq("f", 0, 150) {
++		newHash = newHash.fieldExpireAt(f, sdBase+int64(i%3))
++	}
++	cmds := sdReplayCheck(t, []sdKey{oldHash.expireAt(sdBase + 4)}, []sdKey{newHash.expireAt(sdBase + 4)})
++	sdAssertNotMentioned(t, cmds, "h", append(sdSeq("f", 150, 200), sdSeq("a", 150, 200)...)...)
++}
++
++func TestSnapshotDeltaLargeFieldRemovalIsBatched(t *testing.T) {
++	oldHash, newHash := sdHash("h"), sdHash("h")
++	for i, f := range sdSeq("f", 0, 260) {
++		oldHash.hash[f] = []byte("v" + strconv.Itoa(i))
++		if i < 10 {
++			newHash.hash[f] = []byte("v" + strconv.Itoa(i))
++		}
++	}
++	cmds := sdReplayCheck(t, []sdKey{oldHash.expireAt(sdBase + 6)}, []sdKey{newHash.expireAt(sdBase + 6)})
++	sdAssertNotMentioned(t, cmds, "h", sdSeq("f", 0, 10)...)
++}
++
++func TestSnapshotDeltaLargeFieldExpirationAdditionIsBatched(t *testing.T) {
++	oldHash := sdHash("h")
++	for i, f := range sdSeq("f", 0, 150) {
++		oldHash.hash[f] = []byte("v" + strconv.Itoa(i))
++	}
++	newHash := sdHash("h")
++	for f, v := range oldHash.hash {
++		newHash.hash[f] = v
++	}
++	for _, f := range sdSeq("f", 0, 150) {
++		newHash = newHash.fieldExpireAt(f, sdBase+42)
++	}
++	sdReplayCheck(t, []sdKey{oldHash}, []sdKey{newHash})
++}
++
++func TestSnapshotDeltaLargeFieldExpirationRemovalIsBatched(t *testing.T) {
++	oldHash := sdHash("h")
++	for i, f := range sdSeq("f", 0, 210) {
++		oldHash.hash[f] = []byte("v" + strconv.Itoa(i))
++	}
++	newHash := sdHash("h")
++	for f, v := range oldHash.hash {
++		newHash.hash[f] = v
++	}
++	for i, f := range sdSeq("f", 0, 210) {
++		oldHash = oldHash.fieldExpireAt(f, sdBase+int64(i%2))
++	}
++	sdReplayCheck(t, []sdKey{oldHash, sdStr("keep", "1")}, []sdKey{newHash.hashEx(), sdStr("keep", "1")})
++}
++
++func TestSnapshotDeltaLargeZSetChangesAreBatched(t *testing.T) {
++	oldScores, newScores := map[string]float64{}, map[string]float64{}
++	for i, m := range sdSeq("m", 0, 400) {
++		oldScores[m] = float64(i)
++		if i < 250 {
++			newScores[m] = float64(i) + 0.5
++		}
++	}
++	for _, m := range sdSeq("n", 0, 120) {
++		newScores[m] = 7
++	}
++	sdReplayCheck(t, []sdKey{sdZSet("z", oldScores)}, []sdKey{sdZSet("z", newScores)})
++}
++
++func TestSnapshotDeltaSetMembersAddedAndRemoved(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdSet("s", "keep1", "keep2", "gone")},
++		[]sdKey{sdSet("s", "keep1", "keep2", "fresh")})
++	sdAssertNotMentioned(t, cmds, "s", "keep1", "keep2")
++}
++
++func TestSnapshotDeltaSetReplacedEntirelyKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdSet("s", "a", "b").expireAt(sdBase + 500)},
++		[]sdKey{sdSet("s", "c", "d").expireAt(sdBase + 500)})
++}
++
++func TestSnapshotDeltaIntegerSetReplacedEntirelyKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdSet("s", "1", "2", "3").expireAt(sdBase + 500)},
++		[]sdKey{sdSet("s", "40", "50").expireAt(sdBase + 500)})
++}
++
++func TestSnapshotDeltaZSetScoresAndMembers(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdZSet("z", map[string]float64{"same": 1, "moved": 2, "gone": 3})},
++		[]sdKey{sdZSet("z", map[string]float64{"same": 1, "moved": 20, "fresh": 4})})
++	sdAssertNotMentioned(t, cmds, "z", "same")
++}
++
++func TestSnapshotDeltaZSetExactScores(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdZSet("z", map[string]float64{"a": 0, "b": 1})},
++		[]sdKey{sdZSet("z", map[string]float64{
++			"a": 0.1 + 0.2, "b": math.Inf(1), "c": math.Inf(-1), "d": 1e-300, "e": 123456789.123456789, "f": -0.5,
++		})})
++}
++
++func TestSnapshotDeltaZSetReplacedEntirelyKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdZSet("z", map[string]float64{"a": 1}).expireAt(sdBase + 3)},
++		[]sdKey{sdZSet("z", map[string]float64{"b": 1}).expireAt(sdBase + 3)})
++}
++
++func TestSnapshotDeltaHashFieldsAddedChangedRemoved(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdHash("h", "same", "1", "changed", "2", "gone", "3")},
++		[]sdKey{sdHash("h", "same", "1", "changed", "22", "fresh", "4")})
++	sdAssertNotMentioned(t, cmds, "h", "same")
++}
++
++func TestSnapshotDeltaHashReplacedEntirelyKeepsExpiration(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2").expireAt(sdBase + 1000)},
++		[]sdKey{sdHash("h", "c", "3").expireAt(sdBase + 1000)})
++}
++
++func TestSnapshotDeltaHashFieldValueChangeKeepsFieldExpiration(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2").fieldExpireAt("a", sdBase+50).fieldExpireAt("b", sdBase+60)},
++		[]sdKey{sdHash("h", "a", "10", "b", "2").fieldExpireAt("a", sdBase+50).fieldExpireAt("b", sdBase+60)})
++	sdAssertNotMentioned(t, cmds, "h", "b")
++}
++
++func TestSnapshotDeltaHashFieldExpirationChangeOnly(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2", "c", "3").fieldExpireAt("a", sdBase+1).fieldExpireAt("c", sdBase+9)},
++		[]sdKey{sdHash("h", "a", "1", "b", "2", "c", "3").fieldExpireAt("a", sdBase+2).fieldExpireAt("c", sdBase+9)})
++	sdAssertNotMentioned(t, cmds, "h", "b", "c")
++}
++
++func TestSnapshotDeltaHashFieldExpirationRemoved(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2").fieldExpireAt("a", sdBase+1).fieldExpireAt("b", sdBase+2)},
++		[]sdKey{sdHash("h", "a", "1", "b", "2").fieldExpireAt("b", sdBase+2)})
++	sdAssertNotMentioned(t, cmds, "h", "b")
++}
++
++func TestSnapshotDeltaHashFieldExpirationAddedToPlainHash(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2")},
++		[]sdKey{sdHash("h", "a", "1", "b", "2").fieldExpireAt("a", sdBase+5)})
++	sdAssertNotMentioned(t, cmds, "h", "b")
++}
++
++func TestSnapshotDeltaHashLosesAllFieldExpirations(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2").fieldExpireAt("a", sdBase+5).fieldExpireAt("b", sdBase+6)},
++		[]sdKey{sdHash("h", "a", "1", "b", "2")})
++}
++
++func TestSnapshotDeltaPlainHashEqualsFieldExpiringHashWithoutExpirations(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2"), sdHash("g", "x", "1").hashEx()},
++		[]sdKey{sdHash("h", "a", "1", "b", "2").hashEx(), sdHash("g", "x", "1")})
++	sdAssertUntouched(t, cmds, 0, "h", "g")
++}
++
++func TestSnapshotDeltaHashFieldChangedAndExpirationDropped(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdHash("h", "a", "1", "b", "2").fieldExpireAt("a", sdBase+5)},
++		[]sdKey{sdHash("h", "a", "9", "b", "2")})
++}
++
++func TestSnapshotDeltaHashManyFieldExpirations(t *testing.T) {
++	oldKey := sdHash("h", "f1", "1", "f2", "2", "f3", "3", "f4", "4", "f5", "5", "f6", "6")
++	newKey := sdHash("h", "f1", "1", "f2", "20", "f3", "3", "f4", "4", "f5", "50", "f7", "7")
++	for i, f := range []string{"f1", "f2", "f3", "f4", "f5"} {
++		oldKey = oldKey.fieldExpireAt(f, sdBase+int64(i))
++	}
++	for i, f := range []string{"f1", "f2", "f3", "f5", "f7"} {
++		newKey = newKey.fieldExpireAt(f, sdBase+int64(i%2))
++	}
++	sdReplayCheck(t, []sdKey{oldKey.expireAt(sdBase + 77)}, []sdKey{newKey.expireAt(sdBase + 77)})
++}
++
++func TestSnapshotDeltaExpirationOnlyChanges(t *testing.T) {
++	cmds := sdReplayCheck(t, sdAllTypes(sdBase+1), sdAllTypes(sdBase+2))
++	for _, key := range []string{"s", "l", "set", "z", "h"} {
++		sdAssertOnlyExpiration(t, cmds, key)
++	}
++}
++
++func TestSnapshotDeltaExpirationRemovedOnly(t *testing.T) {
++	cmds := sdReplayCheck(t, sdAllTypes(sdBase+1), sdAllTypes(0))
++	for _, key := range []string{"s", "l", "set", "z", "h"} {
++		sdAssertOnlyExpiration(t, cmds, key)
++	}
++}
++
++func TestSnapshotDeltaExpirationAddedOnly(t *testing.T) {
++	cmds := sdReplayCheck(t, sdAllTypes(0), sdAllTypes(sdBase+1))
++	for _, key := range []string{"s", "l", "set", "z", "h"} {
++		sdAssertOnlyExpiration(t, cmds, key)
++	}
++}
++
++func TestSnapshotDeltaUnchangedKeysAcrossEncodings(t *testing.T) {
++	keys := []sdKey{
++		sdList("l", "alpha", "beta", "gamma").expireAt(sdBase),
++		sdHash("h", "field-one", "value-one", "field-two", "value-two"),
++		sdZSet("z", map[string]float64{"member-one": 1.5, "member-two": 2}),
++		sdSet("s", "10", "20", "30"),
++		sdSet("t", "red", "green"),
++	}
++	cmds := sdCheck(t, sdWriteDump(t, false, keys...), sdWriteDump(t, true, keys...))
++	if len(cmds) != 0 {
++		t.Fatalf("same data stored with different encodings produced %v", cmds)
++	}
++}
++
++func sdKeysFromDump(t *testing.T, path string) []sdKey {
++	t.Helper()
++	file, err := os.Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	var keys []sdKey
++	err = core.NewDecoder(file).Parse(func(object model.RedisObject) bool {
++		k := sdKey{db: object.GetDBIndex(), key: object.GetKey(), kind: object.GetType()}
++		if exp := object.GetExpiration(); exp != nil {
++			k.ttl = exp.UnixNano() / int64(time.Millisecond)
++		}
++		switch o := object.(type) {
++		case *model.StringObject:
++			k.str = append([]byte(nil), o.Value...)
++		case *model.ListObject:
++			for _, v := range o.Values {
++				k.items = append(k.items, append([]byte(nil), v...))
++			}
++		case *model.SetObject:
++			for _, v := range o.Members {
++				k.items = append(k.items, append([]byte(nil), v...))
++			}
++		case *model.ZSetObject:
++			k.scores = make(map[string]float64)
++			for _, e := range o.Entries {
++				k.scores[e.Member] = e.Score
++			}
++		case *model.HashObject:
++			k.hash = make(map[string][]byte)
++			for f, v := range o.Hash {
++				k.hash[f] = append([]byte(nil), v...)
++			}
++			if len(o.Hash) > 0 && len(o.FieldExpirations) == len(o.Hash) {
++				k.fieldTTL = make(map[string]int64)
++				for f, ms := range o.FieldExpirations {
++					k.fieldTTL[f] = ms
++				}
++			}
++		default:
++			return true
++		}
++		keys = append(keys, k)
++		return true
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	return keys
++}
++
++func TestSnapshotDeltaUnchangedDataAcrossRealEncodings(t *testing.T) {
++	for _, name := range []string{
++		"easily_compressible_string_key",
++		"hash",
++		"hash_as_listpack_with_hfe",
++		"hash_as_ziplist",
++		"hash_with_hfe",
++		"integer_keys",
++		"intset_16",
++		"intset_32",
++		"intset_64",
++		"keys_with_expiry",
++		"linkedlist",
++		"listpack",
++		"memory",
++		"multiple_databases",
++		"non_ascii_values",
++		"parser_filters",
++		"quicklist",
++		"rdb_version_5_with_checksum",
++		"rdb_version_8_with_64b_length_and_scores",
++		"regular_set",
++		"regular_sorted_set",
++		"set_listpack",
++		"sorted_set_as_ziplist",
++		"uncompressible_string_keys",
++		"ziplist_that_compresses_easily",
++		"ziplist_that_doesnt_compress",
++		"ziplist_with_integers",
++		"zipmap_big_len",
++		"zipmap_that_compresses_easily",
++		"zipmap_that_doesnt_compress",
++		"zipmap_with_big_values",
++	} {
++		casePath := filepath.Join("..", "cases", name+".rdb")
++		keys := sdKeysFromDump(t, casePath)
++		compact := sdWriteDump(t, false, keys...)
++		compressed := sdWriteDumpWith(t, func(enc *encoder.Encoder) {
++			enc.SetListZipListOpt(1, 1).SetHashZipListOpt(1, 1).SetZSetZipListOpt(1, 1).EnableCompress()
++		}, keys...)
++		for _, other := range []string{compact, compressed} {
++			for _, pair := range [][2]string{{casePath, other}, {other, casePath}} {
++				if cmds := sdRunDelta(t, pair[0], pair[1]); len(cmds) != 0 {
++					t.Errorf("%s: the same data stored with different encodings produced %v", name, cmds)
++				}
++			}
++		}
++	}
++}
++
++func TestSnapshotDeltaChangesAcrossEncodings(t *testing.T) {
++	oldPath := sdWriteDump(t, false,
++		sdList("l", "alpha", "beta"),
++		sdHash("h", "field-one", "value-one", "field-two", "value-two"))
++	newPath := sdWriteDump(t, true,
++		sdList("l", "alpha", "beta", "gamma"),
++		sdHash("h", "field-one", "value-one", "field-two", "value-2"))
++	cmds := sdCheck(t, oldPath, newPath)
++	sdAssertPushedExactly(t, cmds, "l", "gamma")
++	sdAssertNotMentioned(t, cmds, "h", "field-one")
++}
++
++func TestSnapshotDeltaDatabases(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdStr("k", "0"), sdStr("k", "3").inDB(3), sdStr("same", "1").inDB(1), sdStr("gone", "x").inDB(5)},
++		[]sdKey{sdStr("k", "zero"), sdStr("k", "three").inDB(3), sdStr("same", "1").inDB(1), sdStr("new", "y").inDB(7)})
++	sdAssertUntouched(t, cmds, 1, "same")
++}
++
++func TestSnapshotDeltaChangesOnlyInLaterDatabase(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdStr("a", "1"), sdStr("a", "1").inDB(4)},
++		[]sdKey{sdStr("a", "1"), sdStr("a", "2").inDB(4)})
++}
++
++func TestSnapshotDeltaSameKeyInSeveralDatabases(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdSet("k", "a"), sdSet("k", "a").inDB(2), sdSet("k", "a").inDB(15)},
++		[]sdKey{sdSet("k", "a", "b"), sdSet("k", "c").inDB(2), sdSet("k", "a").inDB(15).expireAt(sdBase)})
++}
++
++func TestSnapshotDeltaDatabaseEmptiedAndDatabaseAdded(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdStr("a", "1").inDB(2), sdList("b", "x").inDB(2)},
++		[]sdKey{sdStr("a", "1").inDB(6), sdHash("b", "f", "v").inDB(6)})
++}
++
++func TestSnapshotDeltaBinarySafeData(t *testing.T) {
++	sdReplayCheck(t,
++		[]sdKey{sdStr("bin\r\nkey", "a\x00b"), sdHash("h\x00", "f\r\n", "v"), sdSet("s", "\xff\xfe", "plain")},
++		[]sdKey{sdStr("bin\r\nkey", "a\x00c"), sdHash("h\x00", "f\r\n", "w", "", "empty-field"), sdSet("s", "\xff\xfd", "plain"), sdStr("empty", ""), sdStr("utf8-\u00e9", "\u4e2d\u6587")})
++}
++
++func TestSnapshotDeltaStreamsAreLeftAlone(t *testing.T) {
++	oldPath := filepath.Join("..", "cases", "stream_listpacks_1.rdb")
++	newPath := sdDump(t, sdStr("test", "no longer a stream"), sdStr("fresh", "v"))
++	cmds := sdCheck(t, oldPath, newPath)
++	sdAssertUntouched(t, cmds, 0, "test", "my", "trim", "listpack", "nums")
++	if len(sdKeyCmds(cmds, 0, "fresh")) == 0 {
++		t.Fatalf("new key next to streams was not created: %v", cmds)
++	}
++}
++
++func TestSnapshotDeltaStreamsInNewDumpAreLeftAlone(t *testing.T) {
++	oldPath := sdDump(t, sdStr("test", "was a string"), sdHash("nums", "f", "v"), sdStr("keep", "1"))
++	newPath := filepath.Join("..", "cases", "stream_listpacks_1.rdb")
++	cmds := sdCheck(t, oldPath, newPath)
++	sdAssertUntouched(t, cmds, 0, "test", "my", "trim", "listpack", "nums")
++}
++
++func TestSnapshotDeltaStreamsInOtherDatabasesAreLeftAlone(t *testing.T) {
++	stream := sdCaseStream(t)
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdStream("events", stream).inDB(3), sdStr("k", "1").inDB(3), sdStr("log", "x").inDB(5)},
++		[]sdKey{sdStr("events", "now a string").inDB(3), sdStr("k", "2").inDB(3), sdStream("log", stream).inDB(5)})
++	sdAssertUntouched(t, cmds, 3, "events")
++	sdAssertUntouched(t, cmds, 5, "log")
++	if len(sdKeyCmds(cmds, 3, "k")) == 0 {
++		t.Fatalf("changed key next to a stream in database 3 received no command: %v", cmds)
++	}
++}
++
++func TestSnapshotDeltaModuleKeysMakeWayForNewData(t *testing.T) {
++	oldPath := sdDump(t,
++		sdModule("mod-list").expireAt(sdBase+5), sdModule("mod-gone"), sdModule("mod-same"), sdStr("plain", "1"),
++		sdModule("mod-set").inDB(2), sdStr("other", "x").inDB(2))
++	newPath := sdDump(t,
++		sdList("mod-list", "a", "b").expireAt(sdBase+5), sdModule("mod-same"), sdStr("plain", "2"),
++		sdSet("mod-set", "m").inDB(2), sdStr("other", "x").inDB(2))
++	cmds := sdCheck(t, oldPath, newPath)
++	sdAssertUntouched(t, cmds, 0, "mod-same")
++	sdAssertUntouched(t, cmds, 2, "other")
++}
++
++func TestSnapshotDeltaListReplaySweep(t *testing.T) {
++	var lists [][]string
++	frontier := [][]string{{}}
++	for n := 1; n <= 4; n++ {
++		var next [][]string
++		for _, prefix := range frontier {
++			for _, c := range []string{"a", "b"} {
++				list := append(append([]string(nil), prefix...), c)
++				next = append(next, list)
++				lists = append(lists, list)
++			}
++		}
++		frontier = next
++	}
++	for _, ttl := range []int64{0, sdBase} {
++		var oldKeys, newKeys []sdKey
++		for i, oldList := range lists {
++			for j, newList := range lists {
++				key := "l" + strconv.Itoa(i) + "-" + strconv.Itoa(j)
++				oldKeys = append(oldKeys, sdList(key, oldList...).expireAt(ttl))
++				newKeys = append(newKeys, sdList(key, newList...).expireAt(ttl))
++			}
++		}
++		sdReplayCheck(t, oldKeys, newKeys)
++	}
++}
++
++func TestSnapshotDeltaPastExpirationsAreStillCompared(t *testing.T) {
++	cmds := sdReplayCheck(t,
++		[]sdKey{sdStr("gone-long-ago", "a").expireAt(1000), sdSet("s", "x").expireAt(2000), sdHash("h", "f", "1", "g", "2").fieldExpireAt("f", 3000), sdStr("same", "v").expireAt(4000)},
++		[]sdKey{sdStr("gone-long-ago", "b").expireAt(1000), sdSet("s", "x", "y").expireAt(2500), sdHash("h", "f", "1", "g", "3").fieldExpireAt("f", 3500), sdStr("same", "v").expireAt(4000)})
++	sdAssertUntouched(t, cmds, 0, "same")
++}
++
++func TestSnapshotDeltaRealDumps(t *testing.T) {
++	pairs := [][2]string{
++		{"empty_database.rdb", "memory.rdb"},
++		{"memory.rdb", "empty_database.rdb"},
++		{"memory.rdb", "non_ascii_values.rdb"},
++		{"multiple_databases.rdb", "memory.rdb"},
++		{"hash_with_hfe.rdb", "hash_as_listpack_with_hfe.rdb"},
++		{"keys_with_expiry.rdb", "memory.rdb"},
++	}
++	for _, pair := range pairs {
++		sdCheck(t, filepath.Join("..", "cases", pair[0]), filepath.Join("..", "cases", pair[1]))
++	}
++}
++
++func TestSnapshotDeltaRegexNarrowsComparison(t *testing.T) {
++	oldPath := sdDump(t, sdStr("user:1", "a"), sdStr("order:1", "a"), sdSet("user:2", "x"), sdStr("order:2", "gone"))
++	newPath := sdDump(t, sdStr("user:1", "b"), sdStr("order:1", "b"), sdSet("user:2", "y"), sdStr("order:3", "new"), sdHash("user:3", "f", "v").expireAt(sdBase))
++	cmds := sdRunDelta(t, oldPath, newPath, helper.WithRegexOption("^user:"))
++	sdAssertUntouched(t, cmds, 0, "order:1", "order:2", "order:3")
++	got := sdReplay(t, oldPath, cmds)
++	want, _ := sdLoad(t, newPath)
++	for _, key := range []string{"user:1", "user:2", "user:3"} {
++		if g, w := sdDescribe(got[0][key]), sdDescribe(want[0][key]); g != w {
++			t.Errorf("key %q after replay: got %s, want %s", key, g, w)
++		}
++	}
++}
++
++func TestSnapshotDeltaRegexDeletesMatchingKeysOnlyInOldDump(t *testing.T) {
++	oldPath := sdDump(t, sdStr("user:1", "a"), sdStr("order:1", "a"))
++	newPath := sdDump(t, sdStr("other", "b"))
++	cmds := sdRunDelta(t, oldPath, newPath, helper.WithRegexOption("^user:"))
++	if got := sdReplay(t, oldPath, cmds); got[0]["user:1"] != nil {
++		t.Errorf("matching key missing from the new dump is still present after replay: %s", sdDescribe(got[0]["user:1"]))
++	}
++	sdAssertUntouched(t, cmds, 0, "order:1", "other")
++}
++
++func TestSnapshotDeltaOtherFiltersDoNotApply(t *testing.T) {
++	oldKeys := append(sdAllTypes(sdBase), sdStr("big", strings.Repeat("x", 4096)))
++	newKeys := append(sdAllTypes(0), sdStr("big", strings.Repeat("y", 4096)), sdStr("added", "1").expireAt(sdBase))
++	sdCheck(t, sdDump(t, oldKeys...), sdDump(t, newKeys...),
++		helper.WithSizeOption("1~2"), helper.WithExpirationOption("noexpire"), helper.WithNoExpiredOption())
++}
++
++func TestSnapshotDeltaDeterministicOutput(t *testing.T) {
++	var oldKeys, newKeys []sdKey
++	oldHash := sdHash("h")
++	newHash := sdHash("h")
++	var oldSet, newSet, oldZ, newZ []string
++	scoresOld := map[string]float64{}
++	scoresNew := map[string]float64{}
++	for i := 0; i < 40; i++ {
++		f := "field" + strconv.Itoa(i)
++		oldHash.hash[f] = []byte("v" + strconv.Itoa(i))
++		newHash.hash[f] = []byte("w" + strconv.Itoa(i))
++		oldSet = append(oldSet, "m"+strconv.Itoa(i))
++		newSet = append(newSet, "n"+strconv.Itoa(i))
++		oldZ = append(oldZ, "z"+strconv.Itoa(i))
++		newZ = append(newZ, "y"+strconv.Itoa(i))
++		scoresOld["z"+strconv.Itoa(i)] = float64(i)
++		scoresNew["y"+strconv.Itoa(i)] = float64(i)
++	}
++	for i := 0; i < 40; i++ {
++		newHash = newHash.fieldExpireAt("field"+strconv.Itoa(i), sdBase+int64(i%3))
++	}
++	oldKeys = append(oldKeys, oldHash, sdSet("s", oldSet...), sdZSet("z", scoresOld))
++	newKeys = append(newKeys, newHash, sdSet("s", newSet...), sdZSet("z", scoresNew))
++	for i := 0; i < 30; i++ {
++		oldKeys = append(oldKeys, sdStr("k"+strconv.Itoa(i), "a").inDB(i%4))
++		newKeys = append(newKeys, sdStr("k"+strconv.Itoa(i), "b").inDB(i%4))
++	}
++	oldPath, newPath := sdDump(t, oldKeys...), sdDump(t, newKeys...)
++	sdCheck(t, oldPath, newPath)
++	var first []byte
++	for run := 0; run < 5; run++ {
++		out := filepath.Join(t.TempDir(), "delta.aof")
++		if err := helper.DeltaToAOF(oldPath, newPath, out); err != nil {
++			t.Fatal(err)
++		}
++		data, err := os.ReadFile(out)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if run == 0 {
++			first = data
++		} else if !bytes.Equal(first, data) {
++			t.Fatalf("run %d produced different output for the same dumps", run)
++		}
++	}
++}
++
++func sdAssertDeterministic(t *testing.T, oldPath, newPath string, opts ...interface{}) {
++	t.Helper()
++	var first []byte
++	for run := 0; run < 5; run++ {
++		out := filepath.Join(t.TempDir(), "delta.aof")
++		if err := helper.DeltaToAOF(oldPath, newPath, out, opts...); err != nil {
++			t.Fatal(err)
++		}
++		data, err := os.ReadFile(out)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if run == 0 {
++			first = data
++		} else if !bytes.Equal(first, data) {
++			t.Fatalf("run %d produced different output for the same dumps", run)
++		}
++	}
++	if len(first) == 0 {
++		t.Fatalf("expected a non-empty delta")
++	}
++}
++
++func TestSnapshotDeltaDeterministicAcrossModes(t *testing.T) {
++	var oldKeys, newKeys []sdKey
++	for i := 0; i < 12; i++ {
++		prefix := "user:"
++		if i%2 == 1 {
++			prefix = "order:"
++		}
++		key := prefix + strconv.Itoa(i)
++		oldKeys = append(oldKeys, sdSet(key, sdSeq("m", 0, 30)...), sdHash(key+":h", "a", "1", "b", "2", "c", "3"))
++		newKeys = append(newKeys, sdSet(key, sdSeq("n", 0, 30)...), sdHash(key+":h", "a", "9", "d", "4", "e", "5").fieldExpireAt("d", sdBase+int64(i)))
++	}
++	regexOld, regexNew := sdDump(t, oldKeys...), sdDump(t, newKeys...)
++	sdCheck(t, regexOld, regexNew)
++	sdAssertDeterministic(t, regexOld, regexNew, helper.WithRegexOption("^user:"))
++
++	wideKeysOld := []sdKey{sdHash("h", "field-one", "value-one", "field-two", "value-two", "field-three", "3"), sdZSet("z", map[string]float64{"a": 1, "b": 2, "c": 3, "d": 4})}
++	wideKeysNew := []sdKey{sdHash("h", "field-one", "value-1", "field-two", "value-two", "field-four", "4"), sdZSet("z", map[string]float64{"a": 10, "b": 2, "e": 5, "f": 6})}
++	encOld, encNew := sdWriteDump(t, false, wideKeysOld...), sdWriteDump(t, true, wideKeysNew...)
++	sdCheck(t, encOld, encNew)
++	sdAssertDeterministic(t, encOld, encNew)
++
++	stream := sdCaseStream(t)
++	mixedOld := []sdKey{sdStr("a", "x").inDB(1), sdList("b", "1", "2").inDB(1), sdHash("c", "f", "1", "g", "2").fieldExpireAt("f", sdBase).inDB(2), sdStream("s", stream).inDB(2), sdSet("gone", "1", "2", "3").inDB(4)}
++	mixedNew := []sdKey{sdHash("a", "x", "1").inDB(1), sdSet("b", "1", "2").inDB(1), sdHash("c", "f", "1", "g", "3").fieldExpireAt("g", sdBase).inDB(2), sdStr("s", "v").inDB(2), sdZSet("fresh", map[string]float64{"p": 1, "q": 2}).inDB(4)}
++	mixOld, mixNew := sdDump(t, mixedOld...), sdDump(t, mixedNew...)
++	sdCheck(t, mixOld, mixNew)
++	sdAssertDeterministic(t, mixOld, mixNew)
++}
++
++func TestSnapshotDeltaMissingOldDump(t *testing.T) {
++	newPath := sdDump(t, sdStr("a", "1"))
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	if err := helper.DeltaToAOF(filepath.Join(t.TempDir(), "absent.rdb"), newPath, out); err == nil {
++		t.Fatal("expected an error for a missing old dump")
++	}
++}
++
++func TestSnapshotDeltaMissingNewDump(t *testing.T) {
++	oldPath := sdDump(t, sdStr("a", "1"))
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	if err := helper.DeltaToAOF(oldPath, filepath.Join(t.TempDir(), "absent.rdb"), out); err == nil {
++		t.Fatal("expected an error for a missing new dump")
++	}
++}
++
++func TestSnapshotDeltaEmptyPaths(t *testing.T) {
++	dump := sdDump(t, sdStr("a", "1"))
++	out := filepath.Join(t.TempDir(), "delta.aof")
++	if err := helper.DeltaToAOF("", dump, out); err == nil {
++		t.Error("expected an error for an empty old path")
++	}
++	if err := helper.DeltaToAOF(dump, "", out); err == nil {
++		t.Error("expected an error for an empty new path")
++	}
++	if err := helper.DeltaToAOF(dump, dump, ""); err == nil {
++		t.Error("expected an error for an empty output path")
++	}
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..62626d8
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,124 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++    base|new) MODE="$1"; shift ;;
++    *) shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++OUTPUT_PATH="${OUTPUT_PATH:-results.xml}"
++
++cd "$(dirname "$0")" || exit 1
++export GOFLAGS=-buildvcs=false
++export GOCACHE="${GOCACHE:-/tmp/gocache}"
++export GOMODCACHE="${GOMODCACHE:-/tmp/gomod}"
++export GOPROXY=off
++mkdir -p "$(dirname "$OUTPUT_PATH")" "$GOCACHE"
++
++WORK=$(mktemp -d)
++trap 'rm -rf "$WORK"' EXIT
++
++xml_escape() {
++  tr -d '\000-\010\013\014\016-\037' | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++reported_cases() {
++  awk '/<testcase name="TestSnapshotDelta/ {keep=1} keep {print} keep && /<\/testcase>/ {keep=0}' "$1"
++}
++
++package_suite() {
++  local pkg="$1" log="$2" xml="$3" out="$4"
++  shift 4
++  local cases="$out.cases" name
++  local diagnostic
++  diagnostic=$(tail -n 60 "$log" | xml_escape)
++  reported_cases "$xml" | DIAG="$diagnostic" awk '
++    /<failure message="[^"]*"><\/failure>/ {
++      i = index($0, "></failure>")
++      print substr($0, 1, i) ENVIRON["DIAG"] substr($0, i + 1)
++      next
++    }
++    { print }' > "$cases"
++  for name in $(grep -hoE '^func (TestSnapshotDelta[A-Za-z0-9_]*)' "$@" | sed 's/^func //' | sort -u); do
++    if ! grep -q "name=\"$name\"" "$cases"; then
++      printf '\t\t<testcase name="%s" classname="%s" time="0.000">\n' "$name" "$pkg" >> "$cases"
++      printf '\t\t\t<failure message="test did not report a result">%s</failure>\n' "$diagnostic" >> "$cases"
++      printf '\t\t</testcase>\n' >> "$cases"
++    fi
++  done
++  {
++    printf '\t<testsuite name="%s" tests="%s" failures="%s" errors="0" id="0" time="0.000">\n' \
++      "$pkg" "$(grep -c '<testcase' "$cases")" "$(grep -cE '<failure|<error' "$cases")"
++    cat "$cases"
++    printf '\t</testsuite>\n'
++  } > "$out"
++}
++
++report_written() {
++  if [ ! -f "$OUTPUT_PATH" ] || ! grep -q '</testsuites>' "$OUTPUT_PATH"; then
++    echo "could not write the JUnit report to $OUTPUT_PATH" >&2
++    exit 1
++  fi
++}
++
++STATUS=0
++
++if [ "$MODE" = "base" ]; then
++  # TestFlameGraph and TestFlameGraphWithRegex serve the flame graph on the fixed port 18888 and
++  # query it before the server is guaranteed to listen; the two servers also collide on that port,
++  # and the resulting panic stops the whole helper test binary. TestHotKeyList builds its input with
++  # unseeded math/rand. TestToJsonWithRegex compares, line by line in a fixed order, JSON that ToJsons
++  # writes from several goroutines. All four fail intermittently on an unmodified checkout.
++  go test -v -count=1 -skip '^(TestFlameGraph|TestFlameGraphWithRegex|TestHotKeyList|TestToJsonWithRegex)$' ./... > "$WORK/base.log" 2>&1
++  STATUS=$?
++  go-junit-report < "$WORK/base.log" > "$WORK/base.xml"
++  CONVERT=$?
++  if [ "$CONVERT" -ne 0 ] || ! grep -q '<testcase' "$WORK/base.xml"; then
++    {
++      printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++      printf '<testsuites tests="1" failures="1">\n'
++      printf '\t<testsuite name="github.com/hdt3213/rdb" tests="1" failures="1" errors="0" id="0" time="0.000">\n'
++      printf '\t\t<testcase name="base suite" classname="github.com/hdt3213/rdb" time="0.000">\n'
++      printf '\t\t\t<failure message="test run produced no results">%s</failure>\n' "$(tail -n 60 "$WORK/base.log" | xml_escape)"
++      printf '\t\t</testcase>\n\t</testsuite>\n</testsuites>\n'
++    } > "$OUTPUT_PATH"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  else
++    cp "$WORK/base.xml" "$OUTPUT_PATH"
++  fi
++  report_written
++  exit "$STATUS"
++fi
++
++PARTS=()
++run_new_package() {
++  local dir="$1" pkg="$2" part="$3"
++  shift 3
++  go test -v -count=1 -tags snapshotdelta -run '^TestSnapshotDelta' "$dir" > "$WORK/$part.log" 2>&1
++  local status=$?
++  [ "$status" -ne 0 ] && STATUS=$status
++  go-junit-report < "$WORK/$part.log" > "$WORK/$part.xml"
++  package_suite "$pkg" "$WORK/$part.log" "$WORK/$part.xml" "$WORK/$part.body" "$@"
++  if grep -qE '<failure|<error' "$WORK/$part.body" && [ "$STATUS" -eq 0 ]; then
++    STATUS=1
++  fi
++  PARTS+=("$WORK/$part.body")
++}
++
++run_new_package ./helper/ github.com/hdt3213/rdb/helper helper helper/snapdelta_4e9b17_test.go
++run_new_package . github.com/hdt3213/rdb cmd cmd_snapdelta_4e9b17_test.go
++
++{
++  printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++  printf '<testsuites tests="%s" failures="%s">\n' "$(cat "${PARTS[@]}" | grep -c '<testcase')" "$(cat "${PARTS[@]}" | grep -cE '<failure|<error')"
++  cat "${PARTS[@]}"
++  printf '</testsuites>\n'
++} > "$OUTPUT_PATH"
++report_written
++exit "$STATUS"

@@ -1,0 +1,1221 @@
+diff --git a/crates/swc_css_minifier/src/compressor/merge_longhand.rs b/crates/swc_css_minifier/src/compressor/merge_longhand.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_css_minifier/src/compressor/merge_longhand.rs
+@@ -0,0 +1,1003 @@
++use swc_atoms::Atom;
++use swc_common::{EqIgnoreSpan, DUMMY_SP};
++use swc_css_ast::*;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum ValueMode {
++    Single,
++    Uniform,
++}
++
++struct Analysis {
++    values: Vec<Vec<ComponentValue>>,
++    important: bool,
++    insert_at: usize,
++    remove: Vec<usize>,
++}
++
++pub(super) fn merge_longhands(block: &mut SimpleBlock) {
++    for family in FOUR_SIDE_FAMILIES {
++        merge_four_sides(block, family);
++    }
++
++    merge_border_radius(block);
++
++    for family in SIDE_FAMILIES {
++        merge_triple(block, family);
++    }
++
++    for family in TRIPLE_FAMILIES {
++        merge_triple(block, family);
++    }
++
++    for family in PAIR_FAMILIES {
++        merge_pair(block, family);
++    }
++
++    for family in SLASH_FAMILIES {
++        merge_slash(block, family);
++    }
++
++    for family in LIST_FAMILIES {
++        merge_list(block, family);
++    }
++}
++
++fn merge_four_sides(block: &mut SimpleBlock, family: &FourSideFamily) {
++    let Some(analysis) = analyze(block, &family.sides, family.shorthand, family.barriers) else {
++        return;
++    };
++
++    let Some(values) = reduce_all(&analysis.values, ValueMode::Single) else {
++        return;
++    };
++
++    let Some(value) = build_box_value(&values) else {
++        return;
++    };
++
++    apply(block, family.shorthand, value, analysis);
++}
++
++fn merge_border_radius(block: &mut SimpleBlock) {
++    const SIDES: [&str; 4] = [
++        "border-top-left-radius",
++        "border-top-right-radius",
++        "border-bottom-right-radius",
++        "border-bottom-left-radius",
++    ];
++
++    let Some(analysis) = analyze(block, &SIDES, "border-radius", &[]) else {
++        return;
++    };
++
++    let Some(value) = build_radius_value(&analysis.values) else {
++        return;
++    };
++
++    apply(block, "border-radius", value, analysis);
++}
++
++fn build_radius_value(values: &[Vec<ComponentValue>]) -> Option<Vec<ComponentValue>> {
++    debug_assert_eq!(values.len(), 4);
++
++    if let Some(keyword) = list_css_wide_keyword(values)? {
++        return Some(vec![keyword]);
++    }
++
++    let mut horizontal = Vec::with_capacity(4);
++    let mut vertical = Vec::with_capacity(4);
++    for corner in values {
++        match corner.as_slice() {
++            [single] => {
++                horizontal.push(single.clone());
++                vertical.push(single.clone());
++            }
++            [first, second] => {
++                horizontal.push(first.clone());
++                vertical.push(second.clone());
++            }
++            _ => return None,
++        }
++    }
++
++    let out = build_box_value(&horizontal)?;
++
++    let all_circular = horizontal
++        .iter()
++        .zip(vertical.iter())
++        .all(|(h, v)| h.eq_ignore_span(v));
++    if all_circular {
++        return Some(out);
++    }
++
++    let mut out = out;
++    out.push(solidus());
++    out.extend(build_box_value(&vertical)?);
++    Some(out)
++}
++
++fn merge_triple(block: &mut SimpleBlock, family: &TripleFamily) {
++    for forbidden in family.forbidden_prefixes {
++        if block_has_property_prefix(block, forbidden) {
++            return;
++        }
++    }
++
++    for forbidden in family.forbidden_exact {
++        if block_has_property(block, forbidden) {
++            return;
++        }
++    }
++
++    let Some(analysis) = analyze(block, &family.parts, family.shorthand, family.barriers) else {
++        return;
++    };
++
++    let Some(values) = reduce_all(&analysis.values, ValueMode::Uniform) else {
++        return;
++    };
++
++    let Some(value) = build_triple_value(&values) else {
++        return;
++    };
++
++    apply(block, family.shorthand, value, analysis);
++}
++
++fn list_css_wide_keyword(part_values: &[Vec<ComponentValue>]) -> Option<Option<ComponentValue>> {
++    for value in part_values {
++        if value.iter().any(is_top_level_var) {
++            return None;
++        }
++    }
++
++    let single_keyword = |value: &Vec<ComponentValue>| -> Option<ComponentValue> {
++        if value.len() == 1 && is_css_wide_keyword(&value[0]) {
++            Some(value[0].clone())
++        } else {
++            None
++        }
++    };
++
++    let keywords: Vec<Option<ComponentValue>> = part_values.iter().map(single_keyword).collect();
++    let keyword_count = keywords.iter().filter(|value| value.is_some()).count();
++
++    if keyword_count == 0 {
++        for value in part_values {
++            if value.iter().any(is_css_wide_keyword) {
++                return None;
++            }
++        }
++        return Some(None);
++    }
++
++    if keyword_count != part_values.len() {
++        return None;
++    }
++
++    let first = keywords[0].clone().unwrap();
++    if keywords
++        .iter()
++        .all(|value| value.as_ref().unwrap().eq_ignore_span(&first))
++    {
++        Some(Some(first))
++    } else {
++        None
++    }
++}
++
++fn merge_pair(block: &mut SimpleBlock, family: &PairFamily) {
++    let Some(analysis) = analyze(block, &family.parts, family.shorthand, family.barriers) else {
++        return;
++    };
++
++    let Some(value) = build_pair_value(&analysis.values, family.collapse_equal) else {
++        return;
++    };
++
++    apply(block, family.shorthand, value, analysis);
++}
++
++fn merge_slash(block: &mut SimpleBlock, family: &SlashFamily) {
++    let Some(analysis) = analyze(block, family.parts, family.shorthand, family.barriers) else {
++        return;
++    };
++
++    let Some(value) = build_slash_value(&analysis.values) else {
++        return;
++    };
++
++    apply(block, family.shorthand, value, analysis);
++}
++
++fn merge_list(block: &mut SimpleBlock, family: &ListFamily) {
++    let Some(analysis) = analyze(block, family.parts, family.shorthand, family.barriers) else {
++        return;
++    };
++
++    let Some(value) = build_list_value(&analysis.values, family.driver) else {
++        return;
++    };
++
++    apply(block, family.shorthand, value, analysis);
++}
++
++fn analyze(
++    block: &SimpleBlock,
++    longhands: &[&str],
++    shorthand: &str,
++    barriers: &[&str],
++) -> Option<Analysis> {
++    let mut winner_idx: Vec<Option<usize>> = vec![None; longhands.len()];
++    let mut winner_value: Vec<Option<Vec<ComponentValue>>> = vec![None; longhands.len()];
++    let mut winner_important: Vec<bool> = vec![false; longhands.len()];
++    let mut longhand_indices: Vec<usize> = Vec::new();
++
++    for (index, node) in block.value.iter().enumerate() {
++        let ComponentValue::Declaration(declaration) = node else {
++            continue;
++        };
++
++        let Some(name) = declaration_ident_name(declaration) else {
++            continue;
++        };
++
++        let Some(slot) = longhands
++            .iter()
++            .position(|candidate| name.eq_ignore_ascii_case(candidate))
++        else {
++            continue;
++        };
++
++        if declaration.value.is_empty() {
++            return None;
++        }
++
++        longhand_indices.push(index);
++
++        let is_important = declaration.important.is_some();
++        if is_important || !winner_important[slot] {
++            winner_idx[slot] = Some(index);
++            winner_value[slot] = Some(declaration.value.clone());
++            winner_important[slot] = is_important;
++        }
++    }
++
++    let mut winners = Vec::with_capacity(longhands.len());
++    for idx in &winner_idx {
++        winners.push((*idx)?);
++    }
++
++    let saw_important = winner_important.iter().any(|flag| *flag);
++    let saw_normal = winner_important.iter().any(|flag| !*flag);
++    if saw_important && saw_normal {
++        return None;
++    }
++    let important = saw_important;
++
++    let first_winner = *winners.iter().min().unwrap();
++    let insert_at = *winners.iter().max().unwrap();
++
++    let mut dead_shorthand = Vec::new();
++    for (index, node) in block.value.iter().enumerate() {
++        let ComponentValue::Declaration(declaration) = node else {
++            continue;
++        };
++
++        let Some(name) = declaration_ident_name(declaration) else {
++            continue;
++        };
++
++        let is_shorthand = name.eq_ignore_ascii_case(shorthand);
++        let is_barrier = is_shorthand
++            || name.eq_ignore_ascii_case("all")
++            || barriers
++                .iter()
++                .any(|barrier| name.eq_ignore_ascii_case(barrier));
++
++        if !is_barrier {
++            continue;
++        }
++
++        if index > first_winner {
++            return None;
++        }
++
++        let barrier_important = declaration.important.is_some();
++        if barrier_important && !important {
++            return None;
++        }
++
++        if is_shorthand {
++            dead_shorthand.push(index);
++        }
++    }
++
++    let mut remove = longhand_indices;
++    remove.extend(dead_shorthand);
++
++    let values = winner_value.into_iter().map(Option::unwrap).collect();
++
++    Some(Analysis {
++        values,
++        important,
++        insert_at,
++        remove,
++    })
++}
++
++fn apply(block: &mut SimpleBlock, shorthand: &str, value: Vec<ComponentValue>, analysis: Analysis) {
++    let merged = ComponentValue::Declaration(Box::new(Declaration {
++        span: DUMMY_SP,
++        name: DeclarationName::Ident(Ident {
++            span: DUMMY_SP,
++            value: Atom::from(shorthand),
++            raw: None,
++        }),
++        value,
++        important: important_flag(analysis.important),
++    }));
++
++    let old = std::mem::take(&mut block.value);
++    let mut rebuilt = Vec::with_capacity(old.len());
++
++    for (index, node) in old.into_iter().enumerate() {
++        if index == analysis.insert_at {
++            rebuilt.push(merged.clone());
++        } else if analysis.remove.contains(&index) {
++        } else {
++            rebuilt.push(node);
++        }
++    }
++
++    block.value = rebuilt;
++}
++
++fn reduce_all(values: &[Vec<ComponentValue>], mode: ValueMode) -> Option<Vec<ComponentValue>> {
++    values
++        .iter()
++        .map(|value| reduce_value(value, mode))
++        .collect()
++}
++
++fn build_box_value(values: &[ComponentValue]) -> Option<Vec<ComponentValue>> {
++    debug_assert_eq!(values.len(), 4);
++
++    if let Some(keyword) = uniform_css_wide_keyword(values)? {
++        return Some(vec![keyword]);
++    }
++
++    let top = &values[0];
++    let right = &values[1];
++    let bottom = &values[2];
++    let left = &values[3];
++
++    let out = if left.eq_ignore_span(right) {
++        if bottom.eq_ignore_span(top) {
++            if right.eq_ignore_span(top) {
++                vec![top.clone()]
++            } else {
++                vec![top.clone(), right.clone()]
++            }
++        } else {
++            vec![top.clone(), right.clone(), bottom.clone()]
++        }
++    } else {
++        vec![top.clone(), right.clone(), bottom.clone(), left.clone()]
++    };
++
++    Some(out)
++}
++
++fn build_pair_value(
++    part_values: &[Vec<ComponentValue>],
++    collapse_equal: bool,
++) -> Option<Vec<ComponentValue>> {
++    debug_assert_eq!(part_values.len(), 2);
++
++    if let Some(keyword) = list_css_wide_keyword(part_values)? {
++        return Some(vec![keyword]);
++    }
++
++    let first = &part_values[0];
++    let second = &part_values[1];
++
++    if collapse_equal && first.eq_ignore_span(second) {
++        Some(first.clone())
++    } else {
++        let mut out = first.clone();
++        out.extend(second.iter().cloned());
++        Some(out)
++    }
++}
++
++fn build_triple_value(values: &[ComponentValue]) -> Option<Vec<ComponentValue>> {
++    debug_assert_eq!(values.len(), 3);
++
++    if let Some(keyword) = uniform_css_wide_keyword(values)? {
++        return Some(vec![keyword]);
++    }
++
++    Some(values.to_vec())
++}
++
++fn build_slash_value(part_values: &[Vec<ComponentValue>]) -> Option<Vec<ComponentValue>> {
++    if let Some(keyword) = list_css_wide_keyword(part_values)? {
++        return Some(vec![keyword]);
++    }
++
++    let mut out = Vec::new();
++    for (index, part) in part_values.iter().enumerate() {
++        if index != 0 {
++            out.push(solidus());
++        }
++        out.extend(part.iter().cloned());
++    }
++
++    Some(out)
++}
++
++fn build_list_value(
++    part_values: &[Vec<ComponentValue>],
++    driver: usize,
++) -> Option<Vec<ComponentValue>> {
++    if let Some(keyword) = list_css_wide_keyword(part_values)? {
++        return Some(vec![keyword]);
++    }
++
++    let mut lists: Vec<Vec<ComponentValue>> = Vec::with_capacity(part_values.len());
++    for value in part_values {
++        let items = split_top_level_commas(value)?;
++        if items.is_empty() {
++            return None;
++        }
++        lists.push(items);
++    }
++
++    let count = lists[driver].len();
++
++    let mut out = Vec::new();
++    for item in 0..count {
++        if item != 0 {
++            out.push(comma());
++        }
++        for list in &lists {
++            let value = &list[item % list.len()];
++            out.push(value.clone());
++        }
++    }
++
++    Some(out)
++}
++
++fn uniform_css_wide_keyword(values: &[ComponentValue]) -> Option<Option<ComponentValue>> {
++    if values.iter().any(is_top_level_var) {
++        return None;
++    }
++
++    let keyword_count = values
++        .iter()
++        .filter(|value| is_css_wide_keyword(value))
++        .count();
++
++    if keyword_count == 0 {
++        return Some(None);
++    }
++
++    if keyword_count != values.len() {
++        return None;
++    }
++
++    let first = &values[0];
++    if values.iter().all(|value| value.eq_ignore_span(first)) {
++        Some(Some(first.clone()))
++    } else {
++        None
++    }
++}
++
++fn declaration_ident_name(declaration: &Declaration) -> Option<&str> {
++    match &declaration.name {
++        DeclarationName::Ident(Ident { value, .. }) => Some(value),
++        DeclarationName::DashedIdent(_) => None,
++    }
++}
++
++fn reduce_value(value: &[ComponentValue], mode: ValueMode) -> Option<ComponentValue> {
++    match mode {
++        ValueMode::Single => {
++            if value.len() == 1 {
++                Some(value[0].clone())
++            } else {
++                None
++            }
++        }
++        ValueMode::Uniform => {
++            let first = value.first()?;
++            if value.iter().all(|item| item.eq_ignore_span(first)) {
++                Some(first.clone())
++            } else {
++                None
++            }
++        }
++    }
++}
++
++fn is_top_level_var(value: &ComponentValue) -> bool {
++    let ComponentValue::Function(function) = value else {
++        return false;
++    };
++    matches!(&function.name, FunctionName::Ident(ident) if ident.value.eq_ignore_ascii_case("var"))
++}
++
++fn is_css_wide_keyword(value: &ComponentValue) -> bool {
++    matches!(value, ComponentValue::Ident(ident) if crate::is_css_wide_keyword(&ident.value))
++}
++
++fn block_has_property_prefix(block: &SimpleBlock, prefix: &str) -> bool {
++    block.value.iter().any(|node| {
++        let ComponentValue::Declaration(declaration) = node else {
++            return false;
++        };
++
++        declaration_ident_name(declaration)
++            .map(|name| {
++                name.eq_ignore_ascii_case(prefix)
++                    || (name.len() > prefix.len()
++                        && name.as_bytes()[prefix.len()] == b'-'
++                        && name[..prefix.len()].eq_ignore_ascii_case(prefix))
++            })
++            .unwrap_or(false)
++    })
++}
++
++fn block_has_property(block: &SimpleBlock, property: &str) -> bool {
++    block.value.iter().any(|node| {
++        let ComponentValue::Declaration(declaration) = node else {
++            return false;
++        };
++
++        declaration_ident_name(declaration)
++            .map(|name| name.eq_ignore_ascii_case(property))
++            .unwrap_or(false)
++    })
++}
++
++fn important_flag(important: bool) -> Option<ImportantFlag> {
++    if important {
++        Some(ImportantFlag {
++            span: DUMMY_SP,
++            value: Ident {
++                span: DUMMY_SP,
++                value: Atom::from("important"),
++                raw: None,
++            },
++        })
++    } else {
++        None
++    }
++}
++
++fn solidus() -> ComponentValue {
++    ComponentValue::Delimiter(Box::new(Delimiter {
++        span: DUMMY_SP,
++        value: DelimiterValue::Solidus,
++    }))
++}
++
++fn comma() -> ComponentValue {
++    ComponentValue::Delimiter(Box::new(Delimiter {
++        span: DUMMY_SP,
++        value: DelimiterValue::Comma,
++    }))
++}
++
++fn split_top_level_commas(value: &[ComponentValue]) -> Option<Vec<ComponentValue>> {
++    let mut items = Vec::new();
++    for cv in value {
++        if matches!(cv, ComponentValue::Delimiter(delimiter) if matches!(delimiter.value, DelimiterValue::Comma))
++        {
++            continue;
++        }
++        items.push(cv.clone());
++    }
++    Some(items)
++}
++
++struct FourSideFamily {
++    shorthand: &'static str,
++    sides: [&'static str; 4],
++    barriers: &'static [&'static str],
++}
++
++struct TripleFamily {
++    shorthand: &'static str,
++    parts: [&'static str; 3],
++    barriers: &'static [&'static str],
++    forbidden_prefixes: &'static [&'static str],
++    forbidden_exact: &'static [&'static str],
++}
++
++struct PairFamily {
++    shorthand: &'static str,
++    parts: [&'static str; 2],
++    barriers: &'static [&'static str],
++    collapse_equal: bool,
++}
++
++struct SlashFamily {
++    shorthand: &'static str,
++    parts: &'static [&'static str],
++    barriers: &'static [&'static str],
++}
++
++struct ListFamily {
++    shorthand: &'static str,
++    parts: &'static [&'static str],
++    barriers: &'static [&'static str],
++    driver: usize,
++}
++
++const FOUR_SIDE_FAMILIES: &[FourSideFamily] = &[
++    FourSideFamily {
++        shorthand: "margin",
++        sides: ["margin-top", "margin-right", "margin-bottom", "margin-left"],
++        barriers: &[],
++    },
++    FourSideFamily {
++        shorthand: "padding",
++        sides: [
++            "padding-top",
++            "padding-right",
++            "padding-bottom",
++            "padding-left",
++        ],
++        barriers: &[],
++    },
++    FourSideFamily {
++        shorthand: "inset",
++        sides: ["top", "right", "bottom", "left"],
++        barriers: &[],
++    },
++    FourSideFamily {
++        shorthand: "scroll-margin",
++        sides: [
++            "scroll-margin-top",
++            "scroll-margin-right",
++            "scroll-margin-bottom",
++            "scroll-margin-left",
++        ],
++        barriers: &[],
++    },
++    FourSideFamily {
++        shorthand: "scroll-padding",
++        sides: [
++            "scroll-padding-top",
++            "scroll-padding-right",
++            "scroll-padding-bottom",
++            "scroll-padding-left",
++        ],
++        barriers: &[],
++    },
++    FourSideFamily {
++        shorthand: "border-width",
++        sides: [
++            "border-top-width",
++            "border-right-width",
++            "border-bottom-width",
++            "border-left-width",
++        ],
++        barriers: &BORDER_SIDE_SHORTHANDS,
++    },
++    FourSideFamily {
++        shorthand: "border-style",
++        sides: [
++            "border-top-style",
++            "border-right-style",
++            "border-bottom-style",
++            "border-left-style",
++        ],
++        barriers: &BORDER_SIDE_SHORTHANDS,
++    },
++    FourSideFamily {
++        shorthand: "border-color",
++        sides: [
++            "border-top-color",
++            "border-right-color",
++            "border-bottom-color",
++            "border-left-color",
++        ],
++        barriers: &BORDER_SIDE_SHORTHANDS,
++    },
++];
++
++const BORDER_SIDE_SHORTHANDS: [&str; 5] = [
++    "border",
++    "border-top",
++    "border-right",
++    "border-bottom",
++    "border-left",
++];
++
++const BORDER_BOX_SHORTHANDS: [&str; 4] = ["border", "border-width", "border-style", "border-color"];
++
++const SIDE_FAMILIES: &[TripleFamily] = &[
++    TripleFamily {
++        shorthand: "border-top",
++        parts: ["border-top-width", "border-top-style", "border-top-color"],
++        barriers: &BORDER_BOX_SHORTHANDS,
++        forbidden_prefixes: &[],
++        forbidden_exact: &[],
++    },
++    TripleFamily {
++        shorthand: "border-right",
++        parts: [
++            "border-right-width",
++            "border-right-style",
++            "border-right-color",
++        ],
++        barriers: &BORDER_BOX_SHORTHANDS,
++        forbidden_prefixes: &[],
++        forbidden_exact: &[],
++    },
++    TripleFamily {
++        shorthand: "border-bottom",
++        parts: [
++            "border-bottom-width",
++            "border-bottom-style",
++            "border-bottom-color",
++        ],
++        barriers: &BORDER_BOX_SHORTHANDS,
++        forbidden_prefixes: &[],
++        forbidden_exact: &[],
++    },
++    TripleFamily {
++        shorthand: "border-left",
++        parts: [
++            "border-left-width",
++            "border-left-style",
++            "border-left-color",
++        ],
++        barriers: &BORDER_BOX_SHORTHANDS,
++        forbidden_prefixes: &[],
++        forbidden_exact: &[],
++    },
++];
++
++const TRIPLE_FAMILIES: &[TripleFamily] = &[
++    TripleFamily {
++        shorthand: "border",
++        parts: ["border-width", "border-style", "border-color"],
++        barriers: &[],
++        forbidden_prefixes: &["border-image"],
++        forbidden_exact: &[],
++    },
++    TripleFamily {
++        shorthand: "outline",
++        parts: ["outline-width", "outline-style", "outline-color"],
++        barriers: &[],
++        forbidden_prefixes: &[],
++        forbidden_exact: &[],
++    },
++    TripleFamily {
++        shorthand: "column-rule",
++        parts: [
++            "column-rule-width",
++            "column-rule-style",
++            "column-rule-color",
++        ],
++        barriers: &[],
++        forbidden_prefixes: &[],
++        forbidden_exact: &[],
++    },
++    TripleFamily {
++        shorthand: "flex",
++        parts: ["flex-grow", "flex-shrink", "flex-basis"],
++        barriers: &[],
++        forbidden_prefixes: &[],
++        forbidden_exact: &[],
++    },
++    TripleFamily {
++        shorthand: "text-decoration",
++        parts: [
++            "text-decoration-line",
++            "text-decoration-style",
++            "text-decoration-color",
++        ],
++        barriers: &[],
++        forbidden_prefixes: &[],
++        forbidden_exact: &[
++            "text-decoration-thickness",
++            "text-decoration-skip-ink",
++            "text-decoration-skip",
++        ],
++    },
++];
++
++const PAIR_FAMILIES: &[PairFamily] = &[
++    PairFamily {
++        shorthand: "overflow",
++        parts: ["overflow-x", "overflow-y"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "gap",
++        parts: ["row-gap", "column-gap"],
++        barriers: &["grid-gap"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "overscroll-behavior",
++        parts: ["overscroll-behavior-x", "overscroll-behavior-y"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "place-items",
++        parts: ["align-items", "justify-items"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "place-content",
++        parts: ["align-content", "justify-content"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "place-self",
++        parts: ["align-self", "justify-self"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "flex-flow",
++        parts: ["flex-direction", "flex-wrap"],
++        barriers: &[],
++        collapse_equal: false,
++    },
++    PairFamily {
++        shorthand: "columns",
++        parts: ["column-width", "column-count"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "margin-block",
++        parts: ["margin-block-start", "margin-block-end"],
++        barriers: &["margin"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "margin-inline",
++        parts: ["margin-inline-start", "margin-inline-end"],
++        barriers: &["margin"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "padding-block",
++        parts: ["padding-block-start", "padding-block-end"],
++        barriers: &["padding"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "padding-inline",
++        parts: ["padding-inline-start", "padding-inline-end"],
++        barriers: &["padding"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "inset-block",
++        parts: ["inset-block-start", "inset-block-end"],
++        barriers: &["inset"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "inset-inline",
++        parts: ["inset-inline-start", "inset-inline-end"],
++        barriers: &["inset"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "scroll-margin-block",
++        parts: ["scroll-margin-block-start", "scroll-margin-block-end"],
++        barriers: &["scroll-margin"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "scroll-margin-inline",
++        parts: ["scroll-margin-inline-start", "scroll-margin-inline-end"],
++        barriers: &["scroll-margin"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "scroll-padding-block",
++        parts: ["scroll-padding-block-start", "scroll-padding-block-end"],
++        barriers: &["scroll-padding"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "scroll-padding-inline",
++        parts: ["scroll-padding-inline-start", "scroll-padding-inline-end"],
++        barriers: &["scroll-padding"],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "contain-intrinsic-size",
++        parts: ["contain-intrinsic-width", "contain-intrinsic-height"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "cue",
++        parts: ["cue-before", "cue-after"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "pause",
++        parts: ["pause-before", "pause-after"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++    PairFamily {
++        shorthand: "rest",
++        parts: ["rest-before", "rest-after"],
++        barriers: &[],
++        collapse_equal: true,
++    },
++];
++
++const SLASH_FAMILIES: &[SlashFamily] = &[
++    SlashFamily {
++        shorthand: "grid-area",
++        parts: &[
++            "grid-row-start",
++            "grid-column-start",
++            "grid-row-end",
++            "grid-column-end",
++        ],
++        barriers: &["grid", "grid-column", "grid-row", "grid-template"],
++    },
++    SlashFamily {
++        shorthand: "grid-column",
++        parts: &["grid-column-start", "grid-column-end"],
++        barriers: &["grid", "grid-area", "grid-template"],
++    },
++    SlashFamily {
++        shorthand: "grid-row",
++        parts: &["grid-row-start", "grid-row-end"],
++        barriers: &["grid", "grid-area", "grid-template"],
++    },
++];
++
++const LIST_FAMILIES: &[ListFamily] = &[
++    ListFamily {
++        shorthand: "transition",
++        parts: &[
++            "transition-property",
++            "transition-duration",
++            "transition-timing-function",
++            "transition-delay",
++        ],
++        barriers: &[],
++        driver: 0,
++    },
++    ListFamily {
++        shorthand: "animation",
++        parts: &[
++            "animation-duration",
++            "animation-timing-function",
++            "animation-delay",
++            "animation-iteration-count",
++            "animation-direction",
++            "animation-fill-mode",
++            "animation-play-state",
++            "animation-name",
++        ],
++        barriers: &[],
++        driver: 7,
++    },
++];
+diff --git a/crates/swc_css_minifier/src/compressor/mod.rs b/crates/swc_css_minifier/src/compressor/mod.rs
+--- a/crates/swc_css_minifier/src/compressor/mod.rs
++++ b/crates/swc_css_minifier/src/compressor/mod.rs
+@@ -1,42 +1,48 @@
+ use swc_css_ast::*;
+ use swc_css_utils::serialize_ident;
+ use swc_css_visit::{VisitMut, VisitMutWith};
+ 
+ use self::ctx::Ctx;
++use crate::options::MinifyOptions;
+ 
+ mod alpha_value;
+ mod angle;
+ mod calc_sum;
+ mod color;
+ mod container;
+ mod ctx;
+ mod declaration;
+ mod easing_function;
+ mod frequency;
+ mod import;
+ mod keyframes;
+ mod length;
+ mod math;
+ mod media;
++mod merge_longhand;
+ mod rules;
+ mod selector;
+ mod supports;
+ mod time;
+ mod transform_function;
+ mod unicode_range;
+ mod url;
+ 
+-pub fn compressor() -> impl VisitMut {
+-    Compressor::default()
++pub fn compressor(options: MinifyOptions) -> impl VisitMut {
++    Compressor {
++        options,
++        ..Default::default()
++    }
+ }
+ 
+ #[derive(Default)]
+ struct Compressor {
++    options: MinifyOptions,
+     ctx: Ctx,
+     need_utf8_at_rule: bool,
+     in_supports_condition: bool,
+ }
+ 
+ impl Compressor {
+     #[inline]
+     fn is_ident_shorter_than_str(&self, input: &str) -> bool {
+@@ -359,16 +365,20 @@ impl VisitMut for Compressor {
+         n.visit_mut_children_with(self);
+ 
+         self.compress_selector_list(n);
+     }
+ 
+     fn visit_mut_simple_block(&mut self, n: &mut SimpleBlock) {
+         n.visit_mut_children_with(self);
+ 
++        if self.options.merge_longhands && !self.in_supports_condition {
++            merge_longhand::merge_longhands(n);
++        }
++
+         self.compress_simple_block(n);
+     }
+ 
+     fn visit_mut_size_feature_value(&mut self, n: &mut SizeFeatureValue) {
+         n.visit_mut_children_with(self);
+ 
+         self.compress_calc_sum_in_size_feature_value(n);
+         self.compress_size_feature_value_length(n);
+diff --git a/crates/swc_css_minifier/src/lib.rs b/crates/swc_css_minifier/src/lib.rs
+--- a/crates/swc_css_minifier/src/lib.rs
++++ b/crates/swc_css_minifier/src/lib.rs
+@@ -8,22 +8,22 @@ use swc_css_ast::*;
+ use swc_css_visit::VisitMutWith;
+ 
+ use self::{compressor::compressor, options::MinifyOptions};
+ 
+ mod compressor;
+ pub mod options;
+ pub(crate) mod util;
+ 
+-pub fn minify(stylesheet: &mut Stylesheet, _options: MinifyOptions) {
+-    stylesheet.visit_mut_with(&mut compressor());
++pub fn minify(stylesheet: &mut Stylesheet, options: MinifyOptions) {
++    stylesheet.visit_mut_with(&mut compressor(options));
+ }
+ 
+ #[inline]
+-fn is_css_wide_keyword(ident: &Atom) -> bool {
++pub(crate) fn is_css_wide_keyword(ident: &Atom) -> bool {
+     matches_eq_ignore_ascii_case!(
+         ident,
+         // CSS Values and Units Level 3: https://drafts.csswg.org/css-values-3/#common-keywords
+         "initial",
+         "inherit",
+         "unset",
+         "default",
+         // CSS Cascading and Inheritance Level 5: https://drafts.csswg.org/css-cascade-5/#defaulting-keywords
+diff --git a/crates/swc_css_minifier/src/options.rs b/crates/swc_css_minifier/src/options.rs
+--- a/crates/swc_css_minifier/src/options.rs
++++ b/crates/swc_css_minifier/src/options.rs
+@@ -1,6 +1,10 @@
+ use serde::{Deserialize, Serialize};
+ 
+ #[derive(Debug, Default, Clone, Serialize, Deserialize)]
+ #[serde(rename_all = "camelCase")]
+ #[serde(deny_unknown_fields)]
+-pub struct MinifyOptions {}
++pub struct MinifyOptions {
++    /// Fold complete longhand sets into their shorthand when cascade-safe.
++    #[serde(default)]
++    pub merge_longhands: bool,
++}
+diff --git a/crates/swc_html_minifier/src/lib.rs b/crates/swc_html_minifier/src/lib.rs
+--- a/crates/swc_html_minifier/src/lib.rs
++++ b/crates/swc_html_minifier/src/lib.rs
+@@ -2827,25 +2827,29 @@ pub trait MinifyCss {
+         &self,
+         options: &MinifyCssOption<Self::Options>,
+         data: String,
+         mode: CssMinificationMode,
+     ) -> Option<String>;
+ }
+ 
+ #[cfg(feature = "default-css-minifier")]
+-struct DefaultCssMinifier;
++struct DefaultCssMinifier {
++    merge_longhands: bool,
++}
+ 
+ #[cfg(feature = "default-css-minifier")]
+ impl DefaultCssMinifier {
+     fn get_css_options(&self, options: &MinifyCssOption<CssOptions>) -> CssOptions {
+         match options {
+             MinifyCssOption::Bool(_) => CssOptions {
+                 parser: swc_css_parser::parser::ParserConfig::default(),
+-                minifier: swc_css_minifier::options::MinifyOptions::default(),
++                minifier: swc_css_minifier::options::MinifyOptions {
++                    merge_longhands: self.merge_longhands,
++                },
+                 codegen: swc_css_codegen::CodegenConfig::default(),
+             },
+             MinifyCssOption::Options(css_options) => css_options.clone(),
+         }
+     }
+ }
+ 
+ #[cfg(feature = "default-css-minifier")]
+@@ -3079,24 +3083,32 @@ pub fn minify_document_fragment_with_custom_css_minifier<C: MinifyCss>(
+         minifier.attribute_name_counter = Some(attribute_name_counter.tree);
+     }
+ 
+     document_fragment.visit_mut_with(&mut minifier);
+ }
+ 
+ #[cfg(feature = "default-css-minifier")]
+ pub fn minify_document(document: &mut Document, options: &MinifyOptions<CssOptions>) {
+-    minify_document_with_custom_css_minifier(document, options, &DefaultCssMinifier)
++    minify_document_with_custom_css_minifier(
++        document,
++        options,
++        &DefaultCssMinifier {
++            merge_longhands: options.merge_css_longhands,
++        },
++    )
+ }
+ 
+ #[cfg(feature = "default-css-minifier")]
+ pub fn minify_document_fragment(
+     document_fragment: &mut DocumentFragment,
+     context_element: &Element,
+     options: &MinifyOptions<CssOptions>,
+ ) {
+     minify_document_fragment_with_custom_css_minifier(
+         document_fragment,
+         context_element,
+         options,
+-        &DefaultCssMinifier,
++        &DefaultCssMinifier {
++            merge_longhands: options.merge_css_longhands,
++        },
+     )
+ }
+diff --git a/crates/swc_html_minifier/src/option.rs b/crates/swc_html_minifier/src/option.rs
+--- a/crates/swc_html_minifier/src/option.rs
++++ b/crates/swc_html_minifier/src/option.rs
+@@ -170,16 +170,20 @@ pub struct MinifyOptions<CO> {
+     #[serde(default = "true_by_default")]
+     pub normalize_attributes: bool,
+     #[serde(default = "minify_json_by_default")]
+     pub minify_json: MinifyJsonOption,
+     #[serde(default = "minify_js_by_default")]
+     pub minify_js: MinifyJsOption,
+     #[serde(default = "minify_css_by_default")]
+     pub minify_css: MinifyCssOption<CO>,
++    /// Merge longhand sets into shorthands in embedded CSS minified through the
++    /// boolean `minify_css` form; ignored when `minify_css` carries options.
++    #[serde(default)]
++    pub merge_css_longhands: bool,
+     // Allow to compress value of custom script elements,
+     // i.e. `<script type="text/html"><div><!-- text --> <div data-foo="bar> Text </div></script>`
+     //
+     // The first item is tag_name
+     // The second is attribute name
+     // The third is type of minifier
+     #[serde(default)]
+     pub minify_additional_scripts_content: Option<Vec<(CachedRegex, MinifierType)>>,

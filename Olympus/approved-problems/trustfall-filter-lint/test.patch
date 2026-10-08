@@ -1,0 +1,1274 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..7a659f6
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,185 @@
++#!/usr/bin/env bash
++set -uo pipefail
++export PATH="/root/.cargo/bin:$PATH"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++run_and_produce_junit() {
++    local output_path="$1"; shift
++    local test_output exit_code=0
++    test_output=$("$@" 2>&1) || exit_code=$?
++    echo "$test_output"
++    local passed=0 failed=0 testcases=""
++    while IFS= read -r line; do
++        if [[ "$line" =~ ^test\ (.+)\ \.\.\.\ ok ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\" />"$'\n'
++            ((passed++)) || true
++        elif [[ "$line" =~ ^test\ (.+)\ \.\.\.\ FAILED ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\"><failure message=\"test failed\"/></testcase>"$'\n'
++            ((failed++)) || true
++        fi
++    done <<< "$test_output"
++
++    if [ -n "$output_path" ]; then
++        mkdir -p "$(dirname "$output_path")"
++        cat > "$output_path" <<XMLEOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++  <testsuite name="cargo-test" tests="$((passed + failed))" failures="${failed}" errors="0">
++${testcases}  </testsuite>
++</testsuites>
++XMLEOF
++    fi
++    return $exit_code
++}
++
++emit_synthetic_failures() {
++    local output_path="$1"
++    if [ -z "$output_path" ]; then
++        return 0
++    fi
++    python3 -c '
++import sys
++tests = [
++  "eq_with_ne_same_variable_unsatisfiable",
++  "one_of_with_not_one_of_same_variable_unsatisfiable",
++  "contains_with_not_contains_same_variable_unsatisfiable",
++  "has_prefix_with_not_has_prefix_same_variable_unsatisfiable",
++  "has_suffix_with_not_has_suffix_same_variable_unsatisfiable",
++  "has_substring_with_not_has_substring_same_variable_unsatisfiable",
++  "regex_with_not_regex_same_variable_unsatisfiable",
++  "is_null_with_is_not_null_unsatisfiable",
++  "lt_with_ge_same_variable_unsatisfiable",
++  "gt_with_le_same_variable_unsatisfiable",
++  "eq_with_lt_same_variable_unsatisfiable",
++  "eq_with_gt_same_variable_unsatisfiable",
++  "lt_with_gt_same_variable_unsatisfiable",
++  "le_with_ge_same_variable_is_satisfiable",
++  "ordering_conflicts_with_different_variables_not_reported",
++  "is_null_with_lt_unsatisfiable",
++  "is_null_with_le_unsatisfiable",
++  "is_null_with_gt_unsatisfiable",
++  "is_null_with_ge_unsatisfiable",
++  "is_null_with_has_prefix_unsatisfiable",
++  "is_null_with_has_suffix_unsatisfiable",
++  "is_null_with_has_substring_unsatisfiable",
++  "is_null_with_regex_unsatisfiable",
++  "is_null_with_contains_unsatisfiable",
++  "is_null_with_equals_is_satisfiable",
++  "is_null_with_one_of_is_satisfiable",
++  "is_null_with_not_has_prefix_is_satisfiable",
++  "is_null_with_not_equals_is_satisfiable",
++  "is_null_with_lt_tag_operand_unsatisfiable",
++  "duplicate_eq_same_variable_redundant",
++  "duplicate_gt_same_variable_redundant",
++  "duplicate_has_prefix_same_variable_redundant",
++  "duplicate_is_null_redundant",
++  "duplicate_filters_different_variables_not_reported",
++  "eq_implies_le_for_non_nullable_variable_redundant",
++  "eq_implies_ge_for_non_nullable_variable_redundant",
++  "lt_implies_le_for_non_nullable_variable_redundant",
++  "gt_implies_ge_for_non_nullable_variable_redundant",
++  "eq_with_le_nullable_variable_not_reported",
++  "is_not_null_with_gt_redundant",
++  "is_not_null_with_has_substring_redundant",
++  "is_not_null_with_equals_not_reported",
++  "optional_tag_contradiction_not_reported",
++  "same_shape_with_non_optional_tag_reported",
++  "optional_tag_imported_into_fold_not_reported",
++  "tag_on_vertex_behind_chained_optional_not_reported",
++  "fold_count_tag_contradiction_reported",
++  "count_tag_of_fold_inside_optional_not_reported",
++  "filters_on_vertex_inside_optional_scope_still_analyzed",
++  "self_tag_ne_unsatisfiable",
++  "self_tag_lt_unsatisfiable",
++  "self_tag_gt_unsatisfiable",
++  "self_tag_eq_redundant",
++  "self_tag_le_not_reported",
++  "self_tag_not_has_prefix_not_reported",
++  "same_property_name_on_other_vertex_is_not_self_comparison",
++  "cross_fold_count_tag_is_not_self_comparison",
++  "fold_count_dual_filters_unsatisfiable",
++  "fold_count_duplicate_filter_redundant",
++  "filters_inside_fold_component_analyzed",
++  "filters_inside_nested_fold_analyzed",
++  "different_properties_analyzed_independently",
++  "diagnostics_ordered_by_vertex_then_property",
++  "pairs_reported_in_query_order_within_property",
++  "every_conflicting_pair_reported_once",
++  "clean_query_produces_no_diagnostics",
++  "query_without_filters_produces_no_diagnostics",
++  "parse_errors_propagate_unchanged",
++  "lint_accepts_already_parsed_queries",
++  "lint_with_variables_reports_value_conflicts_on_pre_parsed_queries",
++  "lint_with_variables_still_applies_value_independent_rules",
++  "distinct_equality_values_unsatisfiable",
++  "identical_equality_values_redundant",
++  "equality_value_outside_bound_unsatisfiable",
++  "equality_value_within_bound_makes_bound_redundant",
++  "equality_value_not_in_one_of_list_unsatisfiable",
++  "equality_value_failing_prefix_unsatisfiable",
++  "disjoint_one_of_lists_unsatisfiable",
++  "partially_overlapping_one_of_lists_not_reported",
++  "crossed_bounds_unsatisfiable",
++  "integer_bounds_with_no_integer_between_unsatisfiable",
++  "integer_bounds_with_one_integer_between_not_reported",
++  "string_bounds_remain_dense",
++  "equal_strict_bounds_unsatisfiable_for_dense_types",
++  "inclusive_bounds_meeting_at_value_not_reported",
++  "inclusive_bound_meeting_strict_bound_unsatisfiable",
++  "empty_one_of_list_reported_alone",
++  "null_operand_on_ordering_reported_alone",
++  "always_empty_filter_excluded_from_pair_analysis",
++  "unsupplied_variables_fall_back_to_symbolic_rules",
++  "value_rules_do_not_duplicate_symbolic_diagnostics",
++  "tag_operands_ignore_variable_values",
++  "lint_without_variables_skips_value_rules",
++  "tighter_upper_bound_dominates_looser",
++  "tighter_lower_bound_dominates_looser",
++  "equal_bound_values_strict_dominates_inclusive",
++  "opposite_side_bounds_not_dominated",
++  "one_of_subset_dominates_superset",
++  "longer_prefix_dominates_its_own_prefix",
++  "conflicting_prefixes_without_extension_not_reported",
++  "longer_substring_dominates_contained_substring",
++  "equality_to_null_with_is_null_redundant",
++  "equality_to_value_with_is_null_unsatisfiable",
++  "contains_with_null_operand_is_satisfiable_for_nullable_element_list",
++  "ordering_with_null_operand_still_reported_alone",
++  "is_null_with_contains_still_unsatisfiable_under_values",
++]
++with open(sys.argv[1], "w") as f:
++    f.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n")
++    f.write(f"  <testsuite name=\"cargo-test\" tests=\"{len(tests)}\" failures=\"{len(tests)}\" errors=\"0\">\n")
++    for t in tests:
++        f.write(f"    <testcase classname=\"cargo-test\" name=\"{t}\"><failure message=\"solution not applied\"/></testcase>\n")
++    f.write("  </testsuite>\n</testsuites>\n")
++' "$output_path"
++}
++
++case "$MODE" in
++  base)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --lib
++    ;;
++  new)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --test filter_satisfiability_lint_4b8e1f
++    ec=$?
++    if [ -n "$OUTPUT_PATH" ] && { [ ! -f "$OUTPUT_PATH" ] || ! grep -q '<testcase' "$OUTPUT_PATH"; }; then
++        emit_synthetic_failures "$OUTPUT_PATH"
++        ec=1
++    fi
++    exit $ec
++    ;;
++esac
+diff --git a/trustfall_core/tests/filter_satisfiability_lint_4b8e1f.rs b/trustfall_core/tests/filter_satisfiability_lint_4b8e1f.rs
+new file mode 100644
+index 0000000..8cf4a20
+--- /dev/null
++++ b/trustfall_core/tests/filter_satisfiability_lint_4b8e1f.rs
+@@ -0,0 +1,1077 @@
++use std::collections::BTreeMap;
++use std::num::NonZeroUsize;
++use std::sync::{Arc, OnceLock};
++
++use trustfall_core::{
++    frontend,
++    ir::{FieldValue, Vid},
++    lint::{lint, lint_query, lint_query_with_variables, lint_with_variables, LintDiagnostic},
++    schema::Schema,
++};
++
++/// A diagnostic projected onto only the public surface the description names,
++/// so assertions do not depend on incidental API-shape choices (whether the
++/// operation fields are `String`, `&str`, or anything else `Display`, whether
++/// `property` is `Arc<str>` or `String`, or whether the struct is marked
++/// `#[non_exhaustive]`). The satisfiability logic and the named `LintKind`
++/// variants are what these tests pin.
++type Diag = (Vid, String, String, String, String);
++
++fn project(d: &LintDiagnostic) -> Diag {
++    (
++        d.vid,
++        d.property.to_string(),
++        format!("{:?}", d.kind),
++        d.first_operation.to_string(),
++        d.second_operation.to_string(),
++    )
++}
++
++const SCHEMA_TEXT: &str = r#"
++schema {
++    query: RootSchemaQuery
++}
++directive @filter(op: String!, value: [String!]) repeatable on FIELD | INLINE_FRAGMENT
++directive @tag(name: String) on FIELD
++directive @output(name: String) on FIELD
++directive @optional on FIELD
++directive @recurse(depth: Int!) on FIELD
++directive @fold on FIELD
++directive @transform(op: String!) on FIELD
++
++type RootSchemaQuery {
++    Library: [Library!]!
++}
++
++type Library {
++    name: String!
++    branchCode: String
++    shelfCount: Int!
++    established: Int
++    topics: [String!]
++    nullableTags: [String]
++    branch: Branch
++    annex: Branch
++    books: [Book!]!
++    authors: [Author!]!
++}
++
++type Branch {
++    city: String!
++    capacity: Int
++    desk: Desk
++    stock: [Book!]!
++}
++
++type Desk {
++    label: String!
++    position: Int
++}
++
++type Book {
++    title: String!
++    pages: Int
++    sequels: [Book!]!
++}
++
++type Author {
++    fullName: String!
++}
++"#;
++
++fn schema() -> &'static Schema {
++    static SCHEMA: OnceLock<Schema> = OnceLock::new();
++    SCHEMA.get_or_init(|| Schema::parse(SCHEMA_TEXT).expect("schema failed to parse"))
++}
++
++fn diags(query: &str) -> Vec<Diag> {
++    lint_query(schema(), query).expect("query failed to parse").iter().map(project).collect()
++}
++
++fn lint_ok(query: &str) {
++    assert_eq!(diags(query), vec![]);
++}
++
++fn value_diags(query: &str, variables: &[(&str, FieldValue)]) -> Vec<Diag> {
++    let variables: BTreeMap<Arc<str>, FieldValue> =
++        variables.iter().map(|(name, value)| (Arc::from(*name), value.clone())).collect();
++    lint_query_with_variables(schema(), query, &variables)
++        .expect("query failed to parse")
++        .iter()
++        .map(project)
++        .collect()
++}
++
++fn value_lint_ok(query: &str, variables: &[(&str, FieldValue)]) {
++    assert_eq!(value_diags(query, variables), vec![]);
++}
++
++fn vid(id: usize) -> Vid {
++    Vid::new(NonZeroUsize::new(id).expect("vid must be nonzero"))
++}
++
++fn unsatisfiable(id: usize, property: &str, first: &str, second: &str) -> Diag {
++    (vid(id), property.to_string(), "UnsatisfiableFilters".to_string(), first.to_string(), second.to_string())
++}
++
++fn redundant(id: usize, property: &str, first: &str, second: &str) -> Diag {
++    (vid(id), property.to_string(), "RedundantFilter".to_string(), first.to_string(), second.to_string())
++}
++
++#[test]
++fn eq_with_ne_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "!=")]);
++}
++
++#[test]
++fn one_of_with_not_one_of_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @filter(op: "one_of", value: ["$xs"]) @filter(op: "not_one_of", value: ["$xs"]) @output } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "one_of", "not_one_of")]);
++}
++
++#[test]
++fn contains_with_not_contains_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output topics @filter(op: "contains", value: ["$t"]) @filter(op: "not_contains", value: ["$t"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "topics", "contains", "not_contains")]);
++}
++
++#[test]
++fn has_prefix_with_not_has_prefix_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output branchCode @filter(op: "has_prefix", value: ["$p"]) @filter(op: "not_has_prefix", value: ["$p"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "branchCode", "has_prefix", "not_has_prefix")]);
++}
++
++#[test]
++fn has_suffix_with_not_has_suffix_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @filter(op: "has_suffix", value: ["$s"]) @filter(op: "not_has_suffix", value: ["$s"]) @output } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "has_suffix", "not_has_suffix")]);
++}
++
++#[test]
++fn has_substring_with_not_has_substring_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output branchCode @filter(op: "has_substring", value: ["$s"]) @filter(op: "not_has_substring", value: ["$s"]) } }"#,
++    );
++    assert_eq!(
++        found,
++        vec![unsatisfiable(1, "branchCode", "has_substring", "not_has_substring")]
++    );
++}
++
++#[test]
++fn regex_with_not_regex_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @filter(op: "regex", value: ["$r"]) @filter(op: "not_regex", value: ["$r"]) @output } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "regex", "not_regex")]);
++}
++
++#[test]
++fn is_null_with_is_not_null_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "is_not_null") } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", "is_null", "is_not_null")]);
++}
++
++#[test]
++fn lt_with_ge_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "<", value: ["$a"]) @filter(op: ">=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "<", ">=")]);
++}
++
++#[test]
++fn gt_with_le_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: ">", value: ["$a"]) @filter(op: "<=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", ">", "<=")]);
++}
++
++#[test]
++fn eq_with_lt_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "<", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "<")]);
++}
++
++#[test]
++fn eq_with_gt_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: ">", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", ">")]);
++}
++
++#[test]
++fn lt_with_gt_same_variable_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "<", value: ["$a"]) @filter(op: ">", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", "<", ">")]);
++}
++
++#[test]
++fn le_with_ge_same_variable_is_satisfiable() {
++    lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: "<=", value: ["$a"]) @filter(op: ">=", value: ["$a"]) } }"#,
++    );
++}
++
++#[test]
++fn ordering_conflicts_with_different_variables_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: "<", value: ["$a"]) @filter(op: ">", value: ["$b"]) } }"#,
++    );
++}
++
++#[test]
++fn is_null_with_lt_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "<", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", "is_null", "<")]);
++}
++
++#[test]
++fn is_null_with_le_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "<=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", "is_null", "<=")]);
++}
++
++#[test]
++fn is_null_with_gt_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: ">", value: ["$a"]) @filter(op: "is_null") } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", ">", "is_null")]);
++}
++
++#[test]
++fn is_null_with_ge_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: ">=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", "is_null", ">=")]);
++}
++
++#[test]
++fn is_null_with_has_prefix_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output branchCode @filter(op: "is_null") @filter(op: "has_prefix", value: ["$p"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "branchCode", "is_null", "has_prefix")]);
++}
++
++#[test]
++fn is_null_with_has_suffix_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output branchCode @filter(op: "is_null") @filter(op: "has_suffix", value: ["$s"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "branchCode", "is_null", "has_suffix")]);
++}
++
++#[test]
++fn is_null_with_has_substring_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output branchCode @filter(op: "has_substring", value: ["$s"]) @filter(op: "is_null") } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "branchCode", "has_substring", "is_null")]);
++}
++
++#[test]
++fn is_null_with_regex_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output branchCode @filter(op: "is_null") @filter(op: "regex", value: ["$r"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "branchCode", "is_null", "regex")]);
++}
++
++#[test]
++fn is_null_with_contains_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output topics @filter(op: "is_null") @filter(op: "contains", value: ["$t"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "topics", "is_null", "contains")]);
++}
++
++#[test]
++fn is_null_with_equals_is_satisfiable() {
++    lint_ok(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "=", value: ["$a"]) } }"#,
++    );
++}
++
++#[test]
++fn is_null_with_one_of_is_satisfiable() {
++    lint_ok(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "one_of", value: ["$xs"]) } }"#,
++    );
++}
++
++#[test]
++fn is_null_with_not_has_prefix_is_satisfiable() {
++    lint_ok(
++        r#"{ Library { name @output branchCode @filter(op: "is_null") @filter(op: "not_has_prefix", value: ["$p"]) } }"#,
++    );
++}
++
++#[test]
++fn is_null_with_not_equals_is_satisfiable() {
++    lint_ok(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "!=", value: ["$a"]) } }"#,
++    );
++}
++
++#[test]
++fn is_null_with_lt_tag_operand_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output branch { capacity @tag(name: "c") } annex { capacity @filter(op: "is_null") @filter(op: "<", value: ["%c"]) @output } } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(3, "capacity", "is_null", "<")]);
++}
++
++#[test]
++fn duplicate_eq_same_variable_redundant() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", "=", "=")]);
++}
++
++#[test]
++fn duplicate_gt_same_variable_redundant() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$a"]) @filter(op: ">", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", ">", ">")]);
++}
++
++#[test]
++fn duplicate_has_prefix_same_variable_redundant() {
++    let found = diags(
++        r#"{ Library { name @filter(op: "has_prefix", value: ["$p"]) @filter(op: "has_prefix", value: ["$p"]) @output } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "name", "has_prefix", "has_prefix")]);
++}
++
++#[test]
++fn duplicate_is_null_redundant() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "is_null") } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "established", "is_null", "is_null")]);
++}
++
++#[test]
++fn duplicate_filters_different_variables_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$a"]) @filter(op: ">", value: ["$b"]) } }"#,
++    );
++}
++
++#[test]
++fn eq_implies_le_for_non_nullable_variable_redundant() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "<=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", "=", "<=")]);
++}
++
++#[test]
++fn eq_implies_ge_for_non_nullable_variable_redundant() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: ">=", value: ["$a"]) @filter(op: "=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", ">=", "=")]);
++}
++
++#[test]
++fn lt_implies_le_for_non_nullable_variable_redundant() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "<", value: ["$a"]) @filter(op: "<=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", "<", "<=")]);
++}
++
++#[test]
++fn gt_implies_ge_for_non_nullable_variable_redundant() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$a"]) @filter(op: ">=", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", ">", ">=")]);
++}
++
++#[test]
++fn eq_with_le_nullable_variable_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output established @filter(op: "=", value: ["$b"]) @filter(op: "<=", value: ["$b"]) } }"#,
++    );
++}
++
++#[test]
++fn is_not_null_with_gt_redundant() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "is_not_null") @filter(op: ">", value: ["$a"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "established", "is_not_null", ">")]);
++}
++
++#[test]
++fn is_not_null_with_has_substring_redundant() {
++    let found = diags(
++        r#"{ Library { name @output branchCode @filter(op: "has_substring", value: ["$s"]) @filter(op: "is_not_null") } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "branchCode", "has_substring", "is_not_null")]);
++}
++
++#[test]
++fn is_not_null_with_equals_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output established @filter(op: "is_not_null") @filter(op: "=", value: ["$a"]) } }"#,
++    );
++}
++
++#[test]
++fn optional_tag_contradiction_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output branch @optional { capacity @tag(name: "c") } annex { capacity @filter(op: "=", value: ["%c"]) @filter(op: "!=", value: ["%c"]) @output } } }"#,
++    );
++}
++
++#[test]
++fn same_shape_with_non_optional_tag_reported() {
++    let found = diags(
++        r#"{ Library { name @output branch { capacity @tag(name: "c") } annex { capacity @filter(op: "=", value: ["%c"]) @filter(op: "!=", value: ["%c"]) @output } } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(3, "capacity", "=", "!=")]);
++}
++
++#[test]
++fn optional_tag_imported_into_fold_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output branch @optional { capacity @tag(name: "c") } books @fold { pages @filter(op: "=", value: ["%c"]) @filter(op: "!=", value: ["%c"]) @output } } }"#,
++    );
++}
++
++#[test]
++fn tag_on_vertex_behind_chained_optional_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output branch @optional { desk { position @tag(name: "p") } } annex { capacity @filter(op: "=", value: ["%p"]) @filter(op: "!=", value: ["%p"]) @output } } }"#,
++    );
++}
++
++#[test]
++fn fold_count_tag_contradiction_reported() {
++    let found = diags(
++        r#"{ Library { name @output books @fold @transform(op: "count") @tag(name: "n") { title @output } annex { capacity @filter(op: "=", value: ["%n"]) @filter(op: "!=", value: ["%n"]) @output } } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(3, "capacity", "=", "!=")]);
++}
++
++#[test]
++fn count_tag_of_fold_inside_optional_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output branch @optional { stock @fold @transform(op: "count") @tag(name: "n") { title @output } } annex { capacity @filter(op: "=", value: ["%n"]) @filter(op: "!=", value: ["%n"]) @output } } }"#,
++    );
++}
++
++#[test]
++fn filters_on_vertex_inside_optional_scope_still_analyzed() {
++    let found = diags(
++        r#"{ Library { name @output branch @optional { capacity @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) } } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(2, "capacity", "=", "!=")]);
++}
++
++#[test]
++fn self_tag_ne_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @tag(name: "n") @output name @filter(op: "!=", value: ["%n"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "!=", "!=")]);
++}
++
++#[test]
++fn self_tag_lt_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @tag(name: "s") shelfCount @filter(op: "<", value: ["%s"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "<", "<")]);
++}
++
++#[test]
++fn self_tag_gt_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @tag(name: "s") shelfCount @filter(op: ">", value: ["%s"]) } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", ">", ">")]);
++}
++
++#[test]
++fn self_tag_eq_redundant() {
++    let found = diags(
++        r#"{ Library { name @tag(name: "n") @output name @filter(op: "=", value: ["%n"]) } }"#,
++    );
++    assert_eq!(found, vec![redundant(1, "name", "=", "=")]);
++}
++
++#[test]
++fn self_tag_le_not_reported() {
++    lint_ok(
++        r#"{ Library { name @output established @tag(name: "e") established @filter(op: "<=", value: ["%e"]) } }"#,
++    );
++}
++
++#[test]
++fn self_tag_not_has_prefix_not_reported() {
++    lint_ok(
++        r#"{ Library { name @tag(name: "n") @output name @filter(op: "not_has_prefix", value: ["%n"]) } }"#,
++    );
++}
++
++#[test]
++fn same_property_name_on_other_vertex_is_not_self_comparison() {
++    lint_ok(
++        r#"{ Library { name @output branch { capacity @tag(name: "c") } annex { capacity @filter(op: "!=", value: ["%c"]) @output } } }"#,
++    );
++}
++
++#[test]
++fn cross_fold_count_tag_is_not_self_comparison() {
++    lint_ok(
++        r#"{ Library { name @output books @fold @transform(op: "count") @tag(name: "m") { title @output } authors @fold @transform(op: "count") @filter(op: "<", value: ["%m"]) { fullName @output } } }"#,
++    );
++}
++
++#[test]
++fn fold_count_dual_filters_unsatisfiable() {
++    let found = diags(
++        r#"{ Library { name @output books @fold @transform(op: "count") @filter(op: ">", value: ["$c"]) @filter(op: "<=", value: ["$c"]) { title @output } } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(2, "count", ">", "<=")]);
++}
++
++#[test]
++fn fold_count_duplicate_filter_redundant() {
++    let found = diags(
++        r#"{ Library { name @output books @fold @transform(op: "count") @filter(op: ">=", value: ["$c"]) @filter(op: ">=", value: ["$c"]) { title @output } } }"#,
++    );
++    assert_eq!(found, vec![redundant(2, "count", ">=", ">=")]);
++}
++
++#[test]
++fn filters_inside_fold_component_analyzed() {
++    let found = diags(
++        r#"{ Library { name @output books @fold { pages @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) @output } } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(2, "pages", "=", "!=")]);
++}
++
++#[test]
++fn filters_inside_nested_fold_analyzed() {
++    let found = diags(
++        r#"{ Library { name @output books @fold { title @output sequels @fold { pages @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) @output } } } }"#,
++    );
++    assert_eq!(found, vec![unsatisfiable(3, "pages", "=", "!=")]);
++}
++
++#[test]
++fn different_properties_analyzed_independently() {
++    lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: "<", value: ["$a"]) established @filter(op: ">", value: ["$a"]) } }"#,
++    );
++}
++
++#[test]
++fn diagnostics_ordered_by_vertex_then_property() {
++    let found = diags(
++        r#"{ Library {
++            name @output
++            shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"])
++            established @filter(op: "is_null") @filter(op: "is_not_null")
++            annex { capacity @filter(op: "<", value: ["$b"]) @filter(op: ">", value: ["$b"]) @output }
++        } }"#,
++    );
++    assert_eq!(
++        found,
++        vec![
++            unsatisfiable(1, "established", "is_null", "is_not_null"),
++            unsatisfiable(1, "shelfCount", "=", "!="),
++            unsatisfiable(2, "capacity", "<", ">"),
++        ]
++    );
++}
++
++#[test]
++fn pairs_reported_in_query_order_within_property() {
++    let found = diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) @filter(op: "<", value: ["$a"]) } }"#,
++    );
++    assert_eq!(
++        found,
++        vec![
++            unsatisfiable(1, "shelfCount", "=", "!="),
++            unsatisfiable(1, "shelfCount", "=", "<"),
++        ]
++    );
++}
++
++#[test]
++fn every_conflicting_pair_reported_once() {
++    let found = diags(
++        r#"{ Library { name @output established @filter(op: "is_null") @filter(op: "<", value: ["$a"]) @filter(op: ">", value: ["$a"]) } }"#,
++    );
++    assert_eq!(
++        found,
++        vec![
++            unsatisfiable(1, "established", "is_null", "<"),
++            unsatisfiable(1, "established", "is_null", ">"),
++            unsatisfiable(1, "established", "<", ">"),
++        ]
++    );
++}
++
++#[test]
++fn clean_query_produces_no_diagnostics() {
++    lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$a"]) books @fold { title @output } } }"#,
++    );
++}
++
++#[test]
++fn query_without_filters_produces_no_diagnostics() {
++    lint_ok(r#"{ Library { name @output books @fold { title @output } } }"#);
++}
++
++#[test]
++fn parse_errors_propagate_unchanged() {
++    let query = r#"{ Library { nonexistent @filter(op: "=", value: ["$a"]) @output } }"#;
++    let direct = frontend::parse_to_ir(schema(), query);
++    let through_lint = lint_query(schema(), query);
++    assert!(direct.is_err());
++    assert!(through_lint.is_err());
++    assert_eq!(
++        format!("{:?}", direct.unwrap_err()),
++        format!("{:?}", through_lint.unwrap_err()),
++    );
++}
++
++#[test]
++fn lint_accepts_already_parsed_queries() {
++    let parsed = frontend::parse_to_ir(
++        schema(),
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) } }"#,
++    )
++    .expect("query failed to parse");
++    let found: Vec<Diag> = lint(&parsed).iter().map(project).collect();
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "!=")]);
++}
++
++#[test]
++fn lint_with_variables_reports_value_conflicts_on_pre_parsed_queries() {
++    let parsed = frontend::parse_to_ir(
++        schema(),
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "=", value: ["$b"]) } }"#,
++    )
++    .expect("query failed to parse");
++    let mut variables: BTreeMap<Arc<str>, FieldValue> = BTreeMap::new();
++    variables.insert(Arc::from("a"), FieldValue::Int64(3));
++    variables.insert(Arc::from("b"), FieldValue::Int64(4));
++    let found: Vec<Diag> = lint_with_variables(&parsed, &variables).iter().map(project).collect();
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "=")]);
++}
++
++#[test]
++fn lint_with_variables_still_applies_value_independent_rules() {
++    let parsed = frontend::parse_to_ir(
++        schema(),
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) } }"#,
++    )
++    .expect("query failed to parse");
++    let variables: BTreeMap<Arc<str>, FieldValue> = BTreeMap::new();
++    let found: Vec<Diag> = lint_with_variables(&parsed, &variables).iter().map(project).collect();
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "!=")]);
++}
++
++#[test]
++fn distinct_equality_values_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "=", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(3)), ("b", FieldValue::Int64(4))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "=")]);
++}
++
++#[test]
++fn identical_equality_values_redundant() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "=", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(3)), ("b", FieldValue::Int64(3))],
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", "=", "=")]);
++}
++
++#[test]
++fn equality_value_outside_bound_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "<", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(9)), ("b", FieldValue::Int64(5))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "<")]);
++}
++
++#[test]
++fn equality_value_within_bound_makes_bound_redundant() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "<", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(2)), ("b", FieldValue::Int64(5))],
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", "=", "<")]);
++}
++
++#[test]
++fn equality_value_not_in_one_of_list_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: "=", value: ["$n"]) @filter(op: "one_of", value: ["$xs"]) @output } }"#,
++        &[
++            ("n", FieldValue::String("central".into())),
++            (
++                "xs",
++                FieldValue::List(
++                    vec![FieldValue::String("east".into()), FieldValue::String("west".into())]
++                        .into(),
++                ),
++            ),
++        ],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "=", "one_of")]);
++}
++
++#[test]
++fn equality_value_failing_prefix_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: "=", value: ["$n"]) @filter(op: "has_prefix", value: ["$p"]) @output } }"#,
++        &[
++            ("n", FieldValue::String("central".into())),
++            ("p", FieldValue::String("we".into())),
++        ],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "=", "has_prefix")]);
++}
++
++#[test]
++fn disjoint_one_of_lists_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: "one_of", value: ["$xs"]) @filter(op: "one_of", value: ["$ys"]) @output } }"#,
++        &[
++            ("xs", FieldValue::List(vec![FieldValue::String("east".into())].into())),
++            ("ys", FieldValue::List(vec![FieldValue::String("west".into())].into())),
++        ],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "one_of", "one_of")]);
++}
++
++#[test]
++fn partially_overlapping_one_of_lists_not_reported() {
++    value_lint_ok(
++        r#"{ Library { name @filter(op: "one_of", value: ["$xs"]) @filter(op: "one_of", value: ["$ys"]) @output } }"#,
++        &[
++            (
++                "xs",
++                FieldValue::List(
++                    vec![FieldValue::String("east".into()), FieldValue::String("west".into())]
++                        .into(),
++                ),
++            ),
++            (
++                "ys",
++                FieldValue::List(
++                    vec![FieldValue::String("west".into()), FieldValue::String("north".into())]
++                        .into(),
++                ),
++            ),
++        ],
++    );
++}
++
++#[test]
++fn crossed_bounds_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$low"]) @filter(op: "<", value: ["$high"]) } }"#,
++        &[("low", FieldValue::Int64(10)), ("high", FieldValue::Int64(4))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", ">", "<")]);
++}
++
++#[test]
++fn integer_bounds_with_no_integer_between_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$low"]) @filter(op: "<", value: ["$high"]) } }"#,
++        &[("low", FieldValue::Int64(4)), ("high", FieldValue::Int64(5))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", ">", "<")]);
++}
++
++#[test]
++fn integer_bounds_with_one_integer_between_not_reported() {
++    value_lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$low"]) @filter(op: "<", value: ["$high"]) } }"#,
++        &[("low", FieldValue::Int64(4)), ("high", FieldValue::Int64(6))],
++    );
++}
++
++#[test]
++fn string_bounds_remain_dense() {
++    value_lint_ok(
++        r#"{ Library { name @filter(op: ">", value: ["$low"]) @filter(op: "<", value: ["$high"]) @output } }"#,
++        &[
++            ("low", FieldValue::String("a".into())),
++            ("high", FieldValue::String("b".into())),
++        ],
++    );
++}
++
++#[test]
++fn equal_strict_bounds_unsatisfiable_for_dense_types() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: ">", value: ["$low"]) @filter(op: "<", value: ["$high"]) @output } }"#,
++        &[
++            ("low", FieldValue::String("m".into())),
++            ("high", FieldValue::String("m".into())),
++        ],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", ">", "<")]);
++}
++
++#[test]
++fn inclusive_bounds_meeting_at_value_not_reported() {
++    value_lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: ">=", value: ["$low"]) @filter(op: "<=", value: ["$high"]) } }"#,
++        &[("low", FieldValue::Int64(5)), ("high", FieldValue::Int64(5))],
++    );
++}
++
++#[test]
++fn inclusive_bound_meeting_strict_bound_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: ">=", value: ["$low"]) @filter(op: "<", value: ["$high"]) } }"#,
++        &[("low", FieldValue::Int64(5)), ("high", FieldValue::Int64(5))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", ">=", "<")]);
++}
++
++#[test]
++fn empty_one_of_list_reported_alone() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: "one_of", value: ["$xs"]) @output } }"#,
++        &[("xs", FieldValue::List(vec![].into()))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "name", "one_of", "one_of")]);
++}
++
++#[test]
++fn null_operand_on_ordering_reported_alone() {
++    let found = value_diags(
++        r#"{ Library { name @output established @filter(op: "<", value: ["$a"]) } }"#,
++        &[("a", FieldValue::Null)],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", "<", "<")]);
++}
++
++#[test]
++fn always_empty_filter_excluded_from_pair_analysis() {
++    let found = value_diags(
++        r#"{ Library { name @output established @filter(op: "<", value: ["$a"]) @filter(op: ">", value: ["$a"]) } }"#,
++        &[("a", FieldValue::Null)],
++    );
++    assert_eq!(
++        found,
++        vec![
++            unsatisfiable(1, "established", "<", "<"),
++            unsatisfiable(1, "established", ">", ">"),
++        ]
++    );
++}
++
++#[test]
++fn unsupplied_variables_fall_back_to_symbolic_rules() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "!=", value: ["$a"]) @filter(op: "<", value: ["$b"]) } }"#,
++        &[],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "!=")]);
++}
++
++#[test]
++fn value_rules_do_not_duplicate_symbolic_diagnostics() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "<", value: ["$a"]) } }"#,
++        &[("a", FieldValue::Int64(3))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "shelfCount", "=", "<")]);
++}
++
++#[test]
++fn tag_operands_ignore_variable_values() {
++    let found = value_diags(
++        r#"{ Library { name @output branch { capacity @tag(name: "c") } annex { capacity @filter(op: "=", value: ["%c"]) @filter(op: "=", value: ["$a"]) @output } } }"#,
++        &[("a", FieldValue::Int64(3))],
++    );
++    assert_eq!(found, vec![]);
++}
++
++#[test]
++fn lint_without_variables_skips_value_rules() {
++    lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: "=", value: ["$a"]) @filter(op: "=", value: ["$b"]) } }"#,
++    );
++}
++
++#[test]
++fn tighter_upper_bound_dominates_looser() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "<", value: ["$a"]) @filter(op: "<", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(3)), ("b", FieldValue::Int64(9))],
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", "<", "<")]);
++}
++
++#[test]
++fn tighter_lower_bound_dominates_looser() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$a"]) @filter(op: ">=", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(9)), ("b", FieldValue::Int64(5))],
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", ">", ">=")]);
++}
++
++#[test]
++fn equal_bound_values_strict_dominates_inclusive() {
++    let found = value_diags(
++        r#"{ Library { name @output shelfCount @filter(op: "<", value: ["$a"]) @filter(op: "<=", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(5)), ("b", FieldValue::Int64(5))],
++    );
++    assert_eq!(found, vec![redundant(1, "shelfCount", "<", "<=")]);
++}
++
++#[test]
++fn opposite_side_bounds_not_dominated() {
++    value_lint_ok(
++        r#"{ Library { name @output shelfCount @filter(op: ">", value: ["$a"]) @filter(op: "<", value: ["$b"]) } }"#,
++        &[("a", FieldValue::Int64(2)), ("b", FieldValue::Int64(9))],
++    );
++}
++
++#[test]
++fn one_of_subset_dominates_superset() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: "one_of", value: ["$xs"]) @filter(op: "one_of", value: ["$ys"]) @output } }"#,
++        &[
++            ("xs", FieldValue::List(vec![FieldValue::String("east".into())].into())),
++            (
++                "ys",
++                FieldValue::List(
++                    vec![FieldValue::String("east".into()), FieldValue::String("west".into())]
++                        .into(),
++                ),
++            ),
++        ],
++    );
++    assert_eq!(found, vec![redundant(1, "name", "one_of", "one_of")]);
++}
++
++#[test]
++fn longer_prefix_dominates_its_own_prefix() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: "has_prefix", value: ["$long"]) @filter(op: "has_prefix", value: ["$short"]) @output } }"#,
++        &[
++            ("long", FieldValue::String("abc".into())),
++            ("short", FieldValue::String("ab".into())),
++        ],
++    );
++    assert_eq!(found, vec![redundant(1, "name", "has_prefix", "has_prefix")]);
++}
++
++#[test]
++fn conflicting_prefixes_without_extension_not_reported() {
++    value_lint_ok(
++        r#"{ Library { name @filter(op: "has_prefix", value: ["$a"]) @filter(op: "has_prefix", value: ["$b"]) @output } }"#,
++        &[
++            ("a", FieldValue::String("abc".into())),
++            ("b", FieldValue::String("xy".into())),
++        ],
++    );
++}
++
++#[test]
++fn longer_substring_dominates_contained_substring() {
++    let found = value_diags(
++        r#"{ Library { name @filter(op: "has_substring", value: ["$long"]) @filter(op: "has_substring", value: ["$short"]) @output } }"#,
++        &[
++            ("long", FieldValue::String("abc".into())),
++            ("short", FieldValue::String("b".into())),
++        ],
++    );
++    assert_eq!(found, vec![redundant(1, "name", "has_substring", "has_substring")]);
++}
++
++#[test]
++fn equality_to_null_with_is_null_redundant() {
++    let found = value_diags(
++        r#"{ Library { name @output established @filter(op: "=", value: ["$a"]) @filter(op: "is_null") } }"#,
++        &[("a", FieldValue::Null)],
++    );
++    assert_eq!(found, vec![redundant(1, "established", "=", "is_null")]);
++}
++
++#[test]
++fn equality_to_value_with_is_null_unsatisfiable() {
++    let found = value_diags(
++        r#"{ Library { name @output established @filter(op: "=", value: ["$a"]) @filter(op: "is_null") } }"#,
++        &[("a", FieldValue::Int64(3))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", "=", "is_null")]);
++}
++
++#[test]
++fn contains_with_null_operand_is_satisfiable_for_nullable_element_list() {
++    value_lint_ok(
++        r#"{ Library { name @output nullableTags @filter(op: "contains", value: ["$t"]) } }"#,
++        &[("t", FieldValue::Null)],
++    );
++}
++
++#[test]
++fn ordering_with_null_operand_still_reported_alone() {
++    let found = value_diags(
++        r#"{ Library { name @output established @filter(op: ">=", value: ["$a"]) } }"#,
++        &[("a", FieldValue::Null)],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "established", ">=", ">=")]);
++}
++
++#[test]
++fn is_null_with_contains_still_unsatisfiable_under_values() {
++    let found = value_diags(
++        r#"{ Library { name @output topics @filter(op: "is_null") @filter(op: "contains", value: ["$t"]) } }"#,
++        &[("t", FieldValue::String("x".into()))],
++    );
++    assert_eq!(found, vec![unsatisfiable(1, "topics", "is_null", "contains")]);
++}

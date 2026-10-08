@@ -1,0 +1,343 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..f66279a
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,94 @@
++#!/usr/bin/env bash
++set -uo pipefail
++export PATH="/root/.cargo/bin:$PATH"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++run_and_produce_junit() {
++    local output_path="$1"; shift
++    local test_output exit_code=0
++    test_output=$("$@" 2>&1) || exit_code=$?
++    echo "$test_output"
++    local passed=0 failed=0 testcases=""
++    while IFS= read -r line; do
++        if [[ "$line" =~ ^test\ (.+)\ \.\.\.\ ok ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\" />"$'\n'
++            ((passed++)) || true
++        elif [[ "$line" =~ ^test\ (.+)\ \.\.\.\ FAILED ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\"><failure message=\"test failed\"/></testcase>"$'\n'
++            ((failed++)) || true
++        fi
++    done <<< "$test_output"
++
++    if [ -n "$output_path" ]; then
++        mkdir -p "$(dirname "$output_path")"
++        cat > "$output_path" <<XMLEOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++  <testsuite name="cargo-test" tests="$((passed + failed))" failures="${failed}" errors="0">
++${testcases}  </testsuite>
++</testsuites>
++XMLEOF
++    fi
++    return $exit_code
++}
++
++emit_synthetic_failures() {
++    local output_path="$1"
++    if [ -z "$output_path" ]; then
++        return 0
++    fi
++    python3 -c '
++import sys
++tests = [
++  "exported_tag_filters_a_descendant_with_one_of",
++  "exported_tag_reaches_a_deep_descendant",
++  "exported_tag_excludes_when_value_absent_from_list",
++  "exported_tag_usable_by_a_later_sibling_edge",
++  "exported_tag_is_the_full_list_in_element_order",
++  "two_tags_from_one_fold_export_independently",
++  "two_separate_folds_export_separate_lists",
++  "empty_fold_exports_empty_list",
++  "tag_used_on_the_folds_own_source_vertex_is_rejected",
++  "tag_used_in_a_parallel_fold_is_rejected",
++  "exported_list_tag_with_scalar_operator_is_a_type_error",
++  "unused_exported_candidate_does_not_change_results",
++  "outer_tag_used_inside_fold_still_works",
++  "exported_tag_distinguishes_membership_precisely",
++  "same_exported_tag_used_in_two_descendant_filters",
++]
++with open(sys.argv[1], "w") as f:
++    f.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n")
++    f.write(f"  <testsuite name=\"cargo-test\" tests=\"{len(tests)}\" failures=\"{len(tests)}\" errors=\"0\">\n")
++    for t in tests:
++        f.write(f"    <testcase classname=\"cargo-test\" name=\"{t}\"><failure message=\"solution not applied\"/></testcase>\n")
++    f.write("  </testsuite>\n</testsuites>\n")
++' "$output_path"
++}
++
++case "$MODE" in
++  base)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --features __private --lib
++    ;;
++  new)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --features __private --test exported_fold_tags_7d4e2a
++    ec=$?
++    if [ -n "$OUTPUT_PATH" ] && { [ ! -f "$OUTPUT_PATH" ] || ! grep -q '<testcase' "$OUTPUT_PATH"; }; then
++        emit_synthetic_failures "$OUTPUT_PATH"
++        ec=1
++    fi
++    exit $ec
++    ;;
++esac
+diff --git a/trustfall_core/tests/exported_fold_tags_7d4e2a.rs b/trustfall_core/tests/exported_fold_tags_7d4e2a.rs
+new file mode 100644
+index 0000000..d9dbe6c
+--- /dev/null
++++ b/trustfall_core/tests/exported_fold_tags_7d4e2a.rs
+@@ -0,0 +1,237 @@
++use std::collections::BTreeMap;
++use std::sync::Arc;
++
++use trustfall_core::{
++    frontend::parse,
++    interpreter::execution::interpret_ir,
++    ir::FieldValue,
++    numbers_interpreter::NumbersAdapter,
++};
++
++fn results(query: &str, args: &[(&str, FieldValue)]) -> Vec<BTreeMap<Arc<str>, FieldValue>> {
++    let adapter = Arc::new(NumbersAdapter::new());
++    let parsed = parse(adapter.schema(), query).expect("query should parse");
++    let arguments: Arc<BTreeMap<Arc<str>, FieldValue>> =
++        Arc::new(args.iter().map(|(k, v)| (Arc::from(*k), v.clone())).collect());
++    interpret_ir(adapter, parsed, arguments).expect("query should execute").collect()
++}
++
++fn parse_error(query: &str) -> String {
++    let adapter = NumbersAdapter::new();
++    format!("{:?}", parse(adapter.schema(), query).err().expect("query should fail to parse"))
++}
++
++fn int_list(values: &[i64]) -> FieldValue {
++    FieldValue::List(values.iter().map(|v| FieldValue::Int64(*v)).collect::<Vec<_>>().into())
++}
++
++fn col(rows: &[BTreeMap<Arc<str>, FieldValue>], name: &str) -> Vec<FieldValue> {
++    rows.iter().map(|r| r.get(name).cloned().unwrap()).collect()
++}
++
++// ---- basic single-level export ----
++
++#[test]
++fn exported_tag_filters_a_descendant_with_one_of() {
++    // 6's prime factors are [2, 3]; its divisors are [1, 2, 3, 6]. Keeping the
++    // divisors that are in the prime-factor list yields 2 and 3.
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            divisor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "d") }
++        } } }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "d"), vec![FieldValue::Int64(2), FieldValue::Int64(3)]);
++}
++
++#[test]
++fn exported_tag_reaches_a_deep_descendant() {
++    // 4's prime factors are [2]; 4 -> predecessor -> predecessor is 2, which is in [2].
++    let rows = results(
++        r#"{ Number(min: 4, max: 4) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            predecessor { predecessor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "r") } }
++        } } }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "r"), vec![FieldValue::Int64(2)]);
++}
++
++#[test]
++fn exported_tag_excludes_when_value_absent_from_list() {
++    // 6 -> predecessor is 5, which is not a prime factor of 6, so no row survives.
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            predecessor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "r") }
++        } } }"#,
++        &[],
++    );
++    assert!(rows.is_empty());
++}
++
++#[test]
++fn exported_tag_usable_by_a_later_sibling_edge() {
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            successor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "s") }
++        } } }"#,
++        &[],
++    );
++    // 6's successor is 7, not in [2, 3].
++    assert!(rows.is_empty());
++}
++
++// ---- list/collection semantics ----
++
++#[test]
++fn exported_tag_is_the_full_list_in_element_order() {
++    // Compare a sibling list output of the same property against what the tag filters.
++    let rows = results(
++        r#"{ Number(min: 12, max: 12) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") @output(name: "factors") }
++            divisor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "d") }
++        } } }"#,
++        &[],
++    );
++    // 12's prime factors [2, 3] are exported as the list and also output as `factors`.
++    assert_eq!(rows[0].get("factors").unwrap(), &int_list(&[2, 3]));
++    assert_eq!(col(&rows, "d"), vec![FieldValue::Int64(2), FieldValue::Int64(3)]);
++}
++
++#[test]
++fn two_tags_from_one_fold_export_independently() {
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "a") value @tag(name: "b") }
++            divisor { value @filter(op: "one_of", value: ["%a"]) @filter(op: "one_of", value: ["%b"]) @output(name: "d") }
++        } } }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "d"), vec![FieldValue::Int64(2), FieldValue::Int64(3)]);
++}
++
++#[test]
++fn two_separate_folds_export_separate_lists() {
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "p") }
++            divisor @fold { value @tag(name: "q") }
++            successor { value @filter(op: "one_of", value: ["%p"]) @output(name: "s") }
++            predecessor { value @filter(op: "one_of", value: ["%q"]) @output(name: "r") }
++        } } }"#,
++        &[],
++    );
++    // 6's successor 7 not in primes [2,3]; 6's predecessor 5 not in divisors [1,2,3,6].
++    assert!(rows.is_empty());
++}
++
++// ---- empty fold ----
++
++#[test]
++fn empty_fold_exports_empty_list() {
++    // No divisor of 6 is negative, so the fold is empty and the tag is [];
++    // filtering 5 (the predecessor) against [] keeps nothing.
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            divisor @fold { value @filter(op: "<", value: ["$zero"]) @tag(name: "none") }
++            predecessor { value @filter(op: "one_of", value: ["%none"]) @output(name: "r") }
++        } } }"#,
++        &[("zero", FieldValue::Int64(0))],
++    );
++    assert!(rows.is_empty());
++}
++
++// ---- still-rejected uses ----
++
++#[test]
++fn tag_used_on_the_folds_own_source_vertex_is_rejected() {
++    let err = parse_error(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            value @filter(op: "one_of", value: ["%primes"]) @output(name: "r")
++        } } }"#,
++    );
++    assert!(err.contains("TagUsedBeforeDefinition"), "{err}");
++}
++
++#[test]
++fn tag_used_in_a_parallel_fold_is_rejected() {
++    let err = parse_error(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            divisor @fold { value @filter(op: "one_of", value: ["%primes"]) @output(name: "d") }
++        } } }"#,
++    );
++    assert!(err.contains("TagUsedOutsideItsFoldedSubquery"), "{err}");
++}
++
++#[test]
++fn exported_list_tag_with_scalar_operator_is_a_type_error() {
++    let err = parse_error(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            successor { value @filter(op: ">", value: ["%primes"]) @output(name: "s") }
++        } } }"#,
++    );
++    assert!(err.contains("TypeMismatchBetweenFilterSubjectAndArgument"), "{err}");
++}
++
++#[test]
++fn unused_exported_candidate_does_not_change_results() {
++    // A fold-internal tag used only inside its own fold behaves exactly as before.
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            divisor @fold {
++                value @tag(name: "self")
++                successor { value @filter(op: ">", value: ["%self"]) @output(name: "s") }
++            }
++        } } }"#,
++        &[],
++    );
++    assert_eq!(rows.len(), 1);
++}
++
++// ---- existing imported-tag direction is unaffected ----
++
++#[test]
++fn outer_tag_used_inside_fold_still_works() {
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            value @tag(name: "six")
++            divisor @fold { value @filter(op: "<", value: ["%six"]) @output(name: "d") }
++        } } }"#,
++        &[],
++    );
++    // divisors of 6 less than 6 are [1, 2, 3].
++    assert_eq!(rows[0].get("d").unwrap(), &int_list(&[1, 2, 3]));
++}
++
++#[test]
++fn exported_tag_distinguishes_membership_precisely() {
++    // 12's divisors are [1,2,3,4,6,12]; prime factors [2,3]. Only 2 and 3 are in both.
++    let rows = results(
++        r#"{ Number(min: 12, max: 12) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            divisor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "d") }
++        } } }"#,
++        &[],
++    );
++    assert_eq!(col(&rows, "d"), vec![FieldValue::Int64(2), FieldValue::Int64(3)]);
++}
++
++#[test]
++fn same_exported_tag_used_in_two_descendant_filters() {
++    let rows = results(
++        r#"{ Number(min: 6, max: 6) { ... on Composite {
++            primeFactor @fold { value @tag(name: "primes") }
++            divisor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "d") }
++            successor { value @filter(op: "one_of", value: ["%primes"]) @output(name: "s") }
++        } } }"#,
++        &[],
++    );
++    // successor 7 not in [2,3] -> the whole row is dropped, so no divisors either.
++    assert!(rows.is_empty());
++}

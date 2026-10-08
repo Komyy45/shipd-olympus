@@ -1,0 +1,2506 @@
+diff --git a/parsing/csv/options_test.go b/parsing/csv/options_test.go
+new file mode 100644
+index 0000000..74a852f
+--- /dev/null
++++ b/parsing/csv/options_test.go
+@@ -0,0 +1,2465 @@
++//go:build csvoptions
++
++package csv
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/tomwright/dasel/v3/model"
++	"github.com/tomwright/dasel/v3/parsing"
++)
++
++func TestReadSemicolonSeparator(t *testing.T) {
++	input := "name;age;city\nAlice;30;NYC\nBob;25;LA"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": ";"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if result.Type() != model.TypeSlice {
++		t.Fatalf("expected slice, got %s", result.Type())
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows, got %d", sliceLen)
++	}
++}
++
++func TestReadTabSeparator(t *testing.T) {
++	input := "name\tage\tcity\nAlice\t30\tNYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": "\t"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	nameVal, _ := firstRow.GetMapKey("name")
++	nameStr, _ := nameVal.StringValue()
++	if nameStr != "Alice" {
++		t.Fatalf("expected name 'Alice', got %q", nameStr)
++	}
++}
++
++func TestReadPipeSeparator(t *testing.T) {
++	input := "name|age|city\nAlice|30|NYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": "|"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	cityVal, _ := firstRow.GetMapKey("city")
++	cityStr, _ := cityVal.StringValue()
++	if cityStr != "NYC" {
++		t.Fatalf("expected city 'NYC', got %q", cityStr)
++	}
++}
++
++func TestReadHeaderFalse(t *testing.T) {
++	input := "Alice,30,NYC\nBob,25,LA"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-header": "false"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	keySet := make(map[string]bool)
++	for _, k := range keys {
++		keySet[k] = true
++	}
++	if !keySet["0"] || !keySet["1"] || !keySet["2"] {
++		t.Fatalf("expected keys to include 0,1,2, got %v", keys)
++	}
++}
++
++func TestReadHeaderFalsePreservesAllRows(t *testing.T) {
++	input := "name,age,city\nAlice,30,NYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-header": "false"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows (header treated as data), got %d", sliceLen)
++	}
++}
++
++func TestReadCommentLines(t *testing.T) {
++	input := "# This is a comment\nname,age\n# Another comment\nAlice,30"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-comment": "#"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row (comments skipped), got %d", sliceLen)
++	}
++}
++
++func TestReadCommentBeforeHeader(t *testing.T) {
++	input := "# Header comment\nname,age\nAlice,30\nBob,25"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-comment": "#"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 data rows, got %d", sliceLen)
++	}
++}
++
++func TestReadNullValue(t *testing.T) {
++	input := "name,age\nAlice,NA\nBob,25"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-null": "NA"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	ageVal, _ := firstRow.GetMapKey("age")
++	if !ageVal.IsNull() {
++		t.Fatalf("expected null for NA value, got %s", ageVal.Type())
++	}
++}
++
++func TestReadNullValueEmpty(t *testing.T) {
++	input := "name,age\nAlice,\nBob,25"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-null": ""}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	ageVal, _ := firstRow.GetMapKey("age")
++	if !ageVal.IsNull() {
++		t.Fatalf("expected null for empty value, got %s", ageVal.Type())
++	}
++}
++
++func TestReadStrictModeExtraColumns(t *testing.T) {
++	input := "name,age\nAlice,30,extra"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-strict": "true"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = reader.Read([]byte(input))
++	if err == nil {
++		t.Fatal("expected error for ragged row")
++	}
++}
++
++func TestReadStrictModeFewerColumns(t *testing.T) {
++	input := "name,age,city\nAlice,30"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-strict": "true"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = reader.Read([]byte(input))
++	if err == nil {
++		t.Fatal("expected error for ragged row")
++	}
++}
++
++func TestReadNonStrictPadsShortRows(t *testing.T) {
++	input := "name,age,city\nAlice,30"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-strict": "false"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	cityVal, _ := firstRow.GetMapKey("city")
++	if !cityVal.IsNull() {
++		t.Fatalf("expected null for padded value, got %s", cityVal.Type())
++	}
++}
++
++func TestReadNonStrictPadsWithCustomNull(t *testing.T) {
++	input := "name,age,city\nAlice,30"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-strict": "false", "csv-null": "NA"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	cityVal, _ := firstRow.GetMapKey("city")
++	if !cityVal.IsNull() {
++		t.Fatalf("expected null for padded value even with custom csv-null, got %s", cityVal.Type())
++	}
++}
++
++func TestReadAutoDetectSemicolon(t *testing.T) {
++	input := "name;age;city\nAlice;30;NYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("expected 3 columns from semicolon detection, got %d", len(keys))
++	}
++}
++
++func TestReadAutoDetectTab(t *testing.T) {
++	input := "name\tage\tcity\nAlice\t30\tNYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("expected 3 columns from tab detection, got %d", len(keys))
++	}
++}
++
++func TestReadAutoDetectPipe(t *testing.T) {
++	input := "name|age|city\nAlice|30|NYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("expected 3 columns from pipe detection, got %d", len(keys))
++	}
++}
++
++func TestReadAutoDetectCommaPriority(t *testing.T) {
++	input := "name,age;extra\nAlice,30;data"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 2 {
++		t.Fatalf("expected 2 columns (comma priority over semicolon), got %d", len(keys))
++	}
++}
++
++func TestReadCRLFNormalization(t *testing.T) {
++	input := "name,age\r\nAlice,30\r\nBob,25"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows after CRLF normalization, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	nameVal, _ := firstRow.GetMapKey("name")
++	nameStr, _ := nameVal.StringValue()
++	if nameStr != "Alice" {
++		t.Fatalf("expected name 'Alice', got %q", nameStr)
++	}
++}
++
++func TestReadEscapeBackslash(t *testing.T) {
++	input := "name,quote\nAlice,\"She said \\\"hello\\\"\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-escape": "backslash"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	quoteVal, _ := firstRow.GetMapKey("quote")
++	strVal, _ := quoteVal.StringValue()
++	if strVal != "She said \"hello\"" {
++		t.Fatalf("expected unescaped quotes, got %q", strVal)
++	}
++}
++
++func TestReadEscapeDouble(t *testing.T) {
++	input := "name,quote\nAlice,\"She said \"\"hello\"\"\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-escape": "double"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	quoteVal, _ := firstRow.GetMapKey("quote")
++	strVal, _ := quoteVal.StringValue()
++	if strVal != "She said \"hello\"" {
++		t.Fatalf("expected unescaped quotes, got %q", strVal)
++	}
++}
++
++func TestWriteSemicolonSeparator(t *testing.T) {
++	data := createTestData()
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-separator": ";"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(result)), "\n")
++	if len(lines) < 2 {
++		t.Fatalf("expected at least 2 lines, got %d", len(lines))
++	}
++	for _, line := range lines {
++		if !strings.Contains(line, ";") {
++			t.Fatalf("expected every line to use semicolon separator, got: %q", line)
++		}
++		if strings.Contains(line, ",") {
++			t.Fatalf("expected no commas when separator is semicolon, got: %q", line)
++		}
++	}
++}
++
++func TestWriteHeaderFalse(t *testing.T) {
++	data := createTestData()
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-header": "false"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(result)), "\n")
++	if len(lines) != 2 {
++		t.Fatalf("expected 2 lines (no header), got %d", len(lines))
++	}
++	if strings.Contains(lines[0], "name") {
++		t.Fatal("header should not be written when csv-header=false")
++	}
++}
++
++func TestWriteQuoteAlways(t *testing.T) {
++	data := createTestData()
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "always"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	output := string(result)
++	lines := strings.Split(strings.TrimSpace(output), "\n")
++	if len(lines) < 3 {
++		t.Fatalf("expected at least 3 lines (header + 2 data rows), got %d", len(lines))
++	}
++	for i, line := range lines {
++		for _, field := range strings.Split(line, ",") {
++			field = strings.TrimSpace(field)
++			if !strings.HasPrefix(field, "\"") || !strings.HasSuffix(field, "\"") {
++				t.Fatalf("line %d: expected every field quoted, got unquoted field %q in line %q", i, field, line)
++			}
++		}
++	}
++}
++
++func TestWriteQuoteMinimal(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("name", model.NewStringValue("Alice,Bob"))
++	row.SetMapKey("age", model.NewStringValue("30"))
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "minimal"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	output := string(result)
++	if !strings.Contains(output, "\"Alice,Bob\"") {
++		t.Fatalf("expected field with comma to be quoted, got: %s", output)
++	}
++}
++
++func TestWriteQuoteMinimalNewline(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("text", model.NewStringValue("line1\nline2"))
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "minimal"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	output := string(result)
++	if !strings.Contains(output, "\"line1\nline2\"") {
++		t.Fatalf("expected field with newline to be quoted, got: %s", output)
++	}
++}
++
++func TestWriteQuoteMinimalQuoteChar(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("text", model.NewStringValue("say \"hello\""))
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "minimal"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	output := string(result)
++	if !strings.Contains(output, "\"say \"\"") {
++		t.Fatalf("expected field with embedded quotes to be quoted and escaped, got: %s", output)
++	}
++}
++
++func TestWriteQuoteNeverError(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("name", model.NewStringValue("Alice,Bob"))
++	row.SetMapKey("age", model.NewStringValue("30"))
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "never"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = writer.Write(data)
++	if err == nil {
++		t.Fatal("expected error for field containing separator with quote=never")
++	}
++}
++
++func TestWriteQuoteNeverNewlineError(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("name", model.NewStringValue("Alice\nBob"))
++	row.SetMapKey("age", model.NewStringValue("30"))
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "never"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = writer.Write(data)
++	if err == nil {
++		t.Fatal("expected error for field containing newline with quote=never")
++	}
++}
++
++func TestWriteNullValue(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("name", model.NewStringValue("Alice"))
++	row.SetMapKey("age", model.NewNullValue())
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-null": "NA"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(result)), "\n")
++	if len(lines) != 2 {
++		t.Fatalf("expected 2 lines, got %d", len(lines))
++	}
++	if lines[1] != "Alice,NA" {
++		t.Fatalf("expected data line 'Alice,NA', got %q", lines[1])
++	}
++}
++
++func TestWriteEscapeBackslash(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("quote", model.NewStringValue("She said \"hello\""))
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-escape": "backslash", "csv-quote": "always"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(result)), "\n")
++	if len(lines) != 2 {
++		t.Fatalf("expected 2 lines, got %d", len(lines))
++	}
++	expected := `"She said \"hello\""`
++	if lines[1] != expected {
++		t.Fatalf("expected data line %s, got %q", expected, lines[1])
++	}
++}
++
++func TestWriteEscapeDouble(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("quote", model.NewStringValue("She said \"hello\""))
++	data := model.NewSliceValue()
++	data.Append(row)
++	
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-escape": "double", "csv-quote": "always"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(result)), "\n")
++	if len(lines) != 2 {
++		t.Fatalf("expected 2 lines, got %d", len(lines))
++	}
++	expected := `"She said ""hello"""`
++	if lines[1] != expected {
++		t.Fatalf("expected data line %s, got %q", expected, lines[1])
++	}
++}
++
++func TestRoundTripWithSemicolon(t *testing.T) {
++	input := "name;age\nAlice;30\nBob;25"
++	opts := map[string]string{"csv-separator": ";"}
++	
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected reader error: %v", err)
++	}
++	data, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("read error: %v", err)
++	}
++	
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected writer error: %v", err)
++	}
++	output, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("write error: %v", err)
++	}
++	
++	if strings.TrimSpace(string(output)) != strings.TrimSpace(input) {
++		t.Fatalf("round trip failed:\ninput:  %q\noutput: %q", input, string(output))
++	}
++}
++
++func TestRoundTripWithNullValue(t *testing.T) {
++	input := "name,age\nAlice,NA\nBob,25"
++	opts := map[string]string{"csv-null": "NA"}
++	
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected reader error: %v", err)
++	}
++	data, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("read error: %v", err)
++	}
++	
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected writer error: %v", err)
++	}
++	output, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("write error: %v", err)
++	}
++	
++	if strings.TrimSpace(string(output)) != strings.TrimSpace(input) {
++		t.Fatalf("round trip failed:\ninput:  %q\noutput: %q", input, string(output))
++	}
++}
++
++func TestRoundTripHeaderFalse(t *testing.T) {
++	input := "Alice,30\nBob,25"
++	opts := map[string]string{"csv-header": "false"}
++	
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected reader error: %v", err)
++	}
++	data, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("read error: %v", err)
++	}
++	
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected writer error: %v", err)
++	}
++	output, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("write error: %v", err)
++	}
++	
++	if strings.TrimSpace(string(output)) != strings.TrimSpace(input) {
++		t.Fatalf("round trip failed:\ninput:  %q\noutput: %q", input, string(output))
++	}
++}
++
++func TestInvalidSeparatorLength(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": "ab"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for multi-character separator")
++	}
++}
++
++func TestInvalidQuoteMode(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-quote": "invalid"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid quote mode")
++	}
++}
++
++func TestInvalidEscapeMode(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-escape": "invalid"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid escape mode")
++	}
++}
++
++func TestInvalidSeparatorLengthWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-separator": "ab"}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error for multi-character separator in writer")
++	}
++}
++
++func TestInvalidQuoteModeWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "invalid"}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid quote mode in writer")
++	}
++}
++
++func TestInvalidEscapeModeWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-escape": "invalid"}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid escape mode in writer")
++	}
++}
++
++func TestInvalidCommentLength(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-comment": "##"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for multi-character comment")
++	}
++}
++
++func TestInvalidHeaderValueReader(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-header": "invalid"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid csv-header value in reader")
++	}
++}
++
++func TestInvalidHeaderValueWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-header": "invalid"}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid csv-header value in writer")
++	}
++}
++
++func TestEmptyInput(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, _ := newCSVReader(opts)
++	result, err := reader.Read([]byte(""))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 0 {
++		t.Fatalf("expected 0 rows for empty input, got %d", sliceLen)
++	}
++}
++
++func TestEmptySliceWrite(t *testing.T) {
++	data := model.NewSliceValue()
++	opts := parsing.WriterOptions{Ext: map[string]string{}}
++	writer, _ := newCSVWriter(opts)
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(result) != 0 {
++		t.Fatalf("expected empty output for empty slice, got %q", string(result))
++	}
++}
++
++func TestAutoDetectDisabledWhenSeparatorExplicit(t *testing.T) {
++	input := "name;age;city\nAlice;30;NYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": ","}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 1 {
++		t.Fatalf("expected 1 column (comma separator, no auto-detect), got %d", len(keys))
++	}
++	if keys[0] != "name;age;city" {
++		t.Fatalf("expected entire line as single column when explicit comma separator used, got %q", keys[0])
++	}
++}
++
++func TestAutoDetectWithCommentLinesBeforeData(t *testing.T) {
++	input := "# This is a comment\n# Another comment\nname;age;city\nAlice;30;NYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-comment": "#"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("expected 3 columns (semicolon auto-detected after skipping comments), got %d", len(keys))
++	}
++}
++
++func TestReadSeparatorSupersedesDelimiter(t *testing.T) {
++	input := "name|age\nAlice|30"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": "|", "csv-delimiter": ";"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	nameVal, _ := firstRow.GetMapKey("name")
++	nameStr, _ := nameVal.StringValue()
++	if nameStr != "Alice" {
++		t.Fatalf("expected csv-separator to take precedence, got name %q", nameStr)
++	}
++}
++
++func TestWriteSeparatorSupersedesDelimiter(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("col", model.NewStringValue("val"))
++	data := model.NewSliceValue()
++	data.Append(row)
++
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-separator": "|", "csv-delimiter": ";"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	output := string(result)
++	if strings.Contains(output, ";") {
++		t.Fatalf("expected csv-separator to supersede csv-delimiter, got: %s", output)
++	}
++}
++
++func TestReadDefaultNullMapsEmptyFieldToNull(t *testing.T) {
++	input := "name,age\nAlice,\nBob,25"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	ageVal, _ := firstRow.GetMapKey("age")
++	if !ageVal.IsNull() {
++		t.Fatalf("expected default csv-null (empty string) to map unquoted empty field to null, got %s", ageVal.Type())
++	}
++}
++
++func createTestData() *model.Value {
++	row1 := model.NewMapValue()
++	row1.SetMapKey("name", model.NewStringValue("Alice"))
++	row1.SetMapKey("age", model.NewStringValue("30"))
++	
++	row2 := model.NewMapValue()
++	row2.SetMapKey("name", model.NewStringValue("Bob"))
++	row2.SetMapKey("age", model.NewStringValue("25"))
++	
++	data := model.NewSliceValue()
++	data.Append(row1)
++	data.Append(row2)
++	return data
++}
++
++func TestReadMultiLineQuotedField(t *testing.T) {
++	input := "name,bio\nAlice,\"line one\nline two\"\nBob,simple"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	bio, _ := firstRow.GetMapKey("bio")
++	bioStr, _ := bio.StringValue()
++	if bioStr != "line one\nline two" {
++		t.Fatalf("expected multi-line bio, got %q", bioStr)
++	}
++}
++
++func TestReadMultiLineQuotedFieldWithSeparator(t *testing.T) {
++	input := "name,address\nAlice,\"123 Main St\nApt 4, NYC\"\nBob,\"456 Oak Ave\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	addr, _ := firstRow.GetMapKey("address")
++	addrStr, _ := addr.StringValue()
++	if addrStr != "123 Main St\nApt 4, NYC" {
++		t.Fatalf("expected multi-line address with comma, got %q", addrStr)
++	}
++}
++
++func TestReadMultiLineQuotedFieldBackslashEscape(t *testing.T) {
++	input := "name,note\nAlice,\"has a \\\"quote\\\"\nand newline\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-escape": "backslash"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	note, _ := firstRow.GetMapKey("note")
++	noteStr, _ := note.StringValue()
++	expected := "has a \"quote\"\nand newline"
++	if noteStr != expected {
++		t.Fatalf("expected %q, got %q", expected, noteStr)
++	}
++}
++
++func TestReadMultiLineQuotedFieldDoubleEscape(t *testing.T) {
++	input := "name,note\nAlice,\"has a \"\"quote\"\"\nand newline\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	note, _ := firstRow.GetMapKey("note")
++	noteStr, _ := note.StringValue()
++	expected := "has a \"quote\"\nand newline"
++	if noteStr != expected {
++		t.Fatalf("expected %q, got %q", expected, noteStr)
++	}
++}
++
++func TestWriteMultiLineField(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("name", model.NewStringValue("Alice"))
++	row.SetMapKey("bio", model.NewStringValue("line one\nline two"))
++	data := model.NewSliceValue()
++	data.Append(row)
++	opts := parsing.WriterOptions{Ext: map[string]string{}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	output, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	outputStr := string(output)
++	if !strings.Contains(outputStr, "\"line one\nline two\"") {
++		t.Fatalf("expected multi-line field to be quoted, got %q", outputStr)
++	}
++}
++
++func TestRoundTripMultiLineField(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("name", model.NewStringValue("Alice"))
++	row.SetMapKey("bio", model.NewStringValue("line one\nline two"))
++	data := model.NewSliceValue()
++	data.Append(row)
++	opts := parsing.WriterOptions{Ext: map[string]string{}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	output, err := writer.Write(data)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	readerOpts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(readerOpts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(output)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	bio, _ := firstRow.GetMapKey("bio")
++	bioStr, _ := bio.StringValue()
++	if bioStr != "line one\nline two" {
++		t.Fatalf("expected multi-line roundtrip, got %q", bioStr)
++	}
++}
++
++func TestInvalidSeparatorQuoteChar(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": "\""}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for separator equal to quote character")
++	}
++}
++
++func TestInvalidSeparatorQuoteCharWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-separator": "\""}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error for separator equal to quote character")
++	}
++}
++
++func TestInvalidCommentEqualsSeparator(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-separator": ";", "csv-comment": ";"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error when comment equals separator")
++	}
++}
++
++func TestInvalidCommentEqualsSeparatorWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-separator": ";", "csv-comment": ";"}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error when comment equals separator")
++	}
++}
++
++
++
++func TestWriteQuoteNeverQuoteCharError(t *testing.T) {
++	row := model.NewMapValue()
++	row.SetMapKey("name", model.NewStringValue("Alice"))
++	row.SetMapKey("note", model.NewStringValue("she said \"hello\""))
++	data := model.NewSliceValue()
++	data.Append(row)
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-quote": "never"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = writer.Write(data)
++	if err == nil {
++		t.Fatal("expected error for field containing quote character in never mode")
++	}
++}
++
++func TestReadStrictMultiLineQuotedFieldError(t *testing.T) {
++	input := "name,bio\nAlice,\"line one\nline two\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-strict": "true"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = reader.Read([]byte(input))
++	if err == nil {
++		t.Fatal("expected error for multi-line quoted field in strict mode")
++	}
++}
++
++func TestReadStrictSingleLineQuotedFieldOk(t *testing.T) {
++	input := "name,bio\nAlice,\"just one line\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-strict": "true"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++}
++
++func TestWriteStrictRaggedRowsError(t *testing.T) {
++	row1 := model.NewMapValue()
++	row1.SetMapKey("name", model.NewStringValue("Alice"))
++	row1.SetMapKey("age", model.NewStringValue("30"))
++
++	row2 := model.NewMapValue()
++	row2.SetMapKey("name", model.NewStringValue("Bob"))
++	row2.SetMapKey("age", model.NewStringValue("25"))
++	row2.SetMapKey("city", model.NewStringValue("NYC"))
++
++	data := model.NewSliceValue()
++	data.Append(row1)
++	data.Append(row2)
++
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-strict": "true"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = writer.Write(data)
++	if err == nil {
++		t.Fatal("expected error for ragged rows in strict write mode")
++	}
++}
++
++
++func TestWriteStrictFewerColumnsError(t *testing.T) {
++	row1 := model.NewMapValue()
++	row1.SetMapKey("name", model.NewStringValue("Alice"))
++	row1.SetMapKey("age", model.NewStringValue("30"))
++	row1.SetMapKey("city", model.NewStringValue("NYC"))
++
++	row2 := model.NewMapValue()
++	row2.SetMapKey("name", model.NewStringValue("Bob"))
++
++	data := model.NewSliceValue()
++	data.Append(row1)
++	data.Append(row2)
++
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-strict": "true"}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = writer.Write(data)
++	if err == nil {
++		t.Fatal("expected error for fewer columns in strict write mode")
++	}
++}
++
++func TestReadCommentCharInsideQuotedField(t *testing.T) {
++	input := "name,value\n\"#not-a-comment\",42"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-comment": "#"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row (quoted field with # is not a comment), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "#not-a-comment" {
++		t.Fatalf("expected #not-a-comment, got %q", nameStr)
++	}
++}
++
++func TestReadCommentCharInsideQuotedFieldFirstColumn(t *testing.T) {
++	input := "val,name\n\"#data\",Alice\n#real comment\nBob,Carol"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-comment": "#"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows (comment line skipped, quoted # kept), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	val, _ := firstRow.GetMapKey("val")
++	valStr, _ := val.StringValue()
++	if valStr != "#data" {
++		t.Fatalf("expected #data, got %q", valStr)
++	}
++}
++
++
++
++func TestAutoDetectQuotedSemicolonsPicksComma(t *testing.T) {
++	input := "\"a;b\",c,d\ne,f,g"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 data row (header=true by default), got %d", sliceLen)
++	}
++}
++
++func TestReadWhitespaceAroundQuotedField(t *testing.T) {
++	input := "name,value\n  \"hello\"  ,world"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "hello" {
++		t.Fatalf("expected whitespace-trimmed quoted field 'hello', got %q", nameStr)
++	}
++}
++
++func TestReadWhitespaceAroundQuotedFieldPreservesInside(t *testing.T) {
++	input := "name,value\n\" hello \",world"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != " hello " {
++		t.Fatalf("expected whitespace inside quotes preserved ' hello ', got %q", nameStr)
++	}
++}
++
++func TestReadQuotedFieldNotTreatedAsNull(t *testing.T) {
++	input := "name,val\n\"NA\",data"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-null": "NA"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	if name.IsNull() {
++		t.Fatal("expected quoted \"NA\" to be a string, not null")
++	}
++	nameStr, _ := name.StringValue()
++	if nameStr != "NA" {
++		t.Fatalf("expected string \"NA\", got %q", nameStr)
++	}
++	val, _ := firstRow.GetMapKey("val")
++	valStr, _ := val.StringValue()
++	if valStr != "data" {
++		t.Fatalf("expected \"data\", got %q", valStr)
++	}
++}
++
++func TestReadQuotedFieldNotNullUnquotedFieldIsNull(t *testing.T) {
++	input := "a,b\n\"NA\",NA"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-null": "NA"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	a, _ := firstRow.GetMapKey("a")
++	if a.IsNull() {
++		t.Fatal("expected quoted \"NA\" to be string, not null")
++	}
++	aStr, _ := a.StringValue()
++	if aStr != "NA" {
++		t.Fatalf("expected string \"NA\", got %q", aStr)
++	}
++	b, _ := firstRow.GetMapKey("b")
++	if !b.IsNull() {
++		t.Fatal("expected unquoted NA to be null")
++	}
++}
++
++func TestReadCRLFInsideQuotedField(t *testing.T) {
++	input := "name,text\r\nAlice,\"line1\r\nline2\"\r\nBob,simple"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	text, _ := firstRow.GetMapKey("text")
++	textStr, _ := text.StringValue()
++	if textStr != "line1\nline2" {
++		t.Fatalf("expected CRLF inside quotes normalized to LF, got %q", textStr)
++	}
++}
++
++func TestReadNonStrictTruncatesExtraColumns(t *testing.T) {
++	input := "name,age\nAlice,30,extra,bonus"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 2 {
++		t.Fatalf("expected 2 columns (extra silently dropped), got %d", len(keys))
++	}
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "Alice" {
++		t.Fatalf("expected Alice, got %q", nameStr)
++	}
++}
++func TestInvalidStrictValueReader(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-strict": "invalid"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid csv-strict value in reader")
++	}
++}
++
++func TestInvalidStrictValueWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-strict": "invalid"}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error for invalid csv-strict value in writer")
++	}
++}
++
++func TestInvalidCommentLengthWriter(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{"csv-comment": "##"}}
++	_, err := newCSVWriter(opts)
++	if err == nil {
++		t.Fatal("expected error for multi-character comment in writer")
++	}
++}
++
++func TestReadTrailingContentAfterQuotedFieldDiscarded(t *testing.T) {
++	input := "name,value\n\"hello\"xyz,world"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "hello" {
++		t.Fatalf("expected trailing content discarded, got %q", nameStr)
++	}
++}
++func TestAutoDetectDefaultCommaNoSeparators(t *testing.T) {
++	input := "name\nAlice\nBob"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 rows (default comma, 1 column), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 1 {
++		t.Fatalf("expected 1 column (no separators found, default comma), got %d", len(keys))
++	}
++}
++func TestReadEmptyQuotedFieldNotNullWithDefaultNull(t *testing.T) {
++	input := "name,value\n\"\",test"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	if name.IsNull() {
++		t.Fatal("expected empty quoted field to be string, not null, even with default csv-null")
++	}
++	nameStr, _ := name.StringValue()
++	if nameStr != "" {
++		t.Fatalf("expected empty string, got %q", nameStr)
++	}
++}
++
++func TestWriteNullContainingSeparatorMinimalQuote(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-null": "hello,world",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("col", model.NewNullValue())
++	_ = root.Append(row)
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	outStr := string(out)
++	if !strings.Contains(outStr, "\"hello,world\"") {
++		t.Fatalf("expected null representation to be quoted because it contains separator, got %q", outStr)
++	}
++}
++
++func TestWriteNullContainingSeparatorQuoteNeverError(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-null":  "hello,world",
++		"csv-quote": "never",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("col", model.NewNullValue())
++	_ = root.Append(row)
++	_, err = writer.Write(root)
++	if err == nil {
++		t.Fatal("expected error writing null value containing separator with quote=never")
++	}
++}
++
++
++func TestReadBackslashEscapeQuotedFieldMatchesNullNotNull(t *testing.T) {
++	input := "name,value\n\"N\\\\A\",test"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-null":   "N\\A",
++		"csv-escape": "backslash",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	if name.IsNull() {
++		t.Fatal("expected quoted field matching null after unescape to be string, not null")
++	}
++	nameStr, _ := name.StringValue()
++	if nameStr != "N\\A" {
++		t.Fatalf("expected N\\A, got %q", nameStr)
++	}
++}
++
++func TestAutoDetectSkipsCommentHeaderFalse(t *testing.T) {
++	input := "# comment line\nname;age\nAlice;30"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-comment": "#",
++		"csv-header":  "false",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 data rows (comment skipped, header=false), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 2 {
++		t.Fatalf("expected 2 columns (auto-detected semicolon), got %d", len(keys))
++	}
++	val, _ := firstRow.GetMapKey("1")
++	valStr, _ := val.StringValue()
++	if valStr != "age" {
++		t.Fatalf("expected 'age' in column 1, got %q", valStr)
++	}
++}
++
++func TestReadBackslashBeforeNewlineInQuotedField(t *testing.T) {
++	input := "name,value\n\"line1\\\nline2\",test"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-escape": "backslash",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "line1\\\nline2" {
++		t.Fatalf("expected backslash+newline preserved in quoted field with backslash escape, got %q", nameStr)
++	}
++}
++
++func TestReadDoubleEscapeModeBackslashInFieldNotEscape(t *testing.T) {
++	input := "name,value\n\"field\\\",rest"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-escape": "double",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "field\\" {
++		t.Fatalf("expected backslash-quote to end field in double-escape mode (trailing content discarded), got %q", nameStr)
++	}
++}
++
++func TestReadTripleNullSameRow(t *testing.T) {
++	input := "a,b,c,d\nfoo,NA,\"NA\""
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-null": "NA",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++
++	a, _ := firstRow.GetMapKey("a")
++	if a.IsNull() {
++		t.Fatal("expected 'a' field 'foo' to be string, not null")
++	}
++
++	b, _ := firstRow.GetMapKey("b")
++	if !b.IsNull() {
++		t.Fatal("expected 'b' field unquoted 'NA' to be null (csv-null match)")
++	}
++
++	c, _ := firstRow.GetMapKey("c")
++	if c.IsNull() {
++		t.Fatal("expected 'c' field quoted 'NA' to be string, not null (quoted-null bypass)")
++	}
++	cStr, _ := c.StringValue()
++	if cStr != "NA" {
++		t.Fatalf("expected 'c' to be string 'NA', got %q", cStr)
++	}
++
++	d, _ := firstRow.GetMapKey("d")
++	if !d.IsNull() {
++		t.Fatal("expected 'd' (padded, short row) to be null regardless of csv-null")
++	}
++}
++
++func TestAutoDetectHeaderFalseNullInteraction(t *testing.T) {
++	input := "name;NA;age\nAlice;30;25"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-header": "false",
++		"csv-null":   "NA",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 2 {
++		t.Fatalf("expected 2 data rows (header=false, auto-detect semicolon), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("expected 3 columns (auto-detected semicolon), got %d", len(keys))
++	}
++	val0, _ := firstRow.GetMapKey("0")
++	val0Str, _ := val0.StringValue()
++	if val0Str != "name" {
++		t.Fatalf("expected column 0 to be 'name', got %q", val0Str)
++	}
++	val1, _ := firstRow.GetMapKey("1")
++	if !val1.IsNull() {
++		t.Fatal("expected column 1 (unquoted 'NA') to be null with csv-null=NA and header=false")
++	}
++}
++
++func TestRoundTripBackslashEscapeFieldContainingQuotes(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-escape": "backslash",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("data", model.NewStringValue("hello\"world"))
++	_ = root.Append(row)
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	readOpts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-escape": "backslash",
++	}}
++	reader, err := newCSVReader(readOpts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(out)
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	data, _ := firstRow.GetMapKey("data")
++	dataStr, _ := data.StringValue()
++	if dataStr != "hello\"world" {
++		t.Fatalf("expected round-trip to preserve quote in field with backslash escape, got %q", dataStr)
++	}
++}
++
++func TestWriteStrictHeaderFalseRaggedError(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-header": "false",
++		"csv-strict": "true",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row1 := model.NewMapValue()
++	_ = row1.SetMapKey("a", model.NewStringValue("1"))
++	_ = row1.SetMapKey("b", model.NewStringValue("2"))
++	_ = root.Append(row1)
++	row2 := model.NewMapValue()
++	_ = row2.SetMapKey("a", model.NewStringValue("3"))
++	_ = row2.SetMapKey("b", model.NewStringValue("4"))
++	_ = row2.SetMapKey("c", model.NewStringValue("5"))
++	_ = root.Append(row2)
++	_, err = writer.Write(root)
++	if err == nil {
++		t.Fatal("expected error for ragged row in strict mode writer with header=false")
++	}
++}
++
++func TestWriteNullEmptyStringQuoteAlways(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-quote": "always",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("col", model.NewNullValue())
++	_ = root.Append(row)
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
++	if len(lines) != 2 {
++		t.Fatalf("expected 2 lines, got %d", len(lines))
++	}
++	if lines[1] != "\"\"" {
++		t.Fatalf("expected null as quoted empty string, got %q", lines[1])
++	}
++}
++
++func TestWriteBackslashEscapeFieldWithBackslashAndQuote(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-escape": "backslash",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("data", model.NewStringValue("path\\to\"file"))
++	_ = root.Append(row)
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	outStr := string(out)
++	if !strings.Contains(outStr, "\"path\\\\to\\\"file\"") {
++		t.Fatalf("expected backslash and quote both escaped in backslash mode, got %q", outStr)
++	}
++}
++
++func TestWriteStrictMultiLineFieldError(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-strict": "true",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("data", model.NewStringValue("line1\nline2"))
++	_ = root.Append(row)
++	_, err = writer.Write(root)
++	if err == nil {
++		t.Fatal("expected error writing multi-line field with csv-strict=true")
++	}
++}
++
++func TestAutoDetectFiltersCommentBeforeDetection(t *testing.T) {
++	input := "# comma,in,comment\nalice;30\nbob;40"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-comment": "#",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 2 {
++		t.Fatalf("expected 2 columns (comment filtered, semicolon auto-detected not comma from comment), got %d", len(keys))
++	}
++}
++
++func TestNullRoundTripBrokenByQuoting(t *testing.T) {
++	nullStr := "N,A"
++	writerOpts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-null": nullStr,
++	}}
++	writer, err := newCSVWriter(writerOpts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("col", model.NewNullValue())
++	_ = root.Append(row)
++	written, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	writtenStr := string(written)
++	if !strings.Contains(writtenStr, "\"N,A\"") {
++		t.Fatalf("expected null written as quoted %q because it contains separator, got %q", nullStr, writtenStr)
++	}
++	readerOpts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-null": nullStr,
++	}}
++	reader, err := newCSVReader(readerOpts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(written)
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	val, _ := firstRow.GetMapKey("col")
++	if val.IsNull() {
++		t.Fatal("expected quoted null string to be read as string (not null) due to quoted-null bypass, but got null")
++	}
++}
++
++func TestReadBackslashEscapeStrictMultiLineError(t *testing.T) {
++	input := "name,value\n\"line1\\\nline2\",test"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-escape": "backslash",
++		"csv-strict": "true",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = reader.Read([]byte(input))
++	if err == nil {
++		t.Fatal("expected error: backslash before newline is literal in backslash mode, so field spans multiple lines which strict should reject")
++	}
++}
++
++func TestReadCommentCharPrefixOfNullString(t *testing.T) {
++	input := "name,status\n#data,#N/A\nAlice,#N/A"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-comment": "#",
++		"csv-null":    "#N/A",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	count := 0
++	_ = result.RangeSlice(func(i int, v *model.Value) error {
++		count++
++		return nil
++	})
++	if count != 1 {
++		t.Fatalf("expected 1 data row (line starting with # is comment), got %d", count)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	statusVal, _ := firstRow.GetMapKey("status")
++	if !statusVal.IsNull() {
++		t.Fatalf("expected unquoted #N/A matching csv-null to be null, got %v", statusVal)
++	}
++}
++
++func TestReadNonStrictPaddingAndNullMatchSameColumn(t *testing.T) {
++	input := "a,b,c\n1,2,NA\n3,4"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-null": "NA",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	row1, _ := result.GetSliceIndex(0)
++	c1, _ := row1.GetMapKey("c")
++	if !c1.IsNull() {
++		t.Fatalf("expected unquoted NA matching csv-null to be null in row 1, got %v", c1)
++	}
++	row2, _ := result.GetSliceIndex(1)
++	c2, _ := row2.GetMapKey("c")
++	if !c2.IsNull() {
++		t.Fatalf("expected padded column c in short row 2 to be null (regardless of csv-null), got %v", c2)
++	}
++}
++
++func TestReadBackslashEscapeLiteralBackslashT(t *testing.T) {
++	input := "name,value\n\"hello\\tworld\",test"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-escape": "backslash",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "hello\\tworld" {
++		t.Fatalf("expected backslash+t to be literal (not tab) in backslash escape mode, got %q", nameStr)
++	}
++}
++
++func TestWriteStrictNullRaggedError(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-strict": "true",
++		"csv-null":   "NA",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row1 := model.NewMapValue()
++	_ = row1.SetMapKey("a", model.NewStringValue("1"))
++	_ = row1.SetMapKey("b", model.NewNullValue())
++	_ = root.Append(row1)
++	row2 := model.NewMapValue()
++	_ = row2.SetMapKey("a", model.NewStringValue("2"))
++	_ = row2.SetMapKey("b", model.NewStringValue("3"))
++	_ = row2.SetMapKey("c", model.NewStringValue("4"))
++	_ = root.Append(row2)
++	_, err = writer.Write(root)
++	if err == nil {
++		t.Fatal("expected error for ragged rows in strict write mode even with csv-null set")
++	}
++}
++
++func TestRoundTripBackslashEscapeLiteralBackslash(t *testing.T) {
++	opts := map[string]string{
++		"csv-escape": "backslash",
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("path", model.NewStringValue("C:\\Users\\test"))
++	_ = root.Append(row)
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(out)
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	path, _ := firstRow.GetMapKey("path")
++	pathStr, _ := path.StringValue()
++	if pathStr != "C:\\Users\\test" {
++		t.Fatalf("expected round-trip to preserve literal backslashes, got %q", pathStr)
++	}
++}
++
++func TestWriteStrictHeaderFalseMultiLineError(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-strict": "true",
++		"csv-header": "false",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("0", model.NewStringValue("line1\nline2"))
++	_ = row.SetMapKey("1", model.NewStringValue("ok"))
++	_ = root.Append(row)
++	_, err = writer.Write(root)
++	if err == nil {
++		t.Fatal("expected error writing multi-line field with strict=true and header=false")
++	}
++}
++
++func TestReadBackslashBeforeSeparatorCharLiteral(t *testing.T) {
++	input := "name,value\n\"hello\\,world\",test"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-escape": "backslash",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	name, _ := firstRow.GetMapKey("name")
++	nameStr, _ := name.StringValue()
++	if nameStr != "hello\\,world" {
++		t.Fatalf("expected backslash+comma to be literal (not escape) in backslash mode, got %q", nameStr)
++	}
++}
++
++func TestWriteNullContainingNewlineStrictError(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-null":   "line1\nline2",
++		"csv-strict": "true",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("a", model.NewStringValue("ok"))
++	_ = row.SetMapKey("b", model.NewNullValue())
++	_ = root.Append(row)
++	_, err = writer.Write(root)
++	if err == nil {
++		t.Fatal("expected strict error when null string representation contains newline")
++	}
++}
++
++func TestRoundTripHeaderFalseBackslashCustomSeparator(t *testing.T) {
++	opts := map[string]string{
++		"csv-header":    "false",
++		"csv-escape":    "backslash",
++		"csv-separator": ";",
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("0", model.NewStringValue("hello"))
++	_ = row.SetMapKey("1", model.NewStringValue(`say "hi"`))
++	_ = row.SetMapKey("2", model.NewStringValue("a;b"))
++	_ = root.Append(row)
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(out)
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	v1, _ := firstRow.GetMapKey("1")
++	v1Str, _ := v1.StringValue()
++	if v1Str != `say "hi"` {
++		t.Fatalf("expected round-trip to preserve quoted field with header=false+backslash+semicolon, got %q", v1Str)
++	}
++	v2, _ := firstRow.GetMapKey("2")
++	v2Str, _ := v2.StringValue()
++	if v2Str != "a;b" {
++		t.Fatalf("expected round-trip to preserve field containing separator, got %q", v2Str)
++	}
++}
++
++func TestAutoDetectIgnoresQuotedCommaPicksSemicolon(t *testing.T) {
++	input := "\"a,b\";c;d\n\"1,2\";3;4"
++	opts := parsing.ReaderOptions{Ext: map[string]string{}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("expected 3 columns (semicolon auto-detected ignoring quoted comma), got %d", len(keys))
++	}
++	col0, _ := firstRow.GetMapKey("a,b")
++	col0Str, _ := col0.StringValue()
++	if col0Str != "1,2" {
++		t.Fatalf("expected first column value '1,2', got %q", col0Str)
++	}
++}
++
++func TestWriteNullContainingQuoteCharMinimalQuote(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-null": "say\"hi",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("a", model.NewStringValue("ok"))
++	_ = row.SetMapKey("b", model.NewNullValue())
++	_ = root.Append(row)
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	outStr := string(out)
++	if !strings.Contains(outStr, "\"say\"\"hi\"") {
++		t.Fatalf("expected null string containing quote char to be quoted and escaped, got %q", outStr)
++	}
++}
++
++func TestRoundTripWriterQuotesCommentStartingField(t *testing.T) {
++	opts := map[string]string{
++		"csv-comment": "#",
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("x", model.NewStringValue("#important"))
++	_ = root.Append(row)
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(out)
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 data row (writer must quote comment-starting field), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	val, _ := firstRow.GetMapKey("x")
++	valStr, _ := val.StringValue()
++	if valStr != "#important" {
++		t.Fatalf("expected '#important', got %q", valStr)
++	}
++}
++
++func TestWriteQuoteNeverCommentStartFieldError(t *testing.T) {
++	opts := parsing.WriterOptions{Ext: map[string]string{
++		"csv-comment": "#",
++		"csv-quote":   "never",
++	}}
++	writer, err := newCSVWriter(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("x", model.NewStringValue("#data"))
++	_ = root.Append(row)
++	_, err = writer.Write(root)
++	if err == nil {
++		t.Fatal("expected error: field starts with comment character but quote=never")
++	}
++}
++
++func TestRoundTripBackslashEscapeTrailingBackslash(t *testing.T) {
++	opts := map[string]string{
++		"csv-escape": "backslash",
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("path", model.NewStringValue("C:\\Users\\"))
++	_ = root.Append(row)
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(out)
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	path, _ := firstRow.GetMapKey("path")
++	pathStr, _ := path.StringValue()
++	if pathStr != "C:\\Users\\" {
++		t.Fatalf("expected trailing backslash to round-trip correctly, got %q", pathStr)
++	}
++}
++
++
++
++func TestReadDelimiterAloneParsesSemicolon(t *testing.T) {
++	input := "name;age;city\nAlice;30;NYC"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-delimiter": ";"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 data row, got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("expected 3 columns from csv-delimiter=;, got %d", len(keys))
++	}
++	nameVal, _ := firstRow.GetMapKey("name")
++	nameStr, _ := nameVal.StringValue()
++	if nameStr != "Alice" {
++		t.Fatalf("expected name 'Alice', got %q", nameStr)
++	}
++	cityVal, _ := firstRow.GetMapKey("city")
++	cityStr, _ := cityVal.StringValue()
++	if cityStr != "NYC" {
++		t.Fatalf("expected city 'NYC', got %q", cityStr)
++	}
++}
++
++func TestInvalidDelimiterLength(t *testing.T) {
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-delimiter": "ab"}}
++	_, err := newCSVReader(opts)
++	if err == nil {
++		t.Fatal("expected error for multi-character csv-delimiter")
++	}
++}
++
++func TestNullStringStartingWithCommentInFieldColumn(t *testing.T) {
++	input := "value,other\n#null,real\ndata,val"
++	opts := map[string]string{"csv-null": "#null", "csv-comment": "#"}
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row (#null row stripped as comment, data row kept), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	valField, _ := firstRow.GetMapKey("value")
++	valStr, _ := valField.StringValue()
++	if valStr != "data" {
++		t.Fatalf("expected remaining row value to be 'data', got %q", valStr)
++	}
++}
++
++
++func TestWriteQuoteAlwaysBackslashEscapesNullWithQuoteChar(t *testing.T) {
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("x", model.NewNullValue())
++	_ = root.Append(row)
++	opts := map[string]string{
++		"csv-null":   "N\"A",
++		"csv-quote":  "always",
++		"csv-escape": "backslash",
++	}
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	outStr := string(out)
++	if !strings.Contains(outStr, `\"`) {
++		t.Fatalf("null string with embedded quote must be backslash-escaped when written with backslash mode, got: %q", outStr)
++	}
++}
++
++func TestAutoDetectAllCommentLinesFallsBackToComma(t *testing.T) {
++	input := "# comment one\n# comment two\n"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-comment": "#"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error for all-comment file: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 0 {
++		t.Fatalf("expected 0 rows from all-comment file, got %d", sliceLen)
++	}
++}
++
++func TestRoundTripBackslashEscapeWithSeparatorInField(t *testing.T) {
++	opts := map[string]string{
++		"csv-escape":    "backslash",
++		"csv-separator": ";",
++	}
++	root := model.NewSliceValue()
++	row := model.NewMapValue()
++	_ = row.SetMapKey("key", model.NewStringValue("val;ue"))
++	_ = root.Append(row)
++	writer, err := newCSVWriter(parsing.WriterOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	out, err := writer.Write(root)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	reader, err := newCSVReader(parsing.ReaderOptions{Ext: opts})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read(out)
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keyVal, _ := firstRow.GetMapKey("key")
++	keyStr, _ := keyVal.StringValue()
++	if keyStr != "val;ue" {
++		t.Fatalf("expected semicolon in field to round-trip correctly with backslash escape, got %q", keyStr)
++	}
++}
++
++func TestReadStrictHeaderFalseRaggedRowNoHeader(t *testing.T) {
++	input := "Alice,30,NYC\nBob,25"
++	opts := parsing.ReaderOptions{Ext: map[string]string{"csv-header": "false", "csv-strict": "true"}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	_, err = reader.Read([]byte(input))
++	if err == nil {
++		t.Fatal("expected ragged-row error in strict+header=false mode")
++	}
++}
++
++
++func TestReadAutoDetectHeaderFalseNullInteractionAutoDetectIgnoresComments(t *testing.T) {
++	input := "# a;b;c\nval1,val2,val3"
++	opts := parsing.ReaderOptions{Ext: map[string]string{
++		"csv-header":  "false",
++		"csv-comment": "#",
++	}}
++	reader, err := newCSVReader(opts)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	result, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	sliceLen, _ := result.SliceLen()
++	if sliceLen != 1 {
++		t.Fatalf("expected 1 row (comment skipped, data row kept), got %d", sliceLen)
++	}
++	firstRow, _ := result.GetSliceIndex(0)
++	keys, _ := firstRow.MapKeys()
++	if len(keys) != 3 {
++		t.Fatalf("auto-detect should use data line (comma) not comment line (semicolon), expected 3 cols, got %d", len(keys))
++	}
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..7fad24e
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,29 @@
++#!/bin/sh
++set -e
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++if [ "$MODE" = "base" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    go test -v ./parsing/csv/... -run "^TestValueToString$|^TestCsvReader_Read$|^TestCsvWriter_Write$" | go-junit-report -set-exit-code > "$OUTPUT_PATH"
++  else
++    go test -v ./parsing/csv/... -run "^TestValueToString$|^TestCsvReader_Read$|^TestCsvWriter_Write$"
++  fi
++elif [ "$MODE" = "new" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    go test -v -tags=csvoptions ./parsing/csv/... -run "^Test(Read|Write|RoundTrip|Invalid|Empty|AutoDetect|Null)" | go-junit-report -set-exit-code > "$OUTPUT_PATH"
++  else
++    go test -v -tags=csvoptions ./parsing/csv/... -run "^Test(Read|Write|RoundTrip|Invalid|Empty|AutoDetect|Null)"
++  fi
++fi

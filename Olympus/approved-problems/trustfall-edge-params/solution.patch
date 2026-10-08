@@ -1,0 +1,1102 @@
+diff --git a/trustfall_core/src/frontend/error.rs b/trustfall_core/src/frontend/error.rs
+index a4f78d9..0ba5703 100644
+--- a/trustfall_core/src/frontend/error.rs
++++ b/trustfall_core/src/frontend/error.rs
+@@ -82,6 +82,24 @@ pub enum FrontendError {
+     )]
+     InvalidEdgeParameterType(String, String, String, FieldValue),
+ 
++    #[error(
++        "Edge parameter \"{0}\" on edge {1} is bound via @fromTag to a @tag named \"{2}\", \
++        but no such tag is defined and visible at that point in the query."
++    )]
++    UndefinedTagForEdgeParameter(String, String, String),
++
++    #[error(
++        "Edge parameter \"{0}\" on edge {1} expects a value of type {2}, but the @tag \"{3}\" \
++        it is bound to has incompatible type {4}."
++    )]
++    EdgeParameterTagTypeMismatch(String, String, String, String, String),
++
++    #[error(
++        "Edge parameter \"{0}\" on edge {1} is bound to a @tag via @fromTag, which is only \
++        allowed on a plain edge, not a {2} edge."
++    )]
++    EdgeParameterTagOnUnsupportedEdge(String, String, String),
++
+     #[error(
+         "Invalid use of @recurse on edge \"{0}\". That edge cannot be recursed since it connects \
+         two unrelated vertex types: {1} {2}"
+diff --git a/trustfall_core/src/frontend/mod.rs b/trustfall_core/src/frontend/mod.rs
+index 5fb42c9..1a11baa 100644
+--- a/trustfall_core/src/frontend/mod.rs
++++ b/trustfall_core/src/frontend/mod.rs
+@@ -1,6 +1,11 @@
+ //! Frontend for Trustfall: takes a parsed query, validates it, and turns it into IR.
+ #![allow(dead_code, unused_variables, unused_mut)]
+-use std::{collections::BTreeMap, iter::successors, num::NonZeroUsize, sync::Arc};
++use std::{
++    collections::{BTreeMap, BTreeSet},
++    iter::successors,
++    num::NonZeroUsize,
++    sync::Arc,
++};
+ 
+ use async_graphql_parser::{
+     types::{ExecutableDocument, FieldDefinition, TypeDefinition, TypeKind},
+@@ -17,8 +22,8 @@ use crate::{
+     ir::{
+         get_typename_meta_field, Argument, ContextField, EdgeParameters, Eid, FieldRef, FieldValue,
+         FoldSpecificField, FoldSpecificFieldKind, IREdge, IRFold, IRQuery, IRQueryComponent,
+-        IRVertex, IndexedQuery, LocalField, Operation, Recursive, TransformationKind, Type, Vid,
+-        TYPENAME_META_FIELD,
++        IRVertex, IndexedQuery, LocalField, Operation, Recursive, TransformationKind, Type,
++        VariableRef, Vid, TYPENAME_META_FIELD,
+     },
+     schema::{get_builtin_scalars, FieldOrigin, Schema},
+     util::{BTreeMapTryInsertExt, TryCollectUniqueKey},
+@@ -27,7 +32,7 @@ use crate::{
+ use self::{
+     error::{DuplicatedNamesConflict, FilterTypeError, FrontendError, ValidationError},
+     outputs::OutputHandler,
+-    tags::TagHandler,
++    tags::{TagHandler, TagLookupError},
+     util::{get_underlying_named_type, ComponentPath},
+     validation::validate_query_against_schema,
+ };
+@@ -144,41 +149,94 @@ fn get_vertex_field_definitions<'a>(
+ fn make_edge_parameters(
+     edge_definition: &FieldDefinition,
+     specified_arguments: &BTreeMap<Arc<str>, FieldValue>,
+-) -> Result<EdgeParameters, Vec<FrontendError>> {
++    specified_variable_arguments: &BTreeMap<Arc<str>, Arc<str>>,
++    from_tag_variables: &BTreeMap<Arc<str>, Arc<str>>,
++    tags: &mut TagHandler<'_>,
++    component_path: &ComponentPath,
++    use_vid: Vid,
++) -> Result<(EdgeParameters, BTreeMap<Arc<str>, Argument>), Vec<FrontendError>> {
+     let mut errors: Vec<FrontendError> = vec![];
+ 
++    // Constant parameter values (literals and defaults), resolved now.
+     let mut edge_arguments: BTreeMap<Arc<str>, FieldValue> = BTreeMap::new();
++    // Parameters whose value is a query variable or a tag, resolved at run time.
++    let mut argument_refs: BTreeMap<Arc<str>, Argument> = BTreeMap::new();
++
+     for arg in &edge_definition.arguments {
+         let arg_name = arg.node.name.node.as_ref();
+-        let specified_value = match specified_arguments.get(arg_name) {
++        let parameter_type = Type::from_type(&arg.node.ty.node);
++        if let Some(variable_name) = specified_variable_arguments.get(arg_name) {
++            if let Some(tag_name) = from_tag_variables.get(variable_name) {
++                match tags.reference_tag(tag_name, component_path, use_vid) {
++                    Ok(tag_entry) => {
++                        let tag_field = tag_entry.field.clone();
++                        if !parameter_type.equal_ignoring_nullability(tag_field.field_type()) {
++                            errors.push(FrontendError::EdgeParameterTagTypeMismatch(
++                                arg_name.to_string(),
++                                edge_definition.name.node.to_string(),
++                                arg.node.ty.to_string(),
++                                tag_name.to_string(),
++                                tag_field.field_type().to_string(),
++                            ));
++                        }
++                        argument_refs
++                            .insert(arg_name.to_owned().into(), Argument::Tag(tag_field));
++                    }
++                    Err(TagLookupError::UndefinedTag(_)) => {
++                        errors.push(FrontendError::UndefinedTagForEdgeParameter(
++                            arg_name.to_string(),
++                            edge_definition.name.node.to_string(),
++                            tag_name.to_string(),
++                        ));
++                    }
++                    Err(TagLookupError::TagUsedBeforeDefinition(name)) => {
++                        errors.push(FrontendError::TagUsedBeforeDefinition(
++                            arg_name.to_string(),
++                            name,
++                        ));
++                    }
++                    Err(TagLookupError::TagDefinedInsideFold(name)) => {
++                        errors.push(FrontendError::TagUsedOutsideItsFoldedSubquery(
++                            arg_name.to_string(),
++                            name,
++                        ));
++                    }
++                }
++            } else {
++                let variable_ref = VariableRef {
++                    variable_name: variable_name.clone(),
++                    variable_type: parameter_type,
++                };
++                argument_refs.insert(arg_name.to_owned().into(), Argument::Variable(variable_ref));
++            }
++            continue;
++        }
++        match specified_arguments.get(arg_name) {
+             None => {
+-                // Argument value was not specified.
+-                // If there's an explicit default defined in the schema, use it.
+-                // Otherwise, if the parameter is nullable, use an implicit "null" default.
+-                // All other cases are an error.
+-                arg.node
++                // Not specified: use the schema default, an implicit null for a
++                // nullable parameter, or report a missing required parameter.
++                let default = arg
++                    .node
+                     .default_value
+                     .as_ref()
+                     .map(|v| {
+                         let value = FieldValue::try_from(v.node.clone()).unwrap();
+-
+-                        // The default value must be a valid type for the parameter,
+-                        // otherwise the schema itself is invalid.
+-                        assert!(Type::from_type(&arg.node.ty.node).is_valid_value(&value));
+-
++                        assert!(parameter_type.is_valid_value(&value));
+                         value
+                     })
+-                    .or({
+-                        if arg.node.ty.node.nullable {
+-                            Some(FieldValue::Null)
+-                        } else {
+-                            None
+-                        }
+-                    })
++                    .or_else(|| parameter_type.nullable().then_some(FieldValue::Null));
++                match default {
++                    Some(value) => {
++                        edge_arguments.insert_or_error(arg_name.to_owned().into(), value).unwrap();
++                    }
++                    None => errors.push(FrontendError::MissingRequiredEdgeParameter(
++                        arg_name.to_string(),
++                        edge_definition.name.node.to_string(),
++                    )),
++                }
+             }
+             Some(value) => {
+-                // Type-check the supplied value against the schema.
+-                if !Type::from_type(&arg.node.ty.node).is_valid_value(value) {
++                if !parameter_type.is_valid_value(value) {
+                     errors.push(FrontendError::InvalidEdgeParameterType(
+                         arg_name.to_string(),
+                         edge_definition.name.node.to_string(),
+@@ -186,29 +244,18 @@ fn make_edge_parameters(
+                         value.clone(),
+                     ));
+                 }
+-                Some(value.clone())
+-            }
+-        };
+-
+-        match specified_value {
+-            None => {
+-                errors.push(FrontendError::MissingRequiredEdgeParameter(
+-                    arg_name.to_string(),
+-                    edge_definition.name.node.to_string(),
+-                ));
+-            }
+-            Some(value) => {
+-                edge_arguments.insert_or_error(arg_name.to_owned().into(), value).unwrap();
+-                // Duplicates should have been caught at parse time.
++                edge_arguments.insert_or_error(arg_name.to_owned().into(), value.clone()).unwrap();
+             }
+         }
+     }
+ 
+     // Check whether any of the supplied parameters aren't expected by the schema.
+-    for specified_argument_name in specified_arguments.keys() {
+-        if !edge_arguments.contains_key(specified_argument_name) {
+-            // This edge parameter isn't defined expected in the schema,
+-            // and it's an error to supply it.
++    let expected: BTreeSet<&str> =
++        edge_definition.arguments.iter().map(|a| a.node.name.node.as_ref()).collect();
++    for specified_argument_name in
++        specified_arguments.keys().chain(specified_variable_arguments.keys())
++    {
++        if !expected.contains(specified_argument_name.as_ref()) {
+             errors.push(FrontendError::UnexpectedEdgeParameter(
+                 specified_argument_name.to_string(),
+                 edge_definition.name.node.to_string(),
+@@ -219,7 +266,7 @@ fn make_edge_parameters(
+     if !errors.is_empty() {
+         Err(errors)
+     } else {
+-        Ok(EdgeParameters::new(Arc::new(edge_arguments)))
++        Ok((EdgeParameters::new(Arc::new(edge_arguments)), argument_refs))
+     }
+ }
+ 
+@@ -263,13 +310,22 @@ pub fn make_ir_for_query(schema: &Schema, query: &Query) -> Result<IRQuery, Fron
+         get_field_name_and_type_from_schema(&schema.query_type.fields, &query.root_field);
+     let starting_vid = vid_maker.next().unwrap();
+ 
++    let mut component_path = ComponentPath::new(starting_vid);
++    let mut tags: TagHandler<'_> = Default::default();
++
++    // The root edge has no enclosing tags, so a @fromTag parameter here always
++    // resolves to an undefined tag. Resolving it through the same code path keeps
++    // the behavior uniform with non-root edges.
+     let root_parameters = make_edge_parameters(
+         get_edge_definition_from_schema(schema, schema.query_type_name(), root_field_name),
+         &query.root_connection.arguments,
++        &query.root_connection.variable_arguments,
++        &query.from_tag_variables,
++        &mut tags,
++        &component_path,
++        starting_vid,
+     );
+ 
+-    let mut component_path = ComponentPath::new(starting_vid);
+-    let mut tags = Default::default();
+     let mut output_handler = OutputHandler::new(starting_vid, None);
+     let mut root_component = make_query_component(
+         schema,
+@@ -301,6 +357,15 @@ pub fn make_ir_for_query(schema: &Schema, query: &Query) -> Result<IRQuery, Fron
+     if let Err(v) = fill_in_query_variables(&mut variables, &root_component) {
+         errors.extend(v.into_iter().map(|x| x.into()));
+     }
++    if let Ok((_, root_parameter_arguments)) = &root_parameters {
++        let root_variable_uses = root_parameter_arguments.values().filter_map(|arg| match arg {
++            Argument::Variable(vref) => Some(vref),
++            Argument::Tag(_) => None,
++        });
++        if let Err(v) = unify_variable_types(&mut variables, root_variable_uses) {
++            errors.extend(v.into_iter().map(|x| x.into()));
++        }
++    }
+ 
+     if let Err(e) = tags.finish() {
+         errors.push(FrontendError::UnusedTags(e.into_iter().map(String::from).collect()));
+@@ -314,9 +379,11 @@ pub fn make_ir_for_query(schema: &Schema, query: &Query) -> Result<IRQuery, Fron
+     }
+ 
+     if errors.is_empty() {
++        let (root_parameters, root_parameter_arguments) = root_parameters.unwrap();
+         Ok(IRQuery {
+             root_name: root_field_name.into(),
+-            root_parameters: root_parameters.unwrap(),
++            root_parameters,
++            root_parameter_arguments,
+             root_component: root_component.into(),
+             variables,
+         })
+@@ -349,6 +416,13 @@ fn fill_in_query_variables(
+ ) -> Result<(), Vec<FilterTypeError>> {
+     let mut errors: Vec<FilterTypeError> = vec![];
+ 
++    let parameter_variable_uses = component
++        .edges
++        .values()
++        .flat_map(|edge| edge.parameter_arguments.values())
++        .chain(component.folds.values().flat_map(|fold| fold.parameter_arguments.values()))
++        .map(Some);
++
+     let all_variable_uses = component
+         .vertices
+         .values()
+@@ -361,11 +435,34 @@ fn fill_in_query_variables(
+                 .flat_map(|fold| &fold.post_filters)
+                 .map(|filter| filter.right()),
+         )
++        .chain(parameter_variable_uses)
+         .filter_map(|rhs| match rhs {
+             Some(Argument::Variable(vref)) => Some(vref),
+             _ => None,
+         });
+-    for vref in all_variable_uses {
++    if let Err(e) = unify_variable_types(variables, all_variable_uses) {
++        errors.extend(e);
++    }
++
++    for fold in component.folds.values() {
++        if let Err(e) = fill_in_query_variables(variables, fold.component.as_ref()) {
++            errors.extend(e);
++        }
++    }
++
++    if errors.is_empty() {
++        Ok(())
++    } else {
++        Err(errors)
++    }
++}
++
++fn unify_variable_types<'a>(
++    variables: &mut BTreeMap<Arc<str>, Type>,
++    variable_uses: impl Iterator<Item = &'a VariableRef>,
++) -> Result<(), Vec<FilterTypeError>> {
++    let mut errors: Vec<FilterTypeError> = vec![];
++    for vref in variable_uses {
+         let existing_type = variables
+             .entry(vref.variable_name.clone())
+             .or_insert_with(|| vref.variable_type.clone());
+@@ -383,13 +480,6 @@ fn fill_in_query_variables(
+             }
+         }
+     }
+-
+-    for fold in component.folds.values() {
+-        if let Err(e) = fill_in_query_variables(variables, fold.component.as_ref()) {
+-            errors.extend(e);
+-        }
+-    }
+-
+     if errors.is_empty() {
+         Ok(())
+     } else {
+@@ -538,9 +628,17 @@ where
+             from_vertex_type.as_ref(),
+             field_connection.name.as_ref(),
+         );
+-        let edge_name = edge_definition.name.node.as_ref().to_owned().into();
++        let edge_name: Arc<str> = edge_definition.name.node.as_ref().to_owned().into();
+ 
+-        let parameters_result = make_edge_parameters(edge_definition, &field_connection.arguments);
++        let parameters_result = make_edge_parameters(
++            edge_definition,
++            &field_connection.arguments,
++            &field_connection.variable_arguments,
++            &query.from_tag_variables,
++            tags,
++            component_path,
++            *from_vid,
++        );
+ 
+         let optional = field_connection.optional.is_some();
+         let recursive = match field_connection.recurse.as_ref() {
+@@ -562,7 +660,18 @@ where
+         };
+ 
+         match parameters_result {
+-            Ok(parameters) => {
++            Ok((parameters, parameter_arguments)) => {
++                if recursive.is_some() {
++                    for (parameter_name, argument) in &parameter_arguments {
++                        if matches!(argument, Argument::Tag(_)) {
++                            errors.push(FrontendError::EdgeParameterTagOnUnsupportedEdge(
++                                parameter_name.to_string(),
++                                edge_name.to_string(),
++                                "recursive".to_owned(),
++                            ));
++                        }
++                    }
++                }
+                 ir_edges.insert(
+                     *eid,
+                     IREdge {
+@@ -571,6 +680,7 @@ where
+                         to_vid: *to_vid,
+                         edge_name,
+                         parameters,
++                        parameter_arguments,
+                         optional,
+                         recursive,
+                     }
+@@ -895,8 +1005,16 @@ where
+                     post_coercion_type.as_ref(),
+                     connection.name.as_ref(),
+                 );
+-                match make_edge_parameters(edge_definition, &connection.arguments) {
+-                    Ok(edge_parameters) => {
++                match make_edge_parameters(
++                    edge_definition,
++                    &connection.arguments,
++                    &connection.variable_arguments,
++                    &query.from_tag_variables,
++                    tags,
++                    component_path,
++                    current_vid,
++                ) {
++                    Ok((edge_parameters, parameter_arguments)) => {
+                         match make_fold(
+                             schema,
+                             query,
+@@ -909,6 +1027,7 @@ where
+                             next_eid,
+                             edge_definition.name.node.as_str().to_owned().into(),
+                             edge_parameters,
++                            parameter_arguments,
+                             current_vid,
+                             next_vid,
+                             subfield_pre_coercion_type,
+@@ -1083,6 +1202,7 @@ fn make_fold<'schema, 'query, V, E>(
+     fold_eid: Eid,
+     edge_name: Arc<str>,
+     edge_parameters: EdgeParameters,
++    parameter_arguments: BTreeMap<Arc<str>, Argument>,
+     parent_vid: Vid,
+     starting_vid: Vid,
+     starting_pre_coercion_type: Arc<str>,
+@@ -1215,6 +1335,7 @@ where
+         to_vid: starting_vid,
+         edge_name,
+         parameters: edge_parameters,
++        parameter_arguments,
+         component: component.into(),
+         imported_tags,
+         post_filters,
+diff --git a/trustfall_core/src/graphql_query/error.rs b/trustfall_core/src/graphql_query/error.rs
+index 73567ec..85eb70d 100644
+--- a/trustfall_core/src/graphql_query/error.rs
++++ b/trustfall_core/src/graphql_query/error.rs
+@@ -95,6 +95,15 @@ pub enum ParseError {
+     )]
+     VariableDefinitionInQuery(Pos),
+ 
++    #[error("Query variable ${0} is declared with @fromTag more than once.")]
++    DuplicatedFromTagVariable(String, Pos),
++
++    #[error(
++        "Query variable ${0} is declared with @fromTag but is never used as an edge parameter. \
++        Remove the declaration, or use it as a parameter such as `edge(param: ${0})`."
++    )]
++    UnusedFromTagVariable(String),
++
+     #[error("Unexpected error: {0}")]
+     OtherError(String, Pos),
+ }
+diff --git a/trustfall_core/src/graphql_query/query.rs b/trustfall_core/src/graphql_query/query.rs
+index 9230b2c..69eba68 100644
+--- a/trustfall_core/src/graphql_query/query.rs
++++ b/trustfall_core/src/graphql_query/query.rs
+@@ -1,4 +1,4 @@
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::fmt::Debug;
+ use std::sync::Arc;
+ 
+@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
+ use smallvec::SmallVec;
+ 
+ use crate::ir::FieldValue;
+-use crate::util::BTreeMapTryInsertExt;
+ 
+ use super::directives::{FoldGroup, TransformDirective, TransformGroup};
+ use super::{
+@@ -33,6 +32,11 @@ pub(crate) struct FieldConnection {
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+     pub(crate) arguments: BTreeMap<Arc<str>, FieldValue>,
+ 
++    /// Edge parameters whose value is a query variable (`$var`) rather than a
++    /// literal. Maps the parameter name to the referenced variable's name.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub(crate) variable_arguments: BTreeMap<Arc<str>, Arc<str>>,
++
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub(crate) optional: Option<OptionalDirective>,
+ 
+@@ -75,6 +79,12 @@ pub struct Query {
+     pub(crate) root_connection: FieldConnection,
+ 
+     pub(crate) root_field: FieldNode,
++
++    /// Query variables declared with the `@fromTag` directive, mapped to the name
++    /// of the `@tag` they draw their value from. The tag name defaults to the
++    /// variable's own name, or is given explicitly as `@fromTag(name: "...")`.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub(crate) from_tag_variables: BTreeMap<Arc<str>, Arc<str>>,
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -118,7 +128,9 @@ impl ParsedDirective {
+ ///
+ /// May return [ParseError] if the query is empty, there is no query root, or
+ /// the query root is not formatted properly
+-fn try_get_query_root(document: &ExecutableDocument) -> Result<&Positioned<Field>, ParseError> {
++fn try_get_query_root(
++    document: &ExecutableDocument,
++) -> Result<(&Positioned<Field>, BTreeMap<Arc<str>, Arc<str>>), ParseError> {
+     if let Some(v) = document.fragments.values().next() {
+         return Err(ParseError::DocumentContainsNonInlineFragments(v.pos));
+     }
+@@ -149,15 +161,57 @@ fn try_get_query_root(document: &ExecutableDocument) -> Result<&Positioned<Field
+ 
+ fn parse_operation_definition(
+     op: &Positioned<OperationDefinition>,
+-) -> Result<&Positioned<Field>, ParseError> {
++) -> Result<(&Positioned<Field>, BTreeMap<Arc<str>, Arc<str>>), ParseError> {
+     let root_node = &op.node;
+ 
+     if root_node.ty != OperationType::Query {
+         return Err(ParseError::DocumentNotAQuery(op.pos));
+     }
+ 
+-    if let Some(first_variable_definition) = root_node.variable_definitions.first() {
+-        return Err(ParseError::VariableDefinitionInQuery(first_variable_definition.pos));
++    // A query variable may be declared only to attach the `@fromTag` directive,
++    // which binds it to a `@tag`. The tag name defaults to the variable's own name,
++    // or is given explicitly as `@fromTag(name: "...")`. Any other variable
++    // definition is rejected: ordinary variables in Trustfall are implicit.
++    let mut from_tag_variables: BTreeMap<Arc<str>, Arc<str>> = BTreeMap::new();
++    for variable_definition in &root_node.variable_definitions {
++        let variable_name = variable_definition.node.name.node.as_str();
++        let from_tag = variable_definition
++            .node
++            .directives
++            .iter()
++            .find(|directive| directive.node.name.node.as_str() == "fromTag");
++        let Some(from_tag) = from_tag else {
++            return Err(ParseError::VariableDefinitionInQuery(variable_definition.pos));
++        };
++        for (argument_name, _) in &from_tag.node.arguments {
++            if argument_name.node.as_str() != "name" {
++                return Err(ParseError::UnrecognizedDirectiveArgument(
++                    "fromTag".to_string(),
++                    argument_name.node.to_string(),
++                    argument_name.pos,
++                ));
++            }
++        }
++        let tag_name: Arc<str> = match from_tag.node.get_argument("name") {
++            None => variable_name.into(),
++            Some(value) => match &value.node {
++                async_graphql_value::Value::String(s) => s.as_str().into(),
++                _ => {
++                    return Err(ParseError::InvalidFieldArgument(
++                        "fromTag".to_string(),
++                        "name".to_string(),
++                        value.node.clone(),
++                        value.pos,
++                    ))
++                }
++            },
++        };
++        if from_tag_variables.insert(variable_name.into(), tag_name).is_some() {
++            return Err(ParseError::DuplicatedFromTagVariable(
++                variable_name.to_string(),
++                variable_definition.pos,
++            ));
++        }
+     }
+     if let Some(first_directive) = root_node.directives.first() {
+         return Err(ParseError::DirectiveNotInsideQueryRoot(
+@@ -174,7 +228,7 @@ fn parse_operation_definition(
+ 
+     if let Some(root_node) = root_items.first() {
+         match &root_node.node {
+-            Selection::Field(positioned_field) => Ok(positioned_field),
++            Selection::Field(positioned_field) => Ok((positioned_field, from_tag_variables)),
+             Selection::FragmentSpread(fs) => {
+                 Err(ParseError::UnsupportedQueryRoot("a fragment spread".to_string(), fs.pos))
+             }
+@@ -354,30 +408,35 @@ fn make_field_node(field: &Positioned<Field>) -> Result<FieldNode, ParseError> {
+ }
+ 
+ fn make_field_connection(field: &Positioned<Field>) -> Result<FieldConnection, ParseError> {
+-    let arguments = field.node.arguments.iter().try_fold(
+-        BTreeMap::new(),
+-        |mut acc, (name, value)| -> Result<BTreeMap<Arc<str>, FieldValue>, ParseError> {
+-            acc.insert_or_error(
+-                name.node.as_ref().to_owned().into(),
+-                FieldValue::try_from(value.node.clone()).map_err(|_| {
++    let mut arguments: BTreeMap<Arc<str>, FieldValue> = BTreeMap::new();
++    let mut variable_arguments: BTreeMap<Arc<str>, Arc<str>> = BTreeMap::new();
++    for (name, value) in &field.node.arguments {
++        let parameter_name: Arc<str> = name.node.as_ref().to_owned().into();
++        if arguments.contains_key(&parameter_name) || variable_arguments.contains_key(&parameter_name)
++        {
++            return Err(ParseError::DuplicatedEdgeParameter(
++                parameter_name.to_string(),
++                field.node.name.node.to_string(),
++                value.pos,
++            ));
++        }
++        match &value.node {
++            async_graphql_value::Value::Variable(variable_name) => {
++                variable_arguments.insert(parameter_name, variable_name.as_str().into());
++            }
++            _ => {
++                let literal = FieldValue::try_from(value.node.clone()).map_err(|_| {
+                     ParseError::InvalidFieldArgument(
+                         field.node.name.node.to_string(),
+                         name.node.to_string(),
+                         value.node.clone(),
+                         value.pos,
+                     )
+-                })?,
+-            )
+-            .map_err(|e| {
+-                ParseError::DuplicatedEdgeParameter(
+-                    e.entry.key().to_string(),
+-                    field.node.name.node.to_string(),
+-                    value.pos,
+-                )
+-            })?;
+-            Ok(acc)
+-        },
+-    )?;
++                })?;
++                arguments.insert(parameter_name, literal);
++            }
++        }
++    }
+ 
+     let mut optional: Option<OptionalDirective> = None;
+     let mut recurse: Option<RecurseDirective> = None;
+@@ -436,6 +495,7 @@ fn make_field_connection(field: &Positioned<Field>) -> Result<FieldConnection, P
+         name: field.node.name.node.as_ref().to_owned().into(),
+         alias: field.node.alias.as_ref().map(|p| p.node.as_ref().to_owned().into()),
+         arguments,
++        variable_arguments,
+         optional,
+         recurse,
+         fold: fold_group,
+@@ -510,7 +570,7 @@ fn make_transform_group(
+ 
+ /// Parses a query document. May fail if there is no query root.
+ pub fn parse_document(document: &ExecutableDocument) -> Result<Query, ParseError> {
+-    let query_root = try_get_query_root(document)?;
++    let (query_root, from_tag_variables) = try_get_query_root(document)?;
+ 
+     if let Some(dir) = query_root.node.directives.first() {
+         return Err(ParseError::DirectiveNotInsideQueryRoot(
+@@ -526,7 +586,30 @@ pub fn parse_document(document: &ExecutableDocument) -> Result<Query, ParseError
+ 
+     let root_field = make_field_node(query_root)?;
+ 
+-    Ok(Query { root_connection, root_field })
++    // Every declared @fromTag variable must actually be used as an edge parameter,
++    // otherwise the declaration is a no-op and likely a mistake.
++    let mut used_variables: BTreeSet<&Arc<str>> = BTreeSet::new();
++    collect_variable_argument_names(&root_connection, &root_field, &mut used_variables);
++    for variable_name in from_tag_variables.keys() {
++        if !used_variables.contains(variable_name) {
++            return Err(ParseError::UnusedFromTagVariable(variable_name.to_string()));
++        }
++    }
++
++    Ok(Query { root_connection, root_field, from_tag_variables })
++}
++
++/// Collect the names of all query variables referenced as edge parameters anywhere
++/// in the query, descending through every nested edge connection.
++fn collect_variable_argument_names<'query>(
++    connection: &'query FieldConnection,
++    field: &'query FieldNode,
++    used: &mut BTreeSet<&'query Arc<str>>,
++) {
++    used.extend(connection.variable_arguments.values());
++    for (child_connection, child_field) in &field.connections {
++        collect_variable_argument_names(child_connection, child_field, used);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/trustfall_core/src/interpreter/execution.rs b/trustfall_core/src/interpreter/execution.rs
+index aa11119..6a0c478 100644
+--- a/trustfall_core/src/interpreter/execution.rs
++++ b/trustfall_core/src/interpreter/execution.rs
+@@ -36,7 +36,11 @@ pub fn interpret_ir<'query, AdapterT: Adapter<'query> + 'query>(
+ 
+     let ir_query = &query.indexed_query.ir_query;
+     let root_edge = &ir_query.root_name;
+-    let root_edge_parameters = &ir_query.root_parameters;
++    let root_edge_parameters = resolve_variable_parameters(
++        &ir_query.root_parameters,
++        &ir_query.root_parameter_arguments,
++        &query.arguments,
++    );
+ 
+     let mut carrier = QueryCarrier { query: None };
+ 
+@@ -44,7 +48,7 @@ pub fn interpret_ir<'query, AdapterT: Adapter<'query> + 'query>(
+ 
+     let mut iterator: ContextIterator<'query, AdapterT::Vertex> = Box::new(
+         adapter
+-            .resolve_starting_vertices(root_edge, root_edge_parameters, &resolve_info)
++            .resolve_starting_vertices(root_edge, &root_edge_parameters, &resolve_info)
+             .map(|x| DataContext::new(Some(x))),
+     );
+     carrier.query = Some(resolve_info.into_inner());
+@@ -55,6 +59,32 @@ pub fn interpret_ir<'query, AdapterT: Adapter<'query> + 'query>(
+     Ok(construct_outputs(adapter.as_ref(), &mut carrier, iterator))
+ }
+ 
++/// Produce the edge parameters used at run time, merging the constant `parameters`
++/// with the values of any parameters bound to query variables. Variable-valued
++/// parameters are constant across the query, so this is independent of the source
++/// vertex. Tag-valued parameters are not handled here; they are resolved per source
++/// vertex by the grouped edge-expansion path.
++fn resolve_variable_parameters(
++    parameters: &EdgeParameters,
++    parameter_arguments: &BTreeMap<Arc<str>, Argument>,
++    query_arguments: &BTreeMap<Arc<str>, FieldValue>,
++) -> EdgeParameters {
++    if parameter_arguments.is_empty() {
++        return parameters.clone();
++    }
++
++    let mut contents: BTreeMap<Arc<str>, FieldValue> = (*parameters.contents).clone();
++    for (name, argument) in parameter_arguments {
++        if let Argument::Variable(variable_ref) = argument {
++            contents.insert(
++                name.clone(),
++                query_arguments[variable_ref.variable_name.as_ref()].clone(),
++            );
++        }
++    }
++    EdgeParameters::new(Arc::new(contents))
++}
++
+ fn coerce_if_needed<'query, AdapterT: Adapter<'query>>(
+     adapter: &AdapterT,
+     carrier: &mut QueryCarrier,
+@@ -480,16 +510,41 @@ fn compute_fold<'query, AdapterT: Adapter<'query> + 'query>(
+     let type_name = &expanding_from.type_name;
+ 
+     let query = carrier.query.take().expect("query was not returned");
+-    let resolve_info = ResolveEdgeInfo::new(query, expanding_from_vid, fold.to_vid, fold.eid);
++    let fold_parameters =
++        resolve_variable_parameters(&fold.parameters, &fold.parameter_arguments, &query.arguments);
++    carrier.query = Some(query);
+ 
+-    let edge_iterator = adapter.resolve_neighbors(
+-        activated_vertex_iterator,
+-        type_name,
+-        &fold.edge_name,
+-        &fold.parameters,
+-        &resolve_info,
+-    );
+-    carrier.query = Some(resolve_info.into_inner());
++    let has_parameter_tags =
++        fold.parameter_arguments.values().any(|argument| matches!(argument, Argument::Tag(_)));
++    let edge_iterator = if has_parameter_tags {
++        // A tagged parameter is resolved per source vertex, so the fold's neighbors
++        // are gathered through the grouped resolver rather than a single call.
++        resolve_neighbors_grouped_by_parameter_tags(
++            adapter.as_ref(),
++            carrier,
++            parent_component,
++            expanding_from_vid,
++            fold.to_vid,
++            fold.eid,
++            type_name,
++            &fold.edge_name,
++            &fold.parameter_arguments,
++            fold_parameters,
++            activated_vertex_iterator,
++        )
++    } else {
++        let query = carrier.query.take().expect("query was not returned");
++        let resolve_info = ResolveEdgeInfo::new(query, expanding_from_vid, fold.to_vid, fold.eid);
++        let edge_iterator = adapter.resolve_neighbors(
++            activated_vertex_iterator,
++            type_name,
++            &fold.edge_name,
++            &fold_parameters,
++            &resolve_info,
++        );
++        carrier.query = Some(resolve_info.into_inner());
++        edge_iterator
++    };
+ 
+     // Materialize the full fold data.
+     // These values are moved into the closure.
+@@ -970,7 +1025,27 @@ fn expand_edge<'query, AdapterT: Adapter<'query> + 'query>(
+     edge: &IREdge,
+     iterator: ContextIterator<'query, AdapterT::Vertex>,
+ ) -> ContextIterator<'query, AdapterT::Vertex> {
+-    let expanded_iterator = if let Some(recursive) = &edge.recursive {
++    let edge_parameters = resolve_variable_parameters(
++        &edge.parameters,
++        &edge.parameter_arguments,
++        &carrier.query.as_ref().expect("query was not returned").arguments,
++    );
++    let has_parameter_tags =
++        edge.parameter_arguments.values().any(|argument| matches!(argument, Argument::Tag(_)));
++    let expanded_iterator = if has_parameter_tags {
++        // The frontend guarantees tagged parameters appear only on non-recursive edges.
++        expand_non_recursive_edge_with_parameter_tags(
++            adapter,
++            carrier,
++            component,
++            &component.vertices[&expanding_from_vid],
++            &component.vertices[&expanding_to_vid],
++            edge,
++            edge_parameters,
++            edge.optional,
++            iterator,
++        )
++    } else if let Some(recursive) = &edge.recursive {
+         expand_recursive_edge(
+             adapter,
+             carrier,
+@@ -979,7 +1054,7 @@ fn expand_edge<'query, AdapterT: Adapter<'query> + 'query>(
+             &component.vertices[&expanding_to_vid],
+             edge.eid,
+             &edge.edge_name,
+-            &edge.parameters,
++            &edge_parameters,
+             recursive,
+             iterator,
+         )
+@@ -992,7 +1067,7 @@ fn expand_edge<'query, AdapterT: Adapter<'query> + 'query>(
+             &component.vertices[&expanding_to_vid],
+             edge.eid,
+             &edge.edge_name,
+-            &edge.parameters,
++            &edge_parameters,
+             edge.optional,
+             iterator,
+         )
+@@ -1042,6 +1117,184 @@ fn expand_non_recursive_edge<'query, AdapterT: Adapter<'query>>(
+     }))
+ }
+ 
++/// Resolve an edge's neighbors when one or more of its parameters draw their value
++/// from a `@tag`, so the value can differ for each source vertex. Each source
++/// vertex's tag values are resolved, the source vertices are grouped by their
++/// resulting [`EdgeParameters`], and `resolve_neighbors` is called once per distinct
++/// parameter set. The neighbor streams are reassembled in the original source-vertex
++/// order, so the public `resolve_neighbors` contract (one constant `EdgeParameters`
++/// per call) is upheld without changing the adapter trait. A source vertex whose tag
++/// value comes from a non-existent `@optional` produces no neighbors.
++///
++/// The input contexts must already be activated at `source_vid`. The returned stream
++/// has the same shape as [`Adapter::resolve_neighbors`], so it is a drop-in source of
++/// neighbors for both plain-edge expansion and `@fold` materialization.
++#[allow(clippy::too_many_arguments)]
++fn resolve_neighbors_grouped_by_parameter_tags<'query, AdapterT: Adapter<'query>>(
++    adapter: &AdapterT,
++    carrier: &mut QueryCarrier,
++    component: &IRQueryComponent,
++    source_vid: Vid,
++    to_vid: Vid,
++    eid: Eid,
++    type_name: &Arc<str>,
++    edge_name: &Arc<str>,
++    parameter_arguments: &BTreeMap<Arc<str>, Argument>,
++    base_parameters: EdgeParameters,
++    activated_contexts: ContextIterator<'query, AdapterT::Vertex>,
++) -> Box<
++    dyn Iterator<Item = (DataContext<AdapterT::Vertex>, VertexIterator<'query, AdapterT::Vertex>)>
++        + 'query,
++> {
++    let mut contexts: Vec<DataContext<AdapterT::Vertex>> = activated_contexts.collect();
++
++    // A tagged parameter may read either a property (`ContextField`) or the count of
++    // an enclosing `@fold` (`FoldSpecificField`). They are resolved through different
++    // mechanisms but both yield one `TaggedValue` per source vertex.
++    let property_tags: Vec<(Arc<str>, ContextField)> = parameter_arguments
++        .iter()
++        .filter_map(|(name, argument)| match argument {
++            Argument::Tag(FieldRef::ContextField(context_field)) => {
++                Some((name.clone(), context_field.clone()))
++            }
++            _ => None,
++        })
++        .collect();
++    let fold_count_tags: Vec<(Arc<str>, Eid, FoldSpecificFieldKind)> = parameter_arguments
++        .iter()
++        .filter_map(|(name, argument)| match argument {
++            Argument::Tag(FieldRef::FoldSpecificField(fold_specific_field)) => {
++                Some((name.clone(), fold_specific_field.fold_eid, fold_specific_field.kind))
++            }
++            _ => None,
++        })
++        .collect();
++
++    // Resolve every tagged parameter's value at every source vertex.
++    let mut per_context_values: Vec<BTreeMap<Arc<str>, TaggedValue>> =
++        contexts.iter().map(|_| BTreeMap::new()).collect();
++    for (parameter_name, context_field) in &property_tags {
++        let input = std::mem::take(&mut contexts);
++        let resolved = compute_context_field_with_separate_value(
++            adapter,
++            carrier,
++            component,
++            context_field,
++            Box::new(input.into_iter()),
++        );
++        for (index, (context, tagged_value)) in resolved.enumerate() {
++            per_context_values[index].insert(parameter_name.clone(), tagged_value);
++            contexts.push(context);
++        }
++    }
++    for (parameter_name, fold_eid, kind) in &fold_count_tags {
++        let input = std::mem::take(&mut contexts);
++        let resolved = compute_fold_specific_field_with_separate_value(
++            *fold_eid,
++            kind,
++            Box::new(input.into_iter()),
++        );
++        for (index, (context, tagged_value)) in resolved.enumerate() {
++            per_context_values[index].insert(parameter_name.clone(), tagged_value);
++            contexts.push(context);
++        }
++    }
++
++    // Build each source vertex's complete parameters and group equal ones together.
++    let mut contexts: Vec<Option<DataContext<AdapterT::Vertex>>> =
++        contexts.into_iter().map(Some).collect();
++    let mut grouped: Vec<(EdgeParameters, Vec<usize>)> = Vec::new();
++    let mut without_neighbors: Vec<usize> = Vec::new();
++    for (index, values) in per_context_values.into_iter().enumerate() {
++        let mut contents: BTreeMap<Arc<str>, FieldValue> = (*base_parameters.contents).clone();
++        let mut nonexistent = false;
++        for (parameter_name, tagged_value) in values {
++            match tagged_value {
++                TaggedValue::Some(value) => {
++                    contents.insert(parameter_name, value);
++                }
++                TaggedValue::NonexistentOptional => nonexistent = true,
++            }
++        }
++        if nonexistent {
++            without_neighbors.push(index);
++            continue;
++        }
++        let parameters = EdgeParameters::new(Arc::new(contents));
++        match grouped.iter_mut().find(|(existing, _)| existing == &parameters) {
++            Some((_, indices)) => indices.push(index),
++            None => grouped.push((parameters, vec![index])),
++        }
++    }
++
++    // Resolve neighbors once per distinct parameter set, keyed back to source order.
++    let query = carrier.query.take().expect("query was not returned");
++    let mut results: Vec<
++        Option<(DataContext<AdapterT::Vertex>, VertexIterator<'query, AdapterT::Vertex>)>,
++    > = (0..contexts.len()).map(|_| None).collect();
++    for (parameters, indices) in grouped {
++        let group_contexts: Vec<DataContext<AdapterT::Vertex>> =
++            indices.iter().map(|&i| contexts[i].take().expect("context already used")).collect();
++        let resolve_info = ResolveEdgeInfo::new(query.clone(), source_vid, to_vid, eid);
++        let edge_iterator = adapter.resolve_neighbors(
++            Box::new(group_contexts.into_iter()),
++            type_name,
++            edge_name,
++            &parameters,
++            &resolve_info,
++        );
++        for (&index, (context, neighbors)) in indices.iter().zip(edge_iterator) {
++            results[index] = Some((context, neighbors));
++        }
++    }
++    carrier.query = Some(query);
++
++    for index in without_neighbors {
++        let context = contexts[index].take().expect("context already used");
++        results[index] = Some((context, Box::new(std::iter::empty())));
++    }
++
++    Box::new(results.into_iter().flatten())
++}
++
++/// Expand a plain (non-folded, non-recursive) edge whose parameters draw from a
++/// `@tag`. Delegates neighbor resolution to the grouped resolver, then expands each
++/// source vertex's neighbors exactly as the constant-parameter path does.
++#[allow(clippy::too_many_arguments)]
++fn expand_non_recursive_edge_with_parameter_tags<'query, AdapterT: Adapter<'query>>(
++    adapter: &AdapterT,
++    carrier: &mut QueryCarrier,
++    component: &IRQueryComponent,
++    expanding_from: &IRVertex,
++    expanding_to: &IRVertex,
++    edge: &IREdge,
++    base_parameters: EdgeParameters,
++    is_optional: bool,
++    iterator: ContextIterator<'query, AdapterT::Vertex>,
++) -> ContextIterator<'query, AdapterT::Vertex> {
++    let expanding_from_vid = expanding_from.vid;
++    let activated_contexts: ContextIterator<'query, AdapterT::Vertex> =
++        Box::new(iterator.map(move |x| x.activate_vertex(&expanding_from_vid)));
++
++    let edge_iterator = resolve_neighbors_grouped_by_parameter_tags(
++        adapter,
++        carrier,
++        component,
++        expanding_from_vid,
++        expanding_to.vid,
++        edge.eid,
++        &expanding_from.type_name,
++        &edge.edge_name,
++        &edge.parameter_arguments,
++        base_parameters,
++        activated_contexts,
++    );
++
++    Box::new(edge_iterator.flat_map(move |(context, neighbor_iterator)| {
++        EdgeExpander::new(context, neighbor_iterator, is_optional)
++    }))
++}
++
+ /// Apply all the operations needed at entry into a new vertex:
+ /// - coerce the type, if needed
+ /// - apply all local filters
+diff --git a/trustfall_core/src/interpreter/helpers/correctness.rs b/trustfall_core/src/interpreter/helpers/correctness.rs
+index cde76ee..802b155 100644
+--- a/trustfall_core/src/interpreter/helpers/correctness.rs
++++ b/trustfall_core/src/interpreter/helpers/correctness.rs
+@@ -153,6 +153,7 @@ fn make_resolve_info_for_property_check(
+     let query = IRQuery {
+         root_name: type_name.clone(),
+         root_parameters: EdgeParameters::new(Arc::new(Default::default())),
++        root_parameter_arguments: Default::default(),
+         root_component: Arc::new(IRQueryComponent {
+             root: vid,
+             vertices: btreemap! {
+@@ -295,6 +296,7 @@ fn make_resolve_edge_info_for_edge_check(
+     let query = IRQuery {
+         root_name: type_name.clone(),
+         root_parameters: EdgeParameters::new(Arc::new(Default::default())),
++        root_parameter_arguments: Default::default(),
+         root_component: Arc::new(IRQueryComponent {
+             root: vid,
+             vertices: btreemap! {
+@@ -318,6 +320,7 @@ fn make_resolve_edge_info_for_edge_check(
+                     to_vid,
+                     edge_name: edge_name.clone(),
+                     parameters: parameters.clone(),
++                    parameter_arguments: Default::default(),
+                     optional: false,
+                     recursive: None,
+                 }),
+@@ -480,6 +483,7 @@ fn make_resolve_info_for_type_coercion(
+     let query = IRQuery {
+         root_name: type_name.clone(),
+         root_parameters: EdgeParameters::new(Arc::new(Default::default())),
++        root_parameter_arguments: Default::default(),
+         root_component: Arc::new(IRQueryComponent {
+             root: vid,
+             vertices: btreemap! {
+diff --git a/trustfall_core/src/ir/mod.rs b/trustfall_core/src/ir/mod.rs
+index a3843e2..f5111ee 100644
+--- a/trustfall_core/src/ir/mod.rs
++++ b/trustfall_core/src/ir/mod.rs
+@@ -128,6 +128,11 @@ pub struct IRQuery {
+     #[serde(default, skip_serializing_if = "EdgeParameters::is_empty")]
+     pub root_parameters: EdgeParameters,
+ 
++    /// Root-edge parameters whose value comes from a query variable, rather than
++    /// a constant. Resolved at run time and merged into `root_parameters`.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub root_parameter_arguments: BTreeMap<Arc<str>, Argument>,
++
+     pub root_component: Arc<IRQueryComponent>,
+ 
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+@@ -144,6 +149,11 @@ pub struct IREdge {
+     #[serde(default, skip_serializing_if = "EdgeParameters::is_empty")]
+     pub parameters: EdgeParameters,
+ 
++    /// Edge parameters whose value comes from a query variable or a tag, rather
++    /// than a constant. Resolved at run time and merged into `parameters`.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub parameter_arguments: BTreeMap<Arc<str>, Argument>,
++
+     /// Indicating if this edge is optional.
+     ///
+     /// Corresponds to the `@optional` directive.
+@@ -202,6 +212,11 @@ pub struct IRFold {
+     #[serde(default, skip_serializing_if = "EdgeParameters::is_empty")]
+     pub parameters: EdgeParameters,
+ 
++    /// Edge parameters whose value comes from a query variable or a tag, rather
++    /// than a constant. Resolved at run time and merged into `parameters`.
++    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
++    pub parameter_arguments: BTreeMap<Arc<str>, Argument>,
++
+     pub component: Arc<IRQueryComponent>,
+ 
+     /// Tags from the directly-enclosing component whose values are needed

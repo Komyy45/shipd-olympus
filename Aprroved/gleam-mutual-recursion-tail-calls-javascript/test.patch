@@ -1,0 +1,3517 @@
+diff --git a/compiler-core/src/javascript/tests.rs b/compiler-core/src/javascript/tests.rs
+index 72c7c8359..8b7641e79 100644
+--- a/compiler-core/src/javascript/tests.rs
++++ b/compiler-core/src/javascript/tests.rs
+@@ -29,6 +29,7 @@ mod generics;
+ mod inlining;
+ mod lists;
+ mod modules;
++mod mutual_recursion_q7v3m8;
+ mod numbers;
+ mod panic;
+ mod prelude;
+diff --git a/compiler-core/src/javascript/tests/mutual_recursion_q7v3m8.rs b/compiler-core/src/javascript/tests/mutual_recursion_q7v3m8.rs
+new file mode 100644
+index 000000000..59c22bd0b
+--- /dev/null
++++ b/compiler-core/src/javascript/tests/mutual_recursion_q7v3m8.rs
+@@ -0,0 +1,3179 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++//! Tests for the compilation of mutually recursive module functions into a
++//! shared dispatch loop on the JavaScript target.
++
++use crate::javascript::tests::compile_js;
++
++fn compile(src: &str) -> String {
++    compile_js(src, vec![])
++}
++
++#[track_caller]
++fn assert_contains(output: &str, needle: &str) {
++    assert!(
++        output.contains(needle),
++        "expected the generated code to contain:\n{needle}\n\nbut it was:\n{output}"
++    );
++}
++
++#[track_caller]
++fn assert_missing(output: &str, needle: &str) {
++    assert!(
++        !output.contains(needle),
++        "expected the generated code not to contain:\n{needle}\n\nbut it was:\n{output}"
++    );
++}
++
++#[track_caller]
++fn assert_count(output: &str, needle: &str, expected: usize) {
++    let count = output.matches(needle).count();
++    assert_eq!(
++        count, expected,
++        "expected {expected} occurrences of:\n{needle}\n\nbut found {count} in:\n{output}"
++    );
++}
++
++#[track_caller]
++fn assert_before(output: &str, first: &str, second: &str) {
++    let first_at = output
++        .find(first)
++        .unwrap_or_else(|| panic!("{first} is missing from:\n{output}"));
++    let second_at = output
++        .find(second)
++        .unwrap_or_else(|| panic!("{second} is missing from:\n{output}"));
++    assert!(
++        first_at < second_at,
++        "expected:\n{first}\nto come before:\n{second}\n\nbut it did not in:\n{output}"
++    );
++}
++
++/// The text of one emitted function, so that an assertion about what happens
++/// inside it cannot be satisfied by code somewhere else in the module.
++/// Braces are counted so a nested block cannot be mistaken for the end.
++#[track_caller]
++fn function_body(output: &str, header: &str) -> String {
++    let start = output
++        .find(header)
++        .unwrap_or_else(|| panic!("{header} is missing from:\n{output}"));
++    let rest = &output[start..];
++    let open = rest
++        .find('{')
++        .unwrap_or_else(|| panic!("{header} has no body in:\n{output}"));
++
++    let mut depth = 0usize;
++    for (index, character) in rest.char_indices().skip(open) {
++        match character {
++            '{' => depth += 1,
++            '}' => {
++                depth -= 1;
++                if depth == 0 {
++                    return rest[..=index].to_string();
++                }
++            }
++            _ => {}
++        }
++    }
++    panic!("{header} is never closed in:\n{output}")
++}
++
++/// The same text with every run of whitespace reduced to one space, so an
++/// assertion can pin the order and adjacency of what is generated without
++/// also pinning how the printer chose to indent it.
++fn without_layout(text: &str) -> String {
++    text.split_whitespace().collect::<Vec<_>>().join(" ")
++}
++
++#[track_caller]
++fn assert_contains_ignoring_layout(output: &str, needle: &str) {
++    assert!(
++        without_layout(output).contains(&without_layout(needle)),
++        "expected the generated code to contain, ignoring layout:\n{needle}\n\nbut it was:\n{output}"
++    );
++}
++#[track_caller]
++fn assert_missing_ignoring_layout(output: &str, needle: &str) {
++    assert!(
++        !without_layout(output).contains(&without_layout(needle)),
++        "expected the generated code not to contain, ignoring layout:\n{needle}\n\nbut it was:\n{output}"
++    );
++}
++
++/// The source used by most of the tests: the smallest pair of functions that
++/// call each other in tail position.
++const EVEN_ODD: &str = r#"
++pub fn is_even(n: Int) -> Bool {
++  case n {
++    0 -> True
++    _ -> is_odd(n - 1)
++  }
++}
++
++pub fn is_odd(n: Int) -> Bool {
++  case n {
++    0 -> False
++    _ -> is_even(n - 1)
++  }
++}
++"#;
++
++#[test]
++fn a_cycle_of_two_functions_shares_one_dispatch_function() {
++    let output = compile(EVEN_ODD);
++
++    // Exactly one dispatch function is defined, named after both of its
++    // members, taking the mode and then a parameter per member argument, and
++    // it holds the only loop.
++    assert_count(
++        &output,
++        "function $mutual$is_even$is_odd($fn, is_even$n, is_odd$n) {",
++        1,
++    );
++    assert_count(&output, "while (true) {", 1);
++}
++
++#[test]
++fn the_dispatch_function_comes_before_the_functions_that_share_it() {
++    let output = compile(EVEN_ODD);
++
++    assert_before(
++        &output,
++        "function $mutual$is_even$is_odd($fn,",
++        "export function is_even(",
++    );
++    assert_before(
++        &output,
++        "function $mutual$is_even$is_odd($fn,",
++        "export function is_odd(",
++    );
++}
++
++#[test]
++fn each_member_keeps_a_definition_that_enters_the_loop() {
++    let output = compile(EVEN_ODD);
++
++    // The first function written gets mode 0 and owns the first parameter, the
++    // second gets mode 1 and owns the second, and each leaves the other's
++    // parameter unset.
++    assert_contains(&output, "export function is_even(n) {");
++    assert_contains(&output, "return $mutual$is_even$is_odd(0, n, undefined);");
++    assert_contains(&output, "export function is_odd(n) {");
++    assert_contains(&output, "return $mutual$is_even$is_odd(1, undefined, n);");
++}
++
++#[test]
++fn a_tail_call_sets_the_mode_and_the_arguments_and_jumps() {
++    let output = compile(EVEN_ODD);
++
++    // is_even calling is_odd, and is_odd calling is_even, are jumps rather
++    // than calls: they set the mode and the callee's parameter and go back to
++    // the top of the loop.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        is_odd$n = n - 1;",
++    );
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 0;\n        is_even$n = n - 1;",
++    );
++
++    // Nothing inside the loop calls either function by name.
++    let loop_body = output
++        .split("export function")
++        .next()
++        .expect("there is code before the first exported function");
++    assert_missing(loop_body, "is_odd(n - 1)");
++    assert_missing(loop_body, "is_even(n - 1)");
++}
++
++#[test]
++fn the_mode_selects_the_body_of_the_matching_function() {
++    let output = compile(EVEN_ODD);
++
++    // Mode 0 runs the function written first, which reads its own parameter.
++    assert_contains_ignoring_layout(&output, "if ($fn === 0) {\n      let n = is_even$n;");
++    // The last member needs no test of its own, every other value is its.
++    assert_contains_ignoring_layout(&output, "} else {\n      let n = is_odd$n;");
++}
++
++#[test]
++fn parameters_are_copied_into_bindings_inside_the_loop() {
++    let output = compile(EVEN_ODD);
++
++    // The copy has to be made on every iteration rather than once before the
++    // loop starts, so that a closure made by the body captures the value of
++    // the iteration it was made on.
++    assert_before(&output, "while (true) {", "let n = is_even$n;");
++}
++
++#[test]
++fn a_closure_captures_the_argument_of_its_own_iteration() {
++    let output = compile(
++        r#"
++pub fn collect(n: Int, acc: List(fn() -> Int)) -> List(fn() -> Int) {
++  case n {
++    0 -> acc
++    _ -> step(n, [fn() { n }, ..acc])
++  }
++}
++
++pub fn step(n: Int, acc: List(fn() -> Int)) -> List(fn() -> Int) {
++  collect(n - 1, acc)
++}
++"#,
++    );
++
++    // The binding the closure reads is made inside the loop, so each closure
++    // sees the value from the iteration that built it.
++    assert_before(&output, "while (true) {", "let n = collect$n;");
++    assert_contains(&output, "() => { return n; }");
++}
++
++#[test]
++fn a_three_function_cycle_is_named_and_numbered_in_source_order() {
++    // The order the analyser hands definitions over in is not the order they
++    // are written in, so this is written with the dependencies deliberately
++    // pointing backwards.
++    let output = compile(
++        r#"
++pub fn first(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> second(n - 1)
++  }
++}
++
++pub fn second(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> third(n - 1)
++  }
++}
++
++pub fn third(n: Int) -> Int {
++  case n {
++    0 -> 2
++    _ -> first(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(
++        &output,
++        "function $mutual$first$second$third($fn, first$n, second$n, third$n) {",
++    );
++    assert_contains(
++        &output,
++        "return $mutual$first$second$third(0, n, undefined, undefined);",
++    );
++    assert_contains(
++        &output,
++        "return $mutual$first$second$third(1, undefined, n, undefined);",
++    );
++    assert_contains(
++        &output,
++        "return $mutual$first$second$third(2, undefined, undefined, n);",
++    );
++
++    // A group of more than two needs a test per member except the last.
++    // Every mode but the last is compared against, and the last is reached by
++    // a plain else. How the comparisons are chained together is not fixed.
++    assert_contains(&output, "$fn === 0");
++    assert_contains(&output, "$fn === 1");
++    assert_missing(&output, "$fn === 2");
++    assert_contains_ignoring_layout(&output, "} else {");
++}
++
++#[test]
++fn members_can_take_different_numbers_of_arguments() {
++    let output = compile(
++        r#"
++pub fn start(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> middle(n, 1, 2)
++  }
++}
++
++pub fn middle(n: Int, a: Int, b: Int) -> Int {
++  start(n - a - b)
++}
++"#,
++    );
++
++    assert_contains(
++        &output,
++        "function $mutual$start$middle($fn, start$n, middle$n, middle$a, middle$b) {",
++    );
++    assert_contains(
++        &output,
++        "return $mutual$start$middle(0, n, undefined, undefined, undefined);",
++    );
++    assert_contains(
++        &output,
++        "return $mutual$start$middle(1, undefined, n, a, b);",
++    );
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        middle$n = n;\n        middle$a = 1;\n        middle$b = 2;",
++    );
++}
++
++#[test]
++fn a_member_with_no_arguments_takes_no_parameters() {
++    let output = compile(
++        r#"
++pub fn ping() -> Int {
++  pong()
++}
++
++pub fn pong() -> Int {
++  ping()
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$ping$pong($fn) {");
++    assert_contains(&output, "return $mutual$ping$pong(0);");
++    assert_contains(&output, "return $mutual$ping$pong(1);");
++    // The dispatcher signature above already shows there are no slots, so the
++    // jump is just the mode being set.
++    assert_contains(&output, "$fn = 1;");
++}
++
++#[test]
++fn a_discarded_argument_has_no_parameter_but_is_still_evaluated() {
++    let output = compile(
++        r#"
++pub fn counter(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> keep(n - 1, side_effect(n))
++  }
++}
++
++pub fn keep(n: Int, _unused: Int) -> Int {
++  counter(n)
++}
++
++pub fn side_effect(n: Int) -> Int {
++  n
++}
++"#,
++    );
++
++    // The discarded argument gets no parameter of its own.
++    assert_contains(
++        &output,
++        "function $mutual$counter$keep($fn, counter$n, keep$n) {",
++    );
++    assert_missing(&output, "keep$_unused");
++
++    // The expression passed to it is still run, because it may have an effect.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        keep$n = n - 1;\n        side_effect(n);",
++    );
++
++    // The definition still takes the argument so that its arity is unchanged.
++    assert_contains(&output, "export function keep(n, _) {");
++}
++
++#[test]
++fn labelled_arguments_are_matched_to_the_parameters_they_name() {
++    let output = compile(
++        r#"
++pub fn walk(from from: Int, to to: Int) -> Int {
++  case from {
++    0 -> to
++    _ -> back(to: to, from: from - 1)
++  }
++}
++
++pub fn back(from from: Int, to to: Int) -> Int {
++  walk(to: to + 1, from: from)
++}
++"#,
++    );
++
++    // The call writes the labels in the opposite order to the declaration, so
++    // an implementation pairing arguments up positionally as written would put
++    // the values in the wrong parameters.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        back$from = from - 1;\n        back$to = to;",
++    );
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 0;\n      walk$from = from;\n      walk$to = to + 1;",
++    );
++}
++
++#[test]
++fn a_function_that_also_calls_itself_jumps_to_its_own_mode() {
++    let output = compile(
++        r#"
++pub fn down(n: Int, step: Int) -> Int {
++  case n {
++    0 -> 0
++    1 -> up(n, step)
++    _ -> down(n - step, step)
++  }
++}
++
++pub fn up(n: Int, step: Int) -> Int {
++  down(n - 1, step)
++}
++"#,
++    );
++
++    // The self call becomes a jump to the function's own mode, so the loop the
++    // self recursion optimisation would otherwise build is not needed and its
++    // renamed parameters must not appear.
++    assert_contains(&output, "$fn = 0;");
++    assert_missing(&output, "loop$");
++    assert_count(&output, "while (true) {", 1);
++}
++
++#[test]
++fn a_call_that_is_not_in_tail_position_goes_through_the_definition() {
++    let output = compile(
++        r#"
++pub fn total(n: Int) -> Int {
++  case n {
++    0 -> 0
++    1 -> 1 + half(n - 1)
++    _ -> half(n - 1)
++  }
++}
++
++pub fn half(n: Int) -> Int {
++  total(n - 2)
++}
++"#,
++    );
++
++    // The two are a cycle, through the branch where total hands over with
++    // nothing left to do.
++    assert_contains(
++        &output,
++        "function $mutual$total$half($fn, total$n, half$n) {",
++    );
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        half$n = n - 1;",
++    );
++
++    // In the other branch total still has an addition to perform once half
++    // comes back, so that one stays a real call and cannot become a jump.
++    assert_contains(&output, "return 1 + half(n - 1);");
++    assert_contains(&output, "export function half(n) {");
++}
++
++#[test]
++fn a_tail_call_inside_an_anonymous_function_does_not_jump() {
++    let output = compile(
++        r#"
++pub fn walk(n: Int) -> Int {
++  case n {
++    0 -> 0
++    1 -> step(n)
++    _ -> run(fn() { walk(n - 1) })
++  }
++}
++
++pub fn step(n: Int) -> Int {
++  walk(n - 1)
++}
++
++pub fn run(f: fn() -> Int) -> Int {
++  f()
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$walk$step($fn, walk$n, step$n) {");
++
++    // The last thing the anonymous function does is call a member of the
++    // group, but that returns from the anonymous function, not from the one
++    // running the loop. Jumping there would leave a `continue` inside an arrow
++    // function, which is not even legal JavaScript, so the call enters the
++    // loop from the outside instead.
++    assert_contains(
++        &output,
++        "run(() => { return $mutual$walk$step(0, n - 1, undefined); })",
++    );
++    assert_missing_ignoring_layout(&output, "=> { $fn");
++
++    // The real tail call in the same function still becomes a jump.
++    assert_contains_ignoring_layout(&output, "$fn = 1;\n        step$n = n;");
++}
++
++#[test]
++fn a_local_binding_that_shadows_a_member_is_not_the_member() {
++    let output = compile(
++        r#"
++pub fn outer(n: Int) -> Int {
++  case n {
++    0 -> {
++      let inner = fn(x: Int) { x + 1 }
++      inner(n)
++    }
++    _ -> inner(n - 1)
++  }
++}
++
++pub fn inner(n: Int) -> Int {
++  outer(n - 1)
++}
++"#,
++    );
++
++    // The two functions are still a group, through the branch that really does
++    // call the module function.
++    assert_contains(
++        &output,
++        "function $mutual$outer$inner($fn, outer$n, inner$n) {",
++    );
++
++    // The shadowed name is a local function value and is called as one.
++    assert_contains(&output, "return inner$1(n);");
++}
++
++#[test]
++fn an_argument_that_shadows_a_member_breaks_the_cycle() {
++    let output = compile(
++        r#"
++pub fn apply(run: fn(Int) -> Int, n: Int) -> Int {
++  run(n)
++}
++
++pub fn run(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> loop_back(n - 1)
++  }
++}
++
++pub fn loop_back(n: Int) -> Int {
++  run(n - 1)
++}
++"#,
++    );
++
++    // `apply` calls its own argument, not the module function that shares its
++    // name, so it is not part of a cycle. The other two are.
++    assert_contains(
++        &output,
++        "function $mutual$run$loop_back($fn, run$n, loop_back$n) {",
++    );
++    assert_missing(&output, "$mutual$apply");
++    assert_contains_ignoring_layout(
++        &output,
++        "export function apply(run, n) {\n  return run(n);\n}",
++    );
++}
++
++#[test]
++fn a_chain_of_tail_calls_is_not_a_cycle() {
++    let output = compile(
++        r#"
++pub fn one(n: Int) -> Int {
++  two(n)
++}
++
++pub fn two(n: Int) -> Int {
++  three(n)
++}
++
++pub fn three(n: Int) -> Int {
++  n
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++    );
++
++    // The chain never comes back round, so there is no loop to build for it
++    // and those three keep calling each other normally.
++    assert_missing(&output, "$mutual$one");
++    assert_missing(&output, "$mutual$two");
++    assert_missing(&output, "$mutual$three");
++    assert_contains_ignoring_layout(&output, "export function one(n) {\n  return two(n);\n}");
++    assert_contains_ignoring_layout(&output, "export function two(n) {\n  return three(n);\n}");
++
++    // The real cycle in the same module still gets one, which is what tells
++    // this apart from the optimisation simply not being implemented.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn a_cycle_that_needs_a_call_in_tail_position_both_ways_is_not_grouped() {
++    let output = compile(
++        r#"
++pub fn adder(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> 1 + helper(n - 1)
++  }
++}
++
++pub fn helper(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> 1 + adder(n - 1)
++  }
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++    );
++
++    // Neither of the first two calls the other in tail position, so neither
++    // can hand control over without keeping its own frame and there is nothing
++    // a loop could do for them.
++    assert_missing(&output, "$mutual$adder");
++    assert_missing(&output, "$mutual$helper");
++    assert_contains(&output, "return 1 + helper(n - 1);");
++    assert_contains(&output, "return 1 + adder(n - 1);");
++
++    // The genuine cycle in the same module is still optimised.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn a_function_that_only_calls_itself_is_left_alone() {
++    let output = compile(
++        r#"
++pub fn count(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> count(n - 1)
++  }
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++    );
++
++    // Self recursion already has an optimisation of its own and keeps using it.
++    assert_contains(&output, "export function count(loop$n) {");
++    assert_missing(&output, "$mutual$count");
++
++    // While the pair that needs the new one gets it.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn two_separate_cycles_get_a_dispatch_function_each() {
++    let output = compile(
++        r#"
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  a(n - 1)
++}
++
++pub fn c(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> d(n - 1)
++  }
++}
++
++pub fn d(n: Int) -> Int {
++  c(n - 1)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++    assert_contains(&output, "function $mutual$c$d($fn, c$n, d$n) {");
++    assert_count(&output, "while (true) {", 2);
++
++    // The two loops are independent: nothing in one jumps into the other.
++    assert_before(&output, "function $mutual$a$b($fn,", "export function a(");
++    assert_before(&output, "function $mutual$c$d($fn,", "export function c(");
++}
++
++#[test]
++fn a_tail_call_from_outside_the_group_enters_the_loop_directly() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  first(n)
++}
++
++pub fn first(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> last(n - 1)
++  }
++}
++
++pub fn last(n: Int) -> Int {
++  first(n - 1)
++}
++"#,
++    );
++
++    // `run` is not part of the cycle, but its call is still a tail call, so it
++    // goes straight to the loop rather than through the definition that would
++    // only forward to it.
++    assert_contains_ignoring_layout(
++        &output,
++        "export function run(n) {\n  return $mutual$first$last(0, n, undefined);\n}",
++    );
++    assert_missing(&output, "return first(n);");
++}
++
++#[test]
++fn a_private_member_that_is_only_ever_tail_called_needs_no_definition() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  even(n)
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // Everything that could reach them now goes to the loop, so the two
++    // forwarding definitions are dead and are not emitted.
++    assert_missing(&output, "function even(");
++    assert_missing(&output, "function odd(");
++    assert_contains_ignoring_layout(
++        &output,
++        "export function run(n) {\n  return $mutual$even$odd(0, n, undefined);\n}",
++    );
++}
++
++#[test]
++fn whether_a_definition_is_kept_depends_on_visibility_not_on_use() {
++    let output = compile(
++        r#"
++pub fn entry(n: Int) -> Int {
++  alpha(n)
++}
++
++pub fn alpha(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> beta(n - 1)
++  }
++}
++
++fn beta(n: Int) -> Int {
++  alpha(n - 1)
++}
++"#,
++    );
++
++    assert_contains(
++        &output,
++        "function $mutual$alpha$beta($fn, alpha$n, beta$n) {",
++    );
++
++    // Both are only ever reached by a tail call from inside the module, but
++    // `alpha` is exported, so code elsewhere can still call it by name and its
++    // definition has to stay.
++    assert_contains_ignoring_layout(
++        &output,
++        "export function alpha(n) {\n  return $mutual$alpha$beta(0, n, undefined);\n}",
++    );
++
++    // `beta` is private, so nothing outside can reach it and the definition
++    // that would only forward into the loop is not worth emitting.
++    assert_missing(&output, "function beta(");
++}
++
++#[test]
++fn a_private_member_used_as_a_value_keeps_its_definition() {
++    let output = compile(
++        r#"
++pub fn run() -> fn(Int) -> Int {
++  odd
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // `odd` is handed out as a value, so something has to exist under that
++    // name for it to be a value of.
++    assert_contains(&output, "function odd(n) {");
++    assert_contains(&output, "return odd;");
++
++    // `even` is only reached by a tail call from inside the loop.
++    assert_missing(&output, "function even(");
++}
++
++#[test]
++fn a_reference_inside_an_unused_function_does_not_keep_a_definition() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  even(n)
++}
++
++fn spare() -> fn(Int) -> Int {
++  odd
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // `spare` is private and nothing calls it, so it is not emitted at all.
++    assert_missing(&output, "function spare(");
++
++    // It named `odd` as a value, but a function that is never emitted cannot
++    // reach anything, so that reference does not keep `odd` alive either.
++    assert_missing(&output, "function odd(");
++    assert_missing(&output, "function even(");
++
++    assert_contains_ignoring_layout(
++        &output,
++        "export function run(n) {
++  return $mutual$even$odd(0, n, undefined);
++}",
++    );
++}
++
++#[test]
++fn a_private_member_named_by_a_constant_keeps_its_definition() {
++    let output = compile(
++        r#"
++pub const chosen: fn(Int) -> Int = odd
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++    assert_contains(&output, "function odd(n) {");
++    assert_contains(&output, "export const chosen = odd;");
++}
++
++#[test]
++fn a_private_member_called_with_work_left_to_do_keeps_its_definition() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  even(n) + 1
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++    assert_contains(&output, "function even(n) {");
++    assert_contains(&output, "return even(n) + 1;");
++    assert_missing(&output, "function odd(");
++}
++
++#[test]
++fn a_pipeline_ending_in_a_member_is_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn double(n: Int) -> Int {
++  n * 2
++}
++
++pub fn shrink(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> n |> double |> grow
++  }
++}
++
++pub fn grow(n: Int) -> Int {
++  shrink(n - 1)
++}
++"#,
++    );
++
++    // The last step of a pipeline is in tail position, the earlier ones are
++    // assigned to intermediate variables and are not.
++    assert_contains(
++        &output,
++        "function $mutual$shrink$grow($fn, shrink$n, grow$n) {",
++    );
++    assert_contains_ignoring_layout(&output, "$fn = 1;\n        grow$n = ");
++}
++
++#[test]
++fn a_cycle_that_closes_only_inside_a_use_callback_is_not_a_cycle() {
++    let output = compile(
++        r#"
++pub fn around(n: Int, body: fn() -> Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> body()
++  }
++}
++
++pub fn walk(n: Int) -> Int {
++  use <- around(n)
++  step(n - 1)
++}
++
++pub fn step(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> walk(n - 1)
++  }
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> ping(n - 1)
++  }
++}
++"#,
++    );
++
++    // `ping` and `pong` are an ordinary cycle and are grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++
++    // `walk` hands a callback to `around`, and that call is `walk`'s tail
++    // call. What the callback goes on to do is the callback's own tail
++    // position, so `walk` never reaches `step` in tail position and the two
++    // do not close a cycle, even though `step` tail calls `walk` back.
++    assert_missing(&output, "$mutual$walk");
++    assert_missing(&output, "$mutual$step");
++    assert_missing(&output, "$mutual$around");
++
++    // The call inside the callback stays an ordinary call.
++    assert_contains_ignoring_layout(
++        &output,
++        "export function walk(n) {
++  return around(n, () => { return step(n - 1); });
++}",
++    );
++}
++
++#[test]
++fn a_use_expression_is_a_tail_call_to_the_function_it_uses() {
++    let output = compile(
++        r#"
++pub fn start(n: Int) -> Int {
++  use <- around(n)
++  0
++}
++
++pub fn around(n: Int, body: fn() -> Int) -> Int {
++  case n {
++    0 -> body()
++    _ -> start(n - 1)
++  }
++}
++"#,
++    );
++
++    // `use` compiles to a call of the function on its right hand side, made in
++    // whatever position the `use` itself is in, so here it is a tail call.
++    assert_contains(
++        &output,
++        "function $mutual$start$around($fn, start$n, around$n, around$body) {",
++    );
++    assert_contains_ignoring_layout(&output, "$fn = 1;\n      around$n = n;");
++}
++
++#[test]
++fn a_function_with_an_external_javascript_implementation_is_not_grouped() {
++    let output = compile(
++        r#"
++@external(javascript, "./ffi.mjs", "helper")
++pub fn helper(n: Int) -> Int
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> helper(n)
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++    );
++
++    // The external function has no body to put inside a loop, so it cannot be
++    // a member, and calls to it stay calls.
++    assert_missing(&output, "$mutual$helper");
++    assert_contains(&output, "return helper(n);");
++
++    // The two that do have bodies are still grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn the_same_module_always_compiles_to_the_same_code() {
++    let first = compile(EVEN_ODD);
++    let second = compile(EVEN_ODD);
++    let third = compile(EVEN_ODD);
++
++    assert_eq!(first, second);
++    assert_eq!(second, third);
++    assert_contains(&first, "function $mutual$is_even$is_odd($fn,");
++}
++
++#[test]
++fn documentation_stays_on_the_function_it_was_written_for() {
++    let output = compile(
++        r#"
++/// Answers whether a number is even.
++pub fn is_even(n: Int) -> Bool {
++  case n {
++    0 -> True
++    _ -> is_odd(n - 1)
++  }
++}
++
++/// Answers whether a number is odd.
++pub fn is_odd(n: Int) -> Bool {
++  case n {
++    0 -> False
++    _ -> is_even(n - 1)
++  }
++}
++"#,
++    );
++
++    // The documentation belongs to the function it was written above, so it
++    // stays on that function's own definition rather than moving onto the
++    // shared loop, which is not something anyone wrote.
++    assert_before(
++        &output,
++        "function $mutual$is_even$is_odd($fn,",
++        "Answers whether a number is even.",
++    );
++    assert_before(
++        &output,
++        "Answers whether a number is even.",
++        "export function is_even(",
++    );
++    assert_before(
++        &output,
++        "Answers whether a number is odd.",
++        "export function is_odd(",
++    );
++}
++
++#[test]
++fn an_unused_pair_of_functions_is_not_grouped() {
++    let output = compile(
++        r#"
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++
++fn spare(n: Int) -> Int {
++  helper(n - 1)
++}
++
++fn helper(n: Int) -> Int {
++  spare(n - 1)
++}
++"#,
++    );
++
++    // Nothing can reach the second pair, so no code is emitted for them at
++    // all and there is nothing for a loop to be built out of.
++    assert_missing(&output, "$mutual$spare$helper");
++    assert_missing(&output, "function spare(");
++    assert_missing(&output, "function helper(");
++
++    // The reachable pair in the same module is still grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn the_erlang_output_is_left_alone() {
++    let module = super::compile(EVEN_ODD, vec![]);
++    let line_numbers = crate::line_numbers::LineNumbers::new(EVEN_ODD);
++    let erlang = crate::erlang::module(
++        &module,
++        &line_numbers,
++        camino::Utf8Path::new("project/root"),
++    );
++
++    // Erlang eliminates tail calls itself, so it gains no dispatch function
++    // and both functions go on calling each other by name.
++    assert_missing(&erlang, "mutual");
++    assert_contains(&erlang, "is_even(N) ->");
++    assert_contains(&erlang, "is_odd(N) ->");
++    assert_contains(&erlang, "is_odd(N - 1)");
++    assert_contains(&erlang, "is_even(N - 1)");
++
++    // The same module is rewritten on JavaScript, which is what tells a
++    // correctly untouched Erlang backend apart from the feature being absent.
++    assert_contains(
++        &compile(EVEN_ODD),
++        "function $mutual$is_even$is_odd($fn, is_even$n, is_odd$n) {",
++    );
++}
++
++#[test]
++fn an_internal_member_keeps_its_exported_definition() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  helper(n)
++}
++
++@internal
++pub fn helper(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> spin(n - 1)
++  }
++}
++
++@internal
++pub fn spin(n: Int) -> Int {
++  helper(n - 1)
++}
++"#,
++    );
++
++    assert_contains(
++        &output,
++        "function $mutual$helper$spin($fn, helper$n, spin$n) {",
++    );
++
++    // An internal function is not a private one: the rest of the package
++    // still reaches it by name, so both definitions survive and stay
++    // exported even though nothing in this module reaches them except a
++    // tail call.
++    assert_contains_ignoring_layout(
++        &output,
++        "export function helper(n) {\n  return $mutual$helper$spin(0, n, undefined);\n}",
++    );
++    assert_contains_ignoring_layout(
++        &output,
++        "export function spin(n) {\n  return $mutual$helper$spin(1, undefined, n);\n}",
++    );
++}
++
++#[test]
++fn a_tail_call_into_another_loop_is_a_call_rather_than_a_jump() {
++    let output = compile(
++        r#"
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> c(4)
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  case n {
++    0 -> 7
++    _ -> a(n - 1)
++  }
++}
++
++pub fn c(n: Int) -> Int {
++  case n {
++    0 -> 99
++    _ -> d(n - 1)
++  }
++}
++
++pub fn d(n: Int) -> Int {
++  case n {
++    0 -> 5
++    _ -> c(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++    assert_contains(&output, "function $mutual$c$d($fn, c$n, d$n) {");
++
++    // The call leaves this loop, so it cannot set a mode and continue: the
++    // parameters it would have to assign belong to the other loop and do not
++    // exist here.
++    assert_contains(&output, "return $mutual$c$d(0, 4, undefined);");
++}
++
++#[test]
++fn a_private_member_that_keeps_its_definition_is_not_exported() {
++    let output = compile(
++        r#"
++pub fn total(n: Int) -> Int {
++  even(n) + 1
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // `even` is reached with work still to do, so it keeps a definition, but
++    // it is private and must not become part of the module's exports.
++    assert_contains(&output, "function even(n) {");
++    assert_missing(&output, "export function even(");
++}
++
++#[test]
++fn a_tail_call_inside_a_block_still_forms_a_cycle() {
++    let output = compile(
++        r#"
++pub fn walk(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> {
++      let m = n - 1
++      step(m)
++    }
++  }
++}
++
++pub fn step(n: Int) -> Int {
++  case n {
++    0 -> 3
++    _ -> walk(n - 1)
++  }
++}
++"#,
++    );
++
++    // The last expression of a block is in tail position, so the only edge
++    // from `walk` to `step` runs through one.
++    assert_contains(&output, "function $mutual$walk$step($fn, walk$n, step$n) {");
++    assert_contains_ignoring_layout(&output, "$fn = 1;\n        step$n = m;");
++}
++
++#[test]
++fn a_private_member_named_inside_an_anonymous_function_keeps_its_definition() {
++    let output = compile(
++        r#"
++pub fn make() -> fn(Int) -> Int {
++  let build = fn() { odd }
++  build()
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // The only thing that reaches `odd` is a mention inside an anonymous
++    // function, which is not a tail call, so the definition has to stay.
++    assert_contains(&output, "function odd(n) {");
++    assert_contains(&output, "return odd;");
++}
++
++#[test]
++fn argument_names_that_javascript_reserves_are_escaped() {
++    let output = compile(
++        r#"
++pub fn tick(class: Int, delete: Int) -> Int {
++  case class {
++    0 -> delete
++    _ -> tock(class - 1, delete)
++  }
++}
++
++pub fn tock(class: Int, delete: Int) -> Int {
++  case class {
++    0 -> delete
++    _ -> tick(class - 1, delete)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$tick$tock(");
++
++    // The parameter names are safe by construction, but the bindings the body
++    // reads carry the source's own names, which JavaScript may reserve.
++    assert_contains(&output, "let class$ = tick$class;");
++    assert_missing(&output, "let class = ");
++
++    // The definition has to forward the same escaped names it declares, or it
++    // hands the loop identifiers that do not exist.
++    assert_contains(
++        &output,
++        "export function tick(class$, delete$) {
++  return $mutual$tick$tock(0, class$, delete$, undefined, undefined);
++}",
++    );
++}
++
++#[test]
++fn an_assertion_is_not_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Nil {
++  assert even(n)
++}
++
++fn even(n: Int) -> Bool {
++  case n {
++    0 -> True
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Bool {
++  case n {
++    0 -> False
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // The assertion looks at the value it is given, so the call is not in
++    // tail position and `even` is still reached by name.
++    assert_contains(&output, "function even(n) {");
++    assert_contains(&output, "if (!even(n)) {");
++}
++
++#[test]
++fn a_member_whose_own_name_is_shadowed_still_jumps_to_its_partner() {
++    let output = compile(
++        r#"
++pub fn ping(ping: Int, n: Int) -> Int {
++  case n {
++    0 -> ping
++    _ -> pong(ping, n - 1)
++  }
++}
++
++pub fn pong(x: Int, n: Int) -> Int {
++  case n {
++    0 -> x
++    _ -> ping(x, n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(
++        &output,
++        "function $mutual$ping$pong($fn, ping$ping, ping$n, pong$x, pong$n) {",
++    );
++
++    // `ping` cannot reach itself by name any more, but the call it makes is
++    // to `pong`, which nothing shadows, so it is still a jump.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        pong$x = ping;\n        pong$n = n - 1;",
++    );
++}
++
++#[test]
++fn a_tail_call_in_a_guarded_clause_still_forms_a_cycle() {
++    let output = compile(
++        r#"
++pub fn g(n: Int) -> Int {
++  case n {
++    0 | 1 -> 0
++    m if m > 1 -> h(m - 1)
++    _ -> 0
++  }
++}
++
++pub fn h(n: Int) -> Int {
++  case n {
++    0 -> 5
++    _ -> g(n - 1)
++  }
++}
++"#,
++    );
++
++    // The only way from `g` to `h` runs through the guarded clause.
++    assert_contains(&output, "function $mutual$g$h($fn, g$n, h$n) {");
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n          h$n = m - 1;",
++    );
++}
++
++#[test]
++fn only_the_last_step_of_a_pipeline_is_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  even(n) |> add_one
++}
++
++pub fn add_one(n: Int) -> Int {
++  n + 1
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> even(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // Every step but the last is assigned to an intermediate variable, so the
++    // first one is not a tail call and `even` is still reached by name.
++    assert_contains(&output, "function even(n) {");
++}
++
++#[test]
++fn the_shared_function_stays_out_of_the_typescript_declarations() {
++    let source = r#"
++pub fn is_even(n: Int) -> Bool {
++  case n {
++    0 -> True
++    _ -> is_odd(n - 1)
++  }
++}
++
++pub fn is_odd(n: Int) -> Bool {
++  case n {
++    0 -> False
++    _ -> is_even(n - 1)
++  }
++}
++"#;
++    let declarations = crate::javascript::tests::compile_ts(source, vec![]);
++
++    // Grouping is a code generation detail: the declared surface of the
++    // module is exactly what it was.
++    assert_missing(&declarations, "$mutual$");
++    assert_contains(&declarations, "export function is_even(");
++    assert_contains(&declarations, "export function is_odd(");
++
++    // Anchored on the JavaScript, which only the loop produces.
++    assert_contains(
++        &compile(source),
++        "function $mutual$is_even$is_odd($fn, is_even$n, is_odd$n) {",
++    );
++}
++
++#[test]
++fn a_function_javascript_cannot_run_is_not_a_member() {
++    let output = compile(
++        r#"
++@external(erlang, "m", "f")
++pub fn erl_only(n: Int) -> Int
++
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> erl_only(n)
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> a(n - 1)
++  }
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++    );
++
++    // `a` reaches a function that has no JavaScript at all, so `a` itself is
++    // not emitted here and there is nothing for `b` to pair with.
++    assert_missing(&output, "$mutual$a$b");
++    assert_missing(&output, "export function a(");
++
++    // The unrelated cycle is still grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn an_external_elsewhere_in_the_module_does_not_stop_a_cycle_being_grouped() {
++    let output = compile(
++        r#"
++@external(erlang, "m", "f")
++pub fn erl_only(n: Int) -> Int
++
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> a(n - 1)
++  }
++}
++"#,
++    );
++
++    // Nothing in the cycle reaches the Erlang only function, so its presence
++    // in the module changes nothing about the cycle.
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++    assert_contains(
++        &output,
++        "export function a(n) {
++  return $mutual$a$b(0, n, undefined);
++}",
++    );
++}
++
++#[test]
++fn an_argument_a_member_discards_is_evaluated_on_the_way_into_the_loop() {
++    let output = compile(
++        r#"
++pub fn boom(n: Int) -> Int {
++  n + 1
++}
++
++pub fn run(n: Int) -> Int {
++  keep(n, boom(n))
++}
++
++pub fn counter(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> keep(n - 1, 0)
++  }
++}
++
++pub fn keep(n: Int, _unused: Int) -> Int {
++  counter(n)
++}
++"#,
++    );
++
++    // `run` is outside the loop, so its tail call enters the dispatch
++    // function directly. The argument `keep` throws away still has to be
++    // evaluated on the way in, exactly as it is on the jump path, and it has
++    // to happen before control leaves for the loop.
++    let run = function_body(&output, "export function run(");
++    assert_contains(&run, "$mutual$counter$keep(");
++
++    // The expression has to be there and has to run once. Where exactly it
++    // sits is not pinned: evaluating it as its own statement and evaluating
++    // it inside the call both happen before the loop is entered.
++    assert_contains(&run, "boom(n)");
++    assert_count(&run, "boom(n)", 1);
++}
++
++#[test]
++fn arguments_keep_their_order_around_one_the_member_discards() {
++    let output = compile(
++        r#"
++pub fn counter(n: Int, sink: fn(Int) -> Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> keep(sink(n), n - 1, sink)
++  }
++}
++
++pub fn keep(_unused: Int, n: Int, sink: fn(Int) -> Int) -> Int {
++  counter(n, sink)
++}
++"#,
++    );
++
++    // The discarded argument is written first, so its effect happens before
++    // the ones written after it are handed over.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        sink(n);\n        keep$n = n - 1;\n        keep$sink = sink;",
++    );
++}
++
++#[test]
++fn the_shared_function_is_not_exported() {
++    let output = compile(EVEN_ODD);
++
++    // It is a code generation detail, not part of what the module offers.
++    assert_contains(&output, "function $mutual$is_even$is_odd($fn,");
++    assert_missing(&output, "export function $mutual$");
++}
++
++#[test]
++fn a_body_moved_into_the_loop_still_registers_what_it_uses() {
++    let output = compile(
++        r#"
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> panic as "boom"
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  a(n - 1)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++
++    // The body still needs everything it needed before it was moved into the
++    // loop, so whatever it relies on has to be imported.
++    // The dependency has to be imported. Which path the prelude sits at is
++    // existing plumbing, not something this change decides.
++    assert_contains(&output, "import { makeError }");
++    assert_contains(&output, "throw makeError(");
++}
++
++#[test]
++fn an_error_raised_inside_the_loop_names_the_function_that_raised_it() {
++    let output = compile(
++        r#"
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> panic as "boom"
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  a(n - 1)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++
++    // The shared function is not something anyone wrote, so an error carries
++    // the name of the member it came from, not the name of the loop.
++    assert_contains(&output, "\"a\", \"boom\"");
++    assert_missing(&output, "\"$mutual$a$b\", \"boom\"");
++}
++
++#[test]
++fn a_call_in_an_argument_is_not_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  a(n)
++}
++
++fn ident(n: Int) -> Int {
++  n
++}
++
++fn a(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> ident(b(n - 1))
++  }
++}
++
++fn b(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> ident(a(n - 1))
++  }
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++    );
++
++    // Each peer call hands its result to `ident`, so neither is in tail
++    // position and there is no cycle to build a loop from.
++    assert_missing(&output, "$mutual$a$b");
++    assert_contains(&output, "function a(n) {");
++    assert_contains(&output, "function b(n) {");
++
++    // The genuine cycle in the same module is still grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn arguments_around_a_discarded_one_keep_their_order_entering_the_loop() {
++    let output = compile(
++        r#"
++pub fn run(n: Int, s: fn(Int) -> Int) -> Int {
++  keep(s(1), s(2), s(3), n, s)
++}
++
++pub fn counter(n: Int, s: fn(Int) -> Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> keep(1, 2, 3, n - 1, s)
++  }
++}
++
++pub fn keep(a: Int, _mid: Int, b: Int, n: Int, s: fn(Int) -> Int) -> Int {
++  counter(n + a + b, s)
++}
++"#,
++    );
++
++    // The discarded argument sits between two that are kept. Entering the
++    // loop from outside, all three still run, and they run in the order they
++    // were written, so the discarded one cannot overtake the one before it.
++    let run = function_body(&output, "export function run(");
++    assert_contains(&run, "$mutual$counter$keep(");
++    assert_before(&run, "s(1)", "s(2)");
++    assert_before(&run, "s(2)", "s(3)");
++
++    // Each of them happens once.
++    assert_count(&run, "s(1)", 1);
++    assert_count(&run, "s(2)", 1);
++    assert_count(&run, "s(3)", 1);
++}
++
++#[test]
++fn a_jump_keeps_the_order_of_arguments_around_a_discarded_one() {
++    let output = compile(
++        r#"
++pub fn counter(n: Int, s: fn(Int) -> Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> keep(s(1), s(2), s(3), n - 1, s)
++  }
++}
++
++pub fn keep(a: Int, _mid: Int, b: Int, n: Int, s: fn(Int) -> Int) -> Int {
++  counter(n + a + b, s)
++}
++"#,
++    );
++
++    // The same holds on the jump path, where the kept arguments go straight
++    // into their parameters.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        keep$a = s(1);\n        s(2);\n        keep$b = s(3);\n        keep$n = n - 1;\n        keep$s = s;",
++    );
++}
++
++#[test]
++fn a_body_moved_into_the_loop_still_maps_back_to_where_it_was_written() {
++    let source = r#"pub fn a(n: Int) -> Int {
++  case n {
++    0 -> panic as "boom"
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  a(n - 1)
++}
++"#;
++    let (javascript, source_map) =
++        crate::javascript::tests::compile_js_with_source_map(source, vec![]);
++
++    assert_contains(&javascript, "function $mutual$a$b($fn, a$n, b$n) {");
++
++    // The body now lives inside the shared function, but a reader following
++    // the map has to land on the line they wrote, not on generated code.
++    let raising_line = javascript
++        .lines()
++        .position(|line| line.contains("throw makeError"))
++        .expect("the panic should be compiled to a thrown error");
++
++    let panic_line = source
++        .lines()
++        .position(|line| line.contains("panic as"))
++        .expect("the source contains the panic");
++
++    let mapped: Vec<u32> = source_map
++        .tokens()
++        .filter(|token| token.get_dst_line() as usize == raising_line)
++        .map(|token| token.get_src_line())
++        .collect();
++
++    assert!(
++        !mapped.is_empty(),
++        "the line that raises should be mapped at all, but nothing pointed at it"
++    );
++    assert!(
++        mapped.iter().all(|line| *line as usize == panic_line),
++        "expected every mapping on the raising line to point at source line \
++         {panic_line}, but they pointed at {mapped:?}"
++    );
++}
++
++#[test]
++fn extra_edges_around_a_cycle_do_not_pull_other_functions_into_it() {
++    let output = compile(
++        r#"
++pub fn entry(n: Int) -> Int {
++  inner_a(n)
++}
++
++pub fn inner_a(n: Int) -> Int {
++  case n {
++    0 -> leaf(n)
++    1 -> other_a(n)
++    _ -> inner_b(n - 1)
++  }
++}
++
++pub fn inner_b(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> inner_a(n - 1)
++  }
++}
++
++pub fn leaf(n: Int) -> Int {
++  n
++}
++
++pub fn other_a(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> other_b(n - 1)
++  }
++}
++
++pub fn other_b(n: Int) -> Int {
++  other_a(n - 1)
++}
++"#,
++    );
++
++    // The two cycles stay apart even though one has a tail edge into the
++    // other, an edge into a function that returns, and an edge coming in from
++    // outside.
++    assert_contains(
++        &output,
++        "function $mutual$inner_a$inner_b($fn, inner_a$n, inner_b$n) {",
++    );
++    assert_contains(
++        &output,
++        "function $mutual$other_a$other_b($fn, other_a$n, other_b$n) {",
++    );
++    assert_count(&output, "while (true) {", 2);
++
++    // Nothing merged them, and neither `entry` nor `leaf` was absorbed.
++    assert_missing(&output, "$mutual$entry");
++    assert_missing(&output, "$mutual$leaf");
++    assert_missing(&output, "$mutual$inner_a$inner_b$other_a$other_b");
++
++    // The edge that leaves the cycle enters the other loop directly rather
++    // than becoming a jump inside this one.
++    let dispatcher = function_body(&output, "function $mutual$inner_a$inner_b(");
++    assert_contains(
++        &dispatcher,
++        "return $mutual$other_a$other_b(0, n, undefined);",
++    );
++
++    // The edge to a function that simply returns stays an ordinary call.
++    assert_contains(&dispatcher, "return leaf(n);");
++
++    // And the call from outside goes straight into the loop.
++    let entry = function_body(&output, "export function entry(");
++    assert_contains(&entry, "return $mutual$inner_a$inner_b(0, n, undefined);");
++}
++
++/// Runs a generated module under a JavaScript engine and returns what it
++/// printed, or `None` when no engine is available.
++///
++/// The engine is optional on purpose. Every test that uses this also asserts
++/// something about the generated text, so it still fails on a tree where the
++/// feature is missing; the engine only adds the stronger check that the code
++/// really behaves as intended where one is installed.
++fn run_under_node(module: &str, driver: &str, label: &str) -> Option<String> {
++    if std::process::Command::new("node")
++        .arg("--version")
++        .output()
++        .is_err()
++    {
++        return None;
++    }
++
++    /// Removes the scratch directory however the test leaves, including on
++    /// the panicking path, so a failed run cannot strand state for the next.
++    struct Scratch(std::path::PathBuf);
++
++    impl Drop for Scratch {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++
++    // One directory per invocation. The process id separates concurrent runs
++    // of the suite and the counter separates tests inside one run, so nothing
++    // shares a path with anything else.
++    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++    let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let scratch = Scratch(std::env::temp_dir().join(format!(
++        "gleam_mutual_{label}_{}_{unique}",
++        std::process::id()
++    )));
++
++    // The generated module is `my/mod`, so it reaches the prelude one
++    // directory up from itself.
++    let nested = scratch.0.join("my");
++    std::fs::create_dir_all(&nested).expect("somewhere to put the generated module");
++    std::fs::write(scratch.0.join("gleam.mjs"), crate::javascript::PRELUDE).expect("write prelude");
++    std::fs::write(nested.join("mod.mjs"), module).expect("write module");
++    std::fs::write(nested.join("run.mjs"), driver).expect("write driver");
++
++    let output = std::process::Command::new("node")
++        .arg(nested.join("run.mjs"))
++        .output()
++        .expect("the engine reported itself as present");
++
++    assert!(
++        output.status.success(),
++        "the generated module failed to run:
++{}
++
++module was:
++{module}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++
++    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
++}
++
++#[test]
++fn a_deep_mutual_recursion_returns_the_right_answer_without_growing_the_stack() {
++    let output = compile(EVEN_ODD);
++
++    // Structural half, which fails on a tree without the feature.
++    assert_contains(
++        &output,
++        "function $mutual$is_even$is_odd($fn, is_even$n, is_odd$n) {",
++    );
++
++    // Behavioural half: a depth far past any engine's frame limit has to come
++    // back with the right answer rather than overflowing.
++    let Some(printed) = run_under_node(
++        &output,
++        r#"import { is_even, is_odd } from "./mod.mjs";
++console.log([is_even(0), is_even(7), is_odd(7), is_even(200000), is_odd(200001)].join(","));
++"#,
++        "deep",
++    ) else {
++        return;
++    };
++    assert_eq!(printed, "true,false,true,true,true");
++}
++
++#[test]
++fn the_loop_evaluates_effects_once_in_order_and_captures_each_iteration() {
++    let output = compile(
++        r#"
++pub fn collect(n: Int, acc: List(fn() -> Int), sink: fn(Int) -> Int) -> List(fn() -> Int) {
++  case n {
++    0 -> acc
++    _ -> step(sink(n), n, [fn() { n }, ..acc], sink)
++  }
++}
++
++pub fn step(_seen: Int, n: Int, acc: List(fn() -> Int), sink: fn(Int) -> Int) -> List(fn() -> Int) {
++  collect(n - 1, acc, sink)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$collect$step(");
++
++    // The discarded `sink(n)` must run once per iteration, in order, and each
++    // closure must keep the value its own iteration bound.
++    let Some(printed) = run_under_node(
++        &output,
++        r#"import { collect } from "./mod.mjs";
++const seen = [];
++const sink = (n) => { seen.push(n); return n; };
++let list = collect(4, undefined, sink);
++const captured = [];
++while (list && list.head !== undefined) { captured.push(list.head()); list = list.tail; }
++console.log(seen.join(",") + " | " + captured.join(","));
++"#,
++        "effects",
++    ) else {
++        return;
++    };
++    assert_eq!(printed, "4,3,2,1 | 1,2,3,4");
++}
++
++#[test]
++fn a_discarded_labelled_argument_is_evaluated_in_its_declared_position() {
++    let output = compile(
++        r#"
++pub fn side(n: Int) -> Int {
++  n
++}
++
++pub fn walk(from from: Int, note _note: Int, to to: Int) -> Int {
++  case from {
++    0 -> to
++    _ -> back(to: to, note: side(from), from: from - 1)
++  }
++}
++
++pub fn back(from from: Int, note _note: Int, to to: Int) -> Int {
++  walk(note: side(to), to: to + 1, from: from)
++}
++"#,
++    );
++
++    assert_contains(
++        &output,
++        "function $mutual$walk$back($fn, walk$from, walk$to, back$from, back$to) {",
++    );
++
++    // The labels are written out of order and one of them names a parameter
++    // the callee discards. The labels decide which parameter each argument
++    // reaches, and the arguments then run in the order the parameters are
++    // declared, with the discarded one still evaluated in its own place.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        back$from = from - 1;\n        side(from);\n        back$to = to;",
++    );
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 0;\n      walk$from = from;\n      side(to);\n      walk$to = to + 1;",
++    );
++
++    // The discarded label still takes up an argument slot in the definition.
++    assert_contains(&output, "export function walk(from, _, to) {");
++}
++
++/// The source lines a generated line is mapped back to.
++#[track_caller]
++fn mapped_lines(javascript: &str, map: &sourcemap::SourceMap, needle: &str) -> Vec<u32> {
++    let generated = javascript
++        .lines()
++        .position(|line| line.contains(needle))
++        .unwrap_or_else(|| panic!("{needle} is missing from:\n{javascript}"));
++    map.tokens()
++        .filter(|token| token.get_dst_line() as usize == generated)
++        .map(|token| token.get_src_line())
++        .collect()
++}
++
++#[track_caller]
++fn source_line(source: &str, needle: &str) -> u32 {
++    source
++        .lines()
++        .position(|line| line.contains(needle))
++        .unwrap_or_else(|| panic!("{needle} is missing from the source")) as u32
++}
++
++#[test]
++fn every_member_body_and_rewritten_call_keeps_its_source_position() {
++    let source = r#"pub fn first(n: Int) -> Int {
++  case n {
++    0 -> 111
++    _ -> second(n - 1)
++  }
++}
++
++pub fn second(n: Int) -> Int {
++  case n {
++    0 -> 222
++    _ -> first(n - 1)
++  }
++}
++"#;
++    let (javascript, map) = crate::javascript::tests::compile_js_with_source_map(source, vec![]);
++
++    assert_contains(
++        &javascript,
++        "function $mutual$first$second($fn, first$n, second$n) {",
++    );
++
++    // An expression in the first member, and one in the second, both still
++    // point at the lines they were written on.
++    assert_every_mapping(
++        &mapped_lines(&javascript, &map, "return 111;"),
++        &source_line(source, "111"),
++        "return 111;",
++    );
++    assert_every_mapping(
++        &mapped_lines(&javascript, &map, "return 222;"),
++        &source_line(source, "222"),
++        "return 222;",
++    );
++
++    // A call rewritten into a jump still points at the call it replaced, in
++    // both directions.
++    assert_every_mapping(
++        &mapped_lines(&javascript, &map, "$fn = 1;"),
++        &source_line(source, "second(n - 1)"),
++        "$fn = 1;",
++    );
++    assert_every_mapping(
++        &mapped_lines(&javascript, &map, "$fn = 0;"),
++        &source_line(source, "first(n - 1)"),
++        "$fn = 0;",
++    );
++}
++
++#[test]
++fn labels_and_a_discarded_argument_behave_as_written_when_run() {
++    let output = compile(
++        r#"
++pub fn walk(from from: Int, note _note: Int, to to: Int, sink sink: fn(Int) -> Int) -> Int {
++  case from {
++    0 -> to
++    _ -> back(to: to, note: sink(from), sink: sink, from: from - 1)
++  }
++}
++
++pub fn back(from from: Int, note _note: Int, to to: Int, sink sink: fn(Int) -> Int) -> Int {
++  walk(note: sink(to + 100), to: to + 1, sink: sink, from: from)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$walk$back(");
++
++    // Run it: the labels have to land on the right parameters and the
++    // discarded one still has to fire, in the position its parameter is
++    // declared in.
++    let Some(printed) = run_under_node(
++        &output,
++        r#"import { walk } from "./mod.mjs";
++const seen = [];
++const sink = (n) => { seen.push(n); return n; };
++const result = walk(3, 0, 0, sink);
++console.log(result + " | " + seen.join(","));
++"#,
++        "labels",
++    ) else {
++        return;
++    };
++    assert_eq!(printed, "3 | 3,100,2,101,1,102");
++}
++
++#[test]
++fn a_module_using_reserved_words_loads_and_runs() {
++    let output = compile(
++        r#"
++pub fn tick(class: Int, delete: Int) -> Int {
++  case class {
++    0 -> delete
++    _ -> tock(class - 1, delete)
++  }
++}
++
++pub fn tock(class: Int, delete: Int) -> Int {
++  case class {
++    0 -> delete
++    _ -> tick(class - 1, delete)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$tick$tock(");
++
++    // Escaping is only worth anything if the module actually parses.
++    let Some(printed) = run_under_node(
++        &output,
++        r#"import { tick, tock } from "./mod.mjs";
++console.log([tick(4, 9), tock(3, 2), tick(100000, 7)].join(","));
++"#,
++        "reserved",
++    ) else {
++        return;
++    };
++    assert_eq!(printed, "9,2,7");
++}
++
++#[test]
++fn a_tail_call_into_another_loop_gives_the_right_answer_when_run() {
++    let output = compile(
++        r#"
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> c(4)
++    _ -> b(n - 1)
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  case n {
++    0 -> 7
++    _ -> a(n - 1)
++  }
++}
++
++pub fn c(n: Int) -> Int {
++  case n {
++    0 -> 99
++    _ -> d(n - 1)
++  }
++}
++
++pub fn d(n: Int) -> Int {
++  case n {
++    0 -> 5
++    _ -> c(n - 1)
++  }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++    assert_contains(&output, "function $mutual$c$d($fn, c$n, d$n) {");
++
++    // Entering the other loop must actually work, not throw for a parameter
++    // that does not exist in the loop the call was made from.
++    let Some(printed) = run_under_node(
++        &output,
++        r#"import { a, c } from "./mod.mjs";
++console.log([a(0), a(5), c(3)].join(","));
++"#,
++        "crossgroup",
++    ) else {
++        return;
++    };
++    assert_eq!(printed, "99,7,5");
++}
++
++/// Asserts a generated line is mapped back to the source at all, and that
++/// every mapping on it points at the same place. How many mappings a line
++/// carries is a detail of the source map writer, so only where they point is
++/// checked.
++#[track_caller]
++fn assert_every_mapping<T: PartialEq + std::fmt::Debug>(mapped: &[T], expected: &T, what: &str) {
++    assert!(
++        !mapped.is_empty(),
++        "{what} is not mapped back to the source at all"
++    );
++    assert!(
++        mapped.iter().all(|mapping| mapping == expected),
++        "expected every mapping for {what} to point at {expected:?}, but they were {mapped:?}"
++    );
++}
++
++/// The source line and column a generated line is mapped back to.
++#[track_caller]
++fn mapped_positions(javascript: &str, map: &sourcemap::SourceMap, needle: &str) -> Vec<(u32, u32)> {
++    let generated = javascript
++        .lines()
++        .position(|line| line.contains(needle))
++        .unwrap_or_else(|| panic!("{needle} is missing from:\n{javascript}"));
++    map.tokens()
++        .filter(|token| token.get_dst_line() as usize == generated)
++        .map(|token| (token.get_src_line(), token.get_src_col()))
++        .collect()
++}
++
++/// Where a piece of source text starts, as a zero based line and column.
++#[track_caller]
++fn source_position(source: &str, needle: &str) -> (u32, u32) {
++    for (number, line) in source.lines().enumerate() {
++        if let Some(column) = line.find(needle) {
++            return (number as u32, column as u32);
++        }
++    }
++    panic!("{needle} is missing from the source");
++}
++
++#[test]
++fn a_moved_body_keeps_its_source_columns_as_well_as_its_lines() {
++    let source = "pub fn a(n: Int) -> Int {\n  case n {\n    0 -> 111\n    _ -> b(n - 1)\n  }\n}\n\npub fn b(n: Int) -> Int {\n  a(n - 1)\n}\n";
++    let (javascript, map) = crate::javascript::tests::compile_js_with_source_map(source, vec![]);
++
++    assert_contains(&javascript, "function $mutual$a$b($fn, a$n, b$n) {");
++
++    // A moved expression points at the exact column it was written at, not
++    // merely somewhere on the right line.
++    assert_every_mapping(
++        &mapped_positions(&javascript, &map, "return 111;"),
++        &source_position(source, "111"),
++        "return 111;",
++    );
++
++    // And so does a call that was rewritten into a jump.
++    assert_every_mapping(
++        &mapped_positions(&javascript, &map, "$fn = 1;"),
++        &source_position(source, "b(n - 1)"),
++        "$fn = 1;",
++    );
++}
++
++#[test]
++fn functions_joined_only_inside_anonymous_functions_are_not_a_cycle() {
++    let output = compile(
++        r#"
++pub fn outer(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> apply(fn() { inner(n - 1) })
++  }
++}
++
++pub fn inner(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> apply(fn() { outer(n - 1) })
++  }
++}
++
++pub fn apply(f: fn() -> Int) -> Int {
++  f()
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++    );
++
++    // Each peer call is in the tail position of a closure, which returns from
++    // that closure rather than from the function holding it, so there is no
++    // edge between the two module functions and nothing to build a loop from.
++    assert_missing(&output, "$mutual$outer$inner");
++    assert_missing(&output, "$mutual$inner$outer");
++    assert_contains(&output, "return apply(() => { return inner(n - 1); });");
++    assert_contains(&output, "return apply(() => { return outer(n - 1); });");
++
++    // The real cycle in the same module is still grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn a_member_that_discards_every_argument_contributes_no_parameters() {
++    let output = compile(
++        r#"
++pub fn side(n: Int) -> Int {
++  n
++}
++
++pub fn feed(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> sink(side(n), side(n + 1))
++  }
++}
++
++pub fn sink(_x: Int, _y: Int) -> Int {
++  feed(1)
++}
++"#,
++    );
++
++    // `sink` discards both arguments, so it adds nothing to the shared
++    // function even though `feed` still has its own parameter.
++    assert_contains(&output, "function $mutual$feed$sink($fn, feed$n) {");
++    assert_missing(&output, "sink$");
++
++    // Both argument expressions still run, in the order the parameters are
++    // declared, with nothing to assign them to.
++    assert_contains_ignoring_layout(
++        &output,
++        "$fn = 1;\n        side(n);\n        side(n + 1);",
++    );
++
++    // The definition keeps the arity it was written with.
++    assert_contains(&output, "export function sink(_, _1) {");
++    assert_contains(&output, "return $mutual$feed$sink(1, undefined);");
++}
++
++#[test]
++fn a_function_from_another_module_is_never_part_of_a_local_cycle() {
++    let output = compile_js(
++        r#"
++import other.{is_odd}
++
++pub fn is_even(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> is_odd(n - 1)
++  }
++}
++
++pub fn walk(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> other.is_odd(n - 1)
++  }
++}
++
++pub fn ping(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> pong(n - 1)
++  }
++}
++
++pub fn pong(n: Int) -> Int {
++  ping(n - 1)
++}
++"#,
++        vec![(
++            crate::javascript::tests::CURRENT_PACKAGE,
++            "other",
++            "pub fn is_odd(n: Int) -> Int { n }",
++        )],
++    );
++
++    // `is_odd` is another module's function even though the name is in scope
++    // here, so it cannot be a member and neither the unqualified nor the
++    // qualified call becomes anything other than a call.
++    assert_missing(&output, "$mutual$is_even$is_odd");
++    assert_missing(&output, "$mutual$walk");
++    assert_contains(&output, "return is_odd(n - 1);");
++    assert_contains(&output, "return $other.is_odd(n - 1);");
++
++    // A genuine local cycle in the same module is still grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
++
++#[test]
++fn members_separated_by_other_declarations_keep_their_source_order() {
++    let output = compile(
++        r#"
++pub type Colour {
++  Red
++  Blue
++}
++
++pub fn first(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> second(n - 1)
++  }
++}
++
++pub const gap = 7
++
++pub fn unrelated(n: Int) -> Int {
++  n + gap
++}
++
++pub fn second(n: Int) -> Int {
++  case n {
++    0 -> 1
++    _ -> first(n - 1)
++  }
++}
++"#,
++    );
++
++    // A type, a constant and an unrelated function sit between the two
++    // members. The order the members are named and numbered in still follows
++    // the source, and nothing in between is drawn into the loop.
++    assert_contains(
++        &output,
++        "function $mutual$first$second($fn, first$n, second$n) {",
++    );
++    assert_missing(&output, "$mutual$unrelated");
++    assert_missing(&output, "$mutual$second$first");
++    assert_contains(&output, "export function unrelated(n) {");
++
++    // The shared function still precedes every one of its members.
++    assert_before(
++        &output,
++        "function $mutual$first$second($fn,",
++        "export function first(",
++    );
++    assert_before(
++        &output,
++        "function $mutual$first$second($fn,",
++        "export function second(",
++    );
++}
++
++#[test]
++fn a_trailing_assignment_is_not_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn ping(n: Int) -> Int {
++  case n { 0 -> 0  _ -> pong(n - 1) }
++}
++
++pub fn pong(n: Int) -> Int {
++  case n { 0 -> 0  _ -> ping(n - 1) }
++}
++
++pub fn run(n: Int) -> Int {
++  even(n)
++}
++
++fn even(n: Int) -> Int {
++  case n { 0 -> 1  _ -> odd(n - 1) }
++}
++
++fn odd(n: Int) -> Int {
++  let next = even(n - 1)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++
++    // What a `let` binds is used by the binding, so `even(n - 1)` is not a
++    // tail call and the two never close a cycle.
++    assert_missing(&output, "$mutual$even");
++    assert_missing(&output, "$mutual$odd");
++    assert_contains(&output, "function even(n) {");
++}
++
++#[test]
++fn an_echoed_call_is_not_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn ping(n: Int) -> Int {
++  case n { 0 -> 0  _ -> pong(n - 1) }
++}
++
++pub fn pong(n: Int) -> Int {
++  case n { 0 -> 0  _ -> ping(n - 1) }
++}
++
++pub fn run(n: Int) -> Int {
++  even(n)
++}
++
++fn even(n: Int) -> Int {
++  case n { 0 -> 1  _ -> odd(n - 1) }
++}
++
++fn odd(n: Int) -> Int {
++  case n { 0 -> 0  _ -> echo even(n - 1) }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++
++    // `echo` inspects the value on its way past, so what it wraps is not in
++    // tail position.
++    assert_missing(&output, "$mutual$even");
++    assert_contains(&output, "function even(n) {");
++}
++
++#[test]
++fn the_right_operand_of_a_short_circuiting_operator_is_not_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn ping(n: Int) -> Int {
++  case n { 0 -> 0  _ -> pong(n - 1) }
++}
++
++pub fn pong(n: Int) -> Int {
++  case n { 0 -> 0  _ -> ping(n - 1) }
++}
++
++pub fn run(n: Int) -> Bool {
++  alpha(n)
++}
++
++fn alpha(n: Int) -> Bool {
++  n > 0 && beta(n - 1)
++}
++
++fn beta(n: Int) -> Bool {
++  case n { 0 -> False  _ -> alpha(n - 1) }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++
++    // An operand is used by the operation, short circuiting or not.
++    assert_missing(&output, "$mutual$alpha");
++    assert_contains(&output, "function beta(n) {");
++}
++
++#[test]
++fn a_block_ending_in_a_use_still_forms_a_cycle() {
++    let output = compile(
++        r#"
++pub fn start(n: Int) -> Int {
++  case n {
++    0 -> 0
++    _ -> {
++      use <- around(n)
++      0
++    }
++  }
++}
++
++pub fn around(n: Int, body: fn() -> Int) -> Int {
++  case n { 0 -> body()  _ -> start(n - 1) }
++}
++"#,
++    );
++
++    // A block hands its last statement's tail position on whatever kind of
++    // statement that is, so the `use` call closes the cycle.
++    assert_contains(
++        &output,
++        "function $mutual$start$around($fn, start$n, around$n, around$body) {",
++    );
++}
++
++#[test]
++fn a_reference_from_a_function_javascript_cannot_run_does_not_keep_a_definition() {
++    let output = compile(
++        r#"
++@external(erlang, "m", "f")
++pub fn erl_only(n: Int) -> Int
++
++pub fn spare() -> fn(Int) -> Int {
++  let _ = erl_only(1)
++  odd
++}
++
++pub fn run(n: Int) -> Int {
++  even(n)
++}
++
++fn even(n: Int) -> Int {
++  case n { 0 -> 1  _ -> odd(n - 1) }
++}
++
++fn odd(n: Int) -> Int {
++  case n { 0 -> 0  _ -> even(n - 1) }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // `spare` reaches an Erlang only external, so JavaScript cannot run it and
++    // it is not emitted. It therefore reaches nothing, and the name it holds
++    // does not keep a definition alive.
++    assert_missing(&output, "function spare(");
++    assert_missing(&output, "function odd(");
++    assert_missing(&output, "function even(");
++}
++
++#[test]
++fn an_error_raised_by_a_later_member_names_that_member() {
++    let output = compile(
++        r#"
++pub fn a(n: Int) -> Int {
++  case n { 0 -> 0  _ -> b(n - 1) }
++}
++
++pub fn b(n: Int) -> Int {
++  case n { 0 -> panic as "from b"  _ -> a(n - 1) }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++
++    // Every member reports under its own name, not just the first one.
++    assert_contains(&output, "\"b\",");
++    assert_contains(&output, "\"from b\"");
++    assert_missing_ignoring_layout(&output, "\"a\", \"from b\"");
++}
++
++#[test]
++fn the_lines_that_restore_a_members_parameters_point_at_that_member() {
++    let source = r#"pub fn first(n: Int) -> Int {
++  case n {
++    0 -> 111
++    _ -> second(n - 1)
++  }
++}
++
++pub fn second(n: Int) -> Int {
++  case n {
++    0 -> 222
++    _ -> first(n - 1)
++  }
++}
++"#;
++    let (javascript, map) = crate::javascript::tests::compile_js_with_source_map(source, vec![]);
++
++    // The line that copies a member's parameter into its source name belongs
++    // to that member, not to whichever member was emitted before it.
++    assert_every_mapping(
++        &mapped_lines(&javascript, &map, "let n = second$n;"),
++        &source_line(source, "pub fn second"),
++        "the restore line of the second member",
++    );
++    assert_every_mapping(
++        &mapped_lines(&javascript, &map, "let n = first$n;"),
++        &source_line(source, "pub fn first"),
++        "the restore line of the first member",
++    );
++}
++
++#[test]
++fn a_call_entering_the_loop_fills_the_callees_own_slots() {
++    let source = r#"
++pub fn enter(n: Int) -> Int {
++  second(n, 10)
++}
++
++pub fn first(n: Int, m: Int) -> Int {
++  case n { 0 -> m  _ -> second(n - 1, m) }
++}
++
++pub fn second(n: Int, m: Int) -> Int {
++  case n { 0 -> m + 1  _ -> first(n - 1, m) }
++}
++"#;
++    let output = compile(source);
++
++    // `second` owns the third and fourth slots, so its arguments go there and
++    // the slots belonging to `first` are left unset.
++    assert_contains_ignoring_layout(
++        &output,
++        "export function enter(n) {\n  return $mutual$first$second(1, undefined, undefined, n, 10);\n}",
++    );
++
++    // The same module compiles the same way every time.
++    assert_eq!(output, compile(source));
++}
++
++#[test]
++fn a_use_callback_inside_the_loop_calls_rather_than_jumps() {
++    let output = compile(
++        r#"
++pub fn wrap(n: Int, f: fn(Int) -> Int) -> Int {
++  f(n)
++}
++
++pub fn a(n: Int) -> Int {
++  case n {
++    0 -> b(n)
++    _ -> {
++      use x <- wrap(n)
++      b(x - 1)
++    }
++  }
++}
++
++pub fn b(n: Int) -> Int {
++  a(n - 1)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$a$b($fn, a$n, b$n) {");
++
++    // The callback a `use` hands over is a function of its own, so a tail call
++    // written in it cannot continue the loop it happens to sit inside, even
++    // though the enclosing member is a member of that loop.
++    assert_contains(
++        &output,
++        "return wrap(n, (x) => { return $mutual$a$b(1, undefined, x - 1); });",
++    );
++    assert_missing_ignoring_layout(&output, "=> { $fn");
++}
++
++#[test]
++fn arguments_keep_their_order_around_two_discarded_ones() {
++    let output = compile(
++        r#"
++pub fn counter(n: Int, s: fn(Int) -> Int) -> Int {
++  case n { 0 -> 0  _ -> keep(s(1), s(2), s(3), s(4), n - 1, s) }
++}
++
++pub fn keep(a: Int, _m1: Int, b: Int, _m2: Int, n: Int, s: fn(Int) -> Int) -> Int {
++  counter(n + a + b, s)
++}
++
++pub fn run(n: Int, s: fn(Int) -> Int) -> Int {
++  keep(s(1), s(2), s(3), s(4), n, s)
++}
++"#,
++    );
++
++    let run = function_body(&output, "export function run(");
++    assert_contains(&run, "$mutual$counter$keep(");
++
++    // Two of the parameters are discarded rather than one, so an argument
++    // written between them must not overtake the effects of the one before it.
++    assert_before(&run, "s(1)", "s(2)");
++    assert_before(&run, "s(2)", "s(3)");
++    assert_before(&run, "s(3)", "s(4)");
++    assert_count(&run, "s(1)", 1);
++    assert_count(&run, "s(2)", 1);
++    assert_count(&run, "s(3)", 1);
++    assert_count(&run, "s(4)", 1);
++}
++
++#[test]
++fn a_members_own_tail_call_to_itself_is_still_a_tail_call() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  even(n)
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    1 -> even(n - 1)
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  even(n - 1)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // `even` calls itself in tail position, which is a tail call like any
++    // other and goes to the loop, so nothing is left that reaches `even` by
++    // name and it needs no definition.
++    assert_missing(&output, "function even(");
++    assert_missing(&output, "function odd(");
++}
++
++#[test]
++fn a_reference_from_inside_another_members_body_keeps_a_definition() {
++    let output = compile(
++        r#"
++pub fn run(n: Int) -> Int {
++  even(n)
++}
++
++fn even(n: Int) -> Int {
++  case n {
++    0 -> 1
++    1 -> odd(n - 1) + 1
++    _ -> odd(n - 1)
++  }
++}
++
++fn odd(n: Int) -> Int {
++  even(n - 1)
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // A member's body is emitted, inside the loop, so a name it reaches with
++    // work still to do afterwards is reached by emitted code and has to exist.
++    assert_contains(&output, "function odd(n) {");
++    assert_contains(&output, "return odd(n - 1) + 1;");
++}
++
++#[test]
++fn a_private_member_named_inside_a_constant_list_keeps_its_definition() {
++    let output = compile(
++        r#"
++pub const chosen: List(fn(Int) -> Int) = [odd]
++
++fn even(n: Int) -> Int {
++  case n { 0 -> 1  _ -> odd(n - 1) }
++}
++
++fn odd(n: Int) -> Int {
++  case n { 0 -> 0  _ -> even(n - 1) }
++}
++"#,
++    );
++
++    assert_contains(&output, "function $mutual$even$odd($fn, even$n, odd$n) {");
++
++    // The constant reaches `odd` from inside a list rather than by naming it
++    // directly, which still reaches it.
++    assert_contains(&output, "function odd(n) {");
++    assert_contains(&output, "export const chosen = /* @__PURE__ */ toList([odd]);");
++    assert_missing(&output, "function even(");
++}
++
++#[test]
++fn two_cycles_sharing_a_function_are_one_group() {
++    let output = compile(
++        r#"
++pub fn a(n: Int) -> Int {
++  case n { 0 -> 0  _ -> b(n - 1) }
++}
++
++pub fn b(n: Int) -> Int {
++  case n {
++    0 -> a(n - 1)
++    1 -> c(n - 1)
++    _ -> 0
++  }
++}
++
++pub fn c(n: Int) -> Int {
++  b(n - 1)
++}
++"#,
++    );
++
++    // `a` and `b` close one cycle and `b` and `c` close another. They share
++    // `b`, so all three reach each other and belong to a single loop.
++    assert_contains(&output, "function $mutual$a$b$c($fn, a$n, b$n, c$n) {");
++    assert_count(&output, "while (true) {", 1);
++    assert_missing(&output, "$mutual$a$b(");
++    assert_missing(&output, "$mutual$b$c(");
++}
++
++#[test]
++fn a_cycle_of_six_functions_is_one_group() {
++    let output = compile(
++        r#"
++pub fn f1(n: Int) -> Int {
++  case n { 0 -> 0  _ -> f2(n - 1) }
++}
++
++pub fn f2(n: Int) -> Int {
++  f3(n - 1)
++}
++
++pub fn f3(n: Int) -> Int {
++  f4(n - 1)
++}
++
++pub fn f4(n: Int) -> Int {
++  f5(n - 1)
++}
++
++pub fn f5(n: Int) -> Int {
++  f6(n - 1)
++}
++
++pub fn f6(n: Int) -> Int {
++  f1(n - 1)
++}
++"#,
++    );
++
++    // A cycle is a cycle however long it is: nothing here is bounded by how
++    // many functions have to be walked through to get back to the start.
++    assert_contains(
++        &output,
++        "function $mutual$f1$f2$f3$f4$f5$f6($fn, f1$n, f2$n, f3$n, f4$n, f5$n, f6$n) {",
++    );
++    assert_count(&output, "while (true) {", 1);
++
++    // Six members means modes zero to five, and the last is reached by a plain
++    // else rather than a comparison of its own.
++    assert_contains(&output, "$fn === 4");
++    assert_missing(&output, "$fn === 5");
++    assert_contains_ignoring_layout(&output, "} else {");
++}
++
++#[test]
++fn a_function_reaching_an_erlang_only_external_through_another_function_is_not_a_member() {
++    let output = compile(
++        r#"
++@external(erlang, "m", "f")
++pub fn erl_only(n: Int) -> Int
++
++pub fn helper(n: Int) -> Int {
++  erl_only(n)
++}
++
++pub fn up(n: Int) -> Int {
++  case n { 0 -> 0  _ -> down(n - 1) }
++}
++
++pub fn down(n: Int) -> Int {
++  case n {
++    0 -> helper(n)
++    _ -> up(n - 1)
++  }
++}
++
++pub fn ping(n: Int) -> Int {
++  case n { 0 -> 0  _ -> pong(n - 1) }
++}
++
++pub fn pong(n: Int) -> Int {
++  case n { 0 -> 0  _ -> ping(n - 1) }
++}
++"#,
++    );
++
++    // `up` and `down` call each other in tail position, but `down` reaches the
++    // Erlang only external through `helper` rather than naming it, so none of
++    // the three can run on JavaScript and none is emitted or grouped.
++    assert_missing(&output, "$mutual$up");
++    assert_missing(&output, "$mutual$down");
++    assert_missing(&output, "function up(");
++    assert_missing(&output, "function down(");
++    assert_missing(&output, "function helper(");
++
++    // A cycle that has nothing to do with any of it is still grouped.
++    assert_contains(&output, "function $mutual$ping$pong($fn, ping$n, pong$n) {");
++}
+diff --git a/nextest-q7v3m8.toml b/nextest-q7v3m8.toml
+new file mode 100644
+index 000000000..5eac1e557
+--- /dev/null
++++ b/nextest-q7v3m8.toml
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++# A profile that writes a JUnit report, used by `test.sh` so that a run can be
++# read by tooling as well as by a person.
++[profile.junitreport]
++fail-fast = false
++
++[profile.junitreport.junit]
++path = "junit.xml"
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 000000000..90f282368
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,298 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: 2026 The Gleam contributors
++#
++# Runs the compiler test suite and writes a JUnit report.
++#
++#   ./test.sh base                       pre-existing tests covering the areas
++#                                        the JavaScript code generator change
++#                                        touches
++#   ./test.sh new                        the tests added for mutually recursive
++#                                        tail calls
++#   ./test.sh --output_path <p> base|new same, writing the report to <p>
++#
++# Everything runs offline: the image has already fetched every crate and built
++# the test binaries, so nothing here reaches the network.
++
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="${2:-}"; shift 2;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++    base|new) MODE="$1"; shift;;
++    *) echo "unknown arg: $1" >&2; exit 2;;
++  esac
++done
++
++if [ -z "$MODE" ]; then
++  echo "usage: $0 [--output_path <p>] base|new" >&2
++  exit 2
++fi
++
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++
++# The report is XML, not a terminal. Colour escapes are control characters
++# that XML 1.0 does not allow, so they are turned off at the source here and
++# stripped again below in case a runner emits them regardless.
++export NO_COLOR=1
++export CARGO_TERM_COLOR=never
++
++if [ -z "$OUTPUT_PATH" ]; then
++  OUTPUT_PATH="$(pwd)/report.xml"
++fi
++
++# ---------------------------------------------------------------------------
++# Toolchain
++# ---------------------------------------------------------------------------
++
++find_tool() {
++  tool="$1"
++  if command -v "$tool" >/dev/null 2>&1; then
++    command -v "$tool"
++    return 0
++  fi
++  for candidate in \
++    "/usr/local/bin/$tool" \
++    "/usr/local/cargo/bin/$tool" \
++    "$HOME/.cargo/bin/$tool" \
++    "/root/.cargo/bin/$tool" \
++    "/opt/rust/cargo/bin/$tool"
++  do
++    if [ -x "$candidate" ]; then
++      echo "$candidate"
++      return 0
++    fi
++  done
++  return 1
++}
++
++CARGO="$(find_tool cargo)" || {
++  echo "cargo not found" >&2
++  exit 127
++}
++
++NEXTEST_AVAILABLE=0
++if "$CARGO" nextest --version >/dev/null 2>&1; then
++  NEXTEST_AVAILABLE=1
++fi
++
++PACKAGE="gleam-core"
++NEXTEST_PROFILE="junitreport"
++# Kept out of `.config/nextest.toml` so that it cannot clash with a config file
++# of the same name added alongside it.
++NEXTEST_CONFIG="./nextest-q7v3m8.toml"
++
++# Selection uses positional name substrings, which both `cargo nextest run`
++# and the built in harness treat as a union: a test runs when it matches any
++# one of them. This is the most portable form; a filter expression DSL would
++# tie the runner to one tool's version. Verified on the pinned toolchain:
++# both runners select the same 155 tests for base mode.
++#
++# The pre-existing tests covering what the change touches: JavaScript code
++# generation for functions, constants, modules, external functions, `use` and
++# source maps, the existing self recursion rewrite, and the Erlang backend,
++# which must go on producing exactly what it did before. None of these are
++# tests this patch adds.
++BASE_FILTERS=(
++  "javascript::tests::recursion::"
++  "javascript::tests::functions::"
++  "javascript::tests::consts::"
++  "javascript::tests::modules::"
++  "javascript::tests::externals::"
++  "javascript::tests::use_::"
++  "javascript::tests::sourcemaps::"
++  "erlang::tests::functions::"
++  "erlang::tests::use_::"
++)
++
++# The tests this patch adds, which live in a module of their own.
++NEW_FILTERS=("mutual_recursion_q7v3m8")
++
++if [ "$MODE" = "base" ]; then
++  FILTERS=("${BASE_FILTERS[@]}")
++else
++  FILTERS=("${NEW_FILTERS[@]}")
++fi
++
++# ---------------------------------------------------------------------------
++# Reporting helpers
++# ---------------------------------------------------------------------------
++
++ESC="$(printf '\033')"
++
++# Tab, newline and carriage return are the only control characters XML 1.0
++# allows, so every other one is removed before the markup characters are
++# escaped. Without this a coloured assertion diff makes the report unparseable.
++strip_control() {
++  sed -e "s/${ESC}\[[0-9;]*[a-zA-Z]//g" | tr -d '\000-\010\013\014\016-\037\177'
++}
++
++xml_escape() {
++  strip_control \
++    | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++# A failing report, used before the runner starts and whenever it leaves no
++# report of its own. The test names are the ones the real run would emit so
++# that a report produced by a build failure still lines up with it.
++write_failure_report() {
++  reason_file="$1"
++  message="$2"
++  body="$(cat "$reason_file" 2>/dev/null | xml_escape)"
++
++  names="$(list_test_names)"
++  if [ -z "$names" ]; then
++    names="$MODE"
++  fi
++
++  count="$(printf '%s\n' "$names" | grep -c . )"
++
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites name=\"gleam\" tests=\"$count\" failures=\"$count\" errors=\"0\">"
++    echo "  <testsuite name=\"$MODE\" tests=\"$count\" failures=\"$count\" errors=\"0\">"
++    printf '%s\n' "$names" | while IFS= read -r name; do
++      [ -z "$name" ] && continue
++      escaped="$(printf '%s' "$name" | xml_escape)"
++      echo "    <testcase name=\"$escaped\" classname=\"$PACKAGE\">"
++      echo "      <failure message=\"$(printf '%s' "$message" | xml_escape)\">$body</failure>"
++      echo "    </testcase>"
++    done
++    echo "  </testsuite>"
++    echo "</testsuites>"
++  } > "$OUTPUT_PATH"
++}
++
++# The names of the tests that should run, read from the sources so that a run
++# which never got as far as listing them still reports the right ones.
++list_test_names() {
++  if [ "$MODE" = "new" ]; then
++    sed -n 's/^fn \([a-z0-9_]*\)().*$/javascript::tests::mutual_recursion_q7v3m8::\1/p' \
++      compiler-core/src/javascript/tests/mutual_recursion_q7v3m8.rs 2>/dev/null
++  else
++    echo "base"
++  fi
++}
++
++# ---------------------------------------------------------------------------
++# Run
++# ---------------------------------------------------------------------------
++
++rm -f "$OUTPUT_PATH"
++mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++
++PRESEED="$(mktemp)"
++echo "the test runner did not complete" > "$PRESEED"
++write_failure_report "$PRESEED" "runner did not complete"
++
++LOG="$(mktemp)"
++STATUS=0
++
++if [ "$NEXTEST_AVAILABLE" = "1" ]; then
++  # nextest keeps its store under the workspace root, which is not always
++  # where cargo puts build artefacts, so both are checked.
++  JUNIT_CANDIDATES=(
++    "$(pwd)/target/nextest/$NEXTEST_PROFILE/junit.xml"
++    "${CARGO_TARGET_DIR:-$(pwd)/target}/nextest/$NEXTEST_PROFILE/junit.xml"
++  )
++  for candidate in "${JUNIT_CANDIDATES[@]}"; do
++    rm -f "$candidate"
++  done
++
++  "$CARGO" nextest run \
++    --offline \
++    --config-file "$NEXTEST_CONFIG" \
++    --profile "$NEXTEST_PROFILE" \
++    --no-fail-fast \
++    -p "$PACKAGE" \
++    --lib \
++    "${FILTERS[@]}" \
++    > "$LOG" 2>&1
++  STATUS=$?
++
++  JUNIT_PATH=""
++  for candidate in "${JUNIT_CANDIDATES[@]}"; do
++    if [ -s "$candidate" ]; then
++      JUNIT_PATH="$candidate"
++      break
++    fi
++  done
++
++  if [ -n "$JUNIT_PATH" ] && grep -q '<testcase' "$JUNIT_PATH"; then
++    # nextest's own report is already valid markup, so only the characters
++    # XML forbids are removed from it.
++    strip_control < "$JUNIT_PATH" > "$OUTPUT_PATH"
++  elif [ -n "$JUNIT_PATH" ]; then
++    # A report with no test cases at all means the selection matched nothing.
++    # That must never read as a pass, so it is reported as a failure carrying
++    # the names the run should have produced.
++    write_failure_report "$LOG" "the run selected no tests"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  else
++    write_failure_report "$LOG" "no test report was produced"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  fi
++else
++  # Fallback for an image without nextest: run the built in harness and turn
++  # its output into JUnit, keeping each failure's own text.
++  #
++  # One invocation per filter, appending to a shared log. The built in harness
++  # makes no promise about how it combines several name filters given at once,
++  # so asking for one at a time is the only selection that means the same
++  # thing on every toolchain. The filters name disjoint modules, so nothing is
++  # collected twice; the names are de-duplicated anyway.
++  : > "$LOG"
++  STATUS=0
++  for filter in "${FILTERS[@]}"; do
++    "$CARGO" test --offline -p "$PACKAGE" --lib -- "$filter" >> "$LOG" 2>&1
++    filter_status=$?
++    if [ "$filter_status" -ne 0 ]; then
++      STATUS="$filter_status"
++    fi
++  done
++
++  passed_names="$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$LOG" | sort -u)"
++  failed_names="$(sed -n 's/^test \(.*\) \.\.\. FAILED$/\1/p' "$LOG" | sort -u)"
++  passed="$(printf '%s\n' "$passed_names" | grep -c .)"
++  failed="$(printf '%s\n' "$failed_names" | grep -c .)"
++  total=$((passed + failed))
++
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites name=\"gleam\" tests=\"$total\" failures=\"$failed\" errors=\"0\">"
++    echo "  <testsuite name=\"$MODE\" tests=\"$total\" failures=\"$failed\" errors=\"0\">"
++    printf '%s\n' "$passed_names" | while IFS= read -r name; do
++      [ -z "$name" ] && continue
++      echo "    <testcase name=\"$(printf '%s' "$name" | xml_escape)\" classname=\"$PACKAGE\"/>"
++    done
++    printf '%s\n' "$failed_names" | while IFS= read -r name; do
++      [ -z "$name" ] && continue
++      escaped="$(printf '%s' "$name" | xml_escape)"
++      detail="$(awk -v t="---- $name stdout ----" '
++        $0 == t {capture = 1; next}
++        capture && /^---- / {capture = 0}
++        capture {print}
++      ' "$LOG" | xml_escape)"
++      echo "    <testcase name=\"$escaped\" classname=\"$PACKAGE\">"
++      echo "      <failure message=\"assertion failed\">$detail</failure>"
++      echo "    </testcase>"
++    done
++    echo "  </testsuite>"
++    echo "</testsuites>"
++  } > "$OUTPUT_PATH"
++
++  if [ "$total" -eq 0 ]; then
++    write_failure_report "$LOG" "the run selected no tests"
++    if [ "$STATUS" -eq 0 ]; then
++      STATUS=1
++    fi
++  fi
++fi
++
++cat "$LOG"
++rm -f "$LOG" "$PRESEED"
++
++exit "$STATUS"

@@ -1,0 +1,175 @@
+diff --git a/lib/dialects/mssql/query/mssql-querycompiler.js b/lib/dialects/mssql/query/mssql-querycompiler.js
+index 74c9b8ae..7ff0120f 100644
+--- a/lib/dialects/mssql/query/mssql-querycompiler.js
++++ b/lib/dialects/mssql/query/mssql-querycompiler.js
+@@ -594,6 +594,14 @@ class QueryCompiler_MSSQL extends QueryCompiler {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('JSON_VALUE', clause);
+   }
++
++  _compileLateralJoin(join) {
++    const subquery = this._compileLateralSubquery(join.table);
++    const alias = this.formatter.wrap(join._lateralAlias);
++    const applyType =
++      join.joinType === 'left lateral' ? 'outer apply' : 'cross apply';
++    return `${applyType} (${subquery}) as ${alias}`;
++  }
+ }
+ 
+ // Set the QueryBuilder & QueryCompiler on the client object,
+diff --git a/lib/dialects/sqlite3/query/sqlite-querycompiler.js b/lib/dialects/sqlite3/query/sqlite-querycompiler.js
+index ef2e733a..a3d6eb2b 100644
+--- a/lib/dialects/sqlite3/query/sqlite-querycompiler.js
++++ b/lib/dialects/sqlite3/query/sqlite-querycompiler.js
+@@ -338,6 +338,10 @@ class QueryCompiler_SQLite3 extends QueryCompiler {
+       'like '
+     )}${this._valueClause(statement)}`;
+   }
++
++  _compileLateralJoin() {
++    throw new Error('Lateral joins are not supported by SQLite3.');
++  }
+ }
+ 
+ module.exports = QueryCompiler_SQLite3;
+diff --git a/lib/query/querybuilder.js b/lib/query/querybuilder.js
+index 0d3cff51..7d5c6ea1 100644
+--- a/lib/query/querybuilder.js
++++ b/lib/query/querybuilder.js
+@@ -381,6 +381,44 @@ class Builder extends EventEmitter {
+     return this._joinType('cross').join(...args);
+   }
+ 
++  joinLateral(table, alias) {
++    if (!alias) {
++      throw new Error('joinLateral requires an alias as the second argument.');
++    }
++    let subquery;
++    if (typeof table === 'function') {
++      const builder = this.client.queryBuilder();
++      table.call(builder, builder);
++      subquery = builder;
++    } else {
++      subquery = table;
++    }
++    const join = new JoinClause(subquery, 'lateral');
++    join._lateralAlias = alias;
++    this._statements.push(join);
++    return this;
++  }
++
++  leftJoinLateral(table, alias) {
++    if (!alias) {
++      throw new Error(
++        'leftJoinLateral requires an alias as the second argument.'
++      );
++    }
++    let subquery;
++    if (typeof table === 'function') {
++      const builder = this.client.queryBuilder();
++      table.call(builder, builder);
++      subquery = builder;
++    } else {
++      subquery = table;
++    }
++    const join = new JoinClause(subquery, 'left lateral');
++    join._lateralAlias = alias;
++    this._statements.push(join);
++    return this;
++  }
++
+   joinRaw(...args) {
+     return this._joinType('raw').join(...args);
+   }
+diff --git a/lib/query/querycompiler.js b/lib/query/querycompiler.js
+index 8b433c6d..940ab3d0 100644
+--- a/lib/query/querycompiler.js
++++ b/lib/query/querycompiler.js
+@@ -483,6 +483,11 @@ class QueryCompiler {
+           this.client,
+           this.bindingsHolder
+         );
++      } else if (
++        join.joinType === 'lateral' ||
++        join.joinType === 'left lateral'
++      ) {
++        sql += this._compileLateralJoin(join);
+       } else {
+         sql +=
+           join.joinType +
+@@ -512,6 +517,44 @@ class QueryCompiler {
+     return sql;
+   }
+ 
++  _compileLateralJoin(join) {
++    const subquery = this._compileLateralSubquery(join.table);
++    const alias = wrap_(
++      join._lateralAlias,
++      undefined,
++      this.builder,
++      this.client,
++      this.bindingsHolder
++    );
++    const joinKeyword =
++      join.joinType === 'left lateral' ? 'left join lateral' : 'join lateral';
++    return `${joinKeyword} (${subquery}) as ${alias} on true`;
++  }
++
++  _compileLateralSubquery(table) {
++    if (table && table.isRawInstance) {
++      return unwrapRaw_(
++        table,
++        undefined,
++        this.builder,
++        this.client,
++        this.bindingsHolder
++      );
++    }
++    if (table && typeof table.toSQL === 'function') {
++      const subSql = table.toSQL();
++      if (subSql.bindings) {
++        subSql.bindings.forEach((binding) => {
++          this.bindingsHolder.bindings.push(binding);
++        });
++      }
++      return subSql.sql;
++    }
++    throw new Error(
++      'Lateral joins require a callback, query builder, or raw expression as the subquery.'
++    );
++  }
++
+   onBetween(statement) {
+     return (
+       wrap_(
+diff --git a/types/index.d.ts b/types/index.d.ts
+index b8713720..87aa9b43 100644
+--- a/types/index.d.ts
++++ b/types/index.d.ts
+@@ -624,6 +624,8 @@ declare namespace Knex {
+     outerJoin: Join<TRecord, TResult>;
+     fullOuterJoin: Join<TRecord, TResult>;
+     crossJoin: Join<TRecord, TResult>;
++    joinLateral: JoinLateral<TRecord, TResult>;
++    leftJoinLateral: JoinLateral<TRecord, TResult>;
+ 
+     // Json manipulation
+     jsonExtract: JsonExtract<TRecord, TResult>;
+@@ -1641,6 +1643,17 @@ declare namespace Knex {
+     >;
+   }
+ 
++  interface JoinLateral<TRecord extends {} = any, TResult = unknown[]> {
++    <
++      TJoinTargetRecord extends {} = any,
++      TRecord2 extends {} = TRecord & TJoinTargetRecord,
++      TResult2 = DeferredKeySelection.ReplaceBase<TResult, TRecord2>
++    >(
++      subquery: QueryCallback | QueryBuilder | Raw,
++      alias: string
++    ): QueryBuilder<TRecord2, TResult2>;
++  }
++
+   interface Using<TRecord extends {} = any, TResult = unknown[]> {
+     (tables: string[]): QueryBuilder<TRecord, TResult>;
+   }

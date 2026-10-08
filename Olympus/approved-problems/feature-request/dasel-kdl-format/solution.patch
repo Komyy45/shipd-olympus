@@ -1,0 +1,1487 @@
+diff --git a/parsing/kdl/kdl.go b/parsing/kdl/kdl.go
+new file mode 100644
+index 0000000..5ff2245
+--- /dev/null
++++ b/parsing/kdl/kdl.go
+@@ -0,0 +1,21 @@
++//go:build kdl
++
++package kdl
++
++import (
++	"github.com/tomwright/dasel/v3/parsing"
++)
++
++const (
++	KDL parsing.Format = "kdl"
++
++	argsKey = "-args"
++)
++
++var _ parsing.Reader = (*kdlReader)(nil)
++var _ parsing.Writer = (*kdlWriter)(nil)
++
++func init() {
++	parsing.RegisterReader(KDL, newKDLReader)
++	parsing.RegisterWriter(KDL, newKDLWriter)
++}
+diff --git a/parsing/kdl/lexer.go b/parsing/kdl/lexer.go
+new file mode 100644
+index 0000000..9892575
+--- /dev/null
++++ b/parsing/kdl/lexer.go
+@@ -0,0 +1,526 @@
++//go:build kdl
++
++package kdl
++
++import (
++	"fmt"
++	"strings"
++	"unicode"
++	"unicode/utf8"
++)
++
++type tokenType int
++
++const (
++	tokenIdentifier tokenType = iota
++	tokenQuotedString
++	tokenRawString
++	tokenInteger
++	tokenFloat
++	tokenTrue
++	tokenFalse
++	tokenNull
++	tokenOpenBrace
++	tokenCloseBrace
++	tokenEquals
++	tokenSemicolon
++	tokenNewline
++	tokenSlashdash
++	tokenEOF
++)
++
++type token struct {
++	typ tokenType
++	val string
++	pos int
++}
++
++type lexer struct {
++	input []rune
++	pos   int
++}
++
++func newLexer(input string) *lexer {
++	return &lexer{input: []rune(input), pos: 0}
++}
++
++func (l *lexer) peek() rune {
++	if l.pos >= len(l.input) {
++		return -1
++	}
++	return l.input[l.pos]
++}
++
++func (l *lexer) advance() rune {
++	if l.pos >= len(l.input) {
++		return -1
++	}
++	ch := l.input[l.pos]
++	l.pos++
++	return ch
++}
++
++func (l *lexer) skipWhitespaceAndComments() {
++	for l.pos < len(l.input) {
++		ch := l.peek()
++		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\u000C' || ch == '\u00A0' || ch == '\u1680' ||
++			(ch >= '\u2000' && ch <= '\u200A') || ch == '\u202F' || ch == '\u205F' || ch == '\u3000' || ch == '\uFEFF' {
++			l.advance()
++			continue
++		}
++		if ch == '\\' && l.pos+1 < len(l.input) {
++			saved := l.pos
++			l.advance()
++			l.skipInlineWhitespace()
++			if l.pos < len(l.input) && l.peek() == '/' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '/' {
++				l.skipSingleLineComment()
++			}
++			if l.pos < len(l.input) && (l.peek() == '\n' || l.peek() == '\r') {
++				l.skipNewline()
++				l.skipLineSpaces()
++				continue
++			}
++			l.pos = saved
++			break
++		}
++		if ch == '/' && l.pos+1 < len(l.input) {
++			next := l.input[l.pos+1]
++			if next == '/' {
++				l.skipSingleLineComment()
++				continue
++			}
++			if next == '*' {
++				l.skipMultiLineComment()
++				continue
++			}
++		}
++		break
++	}
++}
++
++func (l *lexer) skipLineSpaces() {
++	for l.pos < len(l.input) {
++		ch := l.peek()
++		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\u000C' || ch == '\u00A0' || ch == '\u1680' ||
++			(ch >= '\u2000' && ch <= '\u200A') || ch == '\u202F' || ch == '\u205F' || ch == '\u3000' || ch == '\uFEFF' {
++			l.advance()
++			continue
++		}
++		if ch == '/' && l.pos+1 < len(l.input) {
++			next := l.input[l.pos+1]
++			if next == '/' {
++				l.skipSingleLineComment()
++				continue
++			}
++			if next == '*' {
++				l.skipMultiLineComment()
++				continue
++			}
++		}
++		break
++	}
++}
++
++func (l *lexer) skipInlineWhitespace() {
++	for l.pos < len(l.input) {
++		ch := l.peek()
++		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\u00A0' || ch == '\uFEFF' ||
++			(ch >= '\u2000' && ch <= '\u200A') || ch == '\u202F' || ch == '\u205F' || ch == '\u3000' || ch == '\u1680' {
++			l.advance()
++		} else {
++			break
++		}
++	}
++}
++
++func (l *lexer) skipNewline() {
++	if l.pos < len(l.input) {
++		if l.peek() == '\r' {
++			l.advance()
++			if l.pos < len(l.input) && l.peek() == '\n' {
++				l.advance()
++			}
++		} else if l.peek() == '\n' {
++			l.advance()
++		}
++	}
++}
++
++func (l *lexer) skipSingleLineComment() {
++	l.advance()
++	l.advance()
++	for l.pos < len(l.input) && l.peek() != '\n' && l.peek() != '\r' {
++		l.advance()
++	}
++}
++
++func (l *lexer) skipMultiLineComment() {
++	l.advance()
++	l.advance()
++	depth := 1
++	for l.pos < len(l.input) && depth > 0 {
++		if l.peek() == '/' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '*' {
++			l.advance()
++			l.advance()
++			depth++
++		} else if l.peek() == '*' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '/' {
++			l.advance()
++			l.advance()
++			depth--
++		} else {
++			l.advance()
++		}
++	}
++}
++
++func (l *lexer) nextToken() (token, error) {
++	l.skipWhitespaceAndComments()
++
++	if l.pos >= len(l.input) {
++		return token{typ: tokenEOF, pos: l.pos}, nil
++	}
++
++	ch := l.peek()
++	startPos := l.pos
++
++	if ch == '\n' || ch == '\r' {
++		l.skipNewline()
++		return token{typ: tokenNewline, val: "\n", pos: startPos}, nil
++	}
++
++	if ch == '{' {
++		l.advance()
++		return token{typ: tokenOpenBrace, val: "{", pos: startPos}, nil
++	}
++	if ch == '}' {
++		l.advance()
++		return token{typ: tokenCloseBrace, val: "}", pos: startPos}, nil
++	}
++	if ch == '=' {
++		l.advance()
++		return token{typ: tokenEquals, val: "=", pos: startPos}, nil
++	}
++	if ch == ';' {
++		l.advance()
++		return token{typ: tokenSemicolon, val: ";", pos: startPos}, nil
++	}
++
++	if ch == '/' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '-' {
++		l.advance()
++		l.advance()
++		return token{typ: tokenSlashdash, val: "/-", pos: startPos}, nil
++	}
++
++	if ch == '#' {
++		return l.lexKeywordOrRawString()
++	}
++
++	if ch == '"' {
++		return l.lexQuotedString()
++	}
++
++	if isDigit(ch) || ((ch == '+' || ch == '-') && l.pos+1 < len(l.input) && (isDigit(l.input[l.pos+1]) || l.input[l.pos+1] == '0')) {
++		return l.lexNumber()
++	}
++
++	if isIdentStart(ch) || ch == '+' || ch == '-' || ch == '.' {
++		return l.lexIdentifier()
++	}
++
++	return token{}, fmt.Errorf("unexpected character %q at position %d", string(ch), l.pos)
++}
++
++func (l *lexer) lexKeywordOrRawString() (token, error) {
++	startPos := l.pos
++
++	hashCount := 0
++	for l.pos < len(l.input) && l.peek() == '#' {
++		hashCount++
++		l.advance()
++	}
++
++	if l.pos < len(l.input) && l.peek() == '"' {
++		return l.lexRawStringBody(hashCount, startPos)
++	}
++
++	word := string(l.input[startPos : startPos+hashCount])
++	for l.pos < len(l.input) && isIdentChar(l.peek()) {
++		word += string(l.peek())
++		l.advance()
++	}
++
++	switch word {
++	case "#true":
++		return token{typ: tokenTrue, val: "true", pos: startPos}, nil
++	case "#false":
++		return token{typ: tokenFalse, val: "false", pos: startPos}, nil
++	case "#null":
++		return token{typ: tokenNull, val: "null", pos: startPos}, nil
++	case "#inf":
++		return token{typ: tokenFloat, val: "Inf", pos: startPos}, nil
++	case "#-inf":
++		return token{typ: tokenFloat, val: "-Inf", pos: startPos}, nil
++	case "#nan":
++		return token{typ: tokenFloat, val: "NaN", pos: startPos}, nil
++	}
++
++	return token{}, fmt.Errorf("unknown keyword %q at position %d", word, startPos)
++}
++
++func (l *lexer) lexRawStringBody(hashCount int, startPos int) (token, error) {
++	l.advance()
++
++	var sb strings.Builder
++	for {
++		if l.pos >= len(l.input) {
++			return token{}, fmt.Errorf("unterminated raw string at position %d", startPos)
++		}
++		ch := l.peek()
++		if ch == '"' {
++			l.advance()
++			matched := 0
++			for matched < hashCount && l.pos < len(l.input) && l.peek() == '#' {
++				matched++
++				l.advance()
++			}
++			if matched == hashCount {
++				return token{typ: tokenRawString, val: sb.String(), pos: startPos}, nil
++			}
++			sb.WriteByte('"')
++			for i := 0; i < matched; i++ {
++				sb.WriteByte('#')
++			}
++			continue
++		}
++		l.advance()
++		sb.WriteRune(ch)
++	}
++}
++
++func (l *lexer) lexQuotedString() (token, error) {
++	startPos := l.pos
++	l.advance()
++
++	var sb strings.Builder
++	for {
++		if l.pos >= len(l.input) {
++			return token{}, fmt.Errorf("unterminated string at position %d", startPos)
++		}
++		ch := l.advance()
++		if ch == '"' {
++			return token{typ: tokenQuotedString, val: sb.String(), pos: startPos}, nil
++		}
++		if ch == '\\' {
++			if l.pos >= len(l.input) {
++				return token{}, fmt.Errorf("unterminated escape at position %d", l.pos)
++			}
++			esc := l.advance()
++			switch esc {
++			case 'n':
++				sb.WriteByte('\n')
++			case 'r':
++				sb.WriteByte('\r')
++			case 't':
++				sb.WriteByte('\t')
++			case '\\':
++				sb.WriteByte('\\')
++			case '"':
++				sb.WriteByte('"')
++			case 'b':
++				sb.WriteByte('\b')
++			case 'f':
++				sb.WriteByte('\f')
++			case 's':
++				sb.WriteByte(' ')
++			case 'u':
++				r, err := l.lexUnicodeEscape()
++				if err != nil {
++					return token{}, err
++				}
++				var buf [4]byte
++				n := utf8.EncodeRune(buf[:], r)
++				sb.Write(buf[:n])
++			case '\n', '\r', ' ', '\t':
++				for l.pos < len(l.input) && (l.peek() == ' ' || l.peek() == '\t' || l.peek() == '\n' || l.peek() == '\r') {
++					l.advance()
++				}
++			default:
++				return token{}, fmt.Errorf("invalid escape sequence '\\%c' at position %d", esc, l.pos-1)
++			}
++			continue
++		}
++		if ch == '\n' || ch == '\r' {
++			return token{}, fmt.Errorf("unescaped newline in string at position %d", l.pos-1)
++		}
++		sb.WriteRune(ch)
++	}
++}
++
++func (l *lexer) lexUnicodeEscape() (rune, error) {
++	if l.pos >= len(l.input) || l.peek() != '{' {
++		return 0, fmt.Errorf("expected '{' in unicode escape at position %d", l.pos)
++	}
++	l.advance()
++
++	var hexStr strings.Builder
++	for l.pos < len(l.input) && l.peek() != '}' {
++		hexStr.WriteRune(l.peek())
++		l.advance()
++	}
++	if l.pos >= len(l.input) {
++		return 0, fmt.Errorf("unterminated unicode escape at position %d", l.pos)
++	}
++	l.advance()
++
++	var codePoint rune
++	for _, ch := range hexStr.String() {
++		codePoint <<= 4
++		if ch >= '0' && ch <= '9' {
++			codePoint |= rune(ch - '0')
++		} else if ch >= 'a' && ch <= 'f' {
++			codePoint |= rune(ch-'a') + 10
++		} else if ch >= 'A' && ch <= 'F' {
++			codePoint |= rune(ch-'A') + 10
++		} else {
++			return 0, fmt.Errorf("invalid hex digit '%c' in unicode escape", ch)
++		}
++	}
++
++	if codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF) {
++		return 0, fmt.Errorf("invalid unicode code point U+%04X", codePoint)
++	}
++	return codePoint, nil
++}
++
++func (l *lexer) lexNumber() (token, error) {
++	startPos := l.pos
++	var sb strings.Builder
++
++	if l.peek() == '+' || l.peek() == '-' {
++		sb.WriteRune(l.advance())
++	}
++
++	if l.peek() == '0' && l.pos+1 < len(l.input) {
++		next := l.input[l.pos+1]
++		if next == 'x' || next == 'X' {
++			sb.WriteRune(l.advance())
++			sb.WriteRune(l.advance())
++			return l.lexRadixNumber(&sb, startPos, isHexDigit, tokenInteger)
++		}
++		if next == 'o' || next == 'O' {
++			sb.WriteRune(l.advance())
++			sb.WriteRune(l.advance())
++			return l.lexRadixNumber(&sb, startPos, isOctalDigit, tokenInteger)
++		}
++		if next == 'b' || next == 'B' {
++			sb.WriteRune(l.advance())
++			sb.WriteRune(l.advance())
++			return l.lexRadixNumber(&sb, startPos, isBinaryDigit, tokenInteger)
++		}
++	}
++
++	for l.pos < len(l.input) && (isDigit(l.peek()) || l.peek() == '_') {
++		ch := l.advance()
++		if ch != '_' {
++			sb.WriteRune(ch)
++		}
++	}
++
++	isFloat := false
++	if l.pos < len(l.input) && l.peek() == '.' && l.pos+1 < len(l.input) && isDigit(l.input[l.pos+1]) {
++		isFloat = true
++		sb.WriteRune(l.advance())
++		for l.pos < len(l.input) && (isDigit(l.peek()) || l.peek() == '_') {
++			ch := l.advance()
++			if ch != '_' {
++				sb.WriteRune(ch)
++			}
++		}
++	}
++
++	if l.pos < len(l.input) && (l.peek() == 'e' || l.peek() == 'E') {
++		isFloat = true
++		sb.WriteRune(l.advance())
++		if l.pos < len(l.input) && (l.peek() == '+' || l.peek() == '-') {
++			sb.WriteRune(l.advance())
++		}
++		for l.pos < len(l.input) && (isDigit(l.peek()) || l.peek() == '_') {
++			ch := l.advance()
++			if ch != '_' {
++				sb.WriteRune(ch)
++			}
++		}
++	}
++
++	typ := tokenInteger
++	if isFloat {
++		typ = tokenFloat
++	}
++	return token{typ: typ, val: sb.String(), pos: startPos}, nil
++}
++
++func (l *lexer) lexRadixNumber(sb *strings.Builder, startPos int, isValidDigit func(rune) bool, typ tokenType) (token, error) {
++	if l.pos >= len(l.input) || !isValidDigit(l.peek()) {
++		return token{}, fmt.Errorf("expected digit after radix prefix at position %d", l.pos)
++	}
++	for l.pos < len(l.input) && (isValidDigit(l.peek()) || l.peek() == '_') {
++		ch := l.advance()
++		if ch != '_' {
++			sb.WriteRune(ch)
++		}
++	}
++	return token{typ: typ, val: sb.String(), pos: startPos}, nil
++}
++
++func (l *lexer) lexIdentifier() (token, error) {
++	startPos := l.pos
++	var sb strings.Builder
++	for l.pos < len(l.input) && isIdentChar(l.peek()) {
++		sb.WriteRune(l.advance())
++	}
++	return token{typ: tokenIdentifier, val: sb.String(), pos: startPos}, nil
++}
++
++func isDigit(ch rune) bool {
++	return ch >= '0' && ch <= '9'
++}
++
++func isHexDigit(ch rune) bool {
++	return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
++}
++
++func isOctalDigit(ch rune) bool {
++	return ch >= '0' && ch <= '7'
++}
++
++func isBinaryDigit(ch rune) bool {
++	return ch == '0' || ch == '1'
++}
++
++func isIdentStart(ch rune) bool {
++	if ch <= 0x20 {
++		return false
++	}
++	switch ch {
++	case '\\', '/', '(', ')', '{', '}', ';', '[', ']', '"', '#', '=':
++		return false
++	}
++	if unicode.IsSpace(ch) {
++		return false
++	}
++	return true
++}
++
++func isIdentChar(ch rune) bool {
++	if ch <= 0x20 {
++		return false
++	}
++	switch ch {
++	case '\\', '/', '(', ')', '{', '}', ';', '[', ']', '"', '#', '=':
++		return false
++	}
++	if unicode.IsSpace(ch) {
++		return false
++	}
++	return true
++}
+diff --git a/parsing/kdl/parser.go b/parsing/kdl/parser.go
+new file mode 100644
+index 0000000..39b1131
+--- /dev/null
++++ b/parsing/kdl/parser.go
+@@ -0,0 +1,439 @@
++//go:build kdl
++
++package kdl
++
++import (
++	"fmt"
++	"math"
++	"strconv"
++	"strings"
++)
++
++type kdlValue struct {
++	strVal   string
++	intVal   int64
++	floatVal float64
++	boolVal  bool
++	isNull   bool
++	typ      valueType
++}
++
++type valueType int
++
++const (
++	valString valueType = iota
++	valInt
++	valFloat
++	valBool
++	valNull
++)
++
++type kdlProperty struct {
++	key string
++	val kdlValue
++}
++
++type kdlNode struct {
++	name       string
++	args       []kdlValue
++	properties []kdlProperty
++	children   []*kdlNode
++}
++
++type parser struct {
++	lex    *lexer
++	cur    token
++	peeked bool
++	buf    token
++}
++
++func newParser(input string) *parser {
++	return &parser{lex: newLexer(input)}
++}
++
++func (p *parser) next() (token, error) {
++	if p.peeked {
++		p.peeked = false
++		return p.buf, nil
++	}
++	return p.lex.nextToken()
++}
++
++func (p *parser) peek() (token, error) {
++	if p.peeked {
++		return p.buf, nil
++	}
++	t, err := p.lex.nextToken()
++	if err != nil {
++		return t, err
++	}
++	p.buf = t
++	p.peeked = true
++	return t, nil
++}
++
++func (p *parser) consume() {
++	p.peeked = false
++}
++
++func (p *parser) skipNewlinesAndSemicolons() error {
++	for {
++		t, err := p.peek()
++		if err != nil {
++			return err
++		}
++		if t.typ == tokenNewline || t.typ == tokenSemicolon {
++			p.consume()
++			continue
++		}
++		break
++	}
++	return nil
++}
++
++func (p *parser) parseDocument() ([]*kdlNode, error) {
++	var nodes []*kdlNode
++
++	if err := p.skipNewlinesAndSemicolons(); err != nil {
++		return nil, err
++	}
++
++	for {
++		t, err := p.peek()
++		if err != nil {
++			return nil, err
++		}
++		if t.typ == tokenEOF {
++			break
++		}
++		if t.typ == tokenNewline || t.typ == tokenSemicolon {
++			p.consume()
++			continue
++		}
++		if t.typ == tokenSlashdash {
++			p.consume()
++			if err := p.skipNewlinesAndSemicolons(); err != nil {
++				return nil, err
++			}
++			_, err := p.parseNode()
++			if err != nil {
++				return nil, err
++			}
++			continue
++		}
++		node, err := p.parseNode()
++		if err != nil {
++			return nil, err
++		}
++		if node != nil {
++			nodes = append(nodes, node)
++		}
++	}
++
++	return nodes, nil
++}
++
++func (p *parser) parseNode() (*kdlNode, error) {
++	t, err := p.peek()
++	if err != nil {
++		return nil, err
++	}
++
++	if t.typ == tokenOpenBrace || t.typ == tokenCloseBrace || t.typ == tokenEOF {
++		return nil, fmt.Errorf("expected node name, got %v at position %d", t.typ, t.pos)
++	}
++
++	nameToken, err := p.next()
++	if err != nil {
++		return nil, err
++	}
++
++	name, err := tokenToNodeName(nameToken)
++	if err != nil {
++		return nil, err
++	}
++
++	node := &kdlNode{name: name}
++
++	for {
++		t, err := p.peek()
++		if err != nil {
++			return nil, err
++		}
++
++		if t.typ == tokenNewline || t.typ == tokenSemicolon || t.typ == tokenEOF || t.typ == tokenCloseBrace {
++			if t.typ == tokenNewline || t.typ == tokenSemicolon {
++				p.consume()
++			}
++			break
++		}
++
++		if t.typ == tokenSlashdash {
++			p.consume()
++			if err := p.skipSlashdashTarget(); err != nil {
++				return nil, err
++			}
++			continue
++		}
++
++		if t.typ == tokenOpenBrace {
++			p.consume()
++			children, err := p.parseChildren()
++			if err != nil {
++				return nil, err
++			}
++			node.children = children
++			t2, err := p.peek()
++			if err != nil {
++				return nil, err
++			}
++			if t2.typ == tokenNewline || t2.typ == tokenSemicolon {
++				p.consume()
++			}
++			break
++		}
++
++		isProp, err := p.isProperty()
++		if err != nil {
++			return nil, err
++		}
++
++		if isProp {
++			prop, err := p.parseProperty()
++			if err != nil {
++				return nil, err
++			}
++			node.properties = append(node.properties, prop)
++		} else {
++			val, err := p.parseValue()
++			if err != nil {
++				return nil, err
++			}
++			node.args = append(node.args, val)
++		}
++	}
++
++	return node, nil
++}
++
++func (p *parser) isProperty() (bool, error) {
++	t, err := p.peek()
++	if err != nil {
++		return false, err
++	}
++
++	if t.typ != tokenIdentifier && t.typ != tokenQuotedString && t.typ != tokenRawString {
++		return false, nil
++	}
++
++	savedPos := p.lex.pos
++	savedPeeked := p.peeked
++	savedBuf := p.buf
++
++	p.consume()
++
++	t2, err := p.peek()
++
++	p.lex.pos = savedPos
++	p.peeked = savedPeeked
++	p.buf = savedBuf
++
++	if err != nil {
++		return false, err
++	}
++
++	return t2.typ == tokenEquals, nil
++}
++
++func (p *parser) parseProperty() (kdlProperty, error) {
++	keyToken, err := p.next()
++	if err != nil {
++		return kdlProperty{}, err
++	}
++
++	key := keyToken.val
++
++	eq, err := p.next()
++	if err != nil {
++		return kdlProperty{}, err
++	}
++	if eq.typ != tokenEquals {
++		return kdlProperty{}, fmt.Errorf("expected '=' in property, got %v at position %d", eq.typ, eq.pos)
++	}
++
++	val, err := p.parseValue()
++	if err != nil {
++		return kdlProperty{}, err
++	}
++
++	return kdlProperty{key: key, val: val}, nil
++}
++
++func (p *parser) parseValue() (kdlValue, error) {
++	t, err := p.next()
++	if err != nil {
++		return kdlValue{}, err
++	}
++
++	switch t.typ {
++	case tokenQuotedString, tokenRawString:
++		return kdlValue{strVal: t.val, typ: valString}, nil
++	case tokenIdentifier:
++		return kdlValue{strVal: t.val, typ: valString}, nil
++	case tokenInteger:
++		val := t.val
++		base := 10
++		if strings.HasPrefix(val, "0x") || strings.HasPrefix(val, "0X") ||
++			strings.HasPrefix(val, "-0x") || strings.HasPrefix(val, "-0X") ||
++			strings.HasPrefix(val, "+0x") || strings.HasPrefix(val, "+0X") {
++			sign := ""
++			s := val
++			if s[0] == '+' || s[0] == '-' {
++				sign = string(s[0])
++				s = s[1:]
++			}
++			val = sign + s[2:]
++			base = 16
++		} else if strings.HasPrefix(val, "0o") || strings.HasPrefix(val, "0O") ||
++			strings.HasPrefix(val, "-0o") || strings.HasPrefix(val, "-0O") ||
++			strings.HasPrefix(val, "+0o") || strings.HasPrefix(val, "+0O") {
++			sign := ""
++			s := val
++			if s[0] == '+' || s[0] == '-' {
++				sign = string(s[0])
++				s = s[1:]
++			}
++			val = sign + s[2:]
++			base = 8
++		} else if strings.HasPrefix(val, "0b") || strings.HasPrefix(val, "0B") ||
++			strings.HasPrefix(val, "-0b") || strings.HasPrefix(val, "-0B") ||
++			strings.HasPrefix(val, "+0b") || strings.HasPrefix(val, "+0B") {
++			sign := ""
++			s := val
++			if s[0] == '+' || s[0] == '-' {
++				sign = string(s[0])
++				s = s[1:]
++			}
++			val = sign + s[2:]
++			base = 2
++		}
++		i, err := strconv.ParseInt(val, base, 64)
++		if err != nil {
++			return kdlValue{}, fmt.Errorf("invalid integer %q: %w", t.val, err)
++		}
++		return kdlValue{intVal: i, typ: valInt}, nil
++	case tokenFloat:
++		if t.val == "Inf" {
++			return kdlValue{floatVal: math.Inf(1), typ: valFloat}, nil
++		}
++		if t.val == "-Inf" {
++			return kdlValue{floatVal: math.Inf(-1), typ: valFloat}, nil
++		}
++		if t.val == "NaN" {
++			return kdlValue{floatVal: math.NaN(), typ: valFloat}, nil
++		}
++		f, err := strconv.ParseFloat(t.val, 64)
++		if err != nil {
++			return kdlValue{}, fmt.Errorf("invalid float %q: %w", t.val, err)
++		}
++		return kdlValue{floatVal: f, typ: valFloat}, nil
++	case tokenTrue:
++		return kdlValue{boolVal: true, typ: valBool}, nil
++	case tokenFalse:
++		return kdlValue{boolVal: false, typ: valBool}, nil
++	case tokenNull:
++		return kdlValue{isNull: true, typ: valNull}, nil
++	default:
++		return kdlValue{}, fmt.Errorf("unexpected token type %v for value at position %d", t.typ, t.pos)
++	}
++}
++
++func (p *parser) parseChildren() ([]*kdlNode, error) {
++	var nodes []*kdlNode
++
++	if err := p.skipNewlinesAndSemicolons(); err != nil {
++		return nil, err
++	}
++
++	for {
++		t, err := p.peek()
++		if err != nil {
++			return nil, err
++		}
++		if t.typ == tokenCloseBrace {
++			p.consume()
++			return nodes, nil
++		}
++		if t.typ == tokenEOF {
++			return nil, fmt.Errorf("unterminated children block")
++		}
++		if t.typ == tokenNewline || t.typ == tokenSemicolon {
++			p.consume()
++			continue
++		}
++		if t.typ == tokenSlashdash {
++			p.consume()
++			if err := p.skipNewlinesAndSemicolons(); err != nil {
++				return nil, err
++			}
++			peek, err := p.peek()
++			if err != nil {
++				return nil, err
++			}
++			if peek.typ == tokenOpenBrace {
++				p.consume()
++				_, err := p.parseChildren()
++				if err != nil {
++					return nil, err
++				}
++				continue
++			}
++			_, err = p.parseNode()
++			if err != nil {
++				return nil, err
++			}
++			continue
++		}
++		node, err := p.parseNode()
++		if err != nil {
++			return nil, err
++		}
++		if node != nil {
++			nodes = append(nodes, node)
++		}
++	}
++}
++
++func (p *parser) skipSlashdashTarget() error {
++	t, err := p.peek()
++	if err != nil {
++		return err
++	}
++
++	if t.typ == tokenOpenBrace {
++		p.consume()
++		_, err := p.parseChildren()
++		return err
++	}
++
++	isProp, err := p.isProperty()
++	if err != nil {
++		return err
++	}
++	if isProp {
++		_, err := p.parseProperty()
++		return err
++	}
++
++	_, err = p.parseValue()
++	return err
++}
++
++func tokenToNodeName(t token) (string, error) {
++	switch t.typ {
++	case tokenIdentifier, tokenQuotedString, tokenRawString:
++		return t.val, nil
++	default:
++		return "", fmt.Errorf("invalid node name token type %v at position %d", t.typ, t.pos)
++	}
++}
+diff --git a/parsing/kdl/reader.go b/parsing/kdl/reader.go
+new file mode 100644
+index 0000000..25cdceb
+--- /dev/null
++++ b/parsing/kdl/reader.go
+@@ -0,0 +1,163 @@
++//go:build kdl
++
++package kdl
++
++import (
++	"fmt"
++
++	"github.com/tomwright/dasel/v3/model"
++	"github.com/tomwright/dasel/v3/parsing"
++)
++
++func newKDLReader(options parsing.ReaderOptions) (parsing.Reader, error) {
++	return &kdlReader{}, nil
++}
++
++type kdlReader struct{}
++
++func (r *kdlReader) Read(data []byte) (*model.Value, error) {
++	input := string(data)
++	p := newParser(input)
++	nodes, err := p.parseDocument()
++	if err != nil {
++		return nil, fmt.Errorf("kdl parse error: %w", err)
++	}
++	return nodesToValue(nodes)
++}
++
++func nodesToValue(nodes []*kdlNode) (*model.Value, error) {
++	if len(nodes) == 0 {
++		return model.NewMapValue(), nil
++	}
++
++	root := model.NewMapValue()
++	counts := map[string]int{}
++	for _, n := range nodes {
++		counts[n.name]++
++	}
++
++	sliceNodes := map[string][]*kdlNode{}
++	seen := map[string]bool{}
++	order := []string{}
++
++	for _, n := range nodes {
++		if !seen[n.name] {
++			seen[n.name] = true
++			order = append(order, n.name)
++		}
++		if counts[n.name] > 1 {
++			sliceNodes[n.name] = append(sliceNodes[n.name], n)
++		}
++	}
++
++	for _, name := range order {
++		if counts[name] > 1 {
++			sliceVal := model.NewSliceValue()
++			for _, n := range sliceNodes[name] {
++				v, err := singleNodeToValue(n)
++				if err != nil {
++					return nil, err
++				}
++				if err := sliceVal.Append(v); err != nil {
++					return nil, err
++				}
++			}
++			if err := root.SetMapKey(name, sliceVal); err != nil {
++				return nil, err
++			}
++		} else {
++			for _, n := range nodes {
++				if n.name == name {
++					v, err := singleNodeToValue(n)
++					if err != nil {
++						return nil, err
++					}
++					if err := root.SetMapKey(name, v); err != nil {
++						return nil, err
++					}
++					break
++				}
++			}
++		}
++	}
++
++	return root, nil
++}
++
++func singleNodeToValue(n *kdlNode) (*model.Value, error) {
++	hasArgs := len(n.args) > 0
++	hasProps := len(n.properties) > 0
++	hasChildren := len(n.children) > 0
++
++	if !hasArgs && !hasProps && !hasChildren {
++		return model.NewNullValue(), nil
++	}
++
++	if len(n.args) == 1 && !hasProps && !hasChildren && n.args[0].typ != valNull {
++		return kdlValueToModel(n.args[0])
++	}
++
++	result := model.NewMapValue()
++
++	if hasArgs {
++		argsSlice := model.NewSliceValue()
++		for _, a := range n.args {
++			v, err := kdlValueToModel(a)
++			if err != nil {
++				return nil, err
++			}
++			if err := argsSlice.Append(v); err != nil {
++				return nil, err
++			}
++		}
++		if err := result.SetMapKey(argsKey, argsSlice); err != nil {
++			return nil, err
++		}
++	}
++
++	for _, prop := range n.properties {
++		v, err := kdlValueToModel(prop.val)
++		if err != nil {
++			return nil, err
++		}
++		if err := result.SetMapKey(prop.key, v); err != nil {
++			return nil, err
++		}
++	}
++
++	if hasChildren {
++		childVal, err := nodesToValue(n.children)
++		if err != nil {
++			return nil, err
++		}
++
++		kvs, err := childVal.MapKeyValues()
++		if err != nil {
++			return nil, err
++		}
++		for _, kv := range kvs {
++			if err := result.SetMapKey(kv.Key, kv.Value); err != nil {
++				return nil, err
++			}
++		}
++	}
++
++	return result, nil
++}
++
++func kdlValueToModel(v kdlValue) (*model.Value, error) {
++	switch v.typ {
++	case valString:
++		return model.NewStringValue(v.strVal), nil
++	case valInt:
++		return model.NewIntValue(v.intVal), nil
++	case valFloat:
++		return model.NewFloatValue(v.floatVal), nil
++	case valBool:
++		return model.NewBoolValue(v.boolVal), nil
++	case valNull:
++		return model.NewNullValue(), nil
++	default:
++		return nil, fmt.Errorf("unknown value type: %d", v.typ)
++	}
++}
+diff --git a/parsing/kdl/writer.go b/parsing/kdl/writer.go
+new file mode 100644
+index 0000000..f0bdbcd
+--- /dev/null
++++ b/parsing/kdl/writer.go
+@@ -0,0 +1,308 @@
++//go:build kdl
++
++package kdl
++
++import (
++	"fmt"
++	"math"
++	"strconv"
++	"strings"
++
++	"github.com/tomwright/dasel/v3/model"
++	"github.com/tomwright/dasel/v3/parsing"
++)
++
++func newKDLWriter(options parsing.WriterOptions) (parsing.Writer, error) {
++	w := &kdlWriter{
++		compact: options.Compact,
++		indent:  options.Indent,
++	}
++	if w.indent == "" {
++		w.indent = "    "
++	}
++	return w, nil
++}
++
++type kdlWriter struct {
++	compact bool
++	indent  string
++}
++
++func (w *kdlWriter) Write(value *model.Value) ([]byte, error) {
++	if value == nil {
++		return nil, fmt.Errorf("nil value")
++	}
++
++	var sb strings.Builder
++	if err := w.writeValue(&sb, value, 0); err != nil {
++		return nil, err
++	}
++	return []byte(sb.String()), nil
++}
++
++func (w *kdlWriter) writeValue(sb *strings.Builder, value *model.Value, depth int) error {
++	if !value.IsMap() {
++		return w.writeTopLevelScalar(sb, value, depth)
++	}
++
++	kvs, err := value.MapKeyValues()
++	if err != nil {
++		return err
++	}
++
++	for i, kv := range kvs {
++		if kv.Value.IsSlice() {
++			sliceLen, err := kv.Value.SliceLen()
++			if err != nil {
++				return err
++			}
++			for j := 0; j < sliceLen; j++ {
++				elem, err := kv.Value.GetSliceIndex(j)
++				if err != nil {
++					return err
++				}
++				if err := w.writeNode(sb, kv.Key, elem, depth); err != nil {
++					return err
++				}
++			}
++		} else {
++			if err := w.writeNode(sb, kv.Key, kv.Value, depth); err != nil {
++				return err
++			}
++		}
++		_ = i
++	}
++	return nil
++}
++
++func (w *kdlWriter) writeNode(sb *strings.Builder, name string, value *model.Value, depth int) error {
++	w.writeIndent(sb, depth)
++	w.writeNodeName(sb, name)
++
++	if value.IsNull() {
++		sb.WriteByte('\n')
++		return nil
++	}
++
++	if isScalar(value) {
++		sb.WriteByte(' ')
++		w.writeScalarValue(sb, value)
++		sb.WriteByte('\n')
++		return nil
++	}
++
++	if !value.IsMap() {
++		sb.WriteByte(' ')
++		w.writeScalarValue(sb, value)
++		sb.WriteByte('\n')
++		return nil
++	}
++
++	kvs, err := value.MapKeyValues()
++	if err != nil {
++		return err
++	}
++
++	var args *model.Value
++	var props []model.KeyValue
++	var children []model.KeyValue
++
++	for _, kv := range kvs {
++		if kv.Key == argsKey {
++			args = kv.Value
++			continue
++		}
++		if isScalar(kv.Value) || kv.Value.IsNull() {
++			props = append(props, kv)
++		} else {
++			children = append(children, kv)
++		}
++	}
++
++	if args != nil {
++		argsLen, err := args.SliceLen()
++		if err != nil {
++			return err
++		}
++		for i := 0; i < argsLen; i++ {
++			arg, err := args.GetSliceIndex(i)
++			if err != nil {
++				return err
++			}
++			sb.WriteByte(' ')
++			w.writeScalarValue(sb, arg)
++		}
++	}
++
++	for _, prop := range props {
++		sb.WriteByte(' ')
++		w.writeNodeName(sb, prop.Key)
++		sb.WriteByte('=')
++		w.writeScalarValue(sb, prop.Value)
++	}
++
++	if len(children) > 0 {
++		sb.WriteString(" {\n")
++		for _, child := range children {
++			if child.Value.IsSlice() {
++				sliceLen, err := child.Value.SliceLen()
++				if err != nil {
++					return err
++				}
++				for i := 0; i < sliceLen; i++ {
++					elem, err := child.Value.GetSliceIndex(i)
++					if err != nil {
++						return err
++					}
++					if err := w.writeNode(sb, child.Key, elem, depth+1); err != nil {
++						return err
++					}
++				}
++			} else {
++				if err := w.writeNode(sb, child.Key, child.Value, depth+1); err != nil {
++					return err
++				}
++			}
++		}
++		w.writeIndent(sb, depth)
++		sb.WriteString("}\n")
++	} else {
++		sb.WriteByte('\n')
++	}
++
++	return nil
++}
++
++func (w *kdlWriter) writeTopLevelScalar(sb *strings.Builder, value *model.Value, depth int) error {
++	w.writeIndent(sb, depth)
++	sb.WriteString("-")
++	sb.WriteByte(' ')
++	w.writeScalarValue(sb, value)
++	sb.WriteByte('\n')
++	return nil
++}
++
++func (w *kdlWriter) writeIndent(sb *strings.Builder, depth int) {
++	if w.compact {
++		return
++	}
++	for i := 0; i < depth; i++ {
++		sb.WriteString(w.indent)
++	}
++}
++
++func (w *kdlWriter) writeNodeName(sb *strings.Builder, name string) {
++	if needsQuoting(name) {
++		sb.WriteByte('"')
++		sb.WriteString(escapeString(name))
++		sb.WriteByte('"')
++	} else {
++		sb.WriteString(name)
++	}
++}
++
++func (w *kdlWriter) writeScalarValue(sb *strings.Builder, value *model.Value) {
++	if value.IsNull() {
++		sb.WriteString("#null")
++		return
++	}
++
++	switch value.Type() {
++	case model.TypeString:
++		s, _ := value.StringValue()
++		sb.WriteByte('"')
++		sb.WriteString(escapeString(s))
++		sb.WriteByte('"')
++	case model.TypeInt:
++		i, _ := value.IntValue()
++		sb.WriteString(strconv.FormatInt(i, 10))
++	case model.TypeFloat:
++		f, _ := value.FloatValue()
++		if math.IsInf(f, 1) {
++			sb.WriteString("#inf")
++		} else if math.IsInf(f, -1) {
++			sb.WriteString("#-inf")
++		} else if math.IsNaN(f) {
++			sb.WriteString("#nan")
++		} else {
++			s := strconv.FormatFloat(f, 'f', -1, 64)
++			if !strings.Contains(s, ".") {
++				s += ".0"
++			}
++			sb.WriteString(s)
++		}
++	case model.TypeBool:
++		b, _ := value.BoolValue()
++		if b {
++			sb.WriteString("#true")
++		} else {
++			sb.WriteString("#false")
++		}
++	default:
++		sb.WriteString("#null")
++	}
++}
++
++func isScalar(v *model.Value) bool {
++	switch v.Type() {
++	case model.TypeString, model.TypeInt, model.TypeFloat, model.TypeBool:
++		return true
++	}
++	return false
++}
++
++func needsQuoting(s string) bool {
++	if s == "" {
++		return true
++	}
++
++	if s == "true" || s == "false" || s == "null" || s == "inf" || s == "-inf" || s == "nan" {
++		return true
++	}
++
++	for i, ch := range s {
++		if i == 0 {
++			if ch >= '0' && ch <= '9' {
++				return true
++			}
++			if ch == '+' || ch == '-' || ch == '.' {
++				return true
++			}
++		}
++		if ch <= 0x20 || ch == '\\' || ch == '/' || ch == '(' || ch == ')' ||
++			ch == '{' || ch == '}' || ch == ';' || ch == '[' || ch == ']' ||
++			ch == '"' || ch == '#' || ch == '=' {
++			return true
++		}
++	}
++	return false
++}
++
++func escapeString(s string) string {
++	var sb strings.Builder
++	for _, ch := range s {
++		switch ch {
++		case '"':
++			sb.WriteString(`\"`)
++		case '\\':
++			sb.WriteString(`\\`)
++		case '\n':
++			sb.WriteString(`\n`)
++		case '\r':
++			sb.WriteString(`\r`)
++		case '\t':
++			sb.WriteString(`\t`)
++		case '\b':
++			sb.WriteString(`\b`)
++		case '\f':
++			sb.WriteString(`\f`)
++		default:
++			if ch < 0x20 {
++				sb.WriteString(fmt.Sprintf(`\u{%X}`, ch))
++			} else {
++				sb.WriteRune(ch)
++			}
++		}
++	}
++	return sb.String()
++}

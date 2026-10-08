@@ -1,0 +1,1942 @@
+diff --git a/crates/rune/src/build.rs b/crates/rune/src/build.rs
+--- a/crates/rune/src/build.rs
++++ b/crates/rune/src/build.rs
+@@ -1,22 +1,26 @@
+ use core::fmt;
+ use core::marker::PhantomData;
+ use core::mem::take;
+ 
+ use crate::alloc::borrow::TryToOwned;
++#[cfg(all(feature = "std", feature = "byte-code"))]
++use crate::alloc::clone::TryClone;
+ use crate::alloc::{self, String, Vec};
+ use crate::ast::{Span, Spanned};
++#[cfg(all(feature = "std", feature = "byte-code"))]
++use crate::cache::Cache;
+ #[cfg(feature = "std")]
+ use crate::compile::FileSourceLoader as DefaultSourceLoader;
+ #[cfg(not(feature = "std"))]
+ use crate::compile::NoopSourceLoader as DefaultSourceLoader;
+ use crate::compile::{
+     self, CompileVisitor, Located, MetaError, Options, ParseOptionError, Pool, SourceLoader,
+ };
+ use crate::runtime::unit::{DefaultStorage, UnitEncoder};
+ use crate::runtime::{Globals, Unit};
+ use crate::sync::Arc;
+ use crate::{parse, Context, Diagnostics, Item, SourceId, Sources, Statics, Vm};
+ 
+ /// Error raised when we failed to load sources.
+ ///
+ /// Look at the passed in [Diagnostics] instance for details.
+@@ -134,48 +138,52 @@ pub fn prepare(sources: &mut Sources) -> Build<'_, DefaultStorage> {
+ 
+ /// Prepare with a custom unit storage.
+ pub fn prepare_with<S>(sources: &mut Sources) -> Build<'_, S>
+ where
+     S: UnitEncoder,
+ {
+     Build {
+         sources,
+         context: None,
+         diagnostics: None,
+         options: None,
+         args: Vec::new(),
+         statics: None,
+         visitors: Vec::new(),
+         source_loader: None,
++        #[cfg(all(feature = "std", feature = "byte-code"))]
++        cache: None,
+         _unit_storage: PhantomData,
+     }
+ }
+ 
+ /// A builder for a [Unit].
+ ///
+ /// See [`rune::prepare`] for more.
+ ///
+ /// [`rune::prepare`]: prepare
+ pub struct Build<'a, S> {
+     sources: &'a mut Sources,
+     context: Option<&'a Context>,
+     diagnostics: Option<&'a mut Diagnostics>,
+     options: Option<&'a Options>,
+     args: Vec<String>,
+     statics: Option<&'a Statics>,
+     visitors: Vec<&'a mut dyn compile::CompileVisitor>,
+     source_loader: Option<&'a mut dyn SourceLoader>,
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    cache: Option<&'a Cache>,
+     _unit_storage: PhantomData<S>,
+ }
+ 
+ /// Wraps a collection of CompileVisitor
+ struct CompileVisitorGroup<'a> {
+     visitors: Vec<&'a mut dyn compile::CompileVisitor>,
+ }
+ 
+ impl compile::CompileVisitor for CompileVisitorGroup<'_> {
+     fn register_meta(&mut self, meta: compile::MetaRef<'_>) -> Result<(), MetaError> {
+         for v in self.visitors.iter_mut() {
+             v.register_meta(meta)?;
+         }
+ 
+         Ok(())
+@@ -385,30 +393,64 @@ impl<'a, S> Build<'a, S> {
+     pub fn with_visitor(mut self, visitor: &'a mut dyn CompileVisitor) -> alloc::Result<Self> {
+         self.visitors.try_push(visitor)?;
+         Ok(self)
+     }
+ 
+     /// Modify the current [Build] to configure the given [SourceLoader].
+     ///
+     /// Source loaders are used to determine how sources are loaded externally
+     /// from the current file (as is neede when a module is imported).
+     #[inline]
+     pub fn with_source_loader(mut self, source_loader: &'a mut dyn SourceLoader) -> Self {
+         self.source_loader = Some(source_loader);
+         self
+     }
+ 
++    /// Let the build reuse a unit stored in the given [`Cache`], and store the
++    /// one it produces when it has to compile.
++    ///
++    /// A build is only handed a stored unit when it would have produced the
++    /// same one. Everything the build is configured with takes part in that
++    /// decision, so a cache can be handed to any number of builds without them
++    /// getting in each other's way.
++    ///
++    /// # Examples
++    ///
++    /// ```no_run
++    /// use rune::cache::Cache;
++    /// use rune::{Context, Source, Sources};
++    ///
++    /// let context = Context::with_default_modules()?;
++    /// let cache = Cache::open("target/rune-cache")?;
++    ///
++    /// let mut sources = Sources::new();
++    /// sources.insert(Source::from_path("scripts/main.rn")?)?;
++    ///
++    /// let unit = rune::prepare(&mut sources)
++    ///     .with_context(&context)
++    ///     .with_cache(&cache)
++    ///     .build()?;
++    /// # Ok::<_, rune::support::Error>(())
++    /// ```
++    #[inline]
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    #[cfg_attr(rune_docsrs, doc(cfg(all(feature = "std", feature = "byte-code"))))]
++    pub fn with_cache(mut self, cache: &'a Cache) -> Self {
++        self.cache = Some(cache);
++        self
++    }
++
+     /// Build a [`Unit`] with the current configuration.
+     ///
+     /// See [`rune::prepare`] for more.
+     ///
+     /// [`rune::prepare`]: prepare
+     pub fn build(self) -> Result<Unit<S>, BuildError>
+     where
+         S: Default + UnitEncoder,
+     {
+         let (unit, ()) = self.build_inner(|_| ())?;
+         Ok(unit)
+     }
+ 
+     #[inline]
+     fn build_inner<O>(
+@@ -525,30 +567,57 @@ impl<'a, S> Build<'a, S> {
+             for c in item.iter() {
+                 if !c.as_str().is_some_and(parse::is_ident) {
+                     diagnostics.internal(
+                         SourceId::empty(),
+                         format!("static '{item}' is not a valid item"),
+                     )?;
+                     break;
+                 }
+             }
+         }
+ 
+         if diagnostics.has_error() {
+             return Err(BuildError::default());
+         }
+ 
++        // Anything which can change the unit is settled by this point, so the
++        // fingerprint is taken here, while the sources still hold only what the
++        // caller put in them. Modules loaded further down are checked against
++        // the entry rather than being part of what finds it.
++        #[cfg(all(feature = "std", feature = "byte-code"))]
++        let pending = match self.cache {
++            Some(cache) => {
++                let key = crate::cache::key::compute(
++                    options,
++                    context,
++                    statics,
++                    &self.args,
++                    self.sources,
++                )?;
++                let roots = self.sources.source_ids().count();
++
++                if let Some(unit) = cache.lookup::<S>(key, self.sources, diagnostics) {
++                    return Ok((unit, extra(context)));
++                }
++
++                // Warnings raised from here on are this build's, and are what a
++                // build served from the entry has to report in its place.
++                Some((cache, key, roots, diagnostics.diagnostics().len()))
++            }
++            None => None,
++        };
++
+         let mut pool = Pool::new()?;
+         let mut unit_storage = S::default();
+ 
+         compile::compile(
+             &mut unit,
+             &prelude,
+             self.sources,
+             &mut pool,
+             context,
+             visitors,
+             diagnostics,
+             source_loader,
+             options,
+             &self.args,
+             statics,
+@@ -556,31 +625,46 @@ impl<'a, S> Build<'a, S> {
+         )?;
+ 
+         if diagnostics.has_error() {
+             return Err(BuildError::default());
+         }
+ 
+         if options.link_checks {
+             unit.link(context, diagnostics)?;
+         }
+ 
+         if diagnostics.has_error() {
+             return Err(BuildError::default());
+         }
+ 
+         match unit.build(Span::empty(), unit_storage) {
+-            Ok(unit) => Ok((unit, extra(context))),
++            Ok(unit) => {
++                #[cfg(all(feature = "std", feature = "byte-code"))]
++                if let Some((cache, key, roots, from)) = pending {
++                    let mut warnings = Vec::new();
++
++                    for d in diagnostics.diagnostics().iter().skip(from) {
++                        if let crate::diagnostics::Diagnostic::Warning(w) = d {
++                            warnings.try_push(w.try_clone()?)?;
++                        }
++                    }
++
++                    cache.store::<S>(key, &unit, self.sources, roots, warnings);
++                }
++
++                Ok((unit, extra(context)))
++            }
+             Err(error) => {
+                 diagnostics.error(SourceId::empty(), error)?;
+                 Err(BuildError::default())
+             }
+         }
+     }
+ }
+ 
+ impl<'a> Build<'a, DefaultStorage> {
+     /// Convenience method to build a [`Vm`] directly from the current build
+     /// using default storage.
+     ///
+     /// The virtual machine is configured with freshly allocated [`Globals`]
+     /// storage for any static items the unit declares. Use [`Vm::globals`] to
+     /// access it.
+diff --git a/crates/rune/src/cache/digest.rs b/crates/rune/src/cache/digest.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/rune/src/cache/digest.rs
+@@ -0,0 +1,148 @@
++use core::fmt;
++
++/// The number of bytes making up a [`Digest`].
++pub(crate) const DIGEST_BYTES: usize = 16;
++
++/// The number of hexadecimal characters used to write a [`Digest`].
++pub(crate) const DIGEST_HEX: usize = DIGEST_BYTES * 2;
++
++/// The 128-bit FNV-1a offset basis.
++const OFFSET_BASIS: u128 = 0x6c62272e07bb0142_62b821756295c58d;
++
++/// The 128-bit FNV-1a prime.
++const PRIME: u128 = 0x0000000001000000_000000000000013b;
++
++/// A 128-bit fingerprint over some collection of inputs.
++///
++/// This is a content fingerprint rather than a cryptographic hash. It is used
++/// to decide whether two builds are the same build and whether a stored entry
++/// still describes what is on disk, neither of which defends against a
++/// deliberately constructed collision.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
++pub(crate) struct Digest(u128);
++
++impl Digest {
++    /// Convert into its big-endian byte representation.
++    #[inline]
++    pub(crate) const fn to_bytes(self) -> [u8; DIGEST_BYTES] {
++        self.0.to_be_bytes()
++    }
++
++    /// Construct from a big-endian byte representation.
++    #[inline]
++    pub(crate) const fn from_bytes(bytes: [u8; DIGEST_BYTES]) -> Self {
++        Self(u128::from_be_bytes(bytes))
++    }
++
++    /// Parse a digest from exactly [`DIGEST_HEX`] lowercase hexadecimal
++    /// characters.
++    pub(crate) fn parse(string: &str) -> Option<Self> {
++        if string.len() != DIGEST_HEX {
++            return None;
++        }
++
++        let mut value = 0u128;
++
++        for c in string.chars() {
++            let digit = match c {
++                '0'..='9' => u128::from(c as u8 - b'0'),
++                'a'..='f' => u128::from(c as u8 - b'a') + 10,
++                _ => return None,
++            };
++
++            value = (value << 4) | digit;
++        }
++
++        Some(Self(value))
++    }
++}
++
++impl fmt::Display for Digest {
++    #[inline]
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        write!(f, "{:032x}", self.0)
++    }
++}
++
++/// Accumulates the inputs which make up a [`Digest`].
++///
++/// Anything of a variable length is fed in through [`Digester::field`] so that
++/// two different sequences of inputs cannot produce the same run of bytes. Were
++/// the bytes simply concatenated, a name of `ab` followed by a body of `c`
++/// would be indistinguishable from a name of `a` followed by a body of `bc`.
++pub(crate) struct Digester {
++    state: u128,
++}
++
++impl Digester {
++    #[inline]
++    pub(crate) const fn new() -> Self {
++        Self {
++            state: OFFSET_BASIS,
++        }
++    }
++
++    /// Feed in raw bytes.
++    #[inline]
++    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
++        for &b in bytes {
++            self.state = (self.state ^ u128::from(b)).wrapping_mul(PRIME);
++        }
++    }
++
++    #[inline]
++    pub(crate) fn u8(&mut self, value: u8) {
++        self.bytes(&[value]);
++    }
++
++    #[inline]
++    pub(crate) fn u32(&mut self, value: u32) {
++        self.bytes(&value.to_be_bytes());
++    }
++
++    #[inline]
++    pub(crate) fn u64(&mut self, value: u64) {
++        self.bytes(&value.to_be_bytes());
++    }
++
++    #[inline]
++    pub(crate) fn usize(&mut self, value: usize) {
++        self.u64(value as u64);
++    }
++
++    #[inline]
++    pub(crate) fn bool(&mut self, value: bool) {
++        self.u8(u8::from(value));
++    }
++
++    /// Feed in a length-delimited field.
++    #[inline]
++    pub(crate) fn field(&mut self, bytes: &[u8]) {
++        self.usize(bytes.len());
++        self.bytes(bytes);
++    }
++
++    /// Feed in a length-delimited string.
++    #[inline]
++    pub(crate) fn str(&mut self, string: &str) {
++        self.field(string.as_bytes());
++    }
++
++    /// Feed in an already computed digest.
++    #[inline]
++    pub(crate) fn digest(&mut self, digest: Digest) {
++        self.bytes(&digest.to_bytes());
++    }
++
++    #[inline]
++    pub(crate) fn finish(self) -> Digest {
++        Digest(self.state)
++    }
++}
++
++/// Compute the digest over a single run of bytes.
++pub(crate) fn of(bytes: &[u8]) -> Digest {
++    let mut digester = Digester::new();
++    digester.bytes(bytes);
++    digester.finish()
++}
+diff --git a/crates/rune/src/cache/entry.rs b/crates/rune/src/cache/entry.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/rune/src/cache/entry.rs
+@@ -0,0 +1,137 @@
++use musli_core::{Decode, Encode};
++
++use crate::alloc::{String, Vec};
++use crate::cache::digest::{Digest, DIGEST_BYTES};
++use crate::diagnostics::WarningDiagnostic;
++
++/// The bytes which open every entry, so that a file which is not an entry can
++/// be told apart from one.
++const MAGIC: [u8; 9] = *b"RUNECACHE";
++
++/// The version of the entry format.
++///
++/// This takes part in the fingerprint as well, so entries written before a
++/// change to the format are never asked for in the first place. It is written
++/// into the entry so that one which is asked for anyway, because a directory
++/// was carried between versions, is recognised as something to throw away
++/// rather than something to read.
++pub(crate) const FORMAT_VERSION: u32 = 2;
++
++/// Where the use marker sits in the header.
++///
++/// It is kept out of the payload so that saying an entry has just been used
++/// means writing eight bytes over the top of the eight which were there,
++/// rather than rewriting a unit which is being read.
++pub(crate) const MARKER_AT: usize = MAGIC.len() + 4 + DIGEST_BYTES;
++
++/// The size of the fixed header which precedes the payload.
++const HEADER: usize = MARKER_AT + 8;
++
++/// The decoded contents of an entry.
++#[derive(Encode, Decode)]
++#[musli(crate = musli_core)]
++pub(crate) struct Payload {
++    /// The encoded unit.
++    pub(crate) unit: Vec<u8>,
++    /// The modules which were pulled in while the unit was compiled, in the
++    /// order they were loaded.
++    pub(crate) modules: Vec<Module>,
++    /// The warnings the compile reported, in the order it reported them.
++    pub(crate) warnings: Vec<WarningDiagnostic>,
++}
++
++/// A module which the build loaded from a file.
++#[derive(Encode, Decode)]
++#[musli(crate = musli_core)]
++pub(crate) struct Module {
++    /// The name the source was given.
++    pub(crate) name: String,
++    /// The path it was loaded from.
++    pub(crate) path: String,
++    /// A fingerprint of the text which was loaded.
++    pub(crate) digest: [u8; DIGEST_BYTES],
++}
++
++/// Build the header which precedes a payload.
++pub(crate) fn header(key: Digest, marker: u64) -> [u8; HEADER] {
++    let mut out = [0u8; HEADER];
++    let mut at = 0;
++
++    out[at..at + MAGIC.len()].copy_from_slice(&MAGIC);
++    at += MAGIC.len();
++
++    out[at..at + 4].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
++    at += 4;
++
++    out[at..at + DIGEST_BYTES].copy_from_slice(&key.to_bytes());
++    at += DIGEST_BYTES;
++
++    out[at..at + 8].copy_from_slice(&marker.to_be_bytes());
++    out
++}
++
++/// The use marker an entry carries, if it is one this version wrote.
++///
++/// This says nothing about which build the entry belongs to, because it is read
++/// for entries other than the one being looked for: working out which entry has
++/// gone longest without being used means reading all of them.
++pub(crate) fn marker(bytes: &[u8]) -> Option<u64> {
++    if bytes.len() < HEADER || bytes[..MAGIC.len()] != MAGIC {
++        return None;
++    }
++
++    if u32::from_be_bytes(read(bytes, MAGIC.len())) != FORMAT_VERSION {
++        return None;
++    }
++
++    Some(u64::from_be_bytes(read(bytes, MARKER_AT)))
++}
++
++/// Take the payload out of a file, provided the file is an entry this version
++/// wrote and it is the entry for `key`.
++pub(crate) fn payload(bytes: &[u8], key: Digest) -> Option<&[u8]> {
++    if bytes.len() < HEADER {
++        return None;
++    }
++
++    let (head, rest) = bytes.split_at(HEADER);
++    let mut at = 0;
++
++    if head[at..at + MAGIC.len()] != MAGIC {
++        return None;
++    }
++
++    at += MAGIC.len();
++
++    if u32::from_be_bytes(read(head, at)) != FORMAT_VERSION {
++        return None;
++    }
++
++    at += 4;
++
++    if Digest::from_bytes(read(head, at)) != key {
++        return None;
++    }
++
++    // What follows is the payload, and is handed to the decoders. That is where
++    // a payload which did not survive being written stops being usable, so
++    // there is nothing here which repeats the work they already do.
++    Some(rest)
++}
++
++/// Decode a payload which has already been checked against its header.
++pub(crate) fn decode(payload: &[u8]) -> Option<Payload> {
++    musli::storage::from_slice(payload).ok()
++}
++
++/// Encode a payload, or nothing if it cannot be encoded.
++pub(crate) fn encode(payload: &Payload) -> Option<rust_alloc::vec::Vec<u8>> {
++    musli::storage::to_vec(payload).ok()
++}
++
++/// Read a fixed run of bytes out of the header.
++fn read<const N: usize>(head: &[u8], at: usize) -> [u8; N] {
++    let mut out = [0u8; N];
++    out.copy_from_slice(&head[at..at + N]);
++    out
++}
+diff --git a/crates/rune/src/cache/key.rs b/crates/rune/src/cache/key.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/rune/src/cache/key.rs
+@@ -0,0 +1,58 @@
++use crate::alloc::{self, String};
++use crate::cache::digest::{Digest, Digester};
++use crate::cache::entry::FORMAT_VERSION;
++use crate::compile::Options;
++use crate::{Context, Sources, Statics};
++
++/// Compute the fingerprint which identifies a build.
++///
++/// Everything which can change the unit a build produces goes in here, so that
++/// a build is only ever handed an entry which was produced from the same
++/// inputs. The sources are the ones the caller supplied; modules pulled in
++/// while compiling are not known yet and are checked against the entry instead.
++pub(crate) fn compute(
++    options: &Options,
++    context: &Context,
++    statics: &Statics,
++    args: &[String],
++    sources: &Sources,
++) -> alloc::Result<Digest> {
++    let mut d = Digester::new();
++
++    d.u32(FORMAT_VERSION);
++
++    options.write_digest(&mut d);
++    d.digest(context.definitions_digest()?);
++
++    d.usize(statics.len());
++
++    for s in statics.iter() {
++        d.field(s.item().as_bytes());
++    }
++
++    d.usize(args.len());
++
++    for arg in args {
++        d.str(arg);
++    }
++
++    let mut count = 0;
++
++    for source in sources.iter() {
++        count += 1;
++        d.str(source.name());
++
++        match source.path() {
++            Some(path) => {
++                d.u8(1);
++                d.str(path.to_string_lossy().as_ref());
++            }
++            None => d.u8(0),
++        }
++
++        d.str(source.as_str());
++    }
++
++    d.usize(count);
++    Ok(d.finish())
++}
+diff --git a/crates/rune/src/cache/mod.rs b/crates/rune/src/cache/mod.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/rune/src/cache/mod.rs
+@@ -0,0 +1,564 @@
++//! Reuse of previously compiled units.
++//!
++//! Compiling is the expensive part of running a script which has not changed
++//! since the last time it ran. A [`Cache`] stores the unit a build produced in
++//! a directory and hands it back to a later build which would have produced the
++//! same one, so that only a build whose inputs actually moved pays for
++//! compiling again.
++//!
++//! ```no_run
++//! use rune::cache::Cache;
++//! use rune::{Context, Source, Sources};
++//!
++//! let context = Context::with_default_modules()?;
++//! let cache = Cache::open("target/rune-cache")?;
++//!
++//! let mut sources = Sources::new();
++//! sources.insert(Source::from_path("scripts/main.rn")?)?;
++//!
++//! let unit = rune::prepare(&mut sources)
++//!     .with_context(&context)
++//!     .with_cache(&cache)
++//!     .build()?;
++//! # Ok::<_, rune::support::Error>(())
++//! ```
++
++pub(crate) mod digest;
++mod entry;
++pub(crate) mod key;
++
++use core::fmt;
++use core::sync::atomic::{AtomicU64, Ordering};
++
++use std::ffi::OsStr;
++use std::fs;
++use std::io;
++use std::io::{Seek, Write};
++use std::path::{Path, PathBuf};
++use std::process;
++
++use crate::alloc::prelude::*;
++use crate::alloc::{self, Box, Vec};
++use crate::diagnostics::WarningDiagnostic;
++use crate::runtime::unit::UnitEncoder;
++use crate::runtime::Unit;
++use crate::{Diagnostics, Source, Sources};
++
++use self::digest::Digest;
++use self::entry::{Module, Payload};
++
++/// The extension given to every entry in a cache directory.
++const EXTENSION: &str = "rnc";
++
++/// The extension given to an entry which is still being written.
++const PENDING: &str = "pending";
++
++/// A directory of previously compiled units.
++///
++/// Open one with [`Cache::open`] and hand it to a build with
++/// [`Build::with_cache`]. A cache may be shared by any number of builds running
++/// at the same time.
++///
++/// [`Build::with_cache`]: crate::Build::with_cache
++pub struct Cache {
++    root: Box<Path>,
++    capacity: Option<usize>,
++    hits: AtomicU64,
++    misses: AtomicU64,
++    stores: AtomicU64,
++    evictions: AtomicU64,
++    pending: AtomicU64,
++}
++
++impl Cache {
++    /// Open the cache kept in the given directory, creating it if it is not
++    /// there yet.
++    ///
++    /// Fails if the path is taken by something which is not a directory, or if
++    /// the directory cannot be created.
++    pub fn open(root: impl AsRef<Path>) -> Result<Self, CacheError> {
++        Self::inner(root.as_ref(), None)
++    }
++
++    /// Open the cache kept in the given directory, holding no more than
++    /// `capacity` entries.
++    ///
++    /// Storing one which will not fit first drops the entry that has gone
++    /// longest without being served or stored. A cache opened with a capacity
++    /// of zero has nowhere to put anything, and stores nothing.
++    pub fn with_capacity(root: impl AsRef<Path>, capacity: usize) -> Result<Self, CacheError> {
++        Self::inner(root.as_ref(), Some(capacity))
++    }
++
++    fn inner(root: &Path, capacity: Option<usize>) -> Result<Self, CacheError> {
++        match fs::metadata(root) {
++            Ok(metadata) if metadata.is_dir() => {}
++            Ok(..) => {
++                return Err(CacheError {
++                    kind: CacheErrorKind::NotADirectory(root.into()),
++                });
++            }
++            Err(error) if error.kind() == io::ErrorKind::NotFound => {
++                fs::create_dir_all(root).map_err(|error| CacheError {
++                    kind: CacheErrorKind::Io(root.into(), error),
++                })?;
++            }
++            Err(error) => {
++                return Err(CacheError {
++                    kind: CacheErrorKind::Io(root.into(), error),
++                });
++            }
++        }
++
++        Ok(Self {
++            root: Box::try_from(root)?,
++            capacity,
++            hits: AtomicU64::new(0),
++            misses: AtomicU64::new(0),
++            stores: AtomicU64::new(0),
++            evictions: AtomicU64::new(0),
++            pending: AtomicU64::new(0),
++        })
++    }
++
++    /// The directory this cache keeps its entries in.
++    pub fn root(&self) -> &Path {
++        &self.root
++    }
++
++    /// What this cache has done since it was opened.
++    pub fn stats(&self) -> CacheStats {
++        CacheStats {
++            hits: self.hits.load(Ordering::Relaxed),
++            misses: self.misses.load(Ordering::Relaxed),
++            stores: self.stores.load(Ordering::Relaxed),
++            evictions: self.evictions.load(Ordering::Relaxed),
++        }
++    }
++
++    /// Remove every file in the cache directory which this version cannot use,
++    /// along with anything left behind by a build which was interrupted while
++    /// storing, and report how many files were removed.
++    ///
++    /// Entries which are still readable are kept, whether or not any build is
++    /// ever going to ask for them again.
++    pub fn prune(&self) -> Result<usize, CacheError> {
++        let dir = fs::read_dir(&*self.root).map_err(|error| CacheError {
++            kind: CacheErrorKind::Io(self.root.as_ref().into(), error),
++        })?;
++
++        let mut removed = 0;
++
++        for e in dir {
++            let e = e.map_err(|error| CacheError {
++                kind: CacheErrorKind::Io(self.root.as_ref().into(), error),
++            })?;
++
++            let path = e.path();
++
++            if path.extension() == Some(OsStr::new(PENDING)) {
++                if fs::remove_file(&path).is_ok() {
++                    removed += 1;
++                }
++
++                continue;
++            }
++
++            if path.extension() != Some(OsStr::new(EXTENSION)) {
++                continue;
++            }
++
++            let Some(key) = path
++                .file_stem()
++                .and_then(OsStr::to_str)
++                .and_then(Digest::parse)
++            else {
++                continue;
++            };
++
++            let usable = match fs::read(&path) {
++                Ok(bytes) => entry::payload(&bytes, key)
++                    .and_then(entry::decode)
++                    .is_some(),
++                Err(..) => false,
++            };
++
++            if !usable && fs::remove_file(&path).is_ok() {
++                removed += 1;
++            }
++        }
++
++        Ok(removed)
++    }
++
++    /// Every entry in the directory paired with the marker saying how recently
++    /// it was used, least recently used first.
++    ///
++    /// Anything which is not an entry this version wrote is left out rather
++    /// than counted as never used, so a stray file is never mistaken for the
++    /// thing which ought to go.
++    fn used(&self) -> Vec<(u64, PathBuf)> {
++        let mut out = Vec::new();
++
++        let Ok(dir) = fs::read_dir(&*self.root) else {
++            return out;
++        };
++
++        for e in dir.flatten() {
++            let path = e.path();
++
++            if path.extension() != Some(OsStr::new(EXTENSION)) {
++                continue;
++            }
++
++            let Ok(bytes) = fs::read(&path) else {
++                continue;
++            };
++
++            let Some(marker) = entry::marker(&bytes) else {
++                continue;
++            };
++
++            if out.try_push((marker, path)).is_err() {
++                break;
++            }
++        }
++
++        out.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
++        out
++    }
++
++    /// The marker to give an entry which is being used now.
++    ///
++    /// It is worked out from what is on the disk rather than from a count of
++    /// this cache's own, so two handles opened over one directory agree about
++    /// what was used more recently than what.
++    fn now(&self, used: &[(u64, PathBuf)]) -> u64 {
++        used.last()
++            .map(|(marker, _)| marker.wrapping_add(1))
++            .unwrap_or(1)
++    }
++
++    /// Say that an entry has just been used.
++    fn touch(&self, path: &Path, marker: u64) {
++        let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) else {
++            return;
++        };
++
++        if f.seek(io::SeekFrom::Start(entry::MARKER_AT as u64)).is_ok() {
++            let _ = f.write_all(&marker.to_be_bytes());
++        }
++    }
++
++    /// Drop entries, least recently used first, until no more than `capacity`
++    /// are left.
++    ///
++    /// This runs once an entry is in place rather than before it is written.
++    /// Deciding beforehand means deciding from a count which another build can
++    /// have added to by the time the writing is done, and two of them can then
++    /// each leave room for themselves and both fill it. Cutting back to the
++    /// capacity afterwards instead comes out at the capacity whichever order
++    /// they happen to run in, since whichever finishes last cuts back last.
++    ///
++    /// An entry just written is never the one dropped: it was marked as used
++    /// now, which puts it at the far end from whatever goes first.
++    fn trim_to(&self, capacity: usize) {
++        let used = self.used();
++
++        if used.len() <= capacity {
++            return;
++        }
++
++        let mut over = used.len() - capacity;
++
++        for (_, path) in used {
++            if over == 0 {
++                break;
++            }
++
++            if fs::remove_file(&path).is_ok() {
++                self.evictions.fetch_add(1, Ordering::Relaxed);
++                over -= 1;
++            }
++        }
++    }
++
++    /// The file an entry for the given key lives in.
++    fn entry_path(&self, key: Digest) -> PathBuf {
++        self.root.join(format!("{key}.{EXTENSION}"))
++    }
++
++    /// Look for a unit which was built from the same inputs.
++    ///
++    /// The sources and the diagnostics are only touched when an entry is used,
++    /// in which case the build is left looking like the one it stands in for:
++    /// every module that build loaded is inserted into the sources in the order
++    /// it loaded them, and every warning it reported is reported again.
++    pub(crate) fn lookup<S>(
++        &self,
++        key: Digest,
++        sources: &mut Sources,
++        diagnostics: &mut Diagnostics,
++    ) -> Option<Unit<S>>
++    where
++        S: UnitEncoder,
++    {
++        match self.load(key, sources, diagnostics) {
++            Some(unit) => {
++                self.hits.fetch_add(1, Ordering::Relaxed);
++
++                // Being served counts as using it, so an entry which keeps
++                // being wanted is not the one dropped to make room.
++                let used = self.used();
++                self.touch(&self.entry_path(key), self.now(&used));
++
++                Some(unit)
++            }
++            None => {
++                self.misses.fetch_add(1, Ordering::Relaxed);
++                None
++            }
++        }
++    }
++
++    fn load<S>(
++        &self,
++        key: Digest,
++        sources: &mut Sources,
++        diagnostics: &mut Diagnostics,
++    ) -> Option<Unit<S>>
++    where
++        S: UnitEncoder,
++    {
++        let path = self.entry_path(key);
++
++        let bytes = fs::read(&path).ok()?;
++
++        let Some(payload) = entry::payload(&bytes, key).and_then(entry::decode) else {
++            // The file is not something a build can use and never will be, so
++            // it is not left behind to be read again on every build.
++            let _ = fs::remove_file(&path);
++            return None;
++        };
++
++        // Every module has to still be on disk, unchanged, and still be the
++        // file the module resolves to. Until all of them check out nothing is
++        // inserted into the sources, so a rejected entry leaves the build
++        // exactly as it found it.
++        let mut restored = Vec::new();
++
++        for module in &payload.modules {
++            let source = reload(module)?;
++            restored.try_push(source).ok()?;
++        }
++
++        let unit = S::decode_unit(&payload.unit)?;
++
++        for source in restored {
++            sources.insert(source).ok()?;
++        }
++
++        for warning in payload.warnings {
++            diagnostics.warning(warning.source_id, warning.kind).ok()?;
++        }
++
++        Some(unit)
++    }
++
++    /// Store the unit a build produced.
++    ///
++    /// Storing is an optimisation for the next build and never the point of the
++    /// current one, so everything which can go wrong here leaves the caller
++    /// with the unit it already has.
++    pub(crate) fn store<S>(
++        &self,
++        key: Digest,
++        unit: &Unit<S>,
++        sources: &Sources,
++        roots: usize,
++        warnings: Vec<WarningDiagnostic>,
++    ) where
++        S: UnitEncoder,
++    {
++        if self.write(key, unit, sources, roots, warnings).is_some() {
++            self.stores.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    fn write<S>(
++        &self,
++        key: Digest,
++        unit: &Unit<S>,
++        sources: &Sources,
++        roots: usize,
++        warnings: Vec<WarningDiagnostic>,
++    ) -> Option<()>
++    where
++        S: UnitEncoder,
++    {
++        // A cache with nowhere to put anything does not go looking for room.
++        if self.capacity == Some(0) {
++            return None;
++        }
++
++        let mut modules = Vec::new();
++
++        for source in sources.iter().skip(roots) {
++            // A module which did not come from a file cannot be checked against
++            // anything later, so the build it belongs to is not stored at all
++            // rather than stored with a hole in it.
++            let path = source.path()?.to_str()?;
++
++            modules
++                .try_push(Module {
++                    name: source.name().try_to_owned().ok()?,
++                    path: path.try_to_owned().ok()?,
++                    digest: digest::of(source.as_str().as_bytes()).to_bytes(),
++                })
++                .ok()?;
++        }
++
++        let payload = entry::encode(&Payload {
++            unit: S::encode_unit(unit)?[..].try_to_owned().ok()?,
++            modules,
++            warnings,
++        })?;
++
++        let used = self.used();
++        let header = entry::header(key, self.now(&used));
++
++        // Written under a name of this cache's own so that two builds storing
++        // at the same time cannot see each other's half written file, then
++        // moved into place in one step so that a reader sees either the entry
++        // which was there before or the whole of this one.
++        let n = self.pending.fetch_add(1, Ordering::Relaxed);
++        let pending = self
++            .root
++            .join(format!("{key}.{}.{n}.{PENDING}", process::id()));
++
++        if !write_all(&pending, &header, &payload)
++            || fs::rename(&pending, self.entry_path(key)).is_err()
++        {
++            let _ = fs::remove_file(&pending);
++            return None;
++        }
++
++        if let Some(capacity) = self.capacity {
++            self.trim_to(capacity);
++        }
++
++        Some(())
++    }
++}
++
++impl fmt::Debug for Cache {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("Cache")
++            .field("root", &self.root)
++            .field("stats", &self.stats())
++            .finish()
++    }
++}
++
++/// Write a whole entry out and get it onto the disk before it is moved into
++/// place.
++fn write_all(path: &Path, header: &[u8], payload: &[u8]) -> bool {
++    let Ok(mut f) = fs::File::create(path) else {
++        return false;
++    };
++
++    f.write_all(header).is_ok() && f.write_all(payload).is_ok() && f.sync_all().is_ok()
++}
++
++/// Read a module back and check that it is still the file it was.
++fn reload(module: &Module) -> Option<Source> {
++    let path = Path::new(module.path.as_str());
++
++    // A module resolves to `<name>/mod.rn` before it resolves to `<name>.rn`,
++    // so a file which appeared at the first of those since the entry was
++    // written means this module now names something else entirely.
++    if let Some(shadow) = shadow_of(path) {
++        if shadow.exists() {
++            return None;
++        }
++    }
++
++    let text = fs::read_to_string(path).ok()?;
++
++    if digest::of(text.as_bytes()).to_bytes() != module.digest {
++        return None;
++    }
++
++    Source::with_path(module.name.as_str(), text, path).ok()
++}
++
++/// The file which would take priority over the given module file.
++fn shadow_of(path: &Path) -> Option<PathBuf> {
++    if path.file_name() == Some(OsStr::new("mod.rn")) {
++        return None;
++    }
++
++    let parent = path.parent()?;
++    let stem = path.file_stem()?;
++    Some(parent.join(stem).join("mod.rn"))
++}
++
++/// What a [`Cache`] has done since it was opened.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++#[non_exhaustive]
++pub struct CacheStats {
++    /// Builds which were handed a stored unit.
++    pub hits: u64,
++    /// Builds which had to compile because no stored unit could be used.
++    pub misses: u64,
++    /// Units which were written to the cache.
++    pub stores: u64,
++    /// Entries which were dropped to make room for another.
++    pub evictions: u64,
++}
++
++/// An error raised when a cache cannot be opened or inspected.
++#[derive(Debug)]
++pub struct CacheError {
++    kind: CacheErrorKind,
++}
++
++#[derive(Debug)]
++enum CacheErrorKind {
++    NotADirectory(PathBuf),
++    Io(PathBuf, io::Error),
++    Alloc(alloc::Error),
++}
++
++impl From<alloc::Error> for CacheError {
++    #[inline]
++    fn from(error: alloc::Error) -> Self {
++        Self {
++            kind: CacheErrorKind::Alloc(error),
++        }
++    }
++}
++
++impl fmt::Display for CacheError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match &self.kind {
++            CacheErrorKind::NotADirectory(path) => {
++                write!(f, "{}: Cache root is not a directory", path.display())
++            }
++            CacheErrorKind::Io(path, error) => {
++                write!(f, "{}: {error}", path.display())
++            }
++            CacheErrorKind::Alloc(error) => error.fmt(f),
++        }
++    }
++}
++
++impl core::error::Error for CacheError {
++    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
++        match &self.kind {
++            CacheErrorKind::Io(_, error) => Some(error),
++            CacheErrorKind::Alloc(error) => Some(error),
++            _ => None,
++        }
++    }
++}
+diff --git a/crates/rune/src/compile/context.rs b/crates/rune/src/compile/context.rs
+--- a/crates/rune/src/compile/context.rs
++++ b/crates/rune/src/compile/context.rs
+@@ -212,30 +212,227 @@ impl TraitContext<'_> {
+             container: self.hash,
+             container_type_info: self.type_info.try_clone()?,
+             name,
+             common: ModuleItemCommon {
+                 docs: Docs::EMPTY,
+                 deprecated: None,
+             },
+             kind: ModuleAssociatedKind::Function(function),
+         };
+ 
+         self.cx.install_associated(&assoc)?;
+         Ok(())
+     }
+ }
+ 
++/// Tell one kind of definition from another when fingerprinting a context.
++#[cfg(all(feature = "std", feature = "byte-code"))]
++fn kind_tag(kind: &meta::Kind) -> u8 {
++    match kind {
++        meta::Kind::Type { .. } => 0,
++        meta::Kind::Struct { .. } => 1,
++        meta::Kind::Enum { .. } => 2,
++        meta::Kind::Macro => 3,
++        meta::Kind::AttributeMacro => 4,
++        meta::Kind::Function { .. } => 5,
++        meta::Kind::Closure { .. } => 6,
++        meta::Kind::AsyncBlock { .. } => 7,
++        meta::Kind::Const => 8,
++        meta::Kind::Static => 9,
++        meta::Kind::ConstFn => 10,
++        meta::Kind::Import(..) => 11,
++        meta::Kind::Alias(..) => 12,
++        meta::Kind::Module => 13,
++        meta::Kind::Trait => 14,
++    }
++}
++
++/// Fold what a definition is, and not only what it is called, into a
++/// fingerprint.
++///
++/// Two contexts which name the same things are not the same context when one of
++/// them describes a definition differently, since a unit compiled against one
++/// of them can call something which is not there in the other. What is left out
++/// here is anything whose value comes from how a context was put together
++/// rather than from what it holds: pool identifiers and source locations say
++/// where a definition was registered, and two contexts holding the same
++/// definitions may disagree about those while agreeing about everything a
++/// compiled unit can see.
++#[cfg(all(feature = "std", feature = "byte-code"))]
++fn write_kind(d: &mut crate::cache::digest::Digester, kind: &meta::Kind) {
++    d.u8(kind_tag(kind));
++
++    match kind {
++        meta::Kind::Type { parameters } | meta::Kind::Enum { parameters } => {
++            d.u64(parameters.0);
++        }
++        meta::Kind::Struct {
++            fields,
++            constructor,
++            parameters,
++            enum_hash,
++        } => {
++            write_fields(d, fields);
++
++            match constructor {
++                Some(signature) => {
++                    d.u8(1);
++                    write_signature(d, signature);
++                }
++                None => d.u8(0),
++            }
++
++            d.u64(parameters.0);
++            d.u64(enum_hash.0);
++        }
++        meta::Kind::Function {
++            associated,
++            trait_hash,
++            signature,
++            is_test,
++            is_bench,
++            parameters,
++            ..
++        } => {
++            write_associated(d, associated.as_ref());
++
++            match trait_hash {
++                Some(hash) => {
++                    d.u8(1);
++                    d.u64(hash.0);
++                }
++                None => d.u8(0),
++            }
++
++            write_signature(d, signature);
++            d.bool(*is_test);
++            d.bool(*is_bench);
++            d.u64(parameters.0);
++        }
++        meta::Kind::Closure { call, do_move } | meta::Kind::AsyncBlock { call, do_move } => {
++            d.u8(call_tag(call));
++            d.bool(*do_move);
++        }
++        meta::Kind::Alias(alias) => {
++            d.field(alias.to.as_bytes());
++        }
++        meta::Kind::Macro
++        | meta::Kind::AttributeMacro
++        | meta::Kind::Const
++        | meta::Kind::Static
++        | meta::Kind::ConstFn
++        | meta::Kind::Import(..)
++        | meta::Kind::Module
++        | meta::Kind::Trait => {}
++    }
++}
++
++/// Fold the fields a type carries, by name and by where each one sits.
++#[cfg(all(feature = "std", feature = "byte-code"))]
++fn write_fields(d: &mut crate::cache::digest::Digester, fields: &meta::Fields) {
++    match fields {
++        meta::Fields::Named(named) => {
++            d.u8(0);
++            d.usize(named.fields.len());
++
++            for field in named.fields.iter() {
++                d.str(field.name.as_ref());
++                d.usize(field.position);
++            }
++        }
++        meta::Fields::Unnamed(count) => {
++            d.u8(1);
++            d.usize(*count);
++        }
++        meta::Fields::Empty => d.u8(2),
++    }
++}
++
++/// Fold what a function takes and gives back.
++///
++/// A signature only carries any of that when the `doc` feature is on. Without
++/// it there is nothing here to tell one signature from another, because rune
++/// itself has not kept anything to tell them apart with.
++#[cfg(all(feature = "std", feature = "byte-code"))]
++fn write_signature(
++    d: &mut crate::cache::digest::Digester,
++    #[cfg_attr(not(feature = "doc"), allow(unused_variables))] signature: &meta::Signature,
++) {
++    #[cfg(feature = "doc")]
++    {
++        d.bool(signature.is_async);
++
++        match &signature.arguments {
++            Some(arguments) => {
++                d.u8(1);
++                d.usize(arguments.len());
++
++                for argument in arguments.iter() {
++                    d.u64(argument.base.0);
++                }
++            }
++            None => d.u8(0),
++        }
++    }
++
++    #[cfg(not(feature = "doc"))]
++    let _ = d;
++}
++
++/// Fold what a function is associated with, when it is associated with
++/// anything.
++#[cfg(all(feature = "std", feature = "byte-code"))]
++fn write_associated(
++    d: &mut crate::cache::digest::Digester,
++    associated: Option<&meta::AssociatedKind>,
++) {
++    match associated {
++        None => d.u8(0),
++        Some(meta::AssociatedKind::Protocol(protocol)) => {
++            d.u8(1);
++            d.u64(protocol.hash.0);
++        }
++        Some(meta::AssociatedKind::FieldFn(protocol, name)) => {
++            d.u8(2);
++            d.u64(protocol.hash.0);
++            d.str(name.as_ref());
++        }
++        Some(meta::AssociatedKind::IndexFn(protocol, index)) => {
++            d.u8(3);
++            d.u64(protocol.hash.0);
++            d.usize(*index);
++        }
++        Some(meta::AssociatedKind::Instance(name)) => {
++            d.u8(4);
++            d.str(name.as_ref());
++        }
++    }
++}
++
++/// Tell one calling convention from another.
++#[cfg(all(feature = "std", feature = "byte-code"))]
++fn call_tag(call: &crate::runtime::Call) -> u8 {
++    use crate::runtime::Call;
++
++    match call {
++        Call::Async => 0,
++        Call::Immediate => 1,
++        Call::Stream => 2,
++        Call::Generator => 3,
++    }
++}
++
+ /// Context metadata.
+ #[derive(Debug)]
+ #[non_exhaustive]
+ pub(crate) struct ContextMeta {
+     /// Type hash for the given meta item.
+     pub(crate) hash: Hash,
+     /// The item of the returned compile meta.
+     pub(crate) item: Option<ItemBuf>,
+     /// The kind of the compile meta.
+     pub(crate) kind: meta::Kind,
+     /// Deprecation notice.
+     #[cfg(feature = "doc")]
+     pub(crate) deprecated: Option<Box<str>>,
+     /// Documentation associated with a context meta.
+     #[cfg(feature = "doc")]
+@@ -605,30 +802,124 @@ impl Context {
+     }
+ 
+     /// Check if context contains the given crate.
+     pub(crate) fn contains_crate(&self, name: &str) -> bool {
+         self.crates.contains(name)
+     }
+ 
+     /// Test if the context has the default modules installed.
+     ///
+     /// This determines among other things whether a prelude should be used or
+     /// not.
+     pub(crate) fn has_default_modules(&self) -> bool {
+         self.has_default_modules
+     }
+ 
++    /// A fingerprint over every definition this context makes available.
++    ///
++    /// Two contexts holding the same definitions fingerprint the same however
++    /// their modules were installed, since what a unit compiled against one of
++    /// them resolves is exactly what it resolves against the other. That means
++    /// folding each definition in on its own and combining the results in a
++    /// fixed order rather than in the order they happen to be stored.
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    pub(crate) fn definitions_digest(&self) -> alloc::Result<crate::cache::digest::Digest> {
++        use crate::cache::digest::Digester;
++
++        let mut entries = Vec::try_with_capacity(self.meta.len())?;
++
++        for meta in &self.meta {
++            let mut d = Digester::new();
++            write_kind(&mut d, &meta.kind);
++            d.u64(meta.hash.0);
++
++            match &meta.item {
++                Some(item) => {
++                    d.u8(1);
++                    d.field(item.as_bytes());
++                }
++                None => d.u8(0),
++            }
++
++            entries.try_push(d.finish())?;
++        }
++
++        entries.sort_unstable();
++
++        // A deprecation notice is not documentation: compiling a call to
++        // something carrying one warns about it, so two contexts which differ
++        // only there do not report the same thing and cannot stand in for one
++        // another. They are folded in the same order independent way, and from
++        // the map which drives the warning rather than from the doc-gated copy
++        // beside each definition, so this holds however rune was built.
++        let mut notices = Vec::try_with_capacity(self.deprecations.len())?;
++
++        for (hash, message) in &self.deprecations {
++            let mut d = Digester::new();
++            d.u64(hash.0);
++            d.str(message.as_str());
++            notices.try_push(d.finish())?;
++        }
++
++        notices.sort_unstable();
++
++        // What a constant is worth is worked into the unit where it is used
++        // rather than looked up while it runs, so two contexts which name the
++        // same constant differently do not produce the same unit. The value
++        // itself is folded in, not just the name it goes by.
++        let mut constants = Vec::try_with_capacity(self.constants.len())?;
++
++        for (hash, value) in &self.constants {
++            let mut d = Digester::new();
++            d.u64(hash.0);
++
++            match musli::storage::to_vec(value) {
++                Ok(bytes) => {
++                    d.u8(1);
++                    d.field(&bytes);
++                }
++                Err(..) => d.u8(0),
++            }
++
++            constants.try_push(d.finish())?;
++        }
++
++        constants.sort_unstable();
++
++        let mut d = Digester::new();
++        d.bool(self.has_default_modules);
++        d.usize(entries.len());
++
++        for entry in entries {
++            d.digest(entry);
++        }
++
++        d.usize(notices.len());
++
++        for notice in notices {
++            d.digest(notice);
++        }
++
++        d.usize(constants.len());
++
++        for constant in constants {
++            d.digest(constant);
++        }
++
++        Ok(d.finish())
++    }
++
+     /// Try to find an existing module.
+     fn find_existing_module(&self, hash: Hash) -> Option<usize> {
+         let indexes = self.hash_to_meta.get(&hash)?;
+ 
+         for &index in indexes {
+             let Some(m) = self.meta.get(index) else {
+                 continue;
+             };
+ 
+             if matches!(m.kind, meta::Kind::Module) {
+                 return Some(index);
+             }
+         }
+ 
+         None
+diff --git a/crates/rune/src/compile/options.rs b/crates/rune/src/compile/options.rs
+--- a/crates/rune/src/compile/options.rs
++++ b/crates/rune/src/compile/options.rs
+@@ -93,30 +93,54 @@ impl FmtOptions {
+                     }
+                 };
+             }
+             _ => {
+                 return Err(ParseOptionError {
+                     env,
+                     option: option.into(),
+                 });
+             }
+         }
+ 
+         Ok(())
+     }
+ }
+ 
++impl FmtOptions {
++    /// Feed every formatting option into a fingerprint. See
++    /// [`Options::write_digest`].
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    pub(crate) fn write_digest(&self, d: &mut crate::cache::digest::Digester) {
++        let FmtOptions {
++            error_recovery,
++            force_newline,
++            indent,
++        } = self;
++
++        d.bool(*error_recovery);
++        d.bool(*force_newline);
++
++        match indent {
++            IndentStyle::Spaces(n) => {
++                d.u8(0);
++                d.usize(*n);
++            }
++            IndentStyle::Tabs => d.u8(1),
++        }
++    }
++}
++
+ impl Default for FmtOptions {
+     #[inline]
+     fn default() -> Self {
+         FmtOptions::DEFAULT
+     }
+ }
+ 
+ /// Documentation for a single compiler option.
+ #[non_exhaustive]
+ pub struct OptionMeta {
+     /// The key.
+     pub key: &'static str,
+     /// Whether the option is unstable or not.
+     pub unstable: bool,
+     /// The documentation for the option.
+@@ -488,30 +512,67 @@ impl Options {
+         self.bytecode = enabled;
+     }
+ 
+     /// Memoize the instance function in a loop. Defaults to `false`.
+     #[inline]
+     pub fn memoize_instance_fn(&mut self, enabled: bool) {
+         self.memoize_instance_fn = enabled;
+     }
+ 
+     /// Whether to build sources as scripts where the source is executed like a
+     /// function body.
+     #[inline]
+     pub fn script(&mut self, enabled: bool) {
+         self.script = enabled;
+     }
++
++    /// Feed every option into a fingerprint.
++    ///
++    /// A build only reuses a stored unit when it was compiled under the same
++    /// options, so an option which is not fed in here is one whose two settings
++    /// share an entry. The destructuring is deliberate: adding a field to
++    /// [`Options`] stops this compiling until it has been accounted for.
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    pub(crate) fn write_digest(&self, d: &mut crate::cache::digest::Digester) {
++        let Options {
++            link_checks,
++            memoize_instance_fn,
++            debug_info,
++            macros,
++            bytecode,
++            script,
++            test_std,
++            lowering,
++            print_tree,
++            v2,
++            max_macro_depth,
++            fmt,
++        } = self;
++
++        d.bool(*link_checks);
++        d.bool(*memoize_instance_fn);
++        d.bool(*debug_info);
++        d.bool(*macros);
++        d.bool(*bytecode);
++        d.bool(*script);
++        d.bool(*test_std);
++        d.u8(*lowering);
++        d.bool(*print_tree);
++        d.bool(*v2);
++        d.usize(*max_macro_depth);
++        fmt.write_digest(d);
++    }
+ }
+ 
+ impl Default for Options {
+     #[inline]
+     fn default() -> Self {
+         Options::DEFAULT
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::Options;
+ 
+     #[test]
+     fn parse_nested_option_value() {
+diff --git a/crates/rune/src/diagnostics/warning.rs b/crates/rune/src/diagnostics/warning.rs
+--- a/crates/rune/src/diagnostics/warning.rs
++++ b/crates/rune/src/diagnostics/warning.rs
+@@ -1,25 +1,31 @@
+ use core::fmt;
+ 
++#[cfg(feature = "musli")]
++use musli_core::{Decode, Encode};
++
++use crate as rune;
++use crate::alloc::prelude::*;
+ use crate::alloc::String;
+ use crate::ast::Span;
+ use crate::ast::Spanned;
+ use crate::SourceId;
+ 
+ /// Warning diagnostic emitted during compilation. Warning diagnostics indicates
+ /// an recoverable issues.
+-#[derive(Debug)]
++#[derive(Debug, TryClone)]
++#[cfg_attr(feature = "musli", derive(Decode, Encode), musli(crate = musli_core))]
+ pub struct WarningDiagnostic {
+     /// The id of the source where the warning happened.
+     pub(crate) source_id: SourceId,
+     /// The kind of the warning.
+     pub(crate) kind: WarningDiagnosticKind,
+ }
+ 
+ impl WarningDiagnostic {
+     /// The source id where the warning originates from.
+     pub fn source_id(&self) -> SourceId {
+         self.source_id
+     }
+ 
+     /// The kind of the warning.
+     #[cfg(feature = "emit")]
+@@ -64,31 +70,32 @@ impl Spanned for WarningDiagnostic {
+ impl fmt::Display for WarningDiagnostic {
+     #[inline]
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         fmt::Display::fmt(&self.kind, f)
+     }
+ }
+ 
+ impl core::error::Error for WarningDiagnostic {
+     #[inline]
+     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+         None
+     }
+ }
+ 
+ /// The kind of a [WarningDiagnostic].
+-#[derive(Debug)]
++#[derive(Debug, TryClone)]
++#[cfg_attr(feature = "musli", derive(Decode, Encode), musli(crate = musli_core))]
+ #[allow(missing_docs)]
+ #[non_exhaustive]
+ pub(crate) enum WarningDiagnosticKind {
+     /// Item identified by the span is not used.
+     NotUsed {
+         /// The span that is not used.
+         span: Span,
+         /// The context in which the value was not used.
+         #[cfg_attr(not(feature = "emit"), allow(dead_code))]
+         context: Option<Span>,
+     },
+     /// Unreachable code.
+     Unreachable {
+         /// The span that is not used.
+         span: Span,
+diff --git a/crates/rune/src/lib.rs b/crates/rune/src/lib.rs
+--- a/crates/rune/src/lib.rs
++++ b/crates/rune/src/lib.rs
+@@ -200,30 +200,34 @@ pub mod ast;
+ #[cfg_attr(rune_docsrs, doc(cfg(feature = "fmt")))]
+ pub mod fmt;
+ 
+ #[cfg(feature = "emit")]
+ #[cfg_attr(rune_docsrs, doc(cfg(feature = "emit")))]
+ #[doc(inline)]
+ pub use ::codespan_reporting::term::termcolor;
+ 
+ pub(crate) mod any;
+ #[doc(inline)]
+ pub use self::any::Any;
+ 
+ mod build;
+ pub use self::build::{prepare, Build, BuildError};
+ 
++#[cfg(all(feature = "std", feature = "byte-code"))]
++#[cfg_attr(rune_docsrs, doc(cfg(all(feature = "std", feature = "byte-code"))))]
++pub mod cache;
++
+ pub mod compile;
+ #[doc(inline)]
+ pub use self::compile::{Context, ContextError, Options};
+ 
+ pub mod item;
+ #[doc(inline)]
+ pub use self::item::{Item, ItemBuf};
+ 
+ #[doc(hidden)]
+ mod function_meta;
+ 
+ mod function;
+ 
+ pub mod module;
+ #[doc(inline)]
+diff --git a/crates/rune/src/runtime/unit/byte_code.rs b/crates/rune/src/runtime/unit/byte_code.rs
+--- a/crates/rune/src/runtime/unit/byte_code.rs
++++ b/crates/rune/src/runtime/unit/byte_code.rs
+@@ -66,30 +66,40 @@ impl UnitEncoder for ByteCodeUnit {
+         self.offsets.try_extend((0..extra).map(|_| 0))?;
+         Ok(base)
+     }
+ 
+     #[inline]
+     fn mark_offset(&mut self, index: usize) {
+         if let Some(o) = self.offsets.get_mut(index) {
+             *o = self.bytes.len();
+         }
+     }
+ 
+     #[inline]
+     fn label_jump(&self, base: usize, _: usize, jump: usize) -> usize {
+         base.wrapping_add(jump)
+     }
++
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    fn encode_unit(unit: &crate::runtime::Unit<Self>) -> Option<rust_alloc::vec::Vec<u8>> {
++        storage::to_vec(unit).ok()
++    }
++
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    fn decode_unit(bytes: &[u8]) -> Option<crate::runtime::Unit<Self>> {
++        storage::from_slice(bytes).ok()
++    }
+ }
+ 
+ impl UnitStorage for ByteCodeUnit {
+     type Iter<'this> = ByteCodeUnitIter<'this>;
+ 
+     #[inline]
+     fn end(&self) -> usize {
+         self.bytes.len()
+     }
+ 
+     #[inline]
+     fn bytes(&self) -> usize {
+         self.bytes
+             .len()
+             .wrapping_add(self.offsets.len().wrapping_mul(size_of::<usize>()))
+diff --git a/crates/rune/src/runtime/unit/storage.rs b/crates/rune/src/runtime/unit/storage.rs
+--- a/crates/rune/src/runtime/unit/storage.rs
++++ b/crates/rune/src/runtime/unit/storage.rs
+@@ -34,30 +34,46 @@ pub trait UnitEncoder: self::sealed::Sealed {
+     /// Encode an instruction into the current storage.
+     #[doc(hidden)]
+     fn encode(&mut self, inst: Inst) -> Result<(), EncodeError>;
+ 
+     /// Indicate that the given number of offsets have been added.
+     #[doc(hidden)]
+     fn extend_offsets(&mut self, extra: usize) -> alloc::Result<usize>;
+ 
+     /// Mark that the given offset index is at the current offset.
+     #[doc(hidden)]
+     fn mark_offset(&mut self, index: usize);
+ 
+     /// Calculate label jump.
+     #[doc(hidden)]
+     fn label_jump(&self, base: usize, offset: usize, jump: usize) -> usize;
++
++    /// Encode a whole unit backed by this storage, or nothing if it cannot be
++    /// encoded.
++    #[doc(hidden)]
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    fn encode_unit(unit: &crate::runtime::Unit<Self>) -> Option<rust_alloc::vec::Vec<u8>>
++    where
++        Self: Sized;
++
++    /// Decode a whole unit backed by this storage, or nothing if the bytes do
++    /// not describe one.
++    #[doc(hidden)]
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    fn decode_unit(bytes: &[u8]) -> Option<crate::runtime::Unit<Self>>
++    where
++        Self: Sized;
+ }
+ 
+ /// Instruction storage used by a [`Unit`][super::Unit].
+ pub trait UnitStorage: self::sealed::Sealed + fmt::Debug + Default {
+     /// Iterator over instructions and their corresponding instruction offsets.
+     #[doc(hidden)]
+     type Iter<'this>: Iterator<Item = (usize, Inst)>
+     where
+         Self: 'this;
+ 
+     /// Size of unit storage. This can be seen as the instruction pointer which
+     /// is just beyond the last instruction.
+     #[doc(hidden)]
+     fn end(&self) -> usize;
+ 
+@@ -98,30 +114,40 @@ impl UnitEncoder for ArrayUnit {
+         Ok(())
+     }
+ 
+     #[inline]
+     fn extend_offsets(&mut self, _: usize) -> alloc::Result<usize> {
+         Ok(self.instructions.len())
+     }
+ 
+     #[inline]
+     fn mark_offset(&mut self, _: usize) {}
+ 
+     #[inline]
+     fn label_jump(&self, base: usize, offset: usize, _: usize) -> usize {
+         base.wrapping_add(offset)
+     }
++
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    fn encode_unit(unit: &crate::runtime::Unit<Self>) -> Option<rust_alloc::vec::Vec<u8>> {
++        storage::to_vec(unit).ok()
++    }
++
++    #[cfg(all(feature = "std", feature = "byte-code"))]
++    fn decode_unit(bytes: &[u8]) -> Option<crate::runtime::Unit<Self>> {
++        storage::from_slice(bytes).ok()
++    }
+ }
+ 
+ impl UnitStorage for ArrayUnit {
+     type Iter<'this> = iter::Enumerate<iter::Copied<slice::Iter<'this, Inst>>>;
+ 
+     #[inline]
+     fn end(&self) -> usize {
+         self.instructions.len()
+     }
+ 
+     #[inline]
+     fn bytes(&self) -> usize {
+         self.instructions.len().wrapping_mul(size_of::<Inst>())
+     }
+ 
+diff --git a/crates/rune/src/sources.rs b/crates/rune/src/sources.rs
+--- a/crates/rune/src/sources.rs
++++ b/crates/rune/src/sources.rs
+@@ -117,31 +117,31 @@ impl Sources {
+     /// Access the optional path of the given source id.
+     #[cfg(feature = "std")]
+     #[inline]
+     pub(crate) fn path(&self, id: SourceId) -> Option<&Path> {
+         let source = self.sources.get(id.into_index())?;
+         source.path()
+     }
+ 
+     /// Get all available source ids.
+     #[inline]
+     pub(crate) fn source_ids(&self) -> impl Iterator<Item = SourceId> {
+         (0..self.sources.len()).map(|index| SourceId::new(index as u32))
+     }
+ 
+     /// Iterate over all registered sources.
+-    #[cfg(feature = "cli")]
++    #[cfg(any(feature = "cli", all(feature = "std", feature = "byte-code")))]
+     #[inline]
+     pub(crate) fn iter(&self) -> impl Iterator<Item = &Source> {
+         self.sources.iter()
+     }
+ }
+ 
+ #[cfg(feature = "codespan-reporting")]
+ impl<'a> files::Files<'a> for Sources {
+     type FileId = SourceId;
+     type Name = &'a str;
+     type Source = &'a str;
+ 
+     #[inline]
+     fn name(&'a self, file_id: SourceId) -> Result<Self::Name, files::Error> {
+         let source = self.get(file_id).ok_or(files::Error::FileMissing)?;

@@ -1,0 +1,1284 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 3404b00..100b1c9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -55,6 +55,7 @@ defmt = ["dep:defmt", "heapless/defmt"]
+ "proto-ipv4-fragmentation" = ["proto-ipv4", "_proto-fragmentation"]
+ "proto-dhcpv4" = ["proto-ipv4"]
+ "proto-ipv6" = []
++"proto-dhcpv6" = ["proto-ipv6"]
+ "proto-ipv6-hbh" = ["proto-ipv6"]
+ "proto-ipv6-fragmentation" = ["proto-ipv6", "_proto-fragmentation"]
+ "proto-ipv6-routing" = ["proto-ipv6"]
+@@ -76,6 +77,7 @@ defmt = ["dep:defmt", "heapless/defmt"]
+ "socket-tcp-pause-synack" = ["socket-tcp"]
+ "socket-icmp" = ["socket"]
+ "socket-dhcpv4" = ["socket", "medium-ethernet", "proto-dhcpv4"]
++"socket-dhcpv6" = ["socket", "medium-ethernet", "proto-dhcpv6"]
+ "socket-dns" = ["socket", "proto-dns"]
+ "socket-mdns" = ["socket-dns"]
+ 
+@@ -108,9 +110,9 @@ default = [
+   "std", "log", # needed for `cargo test --no-default-features --features default` :/
+   "medium-ethernet", "medium-ip", "medium-ieee802154",
+   "phy-raw_socket", "phy-tuntap_interface",
+-  "proto-ipv4",  "proto-dhcpv4", "proto-ipv6", "proto-ipv6-slaac", "proto-dns",
++  "proto-ipv4",  "proto-dhcpv4", "proto-ipv6", "proto-ipv6-slaac", "proto-dhcpv6", "proto-dns",
+   "proto-ipv4-fragmentation", "proto-sixlowpan-fragmentation",
+-  "socket-raw", "socket-icmp", "socket-udp", "socket-tcp", "socket-dhcpv4", "socket-dns", "socket-mdns",
++  "socket-raw", "socket-icmp", "socket-udp", "socket-tcp", "socket-dhcpv4", "socket-dhcpv6", "socket-dns", "socket-mdns",
+   "packetmeta-id", "async", "multicast", "auto-icmp-echo-reply"
+ ]
+ 
+diff --git a/README.md b/README.md
+index beb581d..4885483 100644
+--- a/README.md
++++ b/README.md
+@@ -205,7 +205,7 @@ Enable `smoltcp::phy::RawSocket` and `smoltcp::phy::TunTapInterface`, respective
+ 
+ These features are enabled by default.
+ 
+-### Features `socket-raw`, `socket-udp`, `socket-tcp`, `socket-icmp`, `socket-dhcpv4`, `socket-dns`
++### Features `socket-raw`, `socket-udp`, `socket-tcp`, `socket-icmp`, `socket-dhcpv4`, `socket-dhcpv6`, `socket-dns`
+ 
+ Enable the corresponding socket type.
+ 
+diff --git a/src/iface/interface/ipv6.rs b/src/iface/interface/ipv6.rs
+index 27795c3..3e68060 100644
+--- a/src/iface/interface/ipv6.rs
++++ b/src/iface/interface/ipv6.rs
+@@ -170,7 +170,7 @@ impl InterfaceInner {
+     }
+ 
+     /// Get the first link-local IPv6 address of the interface, if present.
+-    fn link_local_ipv6_address(&self) -> Option<Ipv6Address> {
++    pub(crate) fn link_local_ipv6_address(&self) -> Option<Ipv6Address> {
+         self.ip_addrs.iter().find_map(|addr| match *addr {
+             #[cfg(feature = "proto-ipv4")]
+             IpCidr::Ipv4(_) => None,
+@@ -241,6 +241,34 @@ impl InterfaceInner {
+         #[cfg(not(feature = "socket-raw"))]
+         let handled_by_raw_socket = false;
+ 
++        #[cfg(feature = "socket-dhcpv6")]
++        {
++            use crate::socket::dhcpv6::Socket as Dhcpv6Socket;
++
++            if next_header == IpProtocol::Udp && matches!(self.caps.medium, Medium::Ethernet) {
++                let udp_packet = check!(UdpPacket::new_checked(ip_payload));
++                if let Some(dhcp_socket) = sockets
++                    .items_mut()
++                    .find_map(|i| Dhcpv6Socket::downcast_mut(&mut i.socket))
++                {
++                    // Check the ports before parsing, so that the UDP checksum of every
++                    // other datagram is not validated twice.
++                    if udp_packet.src_port() == DHCPV6_SERVER_PORT
++                        && udp_packet.dst_port() == DHCPV6_CLIENT_PORT
++                    {
++                        let udp_repr = check!(UdpRepr::parse(
++                            &udp_packet,
++                            &ipv6_repr.src_addr.into(),
++                            &ipv6_repr.dst_addr.into(),
++                            &self.caps.checksum
++                        ));
++                        dhcp_socket.process(self, &ipv6_repr, &udp_repr, udp_packet.payload());
++                        return None;
++                    }
++                }
++            }
++        }
++
+         #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
+         if ipv6_repr.dst_addr.x_is_unicast() {
+             self.neighbor_cache.reset_expiry_if_existing(
+diff --git a/src/iface/interface/mod.rs b/src/iface/interface/mod.rs
+index b17571e..7858631 100644
+--- a/src/iface/interface/mod.rs
++++ b/src/iface/interface/mod.rs
+@@ -797,6 +797,16 @@ impl Interface {
+                         )
+                     })
+                 }
++                #[cfg(feature = "socket-dhcpv6")]
++                Socket::Dhcpv6(socket) => {
++                    socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
++                        respond(
++                            inner,
++                            PacketMeta::default(),
++                            Packet::new_ipv6(ip, IpPayload::Dhcpv6(udp, dhcp)),
++                        )
++                    })
++                }
+                 #[cfg(feature = "socket-dns")]
+                 Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
+                     respond(
+diff --git a/src/iface/packet.rs b/src/iface/packet.rs
+index b1500e1..4b0b1f6 100644
+--- a/src/iface/packet.rs
++++ b/src/iface/packet.rs
+@@ -179,6 +179,19 @@ impl<'p> Packet<'p> {
+                 |buf| dhcp_repr.emit(&mut DhcpPacket::new_unchecked(buf)).unwrap(),
+                 &caps.checksum,
+             ),
++            #[cfg(feature = "socket-dhcpv6")]
++            IpPayload::Dhcpv6(udp_repr, dhcp_repr) => udp_repr.emit(
++                &mut UdpPacket::new_unchecked(payload),
++                &_ip_repr.src_addr(),
++                &_ip_repr.dst_addr(),
++                dhcp_repr.buffer_len(),
++                |buf| {
++                    dhcp_repr
++                        .emit(&mut Dhcpv6Packet::new_unchecked(buf))
++                        .unwrap()
++                },
++                &caps.checksum,
++            ),
+         }
+     }
+ }
+@@ -224,6 +237,8 @@ pub(crate) enum IpPayload<'p> {
+     Tcp(TcpRepr<'p>),
+     #[cfg(feature = "socket-dhcpv4")]
+     Dhcpv4(UdpRepr, DhcpRepr<'p>),
++    #[cfg(feature = "socket-dhcpv6")]
++    Dhcpv6(UdpRepr, Dhcpv6Repr<'p>),
+ }
+ 
+ impl<'p> IpPayload<'p> {
+@@ -234,6 +249,8 @@ impl<'p> IpPayload<'p> {
+             Self::Icmpv4(_) => unreachable!(),
+             #[cfg(feature = "socket-dhcpv4")]
+             Self::Dhcpv4(..) => unreachable!(),
++            #[cfg(feature = "socket-dhcpv6")]
++            Self::Dhcpv6(..) => unreachable!(),
+             #[cfg(feature = "proto-ipv6")]
+             Self::Icmpv6(_) => SixlowpanNextHeader::Uncompressed(IpProtocol::Icmpv6),
+             #[cfg(feature = "proto-ipv6")]
+diff --git a/src/lib.rs b/src/lib.rs
+index 88e8d36..bcf01da 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -111,11 +111,12 @@ compile_error!(
+         feature = "socket-tcp",
+         feature = "socket-icmp",
+         feature = "socket-dhcpv4",
++        feature = "socket-dhcpv6",
+         feature = "socket-dns",
+     ))
+ ))]
+ compile_error!(
+-    "If you enable the socket feature, you must enable at least one of the following features: socket-raw, socket-udp, socket-tcp, socket-icmp, socket-dhcpv4, socket-dns"
++    "If you enable the socket feature, you must enable at least one of the following features: socket-raw, socket-udp, socket-tcp, socket-icmp, socket-dhcpv4, socket-dhcpv6, socket-dns"
+ );
+ 
+ #[cfg(all(
+diff --git a/src/socket/dhcpv6.rs b/src/socket/dhcpv6.rs
+new file mode 100644
+index 0000000..fc52b90
+--- /dev/null
++++ b/src/socket/dhcpv6.rs
+@@ -0,0 +1,578 @@
++#[cfg(feature = "async")]
++use core::task::Waker;
++
++use crate::iface::Context;
++use crate::time::{Duration, Instant};
++use crate::wire::{
++    DHCPV6_ALL_SERVERS, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT,
++    Dhcpv6IaNa, Dhcpv6MessageType, Dhcpv6Packet, Dhcpv6Repr, Dhcpv6StatusCode, Duid,
++    HardwareAddress, IpProtocol, Ipv6Address, Ipv6Cidr, Ipv6Repr, MAX_DUID_SIZE, UDP_HEADER_LEN,
++    UdpRepr, link_layer_duid,
++};
++use heapless::Vec;
++
++#[cfg(feature = "async")]
++use super::WakerRegistration;
++
++use super::PollAt;
++
++/// The identity association this client manages.
++const IAID: u32 = 1;
++
++/// How long to wait before retransmitting a Solicit or Request.
++const RETRANSMIT_INTERVAL: Duration = Duration::from_secs(1);
++/// The shortest wait between Renew or Rebind transmissions.
++const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
++
++/// An identifier stored between messages.
++pub type DuidBytes = Vec<u8, MAX_DUID_SIZE>;
++
++/// Information on how to reach the DHCPv6 server that answered.
++#[derive(Debug, Clone, PartialEq, Eq)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub struct ServerInfo {
++    /// The address the server's messages came from.
++    pub address: Ipv6Address,
++    /// The server's identifier, echoed back in messages meant for it.
++    pub identifier: DuidBytes,
++}
++
++/// The configuration a DHCPv6 server handed out.
++#[derive(Debug, Clone, PartialEq, Eq)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub struct Config {
++    /// The server that granted this configuration.
++    pub server: ServerInfo,
++    /// The address granted to this interface.
++    pub address: Ipv6Cidr,
++}
++
++/// Return value of [`Socket::poll`].
++#[derive(Debug, Clone, PartialEq, Eq)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub enum Event {
++    /// No configuration is held: the socket is new, `reset` dropped the one it had, or the
++    /// lease was refused or ran out.
++    Deconfigured,
++    /// A server granted an address, or refreshed the lease with a different configuration.
++    Configured(Config),
++}
++
++/// A server that answered a Solicit and is eligible to be selected.
++#[derive(Debug, Clone)]
++struct Candidate {
++    identifier: DuidBytes,
++    ia_na: Dhcpv6IaNa,
++}
++
++#[derive(Debug)]
++struct SolicitState {
++    /// When the current exchange began, stamped on the first send.
++    started_at: Option<Instant>,
++    /// When to retransmit.
++    retry_at: Instant,
++}
++
++#[derive(Debug)]
++struct RequestState {
++    /// When the Request exchange began, stamped on the first Request that goes out.
++    started_at: Option<Instant>,
++    retry_at: Instant,
++    candidate: Candidate,
++}
++
++#[derive(Debug)]
++struct BoundState {
++    config: Config,
++    /// The association granted, whose address every Renew and Rebind carries.
++    ia_na: Dhcpv6IaNa,
++    /// When the next Renew or Rebind is due; the first Renew is due at `t1`.
++    send_at: Instant,
++    /// When Renewing gives way to Rebinding.
++    rebind_at: Instant,
++    /// When the valid lifetime runs out.
++    expires_at: Instant,
++    /// Whether `rebind_at` has passed.
++    rebinding: bool,
++    /// When the Renew or Rebind exchange in flight began, if any.
++    started_at: Option<Instant>,
++}
++
++#[derive(Debug)]
++enum ClientState {
++    /// Looking for a server.
++    Soliciting(SolicitState),
++    /// Asking the selected server for the offered address.
++    Requesting(RequestState),
++    /// Holding the address the server granted, renewing and rebinding it on time.
++    Bound(BoundState),
++}
++
++/// A DHCPv6 client socket.
++///
++/// The socket acquires an IPv6 address configuration autonomously. Query it with
++/// [`Socket::poll`] after every call to `Interface::poll`, and apply what it returns
++/// to the `Interface`.
++#[derive(Debug)]
++pub struct Socket {
++    state: ClientState,
++    /// Set when the configuration changes, cleared by [`Socket::poll`].
++    config_changed: bool,
++    /// The identifier of the exchange in flight.
++    transaction_id: u32,
++    /// This client's identifier, fixed for the lifetime of the socket.
++    client_id: DuidBytes,
++    #[cfg(feature = "async")]
++    waker: WakerRegistration,
++}
++
++impl Socket {
++    /// Create a DHCPv6 client socket.
++    #[allow(clippy::new_without_default)]
++    pub fn new() -> Self {
++        Socket {
++            state: ClientState::Soliciting(SolicitState {
++                started_at: None,
++                retry_at: Instant::from_millis(0),
++            }),
++            config_changed: true,
++            transaction_id: 1,
++            client_id: DuidBytes::new(),
++            #[cfg(feature = "async")]
++            waker: WakerRegistration::new(),
++        }
++    }
++
++    pub(crate) fn poll_at(&self, _cx: &mut Context) -> PollAt {
++        let t = match &self.state {
++            ClientState::Soliciting(state) => state.retry_at,
++            ClientState::Requesting(state) => state.retry_at,
++            ClientState::Bound(state) => {
++                let milestone = if state.rebinding {
++                    state.expires_at
++                } else {
++                    state.rebind_at
++                };
++                state.send_at.min(milestone).min(state.expires_at)
++            }
++        };
++        PollAt::Time(t)
++    }
++
++    /// Hundredths of a second since an exchange began, saturating at the field width.
++    fn elapsed_time(started_at: Instant, now: Instant) -> u16 {
++        let hundredths = (now - started_at).total_millis() / 10;
++        hundredths.min(u16::MAX as u64) as u16
++    }
++
++    /// The identifier this client presents, derived from the hardware address on first use.
++    fn client_id(&mut self, cx: &mut Context) -> DuidBytes {
++        if self.client_id.is_empty() {
++            let HardwareAddress::Ethernet(ethernet_addr) = cx.hardware_addr() else {
++                panic!("using DHCPv6 socket with a non-ethernet hardware address.");
++            };
++            self.client_id = link_layer_duid(ethernet_addr);
++        }
++        self.client_id.clone()
++    }
++
++    /// Whether a status reports that no address is available from this server.
++    fn refuses(status: Option<Dhcpv6StatusCode>) -> bool {
++        !matches!(status, None | Some(Dhcpv6StatusCode::Success))
++    }
++
++
++    /// Move to the bound state using the association a Reply granted, with the timers
++    /// running from `now`. A refresh that leaves the configuration as it was is not reported.
++    fn bind(&mut self, now: Instant, server: ServerInfo, repr: &Dhcpv6Repr<'_>) -> bool {
++        let Some(ia_na) = repr.ia_na else {
++            return false;
++        };
++        let Some(addr) = ia_na.address else {
++            return false;
++        };
++        let config = Config {
++            server,
++            address: Ipv6Cidr::new(addr.address, 128),
++        };
++        let changed = match &self.state {
++            ClientState::Bound(state) => state.config != config,
++            _ => true,
++        };
++
++        // A zero t1 or t2 leaves the choice to the client: half and eight tenths of the
++        // preferred lifetime, rounded down.
++        let t1 = if ia_na.t1 == 0 {
++            addr.preferred_lifetime / 2
++        } else {
++            ia_na.t1
++        };
++        let t2 = if ia_na.t2 == 0 {
++            ((addr.preferred_lifetime as u64) * 8 / 10) as u32
++        } else {
++            ia_na.t2
++        };
++        self.state = ClientState::Bound(BoundState {
++            config,
++            ia_na,
++            send_at: now + Duration::from_secs(t1 as u64),
++            rebind_at: now + Duration::from_secs(t2 as u64),
++            expires_at: now + Duration::from_secs(addr.valid_lifetime as u64),
++            rebinding: false,
++            started_at: None,
++        });
++        if changed {
++            self.config_changed();
++        }
++        true
++    }
++
++    /// Let the lease reach its milestones before anything else looks at it. The lease lives or
++    /// dies on the clock alone, so a Reply or a failed send can neither delay nor undo them.
++    fn advance_lease(&mut self, now: Instant) {
++        if let ClientState::Bound(state) = &mut self.state {
++            if now >= state.expires_at {
++                self.restart(now);
++            } else if !state.rebinding && now >= state.rebind_at {
++                state.rebinding = true;
++                state.started_at = None;
++                state.send_at = now;
++            }
++        }
++    }
++
++    /// Abandon the exchange in flight and start looking for a server again, reporting the
++    /// loss of any address held.
++    fn restart(&mut self, now: Instant) {
++        if matches!(self.state, ClientState::Bound(_)) {
++            self.config_changed();
++        }
++        self.state = ClientState::Soliciting(SolicitState {
++            started_at: None,
++            retry_at: now,
++        });
++    }
++
++    pub(crate) fn process(
++        &mut self,
++        cx: &mut Context,
++        ip_repr: &Ipv6Repr,
++        repr: &UdpRepr,
++        payload: &[u8],
++    ) {
++        let src_addr = ip_repr.src_addr;
++
++        // This is enforced in interface.rs.
++        assert!(repr.src_port == DHCPV6_SERVER_PORT && repr.dst_port == DHCPV6_CLIENT_PORT);
++
++        let dhcp_packet = match Dhcpv6Packet::new_checked(payload) {
++            Ok(packet) => packet,
++            Err(e) => {
++                net_debug!("DHCPv6 invalid pkt from {}: {:?}", src_addr, e);
++                return;
++            }
++        };
++        let dhcp_repr = match Dhcpv6Repr::parse(&dhcp_packet) {
++            Ok(repr) => repr,
++            Err(e) => {
++                net_debug!("DHCPv6 error parsing pkt from {}: {:?}", src_addr, e);
++                return;
++            }
++        };
++
++        // A message that is not an answer to the exchange in flight is not ours.
++        if dhcp_repr.transaction_id != self.transaction_id {
++            return;
++        }
++        let client_id = self.client_id(cx);
++        match dhcp_repr.client_id {
++            Some(duid) if duid.as_bytes() == &client_id[..] => {}
++            _ => return,
++        }
++        let Some(server_id) = dhcp_repr.server_id else {
++            return;
++        };
++        let mut identifier = DuidBytes::new();
++        if identifier.extend_from_slice(server_id.as_bytes()).is_err() {
++            return;
++        }
++
++        let now = cx.now();
++        self.advance_lease(now);
++
++        match (&mut self.state, dhcp_repr.message_type) {
++            (ClientState::Soliciting(state), Dhcpv6MessageType::Advertise) => {
++                // Until a Solicit has gone out there is no exchange for this to answer.
++                if state.started_at.is_none() {
++                    return;
++                }
++                // A server that reports a failure, for the message or for the
++                // association, has nothing to offer.
++                if Self::refuses(dhcp_repr.status) {
++                    return;
++                }
++                let Some(ia_na) = dhcp_repr.ia_na else {
++                    return;
++                };
++                if Self::refuses(ia_na.status) || ia_na.address.is_none() {
++                    return;
++                }
++                // The first server that counts is the one asked.
++                self.state = ClientState::Requesting(RequestState {
++                    started_at: None,
++                    retry_at: now,
++                    candidate: Candidate { identifier, ia_na },
++                });
++            }
++            (ClientState::Requesting(state), Dhcpv6MessageType::Reply) => {
++                if state.started_at.is_none() {
++                    return;
++                }
++                if Self::refuses(dhcp_repr.status) {
++                    self.restart(now);
++                    return;
++                }
++                let refused = dhcp_repr
++                    .ia_na
++                    .map(|ia_na| Self::refuses(ia_na.status))
++                    .unwrap_or(true);
++                if refused {
++                    self.restart(now);
++                    return;
++                }
++                let server = ServerInfo {
++                    address: src_addr,
++                    identifier,
++                };
++                if !self.bind(now, server, &dhcp_repr) {
++                    self.restart(now);
++                }
++            }
++            (ClientState::Bound(state), Dhcpv6MessageType::Reply) => {
++                // Between acquisition and the first Renew nothing is in flight to answer.
++                if state.started_at.is_none() {
++                    return;
++                }
++                if Self::refuses(dhcp_repr.status) {
++                    self.restart(now);
++                    return;
++                }
++                let refused = dhcp_repr
++                    .ia_na
++                    .map(|ia_na| Self::refuses(ia_na.status))
++                    .unwrap_or(true);
++                if refused {
++                    self.restart(now);
++                    return;
++                }
++                let server = ServerInfo {
++                    address: src_addr,
++                    identifier,
++                };
++                if !self.bind(now, server, &dhcp_repr) {
++                    self.restart(now);
++                }
++            }
++            _ => {}
++        }
++    }
++
++    /// Record that the configuration changed, so the next `poll` yields an event and any
++    /// registered waker is woken.
++    fn config_changed(&mut self) {
++        self.config_changed = true;
++        #[cfg(feature = "async")]
++        self.waker.wake();
++    }
++
++    pub(crate) fn dispatch<F, E>(&mut self, cx: &mut Context, emit: F) -> Result<(), E>
++    where
++        F: FnOnce(&mut Context, (Ipv6Repr, UdpRepr, Dhcpv6Repr<'_>)) -> Result<(), E>,
++    {
++        let now = cx.now();
++        let client_id = self.client_id(cx);
++        self.advance_lease(now);
++
++        let udp_repr = UdpRepr {
++            src_port: DHCPV6_CLIENT_PORT,
++            dst_port: DHCPV6_SERVER_PORT,
++        };
++
++        // A client always sends from its link-local address, whatever else the interface holds.
++        let Some(src_addr) = cx.link_local_ipv6_address() else {
++            net_debug!("DHCPv6 no link-local address to send from");
++            return Ok(());
++        };
++
++        let mut ipv6_repr = Ipv6Repr {
++            src_addr,
++            dst_addr: DHCPV6_ALL_SERVERS,
++            next_header: IpProtocol::Udp,
++            payload_len: 0,
++            hop_limit: 64,
++        };
++
++        match &mut self.state {
++            ClientState::Soliciting(state) => {
++                if now < state.retry_at {
++                    return Ok(());
++                }
++                let started_at = state.started_at.unwrap_or(now);
++                let transaction_id = if state.started_at.is_none() {
++                    Self::random_transaction_id(cx)
++                } else {
++                    self.transaction_id
++                };
++                let dhcp_repr = Dhcpv6Repr {
++                    message_type: Dhcpv6MessageType::Solicit,
++                    transaction_id,
++                    client_id: Duid::from_bytes(&client_id).ok(),
++                    server_id: None,
++                    ia_na: Some(Dhcpv6IaNa {
++                        iaid: IAID,
++                        t1: 0,
++                        t2: 0,
++                        address: None,
++                        status: None,
++                    }),
++                    elapsed_time: Self::elapsed_time(started_at, now),
++                    status: None,
++                };
++                net_debug!("DHCPv6 send SOLICIT to {}: {:?}", ipv6_repr.dst_addr, dhcp_repr);
++                ipv6_repr.payload_len = UDP_HEADER_LEN + dhcp_repr.buffer_len();
++                emit(cx, (ipv6_repr, udp_repr, dhcp_repr))?;
++
++                state.started_at = Some(started_at);
++                state.retry_at = now + RETRANSMIT_INTERVAL;
++                self.transaction_id = transaction_id;
++                Ok(())
++            }
++            ClientState::Requesting(state) => {
++                if now < state.retry_at {
++                    return Ok(());
++                }
++                let started_at = state.started_at.unwrap_or(now);
++                let transaction_id = if state.started_at.is_none() {
++                    Self::random_transaction_id(cx)
++                } else {
++                    self.transaction_id
++                };
++                let server_id = Duid::from_bytes(&state.candidate.identifier).ok();
++                let address = state.candidate.ia_na.address;
++                let dhcp_repr = Dhcpv6Repr {
++                    message_type: Dhcpv6MessageType::Request,
++                    transaction_id,
++                    client_id: Duid::from_bytes(&client_id).ok(),
++                    server_id,
++                    ia_na: Some(Dhcpv6IaNa {
++                        iaid: IAID,
++                        t1: 0,
++                        t2: 0,
++                        address,
++                        status: None,
++                    }),
++                    elapsed_time: Self::elapsed_time(started_at, now),
++                    status: None,
++                };
++                net_debug!("DHCPv6 send REQUEST to {}: {:?}", ipv6_repr.dst_addr, dhcp_repr);
++                ipv6_repr.payload_len = UDP_HEADER_LEN + dhcp_repr.buffer_len();
++                emit(cx, (ipv6_repr, udp_repr, dhcp_repr))?;
++
++                state.started_at = Some(started_at);
++                state.retry_at = now + RETRANSMIT_INTERVAL;
++                self.transaction_id = transaction_id;
++                Ok(())
++            }
++            ClientState::Bound(state) => {
++                if now < state.send_at {
++                    return Ok(());
++                }
++                let started_at = state.started_at.unwrap_or(now);
++                let transaction_id = if state.started_at.is_none() {
++                    Self::random_transaction_id(cx)
++                } else {
++                    self.transaction_id
++                };
++                // A Rebind is addressed to any server, so it names none.
++                let (message_type, server_id) = if state.rebinding {
++                    (Dhcpv6MessageType::Rebind, None)
++                } else {
++                    (
++                        Dhcpv6MessageType::Renew,
++                        Duid::from_bytes(&state.config.server.identifier).ok(),
++                    )
++                };
++                let dhcp_repr = Dhcpv6Repr {
++                    message_type,
++                    transaction_id,
++                    client_id: Duid::from_bytes(&client_id).ok(),
++                    server_id,
++                    ia_na: Some(Dhcpv6IaNa {
++                        iaid: IAID,
++                        t1: 0,
++                        t2: 0,
++                        address: state.ia_na.address,
++                        status: None,
++                    }),
++                    elapsed_time: Self::elapsed_time(started_at, now),
++                    status: None,
++                };
++                net_debug!("DHCPv6 send {:?} to {}: {:?}", message_type, ipv6_repr.dst_addr, dhcp_repr);
++                ipv6_repr.payload_len = UDP_HEADER_LEN + dhcp_repr.buffer_len();
++                emit(cx, (ipv6_repr, udp_repr, dhcp_repr))?;
++
++                state.started_at = Some(started_at);
++                // Retransmit halfway to the deadline, but never sooner than the floor.
++                let deadline = if state.rebinding {
++                    state.expires_at
++                } else {
++                    state.rebind_at
++                };
++                state.send_at = now + ((deadline - now) / 2).max(MIN_REFRESH_INTERVAL);
++                self.transaction_id = transaction_id;
++                Ok(())
++            }
++        }
++    }
++
++    #[cfg(not(test))]
++    fn random_transaction_id(cx: &mut Context) -> u32 {
++        cx.rand().rand_u32() & 0x00ff_ffff
++    }
++
++    #[cfg(test)]
++    fn random_transaction_id(_cx: &mut Context) -> u32 {
++        0x00123456
++    }
++
++    /// Reset the socket, forgetting any configuration and starting over.
++    pub fn reset(&mut self) {
++        net_trace!("DHCPv6 reset");
++        if matches!(self.state, ClientState::Bound(_)) {
++            self.config_changed();
++        }
++        self.state = ClientState::Soliciting(SolicitState {
++            started_at: None,
++            retry_at: Instant::from_millis(0),
++        });
++    }
++
++    /// Report the configuration, if it changed since the last call.
++    pub fn poll(&mut self) -> Option<Event> {
++        if !self.config_changed {
++            None
++        } else if let ClientState::Bound(state) = &self.state {
++            self.config_changed = false;
++            Some(Event::Configured(state.config.clone()))
++        } else {
++            self.config_changed = false;
++            Some(Event::Deconfigured)
++        }
++    }
++
++    /// Register a waker for configuration changes.
++    #[cfg(feature = "async")]
++    pub fn register_waker(&mut self, waker: &Waker) {
++        self.waker.register(waker)
++    }
++}
+diff --git a/src/socket/mod.rs b/src/socket/mod.rs
+index c05acc3..ac876cf 100644
+--- a/src/socket/mod.rs
++++ b/src/socket/mod.rs
+@@ -16,6 +16,8 @@ use crate::time::Instant;
+ 
+ #[cfg(feature = "socket-dhcpv4")]
+ pub mod dhcpv4;
++#[cfg(feature = "socket-dhcpv6")]
++pub mod dhcpv6;
+ #[cfg(feature = "socket-dns")]
+ pub mod dns;
+ #[cfg(feature = "socket-icmp")]
+@@ -68,6 +70,8 @@ pub enum Socket<'a> {
+     Tcp(tcp::Socket<'a>),
+     #[cfg(feature = "socket-dhcpv4")]
+     Dhcpv4(dhcpv4::Socket<'a>),
++    #[cfg(feature = "socket-dhcpv6")]
++    Dhcpv6(dhcpv6::Socket),
+     #[cfg(feature = "socket-dns")]
+     Dns(dns::Socket<'a>),
+ }
+@@ -85,6 +89,8 @@ impl<'a> Socket<'a> {
+             Socket::Tcp(s) => s.poll_at(cx),
+             #[cfg(feature = "socket-dhcpv4")]
+             Socket::Dhcpv4(s) => s.poll_at(cx),
++            #[cfg(feature = "socket-dhcpv6")]
++            Socket::Dhcpv6(s) => s.poll_at(cx),
+             #[cfg(feature = "socket-dns")]
+             Socket::Dns(s) => s.poll_at(cx),
+         }
+@@ -161,5 +167,7 @@ from_socket!(udp::Socket<'a>, Udp);
+ from_socket!(tcp::Socket<'a>, Tcp);
+ #[cfg(feature = "socket-dhcpv4")]
+ from_socket!(dhcpv4::Socket<'a>, Dhcpv4);
++#[cfg(feature = "socket-dhcpv6")]
++from_socket!(dhcpv6::Socket, Dhcpv6);
+ #[cfg(feature = "socket-dns")]
+ from_socket!(dns::Socket<'a>, Dns);
+diff --git a/src/wire/dhcpv6.rs b/src/wire/dhcpv6.rs
+new file mode 100644
+index 0000000..12dcb58
+--- /dev/null
++++ b/src/wire/dhcpv6.rs
+@@ -0,0 +1,450 @@
++// See https://tools.ietf.org/html/rfc8415 for the DHCPv6 specification.
++
++use byteorder::{ByteOrder, NetworkEndian};
++use heapless::Vec;
++
++use super::{Error, Result};
++#[cfg(feature = "medium-ethernet")]
++use crate::wire::EthernetAddress;
++use crate::wire::Ipv6Address;
++
++pub const SERVER_PORT: u16 = 547;
++pub const CLIENT_PORT: u16 = 546;
++
++/// The multicast group every DHCPv6 server and relay agent on the link belongs to.
++pub const ALL_DHCP_RELAY_AGENTS_AND_SERVERS: Ipv6Address =
++    Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 0x1, 0x2);
++
++/// The largest DUID this implementation stores or emits.
++pub const MAX_DUID_SIZE: usize = 20;
++
++const HEADER_LEN: usize = 4;
++
++const HARDWARE_TYPE_ETHERNET: u16 = 1;
++const DUID_TYPE_LINK_LAYER: u16 = 3;
++
++mod option {
++    pub const CLIENT_ID: u16 = 1;
++    pub const SERVER_ID: u16 = 2;
++    pub const IA_NA: u16 = 3;
++    pub const IA_ADDR: u16 = 5;
++    pub const ELAPSED_TIME: u16 = 8;
++    pub const STATUS_CODE: u16 = 13;
++}
++
++enum_with_unknown! {
++    /// The message types a DHCPv6 client exchanges with a server.
++    pub enum MessageType(u8) {
++        Solicit = 1,
++        Advertise = 2,
++        Request = 3,
++        Renew = 5,
++        Rebind = 6,
++        Reply = 7,
++    }
++}
++
++enum_with_unknown! {
++    /// The status a server reports for a message or for an identity association.
++    pub enum StatusCode(u16) {
++        Success = 0,
++        UnspecFail = 1,
++        NoAddrsAvail = 2,
++        NoBinding = 3,
++        NotOnLink = 4,
++        UseMulticast = 5,
++    }
++}
++
++/// A DHCP unique identifier, carried verbatim between messages.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub struct Duid<'a> {
++    bytes: &'a [u8],
++}
++
++impl<'a> Duid<'a> {
++    /// Borrow an identifier from its wire encoding.
++    pub fn from_bytes(bytes: &'a [u8]) -> Result<Duid<'a>> {
++        if bytes.is_empty() || bytes.len() > MAX_DUID_SIZE {
++            return Err(Error);
++        }
++        Ok(Duid { bytes })
++    }
++
++    /// The wire encoding of this identifier.
++    pub const fn as_bytes(&self) -> &'a [u8] {
++        self.bytes
++    }
++
++    /// The length of the wire encoding.
++    pub const fn len(&self) -> usize {
++        self.bytes.len()
++    }
++
++    /// Whether the wire encoding is empty, which a valid identifier never is.
++    pub const fn is_empty(&self) -> bool {
++        self.bytes.is_empty()
++    }
++}
++
++/// Build the link-layer identifier (DUID-LL) for an Ethernet address.
++#[cfg(feature = "medium-ethernet")]
++pub fn link_layer_duid(hardware_address: EthernetAddress) -> Vec<u8, MAX_DUID_SIZE> {
++    let mut bytes = Vec::new();
++    let _ = bytes.extend_from_slice(&DUID_TYPE_LINK_LAYER.to_be_bytes());
++    let _ = bytes.extend_from_slice(&HARDWARE_TYPE_ETHERNET.to_be_bytes());
++    let _ = bytes.extend_from_slice(hardware_address.as_bytes());
++    bytes
++}
++
++/// An address offered inside an identity association.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub struct IaAddr {
++    pub address: Ipv6Address,
++    pub preferred_lifetime: u32,
++    pub valid_lifetime: u32,
++}
++
++impl IaAddr {
++    const LEN: usize = 24;
++}
++
++/// An identity association for non-temporary addresses.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub struct IaNa {
++    pub iaid: u32,
++    pub t1: u32,
++    pub t2: u32,
++    pub address: Option<IaAddr>,
++    pub status: Option<StatusCode>,
++}
++
++impl IaNa {
++    const HEADER_LEN: usize = 12;
++
++    fn body_len(&self) -> usize {
++        let mut len = Self::HEADER_LEN;
++        if self.address.is_some() {
++            len += 4 + IaAddr::LEN;
++        }
++        if self.status.is_some() {
++            len += 4 + 2;
++        }
++        len
++    }
++
++    fn parse(body: &[u8]) -> Result<IaNa> {
++        if body.len() < Self::HEADER_LEN {
++            return Err(Error);
++        }
++        let mut ia_na = IaNa {
++            iaid: NetworkEndian::read_u32(&body[0..4]),
++            t1: NetworkEndian::read_u32(&body[4..8]),
++            t2: NetworkEndian::read_u32(&body[8..12]),
++            address: None,
++            status: None,
++        };
++        for (code, data) in OptionIter::new(&body[Self::HEADER_LEN..]) {
++            match code {
++                option::IA_ADDR => {
++                    if data.len() < IaAddr::LEN {
++                        return Err(Error);
++                    }
++                    let octets: [u8; 16] = data[0..16].try_into().map_err(|_| Error)?;
++                    let addr = IaAddr {
++                        address: Ipv6Address::from_octets(octets),
++                        preferred_lifetime: NetworkEndian::read_u32(&data[16..20]),
++                        valid_lifetime: NetworkEndian::read_u32(&data[20..24]),
++                    };
++                    if ia_na.address.is_none() {
++                        ia_na.address = Some(addr);
++                    }
++                }
++                option::STATUS_CODE => {
++                    if data.len() < 2 {
++                        return Err(Error);
++                    }
++                    ia_na.status = Some(StatusCode::from(NetworkEndian::read_u16(&data[0..2])));
++                }
++                _ => {}
++            }
++        }
++        Ok(ia_na)
++    }
++
++    fn emit(&self, body: &mut [u8]) -> Result<()> {
++        if body.len() < self.body_len() {
++            return Err(Error);
++        }
++        NetworkEndian::write_u32(&mut body[0..4], self.iaid);
++        NetworkEndian::write_u32(&mut body[4..8], self.t1);
++        NetworkEndian::write_u32(&mut body[8..12], self.t2);
++        let mut at = Self::HEADER_LEN;
++        if let Some(addr) = self.address {
++            NetworkEndian::write_u16(&mut body[at..at + 2], option::IA_ADDR);
++            NetworkEndian::write_u16(&mut body[at + 2..at + 4], IaAddr::LEN as u16);
++            body[at + 4..at + 20].copy_from_slice(&addr.address.octets());
++            NetworkEndian::write_u32(&mut body[at + 20..at + 24], addr.preferred_lifetime);
++            NetworkEndian::write_u32(&mut body[at + 24..at + 28], addr.valid_lifetime);
++            at += 4 + IaAddr::LEN;
++        }
++        if let Some(status) = self.status {
++            NetworkEndian::write_u16(&mut body[at..at + 2], option::STATUS_CODE);
++            NetworkEndian::write_u16(&mut body[at + 2..at + 4], 2);
++            NetworkEndian::write_u16(&mut body[at + 4..at + 6], status.into());
++        }
++        Ok(())
++    }
++}
++
++/// Walks the `code`/`length`/`value` triples of an option area.
++struct OptionIter<'a> {
++    buffer: &'a [u8],
++}
++
++impl<'a> OptionIter<'a> {
++    fn new(buffer: &'a [u8]) -> OptionIter<'a> {
++        OptionIter { buffer }
++    }
++}
++
++impl<'a> Iterator for OptionIter<'a> {
++    type Item = (u16, &'a [u8]);
++
++    fn next(&mut self) -> Option<(u16, &'a [u8])> {
++        if self.buffer.len() < 4 {
++            self.buffer = &[];
++            return None;
++        }
++        let code = NetworkEndian::read_u16(&self.buffer[0..2]);
++        let len = NetworkEndian::read_u16(&self.buffer[2..4]) as usize;
++        if self.buffer.len() < 4 + len {
++            self.buffer = &[];
++            return None;
++        }
++        let data = &self.buffer[4..4 + len];
++        self.buffer = &self.buffer[4 + len..];
++        Some((code, data))
++    }
++}
++
++/// A read/write wrapper around a DHCPv6 message.
++#[derive(Debug, PartialEq, Eq, Clone)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub struct Packet<T: AsRef<[u8]>> {
++    buffer: T,
++}
++
++impl<T: AsRef<[u8]>> Packet<T> {
++    /// Imbue a raw octet buffer with DHCPv6 message structure.
++    pub const fn new_unchecked(buffer: T) -> Packet<T> {
++        Packet { buffer }
++    }
++
++    /// Shorthand for a combination of [new_unchecked] and [check_len].
++    ///
++    /// [new_unchecked]: #method.new_unchecked
++    /// [check_len]: #method.check_len
++    pub fn new_checked(buffer: T) -> Result<Packet<T>> {
++        let packet = Self::new_unchecked(buffer);
++        packet.check_len()?;
++        Ok(packet)
++    }
++
++    /// Ensure that no accessor method will panic if called.
++    pub fn check_len(&self) -> Result<()> {
++        if self.buffer.as_ref().len() < HEADER_LEN {
++            Err(Error)
++        } else {
++            Ok(())
++        }
++    }
++
++    /// Consume the packet, returning the underlying buffer.
++    pub fn into_inner(self) -> T {
++        self.buffer
++    }
++
++    /// Return the message type.
++    pub fn message_type(&self) -> MessageType {
++        MessageType::from(self.buffer.as_ref()[0])
++    }
++
++    /// Return the transaction identifier, which occupies the low three octets.
++    pub fn transaction_id(&self) -> u32 {
++        let data = self.buffer.as_ref();
++        (data[1] as u32) << 16 | (data[2] as u32) << 8 | (data[3] as u32)
++    }
++}
++
++impl<'a, T: AsRef<[u8]> + ?Sized> Packet<&'a T> {
++    /// Return a pointer to the option area.
++    pub fn options(&self) -> &'a [u8] {
++        &self.buffer.as_ref()[HEADER_LEN..]
++    }
++}
++
++impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
++    /// Set the message type.
++    pub fn set_message_type(&mut self, value: MessageType) {
++        self.buffer.as_mut()[0] = value.into();
++    }
++
++    /// Set the transaction identifier; only the low three octets are carried.
++    pub fn set_transaction_id(&mut self, value: u32) {
++        let data = self.buffer.as_mut();
++        data[1] = (value >> 16) as u8;
++        data[2] = (value >> 8) as u8;
++        data[3] = value as u8;
++    }
++
++    /// Return a mutable pointer to the option area.
++    pub fn options_mut(&mut self) -> &mut [u8] {
++        &mut self.buffer.as_mut()[HEADER_LEN..]
++    }
++}
++
++/// A high-level representation of a DHCPv6 message.
++#[derive(Debug, PartialEq, Eq, Clone)]
++#[cfg_attr(feature = "defmt", derive(defmt::Format))]
++pub struct Repr<'a> {
++    pub message_type: MessageType,
++    /// Identifies one exchange; every retransmission repeats it.
++    pub transaction_id: u32,
++    /// The client's identifier, present in every message a client sends.
++    pub client_id: Option<Duid<'a>>,
++    /// The server's identifier.
++    pub server_id: Option<Duid<'a>>,
++    /// The identity association carrying the address.
++    pub ia_na: Option<IaNa>,
++    /// Hundredths of a second since the first message of the current exchange, carried only
++    /// by the messages a client sends.
++    pub elapsed_time: u16,
++    /// The status of the message as a whole.
++    pub status: Option<StatusCode>,
++}
++
++impl<'a> Repr<'a> {
++    /// Whether this message carries an elapsed time, which only a client sends.
++    fn carries_elapsed_time(&self) -> bool {
++        matches!(
++            self.message_type,
++            MessageType::Solicit | MessageType::Request | MessageType::Renew | MessageType::Rebind
++        )
++    }
++
++    /// Return the length of a message that will be emitted from this representation.
++    pub fn buffer_len(&self) -> usize {
++        let mut len = HEADER_LEN;
++        if let Some(duid) = self.client_id {
++            len += 4 + duid.len();
++        }
++        if let Some(duid) = self.server_id {
++            len += 4 + duid.len();
++        }
++        if let Some(ia_na) = self.ia_na {
++            len += 4 + ia_na.body_len();
++        }
++        if self.carries_elapsed_time() {
++            len += 4 + 2;
++        }
++        if self.status.is_some() {
++            len += 4 + 2;
++        }
++        len
++    }
++
++    /// Parse a DHCPv6 message and return a high-level representation.
++    pub fn parse<T>(packet: &Packet<&'a T>) -> Result<Self>
++    where
++        T: AsRef<[u8]> + ?Sized,
++    {
++        packet.check_len()?;
++
++        let mut repr = Repr {
++            message_type: packet.message_type(),
++            transaction_id: packet.transaction_id(),
++            client_id: None,
++            server_id: None,
++            ia_na: None,
++            elapsed_time: 0,
++            status: None,
++        };
++
++        for (code, data) in OptionIter::new(packet.options()) {
++            match code {
++                option::CLIENT_ID => repr.client_id = Some(Duid::from_bytes(data)?),
++                option::SERVER_ID => repr.server_id = Some(Duid::from_bytes(data)?),
++                option::IA_NA => repr.ia_na = Some(IaNa::parse(data)?),
++                option::ELAPSED_TIME => {
++                    if data.len() < 2 {
++                        return Err(Error);
++                    }
++                    repr.elapsed_time = NetworkEndian::read_u16(&data[0..2]);
++                }
++                option::STATUS_CODE => {
++                    if data.len() < 2 {
++                        return Err(Error);
++                    }
++                    repr.status = Some(StatusCode::from(NetworkEndian::read_u16(&data[0..2])));
++                }
++                _ => {}
++            }
++        }
++
++        Ok(repr)
++    }
++
++    /// Emit a high-level representation into a DHCPv6 message.
++    pub fn emit<T>(&self, packet: &mut Packet<&mut T>) -> Result<()>
++    where
++        T: AsRef<[u8]> + AsMut<[u8]> + ?Sized,
++    {
++        if packet.buffer.as_ref().len() < self.buffer_len() {
++            return Err(Error);
++        }
++        packet.set_message_type(self.message_type);
++        packet.set_transaction_id(self.transaction_id);
++
++        let options = packet.options_mut();
++        let mut at = 0;
++
++        let write_header = |options: &mut [u8], at: &mut usize, code: u16, len: usize| {
++            NetworkEndian::write_u16(&mut options[*at..*at + 2], code);
++            NetworkEndian::write_u16(&mut options[*at + 2..*at + 4], len as u16);
++            *at += 4;
++        };
++
++        // Options are emitted in ascending code order.
++        if let Some(duid) = self.client_id {
++            write_header(options, &mut at, option::CLIENT_ID, duid.len());
++            options[at..at + duid.len()].copy_from_slice(duid.as_bytes());
++            at += duid.len();
++        }
++        if let Some(duid) = self.server_id {
++            write_header(options, &mut at, option::SERVER_ID, duid.len());
++            options[at..at + duid.len()].copy_from_slice(duid.as_bytes());
++            at += duid.len();
++        }
++        if let Some(ia_na) = self.ia_na {
++            let len = ia_na.body_len();
++            write_header(options, &mut at, option::IA_NA, len);
++            ia_na.emit(&mut options[at..at + len])?;
++            at += len;
++        }
++        if self.carries_elapsed_time() {
++            write_header(options, &mut at, option::ELAPSED_TIME, 2);
++            NetworkEndian::write_u16(&mut options[at..at + 2], self.elapsed_time);
++            at += 2;
++        }
++        if let Some(status) = self.status {
++            write_header(options, &mut at, option::STATUS_CODE, 2);
++            NetworkEndian::write_u16(&mut options[at..at + 2], status.into());
++        }
++
++        Ok(())
++    }
++}
+diff --git a/src/wire/mod.rs b/src/wire/mod.rs
+index 3723719..cd7e609 100644
+--- a/src/wire/mod.rs
++++ b/src/wire/mod.rs
+@@ -81,6 +81,8 @@ pub mod pretty_print;
+ mod arp;
+ #[cfg(feature = "proto-dhcpv4")]
+ pub(crate) mod dhcpv4;
++#[cfg(feature = "proto-dhcpv6")]
++pub(crate) mod dhcpv6;
+ #[cfg(feature = "proto-dns")]
+ pub(crate) mod dns;
+ #[cfg(feature = "medium-ethernet")]
+@@ -284,6 +286,17 @@ pub use self::dhcpv4::{
+     OpCode as DhcpOpCode, Packet as DhcpPacket, Repr as DhcpRepr, SERVER_PORT as DHCP_SERVER_PORT,
+ };
+ 
++#[cfg(feature = "proto-dhcpv6")]
++pub use self::dhcpv6::{
++    ALL_DHCP_RELAY_AGENTS_AND_SERVERS as DHCPV6_ALL_SERVERS, CLIENT_PORT as DHCPV6_CLIENT_PORT,
++    Duid, IaAddr as Dhcpv6IaAddr, IaNa as Dhcpv6IaNa,
++    MAX_DUID_SIZE,
++    MessageType as Dhcpv6MessageType, Packet as Dhcpv6Packet, Repr as Dhcpv6Repr,
++    SERVER_PORT as DHCPV6_SERVER_PORT, StatusCode as Dhcpv6StatusCode,
++};
++#[cfg(all(feature = "proto-dhcpv6", feature = "medium-ethernet"))]
++pub use self::dhcpv6::link_layer_duid;
++
+ #[cfg(feature = "proto-dns")]
+ pub use self::dns::{
+     Flags as DnsFlags, Opcode as DnsOpcode, Packet as DnsPacket, Question as DnsQuestion,

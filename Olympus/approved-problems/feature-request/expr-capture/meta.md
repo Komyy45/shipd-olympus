@@ -1,0 +1,9 @@
+# Add regex capture group extraction and pattern-based replacement
+
+The expression language has no way to extract named or positional regex capture groups or to do regex-based find-and-replace. Three builtins fill this gap: capture, captureAll, and replacePattern. All three return nil when text is nil. Constant string patterns that are syntactically invalid regular expressions fail at compile time; patterns supplied through variables that are invalid error at runtime.
+
+capture takes text and a pattern and returns a string-keyed map of the first match's groups, nil when nothing matches. Named groups are keyed by name, unnamed groups by their one-based position as a string. captureAll returns an array of such group maps for every match, an empty array when nothing matches. It also accepts an optional closure as a third argument where the hash variable binds to each match's group map and the result array collects each closure evaluation instead of raw maps.
+
+replacePattern takes text, a pattern, and either a string template or a closure, plus an optional integer limit. String templates support $1, ${1}, and ${name} back-references, with $$ producing a literal dollar sign. When the third argument is a closure, the hash variable binds to the match's group map and the closure must produce a string; a non-string return type is rejected at compile time. The limit controls how many replacements occur: zero means no replacements, and omitting the limit replaces all. When no match is found replacePattern returns the original text.
+
+Outside closure contexts the group maps contain only the explicit capture groups with no extra keys. Inside closure contexts for both captureAll and replacePattern, the hash variable's map additionally includes a key "0" with the full matched text and a key "_index" with the zero-based integer match counter.

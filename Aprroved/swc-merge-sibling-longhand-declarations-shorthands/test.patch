@@ -1,0 +1,1133 @@
+diff --git a/crates/swc_css_minifier/Cargo.toml b/crates/swc_css_minifier/Cargo.toml
+--- a/crates/swc_css_minifier/Cargo.toml
++++ b/crates/swc_css_minifier/Cargo.toml
+@@ -18,12 +18,13 @@ serde      = { workspace = true }
+ 
+ swc_atoms     = { version = "9.0.3", path = "../swc_atoms" }
+ swc_common    = { version = "23.0.2", path = "../swc_common" }
+ swc_css_ast   = { version = "23.0.0", path = "../swc_css_ast" }
+ swc_css_utils = { version = "23.0.0", path = "../swc_css_utils/" }
+ swc_css_visit = { version = "23.0.0", path = "../swc_css_visit" }
+ 
+ [dev-dependencies]
++serde_json = { workspace = true }
+ 
+ swc_css_codegen = { version = "23.0.0", path = "../swc_css_codegen" }
+ swc_css_parser  = { version = "23.0.0", path = "../swc_css_parser" }
+ testing         = { version = "24.0.1", path = "../testing" }
+diff --git a/crates/swc_css_minifier/tests/merge_longhand_ca1f67.rs b/crates/swc_css_minifier/tests/merge_longhand_ca1f67.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_css_minifier/tests/merge_longhand_ca1f67.rs
+@@ -0,0 +1,830 @@
++use swc_common::{sync::Lrc, FileName, SourceMap};
++use swc_css_ast::Stylesheet;
++use swc_css_codegen::{
++    writer::basic::{BasicCssWriter, BasicCssWriterConfig},
++    CodeGenerator, CodegenConfig, Emit,
++};
++use swc_css_minifier::{minify, options::MinifyOptions};
++use swc_css_parser::parse_file;
++
++fn minify_with(input: &str, options_json: &str) -> String {
++    let options: MinifyOptions =
++        serde_json::from_str(options_json).expect("failed to parse minifier options");
++
++    let cm: Lrc<SourceMap> = Default::default();
++    let fm = cm.new_source_file(Lrc::new(FileName::Anon), input.to_string());
++
++    let mut errors = Vec::new();
++    let mut stylesheet: Stylesheet =
++        parse_file(&fm, None, Default::default(), &mut errors).expect("failed to parse css");
++    assert!(errors.is_empty(), "unexpected parse errors: {errors:?}");
++
++    minify(&mut stylesheet, options);
++
++    let mut css = String::new();
++    {
++        let wr = BasicCssWriter::new(&mut css, None, BasicCssWriterConfig::default());
++        let mut gen = CodeGenerator::new(wr, CodegenConfig { minify: true });
++        gen.emit(&stylesheet).unwrap();
++    }
++
++    css
++}
++
++const ON: &str = r#"{"mergeLonghands":true}"#;
++const OFF: &str = "{}";
++
++fn assert_merges(input: &str, expected: &str) {
++    assert_eq!(minify_with(input, ON), expected);
++}
++
++#[test]
++fn smoke_basic_minification() {
++    assert_eq!(minify_with(".a { color: #ff0000 ; }", OFF), ".a{color:red}");
++}
++
++#[test]
++fn smoke_longhands_untouched_by_default() {
++    let input = ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}";
++    assert_eq!(
++        minify_with(input, OFF),
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}"
++    );
++}
++
++#[test]
++fn smoke_unrelated_declaration_preserved() {
++    assert_eq!(
++        minify_with(".a{color:red;padding-top:0}", OFF),
++        ".a{color:red;padding-top:0}"
++    );
++}
++
++#[test]
++fn smoke_existing_shorthand_contraction_preserved() {
++    assert_eq!(
++        minify_with(".a{margin:1px 1px 1px 1px}", OFF),
++        ".a{margin:1px}"
++    );
++}
++
++#[test]
++fn smoke_existing_css_wide_keyword_value_preserved() {
++    assert_eq!(minify_with(".a{margin:initial}", OFF), ".a{margin:0}");
++}
++
++#[test]
++fn smoke_existing_color_minification_preserved() {
++    assert_eq!(
++        minify_with(".a{color:#ff0000;background:#00ff00}", OFF),
++        ".a{color:red;background:#0f0}"
++    );
++}
++
++#[test]
++fn merge_margin_four_distinct() {
++    assert_merges(
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn merge_margin_contracts_to_one() {
++    assert_merges(
++        ".a{margin-top:1px;margin-right:1px;margin-bottom:1px;margin-left:1px}",
++        ".a{margin:1px}",
++    );
++}
++
++#[test]
++fn merge_margin_contracts_to_two() {
++    assert_merges(
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:1px;margin-left:2px}",
++        ".a{margin:1px 2px}",
++    );
++}
++
++#[test]
++fn merge_margin_contracts_to_three() {
++    assert_merges(
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:2px}",
++        ".a{margin:1px 2px 3px}",
++    );
++}
++
++#[test]
++fn merge_padding_four_distinct() {
++    assert_merges(
++        ".a{padding-top:1px;padding-right:2px;padding-bottom:3px;padding-left:4px}",
++        ".a{padding:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn merge_inset_from_physical_offsets() {
++    assert_merges(
++        ".a{top:1px;right:2px;bottom:3px;left:4px}",
++        ".a{inset:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn merge_takes_last_value_of_each_longhand() {
++    assert_merges(
++        ".a{margin-top:9px;margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn merge_border_width_from_sides() {
++    assert_merges(
++        ".a{border-top-width:1px;border-right-width:2px;border-bottom-width:3px;border-left-width:\
++         4px}",
++        ".a{border-width:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn merge_border_shorthand_from_uniform_parts() {
++    assert_merges(
++        ".a{border-width:1px;border-style:solid;border-color:red}",
++        ".a{border:1px solid red}",
++    );
++}
++
++#[test]
++fn merge_border_shorthand_from_all_sides() {
++    assert_merges(
++        ".a{border-top-width:1px;border-right-width:1px;border-bottom-width:1px;border-left-width:\
++         1px;border-top-style:solid;border-right-style:solid;border-bottom-style:solid;\
++         border-left-style:solid;border-top-color:red;border-right-color:red;border-bottom-color:\
++         red;border-left-color:red}",
++        ".a{border:1px solid red}",
++    );
++}
++
++#[test]
++fn merge_border_style_from_sides() {
++    assert_merges(
++        ".a{border-top-style:solid;border-right-style:dashed;border-bottom-style:dotted;\
++         border-left-style:double}",
++        ".a{border-style:solid dashed dotted double}",
++    );
++}
++
++#[test]
++fn merge_border_color_from_sides() {
++    assert_merges(
++        ".a{border-top-color:red;border-right-color:green;border-bottom-color:blue;\
++         border-left-color:yellow}",
++        ".a{border-color:red green blue yellow}",
++    );
++}
++
++#[test]
++fn merge_border_width_contracts_to_two() {
++    assert_merges(
++        ".a{border-top-width:1px;border-right-width:2px;border-bottom-width:1px;border-left-width:\
++         2px}",
++        ".a{border-width:1px 2px}",
++    );
++}
++
++#[test]
++fn merge_border_style_contracts_to_one() {
++    assert_merges(
++        ".a{border-top-style:solid;border-right-style:solid;border-bottom-style:solid;\
++         border-left-style:solid}",
++        ".a{border-style:solid}",
++    );
++}
++
++#[test]
++fn merge_per_side_border_when_box_incomplete() {
++    assert_merges(
++        ".a{border-top-width:1px;border-top-style:solid;border-top-color:red}",
++        ".a{border-top:1px solid red}",
++    );
++}
++
++#[test]
++fn merge_outline() {
++    assert_merges(
++        ".a{outline-width:1px;outline-style:solid;outline-color:red}",
++        ".a{outline:1px solid red}",
++    );
++}
++
++#[test]
++fn merge_column_rule() {
++    assert_merges(
++        ".a{column-rule-width:1px;column-rule-style:solid;column-rule-color:red}",
++        ".a{column-rule:1px solid red}",
++    );
++}
++
++#[test]
++fn merge_border_radius_corners() {
++    assert_merges(
++        ".a{border-top-left-radius:1px;border-top-right-radius:2px;border-bottom-right-radius:3px;\
++         border-bottom-left-radius:4px}",
++        ".a{border-radius:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn merge_border_radius_contracts_to_two() {
++    assert_merges(
++        ".a{border-top-left-radius:1px;border-top-right-radius:2px;border-bottom-right-radius:1px;\
++         border-bottom-left-radius:2px}",
++        ".a{border-radius:1px 2px}",
++    );
++}
++
++#[test]
++fn merge_border_radius_contracts_to_one() {
++    assert_merges(
++        ".a{border-top-left-radius:1px;border-top-right-radius:1px;border-bottom-right-radius:1px;\
++         border-bottom-left-radius:1px}",
++        ".a{border-radius:1px}",
++    );
++}
++
++#[test]
++fn merge_border_radius_elliptical_uniform() {
++    assert_merges(
++        ".a{border-top-left-radius:10px 20px;border-top-right-radius:10px \
++         20px;border-bottom-right-radius:10px 20px;border-bottom-left-radius:10px 20px}",
++        ".a{border-radius:10px/20px}",
++    );
++}
++
++#[test]
++fn merge_border_radius_elliptical_distinct() {
++    assert_merges(
++        ".a{border-top-left-radius:1px 5px;border-top-right-radius:2px \
++         6px;border-bottom-right-radius:3px 7px;border-bottom-left-radius:4px 8px}",
++        ".a{border-radius:1px 2px 3px 4px/5px 6px 7px 8px}",
++    );
++}
++
++#[test]
++fn merge_border_radius_elliptical_partial_corner() {
++    assert_merges(
++        ".a{border-top-left-radius:10px \
++         20px;border-top-right-radius:5px;border-bottom-right-radius:5px;\
++         border-bottom-left-radius:5px}",
++        ".a{border-radius:10px 5px 5px/20px 5px 5px}",
++    );
++}
++
++#[test]
++fn merge_border_radius_equal_axes_stay_single() {
++    assert_merges(
++        ".a{border-top-left-radius:10px 10px;border-top-right-radius:10px \
++         10px;border-bottom-right-radius:10px 10px;border-bottom-left-radius:10px 10px}",
++        ".a{border-radius:10px}",
++    );
++}
++
++#[test]
++fn merge_overflow_pair() {
++    assert_merges(
++        ".a{overflow-x:hidden;overflow-y:scroll}",
++        ".a{overflow:hidden scroll}",
++    );
++}
++
++#[test]
++fn merge_overflow_pair_collapses_when_equal() {
++    assert_merges(
++        ".a{overflow-x:hidden;overflow-y:hidden}",
++        ".a{overflow:hidden}",
++    );
++}
++
++#[test]
++fn merge_gap_pair() {
++    assert_merges(".a{row-gap:10px;column-gap:20px}", ".a{gap:10px 20px}");
++}
++
++#[test]
++fn merge_gap_collapses_when_equal() {
++    assert_merges(".a{row-gap:10px;column-gap:10px}", ".a{gap:10px}");
++}
++
++#[test]
++fn merge_place_items_pair() {
++    assert_merges(
++        ".a{align-items:center;justify-items:start}",
++        ".a{place-items:center start}",
++    );
++}
++
++#[test]
++fn merge_place_items_multi_token_values() {
++    assert_merges(
++        ".a{align-items:safe center;justify-items:start}",
++        ".a{place-items:safe center start}",
++    );
++}
++
++#[test]
++fn merge_place_items_multi_token_collapses_when_equal() {
++    assert_merges(
++        ".a{align-items:safe center;justify-items:safe center}",
++        ".a{place-items:safe center}",
++    );
++}
++
++#[test]
++fn merge_flex_triple() {
++    assert_merges(
++        ".a{flex-grow:1;flex-shrink:2;flex-basis:0%}",
++        ".a{flex:1 2 0%}",
++    );
++}
++
++#[test]
++fn merge_columns_pair() {
++    assert_merges(
++        ".a{column-width:200px;column-count:3}",
++        ".a{columns:200px 3}",
++    );
++}
++
++#[test]
++fn merge_columns_collapses_when_equal() {
++    assert_merges(
++        ".a{column-width:auto;column-count:auto}",
++        ".a{columns:auto}",
++    );
++}
++
++#[test]
++fn merge_margin_block_logical_pair() {
++    assert_merges(
++        ".a{margin-block-start:1px;margin-block-end:2px}",
++        ".a{margin-block:1px 2px}",
++    );
++}
++
++#[test]
++fn merge_inset_inline_collapses_when_equal() {
++    assert_merges(
++        ".a{inset-inline-start:1px;inset-inline-end:1px}",
++        ".a{inset-inline:1px}",
++    );
++}
++
++#[test]
++fn merge_contain_intrinsic_size_pair() {
++    assert_merges(
++        ".a{contain-intrinsic-width:100px;contain-intrinsic-height:200px}",
++        ".a{contain-intrinsic-size:100px 200px}",
++    );
++}
++
++#[test]
++fn merge_grid_column() {
++    assert_merges(
++        ".a{grid-column-start:1;grid-column-end:3}",
++        ".a{grid-column:1/3}",
++    );
++}
++
++#[test]
++fn merge_grid_row() {
++    assert_merges(
++        ".a{grid-row-start:2;grid-row-end:span 3}",
++        ".a{grid-row:2/span 3}",
++    );
++}
++
++#[test]
++fn merge_grid_area() {
++    assert_merges(
++        ".a{grid-row-start:1;grid-column-start:2;grid-row-end:3;grid-column-end:4}",
++        ".a{grid-area:1/2/3/4}",
++    );
++}
++
++#[test]
++fn merge_text_decoration() {
++    assert_merges(
++        ".a{text-decoration-line:underline;text-decoration-style:solid;text-decoration-color:red}",
++        ".a{text-decoration:underline solid red}",
++    );
++}
++
++#[test]
++fn trap_text_decoration_with_thickness_is_not_merged() {
++    assert_merges(
++        ".a{text-decoration-thickness:2px;text-decoration-line:underline;text-decoration-style:\
++         solid;text-decoration-color:red}",
++        ".a{text-decoration-thickness:2px;text-decoration-line:underline;text-decoration-style:\
++         solid;text-decoration-color:red}",
++    );
++}
++
++#[test]
++fn trap_text_decoration_with_skip_ink_is_not_merged() {
++    let input = ".a{text-decoration-skip-ink:none;text-decoration-line:underline;\
++                 text-decoration-style:solid;text-decoration-color:red}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_text_decoration_with_skip_is_not_merged() {
++    let input = ".a{text-decoration-skip:none;text-decoration-line:underline;\
++                 text-decoration-style:solid;text-decoration-color:red}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn off_by_default_leaves_longhands() {
++    assert_eq!(
++        minify_with(
++            ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++            OFF
++        ),
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}"
++    );
++}
++
++#[test]
++fn off_explicit_false_leaves_longhands() {
++    assert_eq!(
++        minify_with(
++            ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++            r#"{"mergeLonghands":false}"#
++        ),
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}"
++    );
++}
++
++#[test]
++fn trap_incomplete_set_is_not_merged() {
++    assert_merges(
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px}",
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px}",
++    );
++}
++
++#[test]
++fn trap_mixed_importance_is_not_merged() {
++    assert_merges(
++        ".a{margin-top:1px!important;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin-top:1px!important;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++    );
++}
++
++#[test]
++fn trap_uniform_importance_is_merged() {
++    assert_merges(
++        ".a{margin-top:1px!important;margin-right:2px!important;margin-bottom:3px!important;\
++         margin-left:4px!important}",
++        ".a{margin:1px 2px 3px 4px!important}",
++    );
++}
++
++#[test]
++fn trap_important_duplicate_beats_later_normal_and_blocks_merge() {
++    assert_merges(
++        ".a{margin-top:1px!important;margin-top:2px;margin-right:2px;margin-bottom:3px;\
++         margin-left:4px}",
++        ".a{margin-top:1px!important;margin-top:2px;margin-right:2px;margin-bottom:3px;\
++         margin-left:4px}",
++    );
++}
++
++#[test]
++fn trap_all_property_blocks_merge() {
++    assert_merges(
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px;all:unset}",
++        ".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px;all:unset}",
++    );
++}
++
++#[test]
++fn trap_all_property_among_longhands_blocks_merge() {
++    assert_merges(
++        ".a{margin-top:1px;all:unset;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin-top:1px;all:unset;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++    );
++}
++
++#[test]
++fn merge_emitted_at_last_longhand_position() {
++    assert_merges(
++        ".a{color:red;margin-top:1px;margin-right:2px;font-size:12px;margin-bottom:3px;\
++         margin-left:4px;z-index:1}",
++        ".a{color:red;font-size:12px;margin:1px 2px 3px 4px;z-index:1}",
++    );
++}
++
++#[test]
++fn trap_intervening_shorthand_blocks_merge() {
++    assert_merges(
++        ".a{margin-top:1px;margin:0;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin-top:1px;margin:0;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++    );
++}
++
++#[test]
++fn trap_dead_shorthand_before_full_set_is_dropped() {
++    assert_merges(
++        ".a{margin:0;margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn trap_var_blocks_merge() {
++    assert_merges(
++        ".a{margin-top:var(--x);margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin-top:var(--x);margin-right:2px;margin-bottom:3px;margin-left:4px}",
++    );
++}
++
++#[test]
++fn trap_mixed_css_wide_keyword_blocks_merge() {
++    assert_merges(
++        ".a{margin-top:inherit;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin-top:inherit;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++    );
++}
++
++#[test]
++fn trap_uniform_css_wide_keyword_merges() {
++    assert_merges(
++        ".a{margin-top:inherit;margin-right:inherit;margin-bottom:inherit;margin-left:inherit}",
++        ".a{margin:inherit}",
++    );
++}
++
++#[test]
++fn trap_uniform_unset_keyword_merges() {
++    assert_merges(
++        ".a{margin-top:unset;margin-right:unset;margin-bottom:unset;margin-left:unset}",
++        ".a{margin:unset}",
++    );
++}
++
++#[test]
++fn trap_uniform_revert_keyword_merges() {
++    assert_merges(
++        ".a{margin-top:revert;margin-right:revert;margin-bottom:revert;margin-left:revert}",
++        ".a{margin:revert}",
++    );
++}
++
++#[test]
++fn trap_uniform_revert_layer_keyword_merges() {
++    assert_merges(
++        ".a{margin-top:revert-layer;margin-right:revert-layer;margin-bottom:revert-layer;\
++         margin-left:revert-layer}",
++        ".a{margin:revert-layer}",
++    );
++}
++
++#[test]
++fn trap_uniform_default_keyword_merges() {
++    assert_merges(
++        ".a{margin-top:default;margin-right:default;margin-bottom:default;margin-left:default}",
++        ".a{margin:default}",
++    );
++}
++
++#[test]
++fn trap_all_before_full_set_is_kept() {
++    assert_merges(
++        ".a{all:unset;margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{all:unset;margin:1px 2px 3px 4px}",
++    );
++}
++
++#[test]
++fn trap_border_with_border_image_is_not_merged() {
++    assert_merges(
++        ".a{border-image:url(x.png);border-width:1px;border-style:solid;border-color:red}",
++        ".a{border-image:url(x.png);border-width:1px;border-style:solid;border-color:red}",
++    );
++}
++
++#[test]
++fn trap_border_with_border_image_longhand_is_not_merged() {
++    let input =
++        ".a{border-image-source:url(x.png);border-width:1px;border-style:solid;border-color:red}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_non_uniform_parts_do_not_form_border() {
++    assert_merges(
++        ".a{border-width:1px 2px 3px 4px;border-style:solid;border-color:red}",
++        ".a{border-width:1px 2px 3px 4px;border-style:solid;border-color:red}",
++    );
++}
++
++#[test]
++fn trap_later_shorthand_wins_blocks_merge() {
++    assert_merges(
++        ".a{padding-top:1px;padding-right:2px;padding-bottom:3px;padding-left:4px;padding:9px}",
++        ".a{padding-top:1px;padding-right:2px;padding-bottom:3px;padding-left:4px;padding:9px}",
++    );
++}
++
++#[test]
++fn trap_uppercase_var_blocks_merge() {
++    assert_merges(
++        ".a{margin-top:VAR(--x);margin-right:2px;margin-bottom:3px;margin-left:4px}",
++        ".a{margin-top:var(--x);margin-right:2px;margin-bottom:3px;margin-left:4px}",
++    );
++}
++
++#[test]
++fn trap_uppercase_foreign_text_decoration_property_is_not_merged() {
++    let input = ".a{TEXT-DECORATION-THICKNESS:1px;text-decoration-line:underline;\
++                 text-decoration-style:solid;text-decoration-color:red}";
++    let output = ".a{text-decoration-thickness:1px;text-decoration-line:underline;\
++                  text-decoration-style:solid;text-decoration-color:red}";
++    assert_merges(input, output);
++}
++
++#[test]
++fn trap_dead_shorthand_before_incomplete_set_is_kept() {
++    let input = ".a{margin:0;margin-top:1px;margin-right:2px;margin-bottom:3px}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_uniform_initial_keyword_collapses_when_unchanged_by_other_passes() {
++    assert_merges(
++        ".a{overflow-x:initial;overflow-y:initial}",
++        ".a{overflow:initial}",
++    );
++}
++
++#[test]
++fn trap_mixed_initial_keyword_and_ordinary_value_blocks_merge() {
++    let input = ".a{overflow-x:initial;overflow-y:auto}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn merge_contain_intrinsic_size_collapses_when_equal() {
++    assert_merges(
++        ".a{contain-intrinsic-width:100px;contain-intrinsic-height:100px}",
++        ".a{contain-intrinsic-size:100px}",
++    );
++}
++
++#[test]
++fn merge_inset_contracts_to_one() {
++    assert_merges(".a{top:1px;right:1px;bottom:1px;left:1px}", ".a{inset:1px}");
++}
++
++#[test]
++fn merge_inset_contracts_to_two() {
++    assert_merges(
++        ".a{top:1px;right:2px;bottom:1px;left:2px}",
++        ".a{inset:1px 2px}",
++    );
++}
++
++#[test]
++fn trap_uniform_importance_on_outline_is_merged() {
++    let input =
++        ".a{outline-width:1px!important;outline-style:solid!important;outline-color:red!important}";
++    assert_merges(input, ".a{outline:1px solid red!important}");
++}
++
++#[test]
++fn merge_transition_single() {
++    let input = ".a{transition-property:opacity;transition-duration:1s;transition-timing-function:\
++                 ease;transition-delay:0s}";
++    assert_merges(input, ".a{transition:opacity 1s ease 0s}");
++}
++
++#[test]
++fn merge_transition_multiple() {
++    let input = ".a{transition-property:opacity,transform;transition-duration:1s,2s;\
++                 transition-timing-function:ease,linear;transition-delay:0s,1s}";
++    assert_merges(
++        input,
++        ".a{transition:opacity 1s ease 0s,transform 2s linear 1s}",
++    );
++}
++
++#[test]
++fn merge_transition_cycles_shorter_lists() {
++    let input = ".a{transition-property:opacity,transform;transition-duration:1s;\
++                 transition-timing-function:ease;transition-delay:0s}";
++    assert_merges(
++        input,
++        ".a{transition:opacity 1s ease 0s,transform 1s ease 0s}",
++    );
++}
++
++#[test]
++fn merge_transition_non_driver_list_longer_than_property() {
++    let input = ".a{transition-property:opacity;transition-duration:1s,2s;\
++                 transition-timing-function:ease;transition-delay:0s}";
++    assert_merges(input, ".a{transition:opacity 1s ease 0s}");
++}
++
++#[test]
++fn merge_animation() {
++    let input = ".a{animation-duration:1s;animation-timing-function:ease;animation-delay:0s;\
++                 animation-iteration-count:infinite;animation-direction:normal;\
++                 animation-fill-mode:none;animation-play-state:running;animation-name:spin}";
++    assert_merges(
++        input,
++        ".a{animation:1s ease 0s infinite normal none running spin}",
++    );
++}
++
++#[test]
++fn merge_animation_multiple_with_cycling() {
++    let input = ".a{animation-duration:1s,2s;animation-timing-function:ease;animation-delay:0s;\
++                 animation-iteration-count:1;animation-direction:normal;animation-fill-mode:none;\
++                 animation-play-state:running;animation-name:spin,fade}";
++    assert_merges(
++        input,
++        ".a{animation:1s ease 0s 1 normal none running spin,2s ease 0s 1 normal none running fade}",
++    );
++}
++
++#[test]
++fn merge_animation_non_driver_list_longer_than_name() {
++    let input = ".a{animation-duration:1s,2s;animation-timing-function:ease;animation-delay:0s;\
++                 animation-iteration-count:1;animation-direction:normal;animation-fill-mode:none;\
++                 animation-play-state:running;animation-name:spin}";
++    assert_merges(input, ".a{animation:1s ease 0s 1 normal none running spin}");
++}
++
++#[test]
++fn trap_important_pre_resetter_shorthand_blocks_merge() {
++    let input =
++        ".a{margin:0!important;margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_intervening_border_blocks_per_side_merge() {
++    let input = ".a{border-top-width:2px;border:1px solid \
++                 red;border-top-style:dashed;border-top-color:blue}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_intervening_border_blocks_box_merge() {
++    let input = ".a{border-top-width:1px;border-right-width:2px;border:1px solid \
++                 red;border-bottom-width:3px;border-left-width:4px}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_intervening_grid_shorthand_blocks_merge() {
++    let input = ".a{grid-row-start:1;grid:none;grid-row-end:3}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_intervening_grid_area_blocks_grid_column_merge() {
++    let input = ".a{grid-column-start:1;grid-area:a;grid-column-end:3}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn merge_overwritten_normal_then_important_folds_as_important() {
++    assert_merges(
++        ".a{margin-top:1px;margin-top:2px!important;margin-right:5px!important;margin-bottom:3px!\
++         important;margin-left:4px!important}",
++        ".a{margin:2px 5px 3px 4px!important}",
++    );
++}
++
++#[test]
++fn trap_important_overridden_by_later_normal_stays_important() {
++    let input = ".a{margin-top:1px!important;margin-top:2px;margin-right:5px;margin-bottom:3px;\
++                 margin-left:4px}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_intervening_border_top_blocks_box_width_merge() {
++    let input = ".a{border-top-width:1px;border-top:2px solid \
++                 red;border-right-width:2px;border-bottom-width:3px;border-left-width:4px}";
++    assert_merges(input, input);
++}
++
++#[test]
++fn trap_intervening_border_width_blocks_per_side_merge() {
++    let input =
++        ".a{border-top-width:1px;border-width:9px;border-top-style:solid;border-top-color:red}";
++    assert_merges(input, input);
++}
+diff --git a/crates/swc_html_minifier/Cargo.toml b/crates/swc_html_minifier/Cargo.toml
+--- a/crates/swc_html_minifier/Cargo.toml
++++ b/crates/swc_html_minifier/Cargo.toml
+@@ -56,15 +56,16 @@ swc_ecma_visit = { version = "25.0.0", path = "../swc_ecma_visit" }
+ swc_html_ast = { version = "23.0.0", path = "../swc_html_ast" }
+ swc_html_codegen = { version = "24.0.0", path = "../swc_html_codegen" }
+ swc_html_parser = { version = "23.0.0", path = "../swc_html_parser" }
+ swc_html_utils = { version = "16.0.0", path = "../swc_html_utils" }
+ swc_html_visit = { version = "23.0.0", path = "../swc_html_visit" }
+ 
+ [dev-dependencies]
+ codspeed-criterion-compat = { workspace = true }
++serde_json                = { workspace = true }
+ 
+ swc_malloc = { version = "1.2.5", path = "../swc_malloc" }
+ testing    = { version = "24.0.1", path = "../testing" }
+ 
+ [[bench]]
+ harness = false
+ name    = "full"
+diff --git a/crates/swc_html_minifier/tests/merge_css_longhands_1371e8.rs b/crates/swc_html_minifier/tests/merge_css_longhands_1371e8.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_html_minifier/tests/merge_css_longhands_1371e8.rs
+@@ -0,0 +1,108 @@
++use swc_common::{sync::Lrc, FileName, SourceMap};
++use swc_html_codegen::{
++    writer::basic::{BasicHtmlWriter, BasicHtmlWriterConfig},
++    CodeGenerator, CodegenConfig, Emit,
++};
++use swc_html_minifier::{
++    minify_document,
++    option::{CssOptions, MinifyOptions},
++};
++use swc_html_parser::parse_file_as_document;
++
++fn minify_html(input: &str, options_json: &str) -> String {
++    let options: MinifyOptions<CssOptions> =
++        serde_json::from_str(options_json).expect("failed to parse html minifier options");
++
++    let cm: Lrc<SourceMap> = Default::default();
++    let fm = cm.new_source_file(Lrc::new(FileName::Anon), input.to_string());
++
++    let mut errors = Vec::new();
++    let mut document =
++        parse_file_as_document(&fm, Default::default(), &mut errors).expect("failed to parse html");
++
++    minify_document(&mut document, &options);
++
++    let mut html = String::new();
++    {
++        let wr = BasicHtmlWriter::new(&mut html, None, BasicHtmlWriterConfig::default());
++        let mut gen = CodeGenerator::new(
++            wr,
++            CodegenConfig {
++                scripting_enabled: false,
++                minify: true,
++                ..Default::default()
++            },
++        );
++        gen.emit(&document).unwrap();
++    }
++
++    html
++}
++
++const ON: &str = r#"{"mergeCssLonghands":true}"#;
++const OFF: &str = "{}";
++
++#[test]
++fn smoke_style_longhands_untouched_by_default() {
++    let out = minify_html(
++        "<style>.a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}</style>",
++        OFF,
++    );
++    assert!(
++        out.contains(".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}"),
++        "got: {out}"
++    );
++}
++
++#[test]
++fn merge_style_element_longhands() {
++    let out = minify_html(
++        "<style>.a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}</style>",
++        ON,
++    );
++    assert!(out.contains(".a{margin:1px 2px 3px 4px}"), "got: {out}");
++}
++
++#[test]
++fn merge_style_attribute_longhands() {
++    let out = minify_html(
++        r#"<div style="margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px"></div>"#,
++        ON,
++    );
++    assert!(out.contains("margin:1px 2px 3px 4px"), "got: {out}");
++}
++
++#[test]
++fn merge_via_explicit_css_options() {
++    let out = minify_html(
++        "<style>.a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}</style>",
++        r#"{"minifyCss":{"minifier":{"mergeLonghands":true}}}"#,
++    );
++    assert!(out.contains(".a{margin:1px 2px 3px 4px}"), "got: {out}");
++}
++
++#[test]
++fn explicit_css_options_override_top_level_flag() {
++    let out = minify_html(
++        "<style>.a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}</style>",
++        r#"{"mergeCssLonghands":true,"minifyCss":{"minifier":{"mergeLonghands":false}}}"#,
++    );
++    assert!(
++        out.contains(".a{margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px}"),
++        "got: {out}"
++    );
++    assert!(!out.contains(".a{margin:1px 2px 3px 4px}"), "got: {out}");
++}
++
++#[test]
++fn explicit_css_options_override_top_level_flag_style_attribute() {
++    let out = minify_html(
++        r#"<div style="margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px"></div>"#,
++        r#"{"mergeCssLonghands":true,"minifyCss":{"minifier":{"mergeLonghands":false}}}"#,
++    );
++    assert!(
++        out.contains("margin-top:1px;margin-right:2px;margin-bottom:3px;margin-left:4px"),
++        "got: {out}"
++    );
++    assert!(!out.contains("margin:1px 2px 3px 4px"), "got: {out}");
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,143 @@
++#!/usr/bin/env bash
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift ;;
++    base|new) MODE="$1"; shift ;;
++    *) echo "unknown arg: $1" >&2; exit 2 ;;
++  esac
++done
++
++if [ -z "$MODE" ]; then
++  echo "usage: $0 [--output_path <p>] base|new" >&2
++  exit 2
++fi
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$SCRIPT_DIR"
++
++if [ -z "$OUTPUT_PATH" ]; then
++  OUTPUT_PATH="$SCRIPT_DIR/target/junit.xml"
++fi
++mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null || true
++
++xml_escape() {
++  printf '%s' "$1" \
++    | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
++          -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
++}
++
++CASES=""
++TOTAL=0
++FAILURES=0
++
++one_line_diag() {
++  printf '%s' "$1" \
++    | tr '\n\r\t' '   ' \
++    | tr -cd 'a-zA-Z0-9 _.,:;()[]/=+|-' \
++    | cut -c1-220
++}
++
++error_digest() {
++  local output="$1" lines
++  lines="$(printf '%s\n' "$output" \
++    | grep -aE 'error\[|panicked at|assertion|cannot find|no matching package|not found|failed to |Caused by|linking with|undefined reference' \
++    | head -n 3 | tr '\n' ' ')"
++  if [ -z "$lines" ]; then
++    lines="$(printf '%s\n' "$output" | grep -a '^error' | head -n 3 | tr '\n' ' ')"
++  fi
++  if [ -z "$lines" ]; then
++    lines="$(printf '%s' "$output" | tail -c 400)"
++  fi
++  one_line_diag "$lines"
++}
++
++add_case() {
++  local name="$1" status="$2" output="$3"
++  local esc_name summary
++  esc_name="$(xml_escape "$name")"
++  TOTAL=$((TOTAL + 1))
++  if [ "$status" -eq 0 ]; then
++    CASES="$CASES
++    <testcase name=\"${esc_name}\" classname=\"merge_longhands\"/>"
++  else
++    FAILURES=$((FAILURES + 1))
++    summary="cargo test exited with status ${status}: $(error_digest "$output")"
++    CASES="$CASES
++    <testcase name=\"${esc_name}\" classname=\"merge_longhands\">
++      <failure message=\"$(xml_escape "$summary")\">$(xml_escape "$output")</failure>
++    </testcase>"
++  fi
++}
++
++write_report() {
++  cat > "$OUTPUT_PATH" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites tests="${TOTAL}" failures="${FAILURES}" errors="0">
++  <testsuite name="merge_longhands" tests="${TOTAL}" failures="${FAILURES}" errors="0">${CASES}
++  </testsuite>
++</testsuites>
++EOF
++}
++
++rm -f "$OUTPUT_PATH" 2>/dev/null || true
++
++CARGO_BIN=""
++for candidate in \
++  "$(command -v cargo 2>/dev/null || true)" \
++  "${CARGO_HOME:-}/bin/cargo" \
++  "/usr/local/cargo/bin/cargo" \
++  "$HOME/.cargo/bin/cargo"; do
++  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
++    CARGO_BIN="$candidate"
++    break
++  fi
++done
++
++if [ -z "$CARGO_BIN" ]; then
++  echo "cargo toolchain not found" >&2
++  add_case "toolchain" 127 "cargo toolchain not found"
++  write_report
++  exit 127
++fi
++
++export CARGO_INCREMENTAL=0
++export CARGO_TERM_COLOR=never
++
++run_target() {
++  local name="$1" pkg="$2" target="$3"
++  shift 3
++  local output status
++  output="$("$CARGO_BIN" test --package "$pkg" --test "$target" "$@" 2>&1)"
++  status=$?
++  printf '%s\n' "$output"
++  add_case "$name" "$status" "$output"
++  return "$status"
++}
++
++STATUS=0
++
++if [ "$MODE" = "base" ]; then
++  css_output="$("$CARGO_BIN" test --package swc_css_minifier --test fixture \
++    -- --skip compress_url --skip compress_selector 2>&1)"
++  css_status=$?
++  printf '%s\n' "$css_output"
++  add_case "css_fixture" "$css_status" "$css_output"
++  [ "$css_status" -eq 0 ] || STATUS=1
++
++  html_output="$("$CARGO_BIN" test --package swc_html_minifier --test fixture 2>&1)"
++  html_status=$?
++  printf '%s\n' "$html_output"
++  add_case "html_fixture" "$html_status" "$html_output"
++  [ "$html_status" -eq 0 ] || STATUS=1
++else
++  run_target "css_behavior" swc_css_minifier merge_longhand_ca1f67 || STATUS=1
++  run_target "html_behavior" swc_html_minifier merge_css_longhands_1371e8 || STATUS=1
++fi
++
++write_report
++exit "$STATUS"

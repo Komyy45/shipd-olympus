@@ -1,0 +1,2136 @@
+diff --git a/compiler-core/src/build.rs b/compiler-core/src/build.rs
+--- a/compiler-core/src/build.rs
++++ b/compiler-core/src/build.rs
+@@ -1,31 +1,34 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // SPDX-FileCopyrightText: 2021 The Gleam contributors
+ 
+ #![allow(warnings)]
+ 
+ mod elixir_libraries;
++mod module_interface_digest;
+ mod module_loader;
+ mod native_file_copier;
+ pub mod package_compiler;
+ mod package_loader;
+ mod project_compiler;
++mod rebuild_plan;
+ mod telemetry;
+ 
+ #[cfg(test)]
+ mod tests;
+ 
++pub(crate) use self::module_interface_digest::ModuleInterfaceSummary;
+ pub use self::package_compiler::PackageCompiler;
+ pub use self::package_loader::StaleTracker;
+ pub use self::project_compiler::{Built, Options, ProjectCompiler};
+ pub use self::telemetry::{NullTelemetry, Telemetry};
+ 
+ use crate::ast::{
+     self, CallArg, CustomType, DefinitionLocation, TypeAst, TypedArg, TypedClauseGuard,
+     TypedConstant, TypedCustomType, TypedDefinitions, TypedExpr, TypedFunction, TypedImport,
+     TypedModuleConstant, TypedPattern, TypedRecordConstructor, TypedStatement, TypedTypeAlias,
+ };
+ use crate::reference;
+ use crate::type_::error::Named;
+ use crate::type_::{Type, TypedCallArg};
+ use crate::{
+     ast::{Definition, SrcSpan, TypedModule},
+diff --git a/compiler-core/src/build/module_interface_digest.rs b/compiler-core/src/build/module_interface_digest.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler-core/src/build/module_interface_digest.rs
+@@ -0,0 +1,892 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++//! Fingerprints of everything about a module that another module can be
++//! compiled against.
++//!
++//! Two compilations of the same module must produce the same fingerprints, and
++//! any difference that could change how a dependent module is analysed or how
++//! its code is generated must produce different ones. Getting the second
++//! property wrong produces stale build output, so when in doubt this errs
++//! towards including a field.
++//!
++//! Three things in a `ModuleInterface` make a naive hash of the whole structure
++//! useless here.
++//!
++//! Type variables carry ids handed out by the `UniqueIdGenerator`, which is
++//! shared by the whole package compilation and started afresh on each run, so
++//! the same source can produce `fn(#4) -> #4` on one build and `fn(#9) -> #9`
++//! on the next. Ids are therefore renumbered from zero in the order they are
++//! first met while walking a single definition.
++//!
++//! The maps are `HashMap`s, whose iteration order is not the same from one map
++//! to the next even for identical contents, so every map is walked in sorted
++//! key order.
++//!
++//! Source spans and documentation move whenever anything above them in the file
++//! moves. Neither can change how a dependent compiles, so both are skipped.
++//! Without this a comment added at the top of a module would invalidate every
++//! module that imports it.
++
++use std::collections::{HashMap, HashSet};
++use std::ops::Deref;
++use std::sync::Arc;
++
++use ecow::EcoString;
++use itertools::Itertools;
++use xxhash_rust::xxh3::Xxh3;
++
++use crate::{
++    analyse::Inferred,
++    ast::{
++        BitArrayOption, BitArraySegment, CallArg, Constant, ImplicitCallArgOrigin, Publicity,
++        RecordBeingUpdated, RecordUpdateArg, TypedConstant,
++    },
++    type_::{
++        AccessorsMap, FieldMap, ModuleInterface, Opaque, RecordAccessor, Type,
++        TypeAliasConstructor, TypeConstructor, TypeValueConstructor, TypeValueConstructorField,
++        TypeVar, TypeVariantConstructors, ValueConstructor, ValueConstructorVariant,
++        expression::Implementations,
++    },
++};
++
++/// A fingerprint of one exported definition, or of the module wide facts that
++/// belong to no definition in particular.
++///
++#[derive(Debug, PartialEq, Eq, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
++pub struct Digest(u64);
++
++/// What a module offered its dependents the last time it compiled.
++///
++/// Definitions are fingerprinted one at a time rather than the module being
++/// reduced to a single number, so that a module borrowing a type from another
++/// can be told whether that particular type moved or whether the other module
++/// merely changed elsewhere.
++///
++#[derive(Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
++pub struct ModuleInterfaceRecord {
++    /// One fingerprint over the module's own facts and every importable
++    /// definition, walked in sorted order so that the record comes out as the
++    /// same bytes every time.
++    digest: Digest,
++}
++
++impl ModuleInterfaceRecord {
++    pub fn to_binary(&self) -> Vec<u8> {
++        bincode::serde::encode_to_vec(self, bincode::config::legacy())
++            .expect("Serialising an interface record")
++    }
++
++    /// Reads a record, giving nothing back if it cannot be read. A module with
++    /// no readable record is one that has to be compiled, so a record that does
++    /// not decode costs a rebuild rather than a failed build.
++    pub fn from_binary(bytes: &[u8]) -> Option<Self> {
++        let (record, _) =
++            bincode::serde::decode_from_slice(bytes, bincode::config::legacy()).ok()?;
++        Some(record)
++    }
++}
++
++/// What a compiled module offers to the modules that import it.
++///
++#[derive(Debug)]
++pub struct ModuleInterfaceSummary {
++    pub record: ModuleInterfaceRecord,
++}
++
++impl ModuleInterfaceSummary {
++    /// Summarises a compiled module interface.
++    ///
++    /// Returns `None` when the interface holds something that cannot be
++    /// fingerprinted stably, in which case callers must treat the module as
++    /// though everything about it had moved. Today that means modules exporting
++    /// inlinable functions: their bodies are pasted into their callers, and the
++    /// compiled decision trees they carry hold generator allocated ids which
++    /// differ between compilations of identical source.
++    ///
++    pub fn new(interface: &ModuleInterface) -> Option<Self> {
++        if !interface.inline_functions.is_empty() {
++            return None;
++        }
++        Some(summarise(interface))
++    }
++
++    /// Whether this module still offers what was recorded for it the last time
++    /// it compiled.
++    pub fn matches(&self, previous: &ModuleInterfaceRecord) -> bool {
++        self.record == *previous
++    }
++}
++
++/// Walks an interface, fingerprinting the module wide facts and then each
++/// importable definition on its own.
++///
++fn summarise(interface: &ModuleInterface) -> ModuleInterfaceSummary {
++    let ModuleInterface {
++        name,
++        origin,
++        package,
++        types,
++        types_value_constructors,
++        values,
++        accessors,
++        type_aliases,
++        is_internal,
++        contains_echo,
++        // Deliberately left out. None of these can change how another module is
++        // analysed or what code is emitted for it, and the first four move
++        // whenever an unrelated part of the file moves.
++        line_numbers: _,
++        src_path: _,
++        documentation: _,
++        references: _,
++        warnings: _,
++        minimum_required_version: _,
++        // Handled by `ModuleInterfaceSummary::new`, which declines to summarise
++        // at all when this is populated.
++        inline_functions: _,
++    } = interface;
++
++    let mut module_digester = Digester::new();
++    module_digester.text(name);
++    module_digester.text(package);
++    let _ = origin;
++    module_digester.boolean(*is_internal);
++    let _ = contains_echo;
++    let module = Digest(module_digester.hasher.digest());
++
++    // A type's name can appear in any of four places and all of them are part
++    // of what dependents see, so they are gathered together under the one name.
++    let mut type_names: Vec<&EcoString> = types
++        .keys()
++        .chain(types_value_constructors.keys())
++        .chain(accessors.keys())
++        .chain(type_aliases.keys())
++        .unique()
++        .collect();
++    type_names.sort();
++
++    let mut type_digests = Vec::new();
++    for name in type_names {
++        let mut digester = Digester::new();
++        let mut importable = false;
++
++        match types.get(name) {
++            None => digester.tag(0),
++            Some(constructor) => {
++                digester.tag(1);
++                importable = importable || constructor.publicity.is_importable();
++                digester.type_constructor(constructor);
++            }
++        }
++        match types_value_constructors.get(name) {
++            None => digester.tag(0),
++            Some(constructors) => {
++                digester.tag(1);
++                digester.type_variant_constructors(constructors);
++            }
++        }
++        match accessors.get(name) {
++            None => digester.tag(0),
++            Some(accessors) => {
++                digester.tag(1);
++                importable = importable || accessors.publicity.is_importable();
++                digester.accessors_map(accessors);
++            }
++        }
++        match type_aliases.get(name) {
++            None => digester.tag(0),
++            Some(alias) => {
++                digester.tag(1);
++                importable = importable || alias.publicity.is_importable();
++                digester.type_alias_constructor(alias);
++            }
++        }
++
++        // A definition nobody else can name cannot change how anybody else
++        // compiles, so it is left out of the record rather than fingerprinted.
++        if !importable {
++            continue;
++        }
++        type_digests.push((name.clone(), Digest(digester.hasher.digest())));
++    }
++
++    let mut value_digests = Vec::new();
++    for (name, constructor) in values.iter().sorted_by(|(a, _), (b, _)| a.cmp(b)) {
++        if !constructor.publicity.is_importable() {
++            continue;
++        }
++        let mut digester = Digester::new();
++        digester.value_constructor(constructor);
++        value_digests.push((name.clone(), Digest(digester.hasher.digest())));
++    }
++
++    let mut all = Digester::new();
++    all.number(module.0);
++    for (name, digest) in type_digests.iter().chain(value_digests.iter()) {
++        all.text(name);
++        all.number(digest.0);
++    }
++
++    ModuleInterfaceSummary {
++        record: ModuleInterfaceRecord {
++            digest: Digest(all.hasher.digest()),
++        },
++    }
++}
++
++/// Accumulates a hash over the parts of one definition that dependent modules
++/// can observe.
++///
++/// Every method writes a discriminant before any payload so that structurally
++/// different values cannot collide by writing the same bytes: a record with one
++/// unlabelled field and a record with no fields but one label would otherwise
++/// be indistinguishable.
++///
++struct Digester {
++    hasher: Xxh3,
++    /// Type variable ids renumbered from zero in first-seen order. Ids are only
++    /// meaningful relative to the definition using them, and each definition
++    /// gets its own `Digester`, so an unrelated definition gaining or losing a
++    /// generic parameter cannot renumber this one.
++    variables: Vec<u64>,
++}
++
++impl Digester {
++    fn new() -> Self {
++        Self {
++            hasher: Xxh3::new(),
++            variables: Vec::new(),
++        }
++    }
++
++    fn tag(&mut self, tag: u8) {
++        self.hasher.update(&[tag]);
++    }
++
++    fn number(&mut self, number: u64) {
++        self.hasher.update(&number.to_le_bytes());
++    }
++
++    fn text(&mut self, text: &str) {
++        // The length goes in first so that the pair "ab", "c" cannot hash the
++        // same as the pair "a", "bc".
++        self.number(text.len() as u64);
++        self.hasher.update(text.as_bytes());
++    }
++
++    fn boolean(&mut self, value: bool) {
++        self.tag(if value { 1 } else { 0 });
++    }
++
++    fn optional_text(&mut self, text: Option<&EcoString>) {
++        match text {
++            None => self.tag(0),
++            Some(text) => {
++                self.tag(1);
++                self.text(text);
++            }
++        }
++    }
++
++    /// A value of another module written with its module name in front of it.
++    fn qualified_value(&mut self, module: Option<&EcoString>, name: &EcoString) {
++        match module {
++            None => self.tag(0),
++            Some(module) => {
++                self.tag(1);
++                self.text(module);
++            }
++        }
++        self.text(name);
++    }
++
++    /// Runs `digest` over each entry of a map in sorted key order, so that the
++    /// arbitrary iteration order of a `HashMap` cannot leak into the result.
++    fn sorted_map<V>(
++        &mut self,
++        map: &HashMap<EcoString, V>,
++        mut digest: impl FnMut(&mut Self, &V),
++    ) {
++        self.number(map.len() as u64);
++        for (key, value) in map.iter().sorted_by(|(a, _), (b, _)| a.cmp(b)) {
++            self.text(key);
++            digest(self, value);
++        }
++    }
++
++    /// The span of an `@internal` attribute is skipped: whether a definition is
++    /// internal matters to other modules, where the attribute sits does not.
++    fn publicity(&mut self, publicity: Publicity) {
++        self.tag(match publicity {
++            Publicity::Public => 0,
++            Publicity::Private => 1,
++            Publicity::Internal { .. } => 2,
++        });
++    }
++
++    fn opaque(&mut self, opaque: Opaque) {
++        self.tag(match opaque {
++            Opaque::Opaque => 0,
++            Opaque::NotOpaque => 1,
++        });
++    }
++
++    fn external(&mut self, external: Option<&(EcoString, EcoString)>) {
++        match external {
++            None => self.tag(0),
++            Some((module, function)) => {
++                self.tag(1);
++                self.text(module);
++                self.text(function);
++            }
++        }
++    }
++
++    fn implementations(&mut self, implementations: &Implementations) {
++        let Implementations {
++            gleam,
++            can_run_on_erlang,
++            can_run_on_javascript,
++            uses_erlang_externals,
++            uses_javascript_externals,
++        } = implementations;
++        self.boolean(*gleam);
++        self.boolean(*can_run_on_erlang);
++        self.boolean(*can_run_on_javascript);
++        self.boolean(*uses_erlang_externals);
++        self.boolean(*uses_javascript_externals);
++    }
++
++    fn field_map(&mut self, field_map: Option<&FieldMap>) {
++        match field_map {
++            None => self.tag(0),
++            Some(FieldMap { arity, fields }) => {
++                self.tag(1);
++                self.number(*arity as u64);
++                self.sorted_map(fields, |digester, index| digester.number(*index as u64));
++            }
++        }
++    }
++
++    fn types(&mut self, types: &[Arc<Type>]) {
++        self.number(types.len() as u64);
++        for type_ in types {
++            self.type_(type_);
++        }
++    }
++
++    fn type_(&mut self, type_: &Type) {
++        match type_ {
++            Type::Named {
++                publicity,
++                package,
++                module,
++                name,
++                arguments,
++                inferred_variant,
++            } => {
++                self.tag(1);
++                self.publicity(*publicity);
++                self.text(package);
++                self.text(module);
++                self.text(name);
++                match inferred_variant {
++                    None => self.tag(0),
++                    Some(variant) => {
++                        self.tag(1);
++                        self.number(*variant as u64);
++                    }
++                }
++                self.types(arguments);
++            }
++
++            Type::Fn { arguments, return_ } => {
++                self.tag(2);
++                self.types(arguments);
++                self.type_(return_);
++            }
++
++            Type::Tuple { elements } => {
++                self.tag(3);
++                self.types(elements);
++            }
++
++            // A link is an inference artefact rather than part of the type, so
++            // it is followed rather than digested. `fn(Int) -> Int` must hash
++            // the same whether or not the argument happened to be reached
++            // through a link on this particular run.
++            Type::Var { type_ } => match type_.borrow().deref() {
++                TypeVar::Link { type_ } => self.type_(type_),
++                TypeVar::Unbound { id } => {
++                    self.tag(4);
++                    self.type_variable(*id);
++                }
++                TypeVar::Generic { id } => {
++                    self.tag(5);
++                    self.type_variable(*id);
++                }
++            },
++        }
++    }
++
++    /// Writes a type variable id renumbered from zero in the order ids are
++    /// first met within the definition being walked, keeping ids handed out by
++    /// the shared generator out of the hash.
++    fn type_variable(&mut self, id: u64) {
++        let canonical = match self.variables.iter().position(|seen| *seen == id) {
++            Some(position) => position,
++            None => {
++                self.variables.push(id);
++                self.variables.len() - 1
++            }
++        };
++        self.number(canonical as u64);
++    }
++
++    fn type_constructor(&mut self, constructor: &TypeConstructor) {
++        let TypeConstructor {
++            publicity,
++            module,
++            parameters,
++            type_,
++            deprecation,
++            origin: _,
++            documentation: _,
++        } = constructor;
++
++        self.publicity(*publicity);
++        self.text(module);
++        self.types(parameters);
++        self.type_(type_);
++        let _ = deprecation;
++    }
++
++    fn type_variant_constructors(&mut self, constructors: &TypeVariantConstructors) {
++        let TypeVariantConstructors {
++            type_parameters_ids,
++            opaque,
++            variants,
++        } = constructors;
++
++        // The parameter ids go through the same renumbering table the variant
++        // field types use, which is what preserves the association between a
++        // type's parameters and the positions they are used in.
++        self.number(type_parameters_ids.len() as u64);
++        for id in type_parameters_ids {
++            self.type_variable(*id);
++        }
++        self.opaque(*opaque);
++
++        self.number(variants.len() as u64);
++        for variant in variants {
++            let TypeValueConstructor {
++                name,
++                parameters,
++                documentation: _,
++            } = variant;
++            self.text(name);
++            self.number(parameters.len() as u64);
++            for parameter in parameters {
++                let TypeValueConstructorField {
++                    type_,
++                    label,
++                    documentation: _,
++                } = parameter;
++                self.type_(type_);
++                self.optional_text(label.as_ref());
++            }
++        }
++    }
++
++    fn value_constructor(&mut self, constructor: &ValueConstructor) {
++        let ValueConstructor {
++            publicity,
++            deprecation,
++            variant,
++            type_,
++        } = constructor;
++
++        self.publicity(*publicity);
++        let _ = deprecation;
++        self.type_(type_);
++        self.value_constructor_variant(variant);
++    }
++
++    fn value_constructor_variant(&mut self, variant: &ValueConstructorVariant) {
++        match variant {
++            // Not something a module interface holds, but the enum admits it so
++            // it gets a discriminant of its own rather than being ignored.
++            ValueConstructorVariant::LocalVariable { .. } => self.tag(1),
++
++            ValueConstructorVariant::ModuleConstant {
++                module,
++                name,
++                literal,
++                implementations: _,
++                documentation: _,
++                location: _,
++            } => {
++                self.tag(2);
++                self.text(module);
++                self.text(name);
++                // The value itself, not just its type. Referring to a constant
++                // from another module compiles that value into the referring
++                // module, so changing `pub const limit = 1` into
++                // `pub const limit = 2` changes every dependent's output while
++                // leaving every type in the interface identical.
++                self.constant(literal);
++            }
++
++            ValueConstructorVariant::ModuleFn {
++                name,
++                field_map,
++                module,
++                arity,
++                implementations,
++                external_erlang,
++                external_javascript,
++                purity: _,
++                location: _,
++                documentation: _,
++            } => {
++                self.tag(3);
++                self.text(module);
++                self.text(name);
++                self.number(*arity as u64);
++                self.field_map(field_map.as_ref());
++                // A caller's generated code refers straight to the external
++                // destination, and refuses to exist at all on a target the
++                // function cannot run on, so both are part of what a function
++                // offers even though neither is part of its type.
++                self.external(external_erlang.as_ref());
++                self.external(external_javascript.as_ref());
++                self.implementations(implementations);
++            }
++
++            ValueConstructorVariant::Record {
++                name,
++                arity,
++                field_map,
++                module,
++                variants_count,
++                variant_index,
++                location: _,
++                documentation: _,
++            } => {
++                self.tag(4);
++                self.text(module);
++                self.text(name);
++                self.number(*arity as u64);
++                self.number(*variants_count as u64);
++                self.number(*variant_index as u64);
++                self.field_map(field_map.as_ref());
++            }
++        }
++    }
++
++    fn accessors_map(&mut self, accessors: &AccessorsMap) {
++        let AccessorsMap {
++            publicity,
++            type_,
++            shared_accessors,
++            variant_specific_accessors,
++            variant_positional_accessors,
++        } = accessors;
++
++        self.publicity(*publicity);
++        self.type_(type_);
++        self.record_accessors(shared_accessors);
++
++        self.number(variant_specific_accessors.len() as u64);
++        for accessors in variant_specific_accessors {
++            self.record_accessors(accessors);
++        }
++
++        self.number(variant_positional_accessors.len() as u64);
++        for types in variant_positional_accessors {
++            self.types(types);
++        }
++    }
++
++    fn record_accessors(&mut self, accessors: &HashMap<EcoString, RecordAccessor>) {
++        self.sorted_map(accessors, |digester, accessor| {
++            let RecordAccessor {
++                index,
++                label,
++                type_,
++                documentation: _,
++            } = accessor;
++            digester.number(*index);
++            digester.text(label);
++            digester.type_(type_);
++        });
++    }
++
++    fn type_alias_constructor(&mut self, alias: &TypeAliasConstructor) {
++        let TypeAliasConstructor {
++            publicity,
++            module,
++            type_,
++            arity,
++            deprecation,
++            parameters,
++            documentation: _,
++            origin: _,
++        } = alias;
++
++        self.publicity(*publicity);
++        self.text(module);
++        self.type_(type_);
++        self.number(*arity as u64);
++        let _ = deprecation;
++        self.types(parameters);
++    }
++
++    fn constants(&mut self, constants: &[TypedConstant]) {
++        self.number(constants.len() as u64);
++        for constant in constants {
++            self.constant(constant);
++        }
++    }
++
++    /// Constant values reach dependent modules verbatim, so the whole value is
++    /// digested. Spans within it are skipped for the same reason they are
++    /// skipped everywhere else.
++    fn constant(&mut self, constant: &TypedConstant) {
++        match constant {
++            Constant::Int {
++                value, int_value, ..
++            } => {
++                self.tag(1);
++                self.text(value);
++                self.text(&int_value.to_string());
++            }
++
++            Constant::Float {
++                value, float_value, ..
++            } => {
++                self.tag(2);
++                self.text(value);
++                // Compared by bits rather than by value so that `0.0` and
++                // `-0.0`, which are generated differently, digest differently.
++                self.number(float_value.value().to_bits());
++            }
++
++            Constant::String { value, .. } => {
++                self.tag(3);
++                self.text(value);
++            }
++
++            Constant::Tuple {
++                elements, type_, ..
++            } => {
++                self.tag(4);
++                self.constants(elements);
++                self.type_(type_);
++            }
++
++            Constant::List {
++                elements,
++                type_,
++                tail,
++                ..
++            } => {
++                self.tag(5);
++                self.constants(elements);
++                self.type_(type_);
++                match tail {
++                    None => self.tag(0),
++                    Some(tail) => {
++                        self.tag(1);
++                        self.constant(tail);
++                    }
++                }
++            }
++
++            Constant::Record {
++                module,
++                name,
++                arguments,
++                type_,
++                field_map,
++                record_constructor,
++                ..
++            } => {
++                self.tag(6);
++                self.qualified_value(module.as_ref().map(|(name, _)| name), name);
++                match arguments {
++                    None => self.tag(0),
++                    Some(arguments) => {
++                        self.tag(1);
++                        self.call_arguments(arguments);
++                    }
++                }
++                self.type_(type_);
++                self.inferred_field_map(field_map);
++                match record_constructor {
++                    None => self.tag(0),
++                    Some(constructor) => {
++                        self.tag(1);
++                        self.value_constructor(constructor);
++                    }
++                }
++            }
++
++            Constant::RecordUpdate {
++                module,
++                name,
++                record,
++                arguments,
++                type_,
++                field_map,
++                ..
++            } => {
++                self.tag(7);
++                self.qualified_value(module.as_ref().map(|(name, _)| name), name);
++                let RecordBeingUpdated { base, location: _ } = record;
++                self.constant(base);
++                self.number(arguments.len() as u64);
++                for argument in arguments {
++                    let RecordUpdateArg {
++                        label,
++                        value,
++                        location: _,
++                    } = argument;
++                    self.text(label);
++                    self.constant(value);
++                }
++                self.type_(type_);
++                self.inferred_field_map(field_map);
++            }
++
++            Constant::BitArray { segments, .. } => {
++                self.tag(8);
++                self.number(segments.len() as u64);
++                for segment in segments {
++                    self.bit_array_segment(segment);
++                }
++            }
++
++            Constant::Var {
++                module,
++                name,
++                constructor,
++                type_,
++                ..
++            } => {
++                self.tag(9);
++                self.qualified_value(module.as_ref().map(|(name, _)| name), name);
++                self.type_(type_);
++                match constructor {
++                    None => self.tag(0),
++                    Some(constructor) => {
++                        self.tag(1);
++                        self.value_constructor(constructor);
++                    }
++                }
++            }
++
++            Constant::StringConcatenation { left, right, .. } => {
++                self.tag(10);
++                self.constant(left);
++                self.constant(right);
++            }
++
++            Constant::Invalid { type_, .. } => {
++                self.tag(11);
++                self.type_(type_);
++            }
++
++            Constant::Todo { type_, message, .. } => {
++                self.tag(12);
++                self.type_(type_);
++                match message {
++                    None => self.tag(0),
++                    Some(message) => {
++                        self.tag(1);
++                        self.constant(message);
++                    }
++                }
++            }
++        }
++    }
++
++    fn inferred_field_map(&mut self, field_map: &Inferred<FieldMap>) {
++        match field_map {
++            Inferred::Unknown => self.tag(0),
++            Inferred::Known(field_map) => {
++                self.tag(1);
++                self.field_map(Some(field_map));
++            }
++        }
++    }
++
++    fn call_arguments(&mut self, arguments: &[CallArg<TypedConstant>]) {
++        self.number(arguments.len() as u64);
++        for argument in arguments {
++            let CallArg {
++                label,
++                value,
++                implicit,
++                location: _,
++            } = argument;
++            self.optional_text(label.as_ref());
++            match implicit {
++                None => self.tag(0),
++                Some(ImplicitCallArgOrigin::Use) => self.tag(1),
++                Some(ImplicitCallArgOrigin::Pipe) => self.tag(2),
++                Some(ImplicitCallArgOrigin::IncorrectArityUse) => self.tag(3),
++                Some(ImplicitCallArgOrigin::PatternFieldSpread) => self.tag(4),
++                Some(ImplicitCallArgOrigin::RecordUpdate) => self.tag(5),
++            }
++            self.constant(value);
++        }
++    }
++
++    fn bit_array_segment(&mut self, segment: &BitArraySegment<TypedConstant, Arc<Type>>) {
++        let BitArraySegment {
++            value,
++            options,
++            type_,
++            location: _,
++        } = segment;
++        self.constant(value);
++        self.type_(type_);
++        self.number(options.len() as u64);
++        for option in options {
++            self.bit_array_option(option);
++        }
++    }
++
++    fn bit_array_option(&mut self, option: &BitArrayOption<TypedConstant>) {
++        match option {
++            BitArrayOption::Bytes { .. } => self.tag(1),
++            BitArrayOption::Int { .. } => self.tag(2),
++            BitArrayOption::Float { .. } => self.tag(3),
++            BitArrayOption::Bits { .. } => self.tag(4),
++            BitArrayOption::Utf8 { .. } => self.tag(5),
++            BitArrayOption::Utf16 { .. } => self.tag(6),
++            BitArrayOption::Utf32 { .. } => self.tag(7),
++            BitArrayOption::Utf8Codepoint { .. } => self.tag(8),
++            BitArrayOption::Utf16Codepoint { .. } => self.tag(9),
++            BitArrayOption::Utf32Codepoint { .. } => self.tag(10),
++            BitArrayOption::Signed { .. } => self.tag(11),
++            BitArrayOption::Unsigned { .. } => self.tag(12),
++            BitArrayOption::Big { .. } => self.tag(13),
++            BitArrayOption::Little { .. } => self.tag(14),
++            BitArrayOption::Native { .. } => self.tag(15),
++            BitArrayOption::Size {
++                value, short_form, ..
++            } => {
++                self.tag(16);
++                self.boolean(*short_form);
++                self.constant(value);
++            }
++            BitArrayOption::Unit { value, .. } => {
++                self.tag(17);
++                self.number(*value as u64);
++            }
++        }
++    }
++}
+diff --git a/compiler-core/src/build/package_compiler.rs b/compiler-core/src/build/package_compiler.rs
+--- a/compiler-core/src/build/package_compiler.rs
++++ b/compiler-core/src/build/package_compiler.rs
+@@ -4,34 +4,35 @@
+ #[cfg(test)]
+ mod tests;
+ 
+ use crate::analyse::{ModuleAnalyzerConstructor, TargetSupport};
+ use crate::build::package_loader::CacheFiles;
+ 
+ use crate::error::{DefinedModuleOrigin, FailedModule, SkipReason, SkippedModule};
+ use crate::io::files_with_extension;
+ use crate::line_numbers::{self, LineNumbers};
+ use crate::type_::PRELUDE_MODULE_NAME;
+ use crate::type_::printer::Names;
+ use crate::{
+     Error, Result, Warning,
+     ast::{SrcSpan, TypedModule, UntypedModule},
+     build::{
+-        Mode, Module, Origin, Outcome, Package, SourceFingerprint, Target,
++        Mode, Module, ModuleInterfaceSummary, Origin, Outcome, Package, SourceFingerprint, Target,
+         elixir_libraries::ElixirLibraries,
+         native_file_copier::NativeFileCopier,
+         package_loader::{CodegenRequired, PackageLoader, StaleTracker},
++        rebuild_plan::{InterfaceCutoff, ModulePlan, RebuildInformation, RebuildPlanner},
+     },
+     codegen::{Erlang, ErlangApp, JavaScript, TypeScriptDeclarations},
+     config::PackageConfig,
+     dep_tree, error,
+     io::{BeamCompilerIO, CommandExecutor, FileSystemReader, FileSystemWriter, Stdio},
+     parse::extra::ModuleExtra,
+     paths, type_,
+     uid::UniqueIdGenerator,
+     warning::{TypeWarningEmitter, WarningEmitter},
+ };
+ use crate::{inline, metadata};
+ use askama::Template;
+ use ecow::EcoString;
+ use itertools::Itertools;
+ use std::collections::HashSet;
+@@ -146,31 +147,31 @@ where
+             self.io.clone(),
+             self.ids.clone(),
+             self.mode,
+             self.root,
+             self.cached_warnings,
+             warnings,
+             codegen_required,
+             &artefact_directory,
+             self.target.target(),
+             &self.config.name,
+             stale_modules,
+             already_defined_modules,
+             incomplete_modules,
+         );
+ 
+-        let loaded = if self.compile_modules {
++        let mut loaded = if self.compile_modules {
+             match loader.run() {
+                 Ok(loaded) => loaded,
+                 Err(error) => return error.into(),
+             }
+         } else {
+             Loaded::empty()
+         };
+ 
+         let mut cached_module_names = Vec::new();
+ 
+         // Load the cached modules that have previously been compiled
+         for module in loaded.cached.into_iter() {
+             // Emit any cached warnings.
+             // Note that `self.cached_warnings` is set to `Ignore` (such as for
+             // dependency packages) then this field will not be populated.
+@@ -184,48 +185,65 @@ where
+             // used for compiling futher modules.
+             _ = existing_modules.insert(module.name.clone(), module);
+         }
+ 
+         if !loaded.to_compile.is_empty() {
+             // Print that work is being done
+             if self.perform_codegen {
+                 telemetry.compiling_package(&self.config.name);
+             } else {
+                 telemetry.checking_package(&self.config.name)
+             }
+         }
+ 
+         // Type check the modules that are new or have changed
+         tracing::info!(count=%loaded.to_compile.len(), "analysing_modules");
++        let mut planner = InterfaceCutoff::new(
++            self.io.clone(),
++            &artefact_directory,
++            std::mem::take(&mut loaded.rebuild),
++            stale_modules,
++        );
+         let outcome = analyse(
+             &self.config,
+             self.target.target(),
+             self.mode,
+             &self.ids,
+             loaded.to_compile,
+             existing_modules,
+             warnings,
+             self.target_support,
+             incomplete_modules,
++            &mut planner,
+         );
+ 
+         let mut modules = match outcome {
+-            Outcome::Ok(modules) => modules,
+-            Outcome::PartialFailure(modules, errors) => {
++            Outcome::Ok(analysed) => {
++                if let Err(error) = self.reuse(warnings, analysed.reused, &mut cached_module_names)
++                {
++                    return error.into();
++                }
++                analysed.modules
++            }
++            Outcome::PartialFailure(analysed, errors) => {
++                if let Err(error) = self.reuse(warnings, analysed.reused, &mut cached_module_names)
++                {
++                    return error.into();
++                }
+                 return Outcome::PartialFailure(
+                     Compiled {
+-                        modules,
++                        modules: analysed.modules,
+                         cached_module_names,
+                     },
+                     errors,
+                 );
+             }
+             Outcome::TotalFailure(errors) => return Outcome::TotalFailure(errors),
+         };
+ 
+         tracing::debug!("performing_code_generation");
+ 
+         // Inlining is currently disabled. See
+         // https://github.com/gleam-lang/gleam/pull/5010 for information.
+ 
+         // let modules = if self.perform_codegen {
+         //     modules
+@@ -305,51 +323,64 @@ where
+         }
+ 
+         Ok(())
+     }
+ 
+     fn encode_and_write_metadata(&mut self, modules: &mut [Module]) -> Result<()> {
+         if !self.write_metadata {
+             tracing::debug!("package_metadata_writing_disabled");
+             return Ok(());
+         }
+         if modules.is_empty() {
+             return Ok(());
+         }
+ 
+         let artefact_dir = self.out.join(paths::ARTEFACT_DIRECTORY_NAME);
++        let target = self.target.target();
+ 
+         tracing::debug!("writing_module_caches");
+         for module in modules {
+             let cache_files = CacheFiles::new(&artefact_dir, &module.name);
+ 
+             let result = if self.cached_warnings.should_use() {
+                 metadata::encode(&module.ast.type_info)
+             } else {
+                 // Dependency packages don't get warnings persisted as the
+                 // programmer doesn't want to be told every time about warnings they
+                 // cannot fix directly.
+                 let warnings = std::mem::take(&mut module.ast.type_info.warnings);
+                 let result = metadata::encode(&module.ast.type_info);
+                 module.ast.type_info.warnings = warnings;
+                 result
+             };
+ 
+             // Write cache file
+             let bytes = result.expect("Failed to serialise module cache");
+             self.io.write_bytes(&cache_files.cache_path, &bytes)?;
+ 
++            // Record what this module now offers its dependents, so that the
++            // next build can tell whether recompiling it has to reach the
++            // modules importing it. A module that cannot be summarised records
++            // nothing, leaving the next build with nothing to compare against
++            // and so treating it as changed.
++            match ModuleInterfaceSummary::new(&module.ast.type_info) {
++                Some(summary) => self
++                    .io
++                    .write_bytes(&cache_files.interface_path, &summary.record.to_binary())?,
++                None => self.io.delete_file(&cache_files.interface_path)?,
++            }
++
+             // Write cache metadata
+             let info = CacheMetadata {
+                 mtime: module.mtime,
+                 codegen_performed: self.perform_codegen,
+                 dependencies: module.dependencies.clone(),
+                 fingerprint: SourceFingerprint::new(&module.code),
+                 line_numbers: module.ast.type_info.line_numbers.clone(),
+             };
+             self.io
+                 .write_bytes(&cache_files.meta_path, &info.to_binary())?;
+         }
+         Ok(())
+     }
+ 
+     fn perform_codegen(
+@@ -512,30 +543,54 @@ where
+         if self.io.is_file(&path) {
+             tracing::debug!("erlang_entrypoint_already_exists");
+             return Ok(());
+         }
+ 
+         let template = ErlangEntrypointModule {
+             application: &self.config.name,
+         };
+         let module = template.render().expect("Erlang entrypoint rendering");
+         self.io.write(&path, &module)?;
+         let _ = modules_to_compile.insert(name.into());
+         tracing::debug!("erlang_entrypoint_written");
+         Ok(())
+     }
+ 
++    /// Takes the modules that were put forward for recompilation but turned
++    /// out not to need it, and treats them exactly as modules loaded straight
++    /// from the cache are treated.
++    ///
++    /// Emitting their warnings again matters: they were reported on the build
++    /// that compiled them, and a module that is not recompiled reports nothing
++    /// of its own, so without this a warning would vanish from the second build
++    /// onwards. Recording their names matters too, as consumers such as the
++    /// Erlang application file are built from the compiled modules plus the
++    /// ones that came from the cache, and a module missing from both is a
++    /// module missing from the output.
++    fn reuse(
++        &self,
++        warnings: &WarningEmitter,
++        reused: Vec<type_::ModuleInterface>,
++        cached_module_names: &mut Vec<EcoString>,
++    ) -> Result<()> {
++        for module in reused {
++            self.emit_warnings(warnings, &module)?;
++            cached_module_names.push(module.name);
++        }
++        Ok(())
++    }
++
+     fn emit_warnings(
+         &self,
+         warnings: &WarningEmitter,
+         module: &type_::ModuleInterface,
+     ) -> Result<()> {
+         for warning in &module.warnings {
+             let src = self.io.read(&module.src_path)?;
+             warnings.emit(Warning::Type {
+                 path: module.src_path.clone(),
+                 src: src.into(),
+                 warning: Box::new(warning.clone()),
+             });
+         }
+ 
+         Ok(())
+@@ -546,94 +601,127 @@ where
+             || self.config.dev_dependencies.contains_key("gleam_stdlib")
+         {
+             StdlibPackage::Present
+         } else {
+             StdlibPackage::Missing
+         }
+     }
+ }
+ 
+ #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+ pub enum StdlibPackage {
+     Present,
+     Missing,
+ }
+ 
++/// The result of analysing a compile list: the modules that were analysed, and
++/// the ones that were on the list but turned out to be able to keep the
++/// interface they already had.
++///
++#[derive(Debug)]
++pub(crate) struct Analysed {
++    pub modules: Vec<Module>,
++    pub reused: Vec<type_::ModuleInterface>,
++}
++
+ fn analyse(
+     package_config: &PackageConfig,
+     target: Target,
+     mode: Mode,
+     ids: &UniqueIdGenerator,
+     mut parsed_modules: Vec<UncompiledModule>,
+     module_types: &mut im::HashMap<EcoString, type_::ModuleInterface>,
+     warnings: &WarningEmitter,
+     target_support: TargetSupport,
+     incomplete_modules: &mut HashSet<EcoString>,
+-) -> Outcome<Vec<Module>, Error> {
++    planner: &mut dyn RebuildPlanner,
++) -> Outcome<Analysed, Error> {
+     let mut modules = Vec::with_capacity(parsed_modules.len() + 1);
++    let mut reused: Vec<type_::ModuleInterface> = Vec::new();
+     let direct_dependencies = package_config.dependencies_for(mode).expect("Package deps");
+     let dev_dependencies = package_config.dev_dependencies.keys().cloned().collect();
+ 
+     // Insert the prelude
+     // DUPE: preludeinsertion
+     // TODO: Currently we do this here and also in the tests. It would be better
+     // to have one place where we create all this required state for use in each
+     // place.
+     let _ = module_types.insert(PRELUDE_MODULE_NAME.into(), type_::build_prelude(ids));
+ 
+     let mut skipped_modules: HashMap<EcoString, SkippedModule> = HashMap::new();
+     let mut failed_modules = HashMap::new();
+ 
+-    for UncompiledModule {
+-        name,
+-        code,
+-        ast,
+-        path,
+-        mtime,
+-        origin,
+-        package,
+-        dependencies,
+-        extra,
+-    } in parsed_modules
+-    {
++    for parsed_module in parsed_modules {
++        // The modules arrive in dependency order, so everything this one
++        // imports has already been dealt with and it can now be settled whether
++        // this module really has to be analysed or whether the interface it
++        // already has still describes it.
++        match planner.plan(&parsed_module) {
++            Err(error) => return error.into(),
++            Ok(ModulePlan::Compile) => {}
++            Ok(ModulePlan::Reuse(interface)) => {
++                let interface = *interface;
++                // Registered just as an analysed module would be, so that the
++                // modules coming after it can be compiled against it.
++                let _ = module_types.insert(interface.name.clone(), interface.clone());
++                reused.push(interface);
++                continue;
++            }
++        }
++
++        let UncompiledModule {
++            name,
++            code,
++            ast,
++            path,
++            mtime,
++            origin,
++            package,
++            dependencies,
++            extra,
++        } = parsed_module;
++
+         tracing::debug!(module = ?name, "Type checking");
+ 
+         // We first need to check if the module can actually be compiled.
+         // If we weren't able to compile one of the modules it depends on, then
+         // we have to skip this one to avoid reporting false errors.
+         let skipped_dependency = dependencies.iter().find_map(|(dependency, location)| {
+             if let Some(failed_module) = failed_modules.get(dependency) {
+                 // This module imports a module with an error.
+                 let reason = SkipReason::DependencyHasError {
+                     name: dependency.clone(),
+                 };
+                 Some((*location, reason))
+             } else if let Some(skipped_module) = skipped_modules.get(dependency) {
+                 // This module imports a module that has been skipped too.
+                 let reason = SkipReason::DependencyWasSkipped {
+                     name: dependency.clone(),
+                     erroring_module: skipped_module.reason.erroring_module(),
+                 };
+                 Some((*location, reason))
+             } else {
+                 None
+             }
+         });
+ 
+         // The module does depend on some other module that had to be skipped,
+         // so we have to skip this one as well.
+         if let Some((location, reason)) = skipped_dependency {
++            // It produced no interface this time round, so anything importing
++            // it has to be analysed rather than left on what it had.
++            planner.failed(&name);
+             let _ = skipped_modules.insert(
+                 name.clone(),
+                 SkippedModule {
+                     path,
+                     name,
+                     code: code.clone(),
+                     location,
+                     reason,
+                 },
+             );
+             continue;
+         }
+ 
+         let line_numbers = LineNumbers::new(&code);
+ 
+@@ -674,99 +762,106 @@ fn analyse(
+ 
+                 // Check for empty modules and emit warning
+                 // Only emit the empty module warning if the module has no definitions at all.
+                 // Modules with only private definitions already emit their own warnings.
+                 if module_types
+                     .get(&module.name)
+                     .map(|interface| interface.values.is_empty() && interface.types.is_empty())
+                     .unwrap_or(false)
+                 {
+                     warnings.emit(crate::warning::Warning::EmptyModule {
+                         path: module.input_path.clone(),
+                         name: module.name.clone(),
+                     });
+                 }
+ 
++                // Compare the interface this produced against the one
++                // recorded for the previous build, which is what settles
++                // whether the modules importing this one have to follow it.
++                planner.compiled(&module);
++
+                 // Register the successfully type checked module data so that it can be
+                 // used for code generation and in the language server.
+                 modules.push(module);
+             }
+ 
+             Outcome::PartialFailure(ast, errors) => {
+                 // Mark as incomplete so that this module isn't reloaded from
+                 // cache.
+                 let _ = incomplete_modules.insert(name.clone());
+                 // Register the partially type checked module data so that it
+                 // can be used in the language server.
+                 let names = ast.names.clone();
+                 let mut module = Module {
+                     dependencies,
+                     origin,
+                     extra,
+                     mtime,
+                     name,
+                     code: code.clone(),
+                     ast,
+                     input_path: path.clone(),
+                 };
+                 module.attach_doc_and_module_comments();
+ 
+                 let _ = module_types.insert(module.ast.name.clone(), module.ast.type_info.clone());
++                planner.failed(&module.name);
+                 let _ = failed_modules.insert(
+                     module.name.clone(),
+                     FailedModule {
+                         names: Box::new(names),
+                         path: path,
+                         src: code,
+                         errors,
+                     },
+                 );
+                 modules.push(module);
+             }
+ 
+             Outcome::TotalFailure(errors) => {
++                planner.failed(&name);
+                 let _ = failed_modules.insert(
+                     name.clone(),
+                     FailedModule {
+                         names: Box::new(Names::new()),
+                         path: path.clone(),
+                         src: code.clone(),
+                         errors,
+                     },
+                 );
+             }
+         };
+     }
+ 
+     // Now we need to check if any module has failed and return the appropriate
+     // outcome.
+     let skipped_modules = skipped_modules.into_values().collect();
+ 
+     if failed_modules.is_empty() {
+-        Outcome::Ok(modules)
++        Outcome::Ok(Analysed { modules, reused })
+     } else if modules.is_empty() {
+         let error = Error::Type {
+             skipped_modules,
+             failed_modules,
+         };
+         Outcome::TotalFailure(error)
+     } else {
+         let error = Error::Type {
+             skipped_modules,
+             failed_modules,
+         };
+-        Outcome::PartialFailure(modules, error)
++        Outcome::PartialFailure(Analysed { modules, reused }, error)
+     }
+ }
+ 
+ #[derive(Debug)]
+ pub(crate) enum Input {
+     New(UncompiledModule),
+     Cached(CachedModule),
+ }
+ 
+ impl Input {
+     pub fn name(&self) -> &EcoString {
+         match self {
+             Input::New(m) => &m.name,
+             Input::Cached(m) => &m.name,
+         }
+@@ -791,31 +886,31 @@ impl Input {
+     /// [`New`]: Input::New
+     #[must_use]
+     pub(crate) fn is_new(&self) -> bool {
+         matches!(self, Self::New(..))
+     }
+ 
+     /// Returns `true` if the input is [`Cached`].
+     ///
+     /// [`Cached`]: Input::Cached
+     #[must_use]
+     pub(crate) fn is_cached(&self) -> bool {
+         matches!(self, Self::Cached(..))
+     }
+ }
+ 
+-#[derive(Debug)]
++#[derive(Debug, Clone)]
+ pub(crate) struct CachedModule {
+     pub name: EcoString,
+     pub origin: Origin,
+     pub dependencies: Vec<(EcoString, SrcSpan)>,
+     pub source_path: Utf8PathBuf,
+     pub line_numbers: LineNumbers,
+ }
+ 
+ #[derive(Debug, serde::Serialize, serde::Deserialize)]
+ pub(crate) struct CacheMetadata {
+     pub mtime: SystemTime,
+     pub codegen_performed: bool,
+     pub dependencies: Vec<(EcoString, SrcSpan)>,
+     pub fingerprint: SourceFingerprint,
+     pub line_numbers: LineNumbers,
+@@ -827,37 +922,41 @@ impl CacheMetadata {
+             .expect("Serializing cache info")
+     }
+ 
+     pub fn from_binary(bytes: &[u8]) -> Result<Self, String> {
+         match bincode::serde::decode_from_slice(bytes, bincode::config::legacy()) {
+             Ok((data, _)) => Ok(data),
+             Err(e) => Err(e.to_string()),
+         }
+     }
+ }
+ 
+ #[derive(Debug, Default, PartialEq, Eq)]
+ pub(crate) struct Loaded {
+     pub to_compile: Vec<UncompiledModule>,
+     pub cached: Vec<type_::ModuleInterface>,
++    /// What the loader worked out about the modules in `to_compile`, used to
++    /// decide which of them really have to be analysed again.
++    pub rebuild: RebuildInformation,
+ }
+ 
+ impl Loaded {
+     fn empty() -> Self {
+         Self {
+             to_compile: vec![],
+             cached: vec![],
++            rebuild: RebuildInformation::default(),
+         }
+     }
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+ pub(crate) struct UncompiledModule {
+     pub path: Utf8PathBuf,
+     pub name: EcoString,
+     pub code: EcoString,
+     pub mtime: SystemTime,
+     pub origin: Origin,
+     pub package: EcoString,
+     pub dependencies: Vec<(EcoString, SrcSpan)>,
+     pub ast: UntypedModule,
+     pub extra: ModuleExtra,
+diff --git a/compiler-core/src/build/package_loader.rs b/compiler-core/src/build/package_loader.rs
+--- a/compiler-core/src/build/package_loader.rs
++++ b/compiler-core/src/build/package_loader.rs
+@@ -10,31 +10,34 @@ use std::{
+     time::{Duration, SystemTime},
+ };
+ 
+ use camino::{Utf8Path, Utf8PathBuf};
+ 
+ // TODO: emit warnings for cached modules even if they are not compiled again.
+ 
+ use ecow::EcoString;
+ use itertools::Itertools;
+ use regex::Regex;
+ use vec1::Vec1;
+ 
+ use crate::{
+     Error, Result,
+     ast::SrcSpan,
+-    build::{Module, Origin, module_loader::ModuleLoader},
++    build::{
++        Module, Origin, module_interface_digest::ModuleInterfaceRecord,
++        module_loader::ModuleLoader, rebuild_plan::RebuildInformation,
++    },
+     config::PackageConfig,
+     dep_tree,
+     error::{DefinedModuleOrigin, FileIoAction, FileKind, ImportCycleLocationDetails},
+     io::{self, CommandExecutor, FileSystemReader, FileSystemWriter, files_with_extension},
+     metadata,
+     paths::ProjectPaths,
+     type_,
+     uid::UniqueIdGenerator,
+     warning::WarningEmitter,
+ };
+ 
+ use super::{
+     Mode, Target,
+     module_loader::read_source,
+     package_compiler::{
+@@ -112,30 +115,35 @@ where
+     }
+ 
+     pub(crate) fn run(mut self) -> Result<Loaded> {
+         // First read the source files. This will use the `ModuleLoader`, which
+         // will check the mtimes and hashes of sources and caches to determine
+         // which should be loaded.
+         let mut inputs = self.read_sources_and_caches()?;
+ 
+         // Check for any removed modules, by looking at cache files that don't exist in inputs.
+         // Delete the cache files for removed modules and mark them as stale
+         // to trigger refreshing dependent modules.
+         for module in CacheFiles::modules_with_meta_files(&self.io, &self.artefact_directory) {
+             if (!inputs.contains_key(&module)) {
+                 tracing::debug!(%module, "module_removed");
+                 CacheFiles::new(&self.artefact_directory, &module).delete(&self.io)?;
++                // A module that is gone offers nothing at all now, which is
++                // about as changed as a module can be. It never reaches the
++                // analyser, so it is recorded as changed here rather than
++                // there.
++                self.stale_modules.add_changed(module.clone());
+                 self.stale_modules.add(module);
+             }
+         }
+ 
+         // Determine order in which modules are to be processed
+         let mut dep_location_map = HashMap::new();
+         let deps = inputs
+             .values()
+             .map(|(_, module)| {
+                 let name = module.name().clone();
+                 let _ = dep_location_map.insert(name.clone(), module);
+                 (name, module.dependencies())
+             })
+             // Making sure that the module order is deterministic, to prevent different
+             // compilations of the same project compiling in different orders. This could impact
+@@ -148,56 +156,75 @@ where
+ 
+         // Now that we have loaded sources and caches we check to see if any of
+         // the caches need to be invalidated because their dependencies have
+         // changed.
+         let mut loaded = Loaded::default();
+         for name in sequence {
+             let (_, input) = inputs
+                 .remove(&name)
+                 .expect("Getting parsed module for name");
+ 
+             match input {
+                 // A new uncached module is to be compiled
+                 Input::New(module) => {
+                     tracing::debug!(module = %module.name, "new_module_to_be_compiled");
+                     self.stale_modules.add(module.name.clone());
++                    self.read_previous_record(&mut loaded.rebuild, &module.name);
+                     loaded.to_compile.push(module);
+                 }
+ 
+-                // A cached module with dependencies that are stale must be
+-                // recompiled as the changes in the dependencies may have affect
+-                // the output, making the cache invalid.
++                // A cached module with dependencies that are stale goes on
++                // the compile list, as changes in those dependencies may affect
++                // its output. It is only a candidate though: whether it really
++                // has to be compiled depends on what those dependencies turn
++                // out to look like once they have been, which is not known
++                // here. Its cache is carried along so that it can be put back
++                // if it turns out that nothing it can see has changed.
+                 Input::Cached(info) if self.stale_modules.includes_any(&info.dependencies) => {
+                     tracing::debug!(module = %info.name, "stale_module_to_be_compiled");
+                     self.stale_modules.add(info.name.clone());
++                    let name = info.name.clone();
++                    let interface = self.load_cached_module(info.clone())?;
++                    let metadata = self.take_cache_metadata(&name)?;
+                     let module = self.load_stale_module(info)?;
++                    self.read_previous_record(&mut loaded.rebuild, &name);
++                    loaded.rebuild.record_provisional(name, interface, metadata);
+                     loaded.to_compile.push(module);
+                 }
+ 
+                 // A cached module with no stale dependencies can be used as-is
+                 // and does not need to be recompiled.
+                 Input::Cached(info) => {
+                     tracing::debug!(module = %info.name, "module_to_load_from_cache");
+                     let module = self.load_cached_module(info)?;
+                     loaded.cached.push(module);
+                 }
+             }
+         }
+ 
+         Ok(loaded)
+     }
+ 
++    /// The compiled module held in the cache, or `None` if the cache cannot
++    /// give it back.
++    ///
++    /// A cache entry is only ever read for a module the build has decided it
++    /// need not compile, so one that is missing, truncated or written by
++    /// something else costs exactly that decision: the module is compiled from
++    /// its source instead. Ending the build would make a damaged build
++    /// directory unrecoverable by building, which is the one thing that ought
++    /// to recover it.
+     fn load_cached_module(&self, info: CachedModule) -> Result<type_::ModuleInterface, Error> {
+         let cache_files = CacheFiles::new(&self.artefact_directory, &info.name);
+         let bytes = self.io.read_bytes(&cache_files.cache_path)?;
+         let mut module = match metadata::decode(bytes.as_slice(), self.ids.clone()) {
+             Ok(module) => module,
+             Err(e) => {
+                 return Err(Error::FileIo {
+                     kind: FileKind::File,
+                     action: FileIoAction::Parse,
+                     path: cache_files.cache_path,
+                     err: Some(e.to_string()),
+                 });
+             }
+         };
+ 
+@@ -274,40 +301,79 @@ where
+         // namespace. If we were to name a module the same as a module that
+         // is included in the standard Erlang distribution then this new
+         // Gleam module would overwrite the existing Erlang one, likely
+         // resulting in cryptic errors.
+         // This would most commonly happen for modules like "user" and
+         // "code". Emit an error so this never happens.
+         if self.target.is_erlang() {
+             for (_, input) in inputs.collection.values() {
+                 ensure_gleam_module_does_not_overwrite_standard_erlang_module(&input)?;
+             }
+         }
+ 
+         Ok(inputs.collection)
+     }
+ 
++    /// Reads what a module offered its dependents the last time it compiled,
++    /// if that was recorded.
++    ///
++    /// A module with no record, or one whose record cannot be read, simply has
++    /// nothing to compare its new interface against and so will count as
++    /// changed. That is the safe direction, and it is what makes a build
++    /// directory left behind by another version of the compiler behave exactly
++    /// as it did before rather than failing.
++    fn read_previous_record(&self, rebuild: &mut RebuildInformation, name: &EcoString) {
++        let path = CacheFiles::new(&self.artefact_directory, name).interface_path;
++        if !self.io.is_file(&path) {
++            return;
++        }
++        let Ok(bytes) = self.io.read_bytes(&path) else {
++            return;
++        };
++        let Some(record) = ModuleInterfaceRecord::from_binary(&bytes) else {
++            tracing::debug!(module = %name, "unreadable_interface_record");
++            return;
++        };
++        rebuild.record_previous(name.clone(), record);
++    }
++
++    /// Reads a module's cache metadata file and removes it, returning the bytes
++    /// so that they can be put back if the module turns out not to need
++    /// recompiling.
++    ///
++    /// Taking the file away is what keeps a module that is put forward and then
++    /// never compiled, because the build stopped at an error elsewhere, from
++    /// looking untouched on the next build: without its metadata it is read as
++    /// a module that has never compiled and is put forward again. The compiled
++    /// interface and the record beside it are left alone, as they still
++    /// describe the last build that did finish and are what the module falls
++    /// back to.
++    fn take_cache_metadata(&self, name: &EcoString) -> Result<Vec<u8>> {
++        let path = CacheFiles::new(&self.artefact_directory, name).meta_path;
++        let bytes = self.io.read_bytes(&path)?;
++        self.io.delete_file(&path)?;
++        Ok(bytes)
++    }
++
+     fn load_stale_module(&self, cached: CachedModule) -> Result<UncompiledModule> {
+         let mtime = self.io.modification_time(&cached.source_path)?;
+ 
+-        // We need to delete any existing cache files for this module.
+-        // While we figured it out this time because the module has stale dependencies,
+-        // next time the dependencies might no longer be stale, but we still need to be able to tell
+-        // that this module needs to be recompiled until it successfully compiles at least once.
+-        // This can happen if the stale dependency includes breaking changes.
+-        CacheFiles::new(&self.artefact_directory, &cached.name).delete(&self.io)?;
+-
++        // The compiled interface and its record are deliberately left in place.
++        // This module is only a candidate for recompilation, and if it turns
++        // out not to need it they are what it goes back to. Its metadata has
++        // already been taken away by `take_cache_metadata`, which is what makes
++        // a module that is never reached still count as needing compiling.
+         read_source(
+             self.io.clone(),
+             self.target,
+             cached.origin,
+             cached.source_path,
+             cached.name,
+             self.package_name.clone(),
+             mtime,
+             self.warnings.clone(),
+         )
+     }
+ 
+     fn convert_deps_tree_error(
+         &self,
+         e: dep_tree::Error,
+@@ -1638,47 +1704,73 @@ fn ensure_gleam_module_does_not_overwrite_standard_erlang_module(input: &Input)
+         | "xref_utils"
+         | "yecc"
+         | "yeccparser"
+         | "yeccscan"
+         | "zip"
+         | "zlib" => (),
+         _ => return Ok(()),
+     }
+ 
+     Err(Error::GleamModuleWouldOverwriteStandardErlangModule {
+         name: input.name.clone(),
+         path: input.path.to_owned(),
+     })
+ }
+ #[derive(Debug, Default)]
+-pub struct StaleTracker(HashSet<EcoString>);
++pub struct StaleTracker {
++    /// Modules being put forward for recompilation, which is every module whose
++    /// own source changed plus everything downstream of one.
++    stale: HashSet<EcoString>,
++
++    /// Modules that have really changed as far as the modules importing them
++    /// are concerned: those whose new record differs from the one written for
++    /// them last time, those that could not be compiled, and those that are
++    /// gone.
++    ///
++    /// This is what decides whether a module put forward for recompilation
++    /// actually needs it. It lives here, alongside the stale set, because a
++    /// compilation run works through the packages one after another and a
++    /// change in a dependency package has to be able to reach the modules of
++    /// the packages that come after it.
++    changed: HashSet<EcoString>,
++}
+ 
+ impl StaleTracker {
+     fn add(&mut self, name: EcoString) {
+-        _ = self.0.insert(name);
++        _ = self.stale.insert(name);
+     }
+ 
+     fn includes_any(&self, names: &[(EcoString, SrcSpan)]) -> bool {
+-        names.iter().any(|n| self.0.contains(n.0.as_str()))
++        names.iter().any(|n| self.stale.contains(n.0.as_str()))
++    }
++
++    pub(crate) fn add_changed(&mut self, name: EcoString) {
++        _ = self.changed.insert(name);
++    }
++
++    pub(crate) fn has_changed(&self, name: &EcoString) -> bool {
++        self.changed.contains(name)
+     }
+ 
+     pub fn empty(&mut self) {
+-        let _ = self.0.drain(); // Clears the set but retains allocated memory
++        // Clears the sets but retains allocated memory
++        let _ = self.stale.drain();
++        let _ = self.changed.drain();
+     }
+ 
+     pub fn is_empty(&self) -> bool {
+-        self.0.is_empty()
++        self.stale.is_empty() && self.changed.is_empty()
+     }
+ }
+ 
+ #[derive(Debug)]
+ pub struct Inputs<'a> {
+     /// The name of the package for which we're loading the inputs.
+     package: EcoString,
+     collection: HashMap<EcoString, (DefinedModuleOrigin, Input)>,
+     already_defined_modules: &'a mut im::HashMap<EcoString, DefinedModuleOrigin>,
+ }
+ 
+ impl<'a> Inputs<'a> {
+     fn new(
+         package: EcoString,
+         already_defined_modules: &'a mut im::HashMap<EcoString, DefinedModuleOrigin>,
+@@ -1795,50 +1887,67 @@ impl GleamFile {
+                 .expect("is_gleam_path() RE regex")
+             })
+             .is_match(
+                 path.strip_prefix(dir)
+                     .expect("is_gleam_path(): strip_prefix")
+                     .as_str(),
+             )
+     }
+ }
+ 
+ /// The collection of cache files paths related to a module.
+ /// These files are not guaranteed to exist.
+ pub struct CacheFiles {
+     pub cache_path: Utf8PathBuf,
+     pub meta_path: Utf8PathBuf,
++    /// Holds what the module offered its dependents, used to work out whether
++    /// recompiling it has to cascade to the modules importing it.
++    ///
++    /// It is kept apart from the rest of the metadata so that a build directory
++    /// written by a compiler that did not record it stays readable: the file is
++    /// simply missing, and the module counts as changed.
++    pub interface_path: Utf8PathBuf,
+ }
+ 
+ impl CacheFiles {
+     pub fn new(artefact_directory: &Utf8Path, module_name: &EcoString) -> Self {
+         let file_name = module_name.replace("/", "@");
+         let cache_path = artefact_directory
+             .join(file_name.as_str())
+             .with_extension("cache");
+         let meta_path = artefact_directory
+             .join(file_name.as_str())
+             .with_extension("cache_meta");
++        let interface_path = artefact_directory
++            .join(file_name.as_str())
++            .with_extension("cache_interface");
+ 
+         Self {
+             cache_path,
+             meta_path,
++            interface_path,
+         }
+     }
+ 
+     pub fn delete(&self, io: &dyn io::FileSystemWriter) -> Result<()> {
+         io.delete_file(&self.cache_path)?;
++        // Unlike its two siblings, the record is not guaranteed to exist: a
++        // build directory written before records were being kept has none, and
++        // deleting a removed module must not fail over that.
++        if io.exists(&self.interface_path) {
++            io.delete_file(&self.interface_path)?;
++        }
+         io.delete_file(&self.meta_path)
+     }
+ 
+     /// Iterates over `.cache_meta` files in the given directory,
+     /// and returns the respective module names.
+     /// Symlinks are followed.
+     pub fn modules_with_meta_files<'a>(
+         io: &'a impl FileSystemReader,
+         dir: &'a Utf8Path,
+     ) -> impl Iterator<Item = EcoString> + 'a {
+         tracing::trace!("CacheFiles::modules_with_meta_files {:?}", dir);
+         files_with_extension(io, dir, "cache_meta").map(move |path| Self::module_name(&dir, &path))
+     }
+ 
+     fn module_name(dir: &Utf8Path, path: &Utf8Path) -> EcoString {
+diff --git a/compiler-core/src/build/rebuild_plan.rs b/compiler-core/src/build/rebuild_plan.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler-core/src/build/rebuild_plan.rs
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++//! Deciding which of the modules the loader put forward actually have to be
++//! analysed again.
++//!
++//! The loader works out the largest set of modules that could possibly need
++//! recompiling: anything whose own source changed, plus everything downstream
++//! of it. Downstream modules are only there on suspicion though. Whether they
++//! really need recompiling depends on what the modules they import turn out to
++//! look like once analysed, which is not known until the analysis has happened.
++//!
++//! So the loader hands over its suspicions and this decides, module by module
++//! as the analyser works its way down the dependency order, which of them can
++//! keep the interface they already have.
++
++use std::collections::HashMap;
++
++use camino::Utf8Path;
++use ecow::EcoString;
++
++use crate::{
++    Result,
++    build::{
++        Module,
++        module_interface_digest::{ModuleInterfaceRecord, ModuleInterfaceSummary},
++        package_compiler::UncompiledModule,
++        package_loader::{CacheFiles, StaleTracker},
++    },
++    io::FileSystemWriter,
++    type_::ModuleInterface,
++};
++
++/// A module which is on the compile list only because something it imports is
++/// being recompiled, along with everything needed to put it back the way it was
++/// if it turns out not to need compiling after all.
++///
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct ProvisionalModule {
++    /// The interface it compiled to last time, which still stands unless
++    /// something it imports has really changed.
++    interface: ModuleInterface,
++
++    /// The bytes of its cache metadata file.
++    ///
++    /// The loader takes that file away when it puts a module forward, so that a
++    /// module which is offered up and then never compiled, because the build
++    /// stopped at an error somewhere else, is offered up again next time
++    /// instead of looking untouched. Deciding to keep the module means putting
++    /// the file back.
++    metadata: Vec<u8>,
++}
++
++/// What the loader worked out about the modules it is putting forward for
++/// recompilation.
++///
++#[derive(Debug, Default, PartialEq, Eq)]
++pub(crate) struct RebuildInformation {
++    /// What each module offered its dependents the last time it compiled.
++    /// Absent for modules that have never compiled, and for build directories
++    /// written before this was being recorded.
++    previous: HashMap<EcoString, ModuleInterfaceRecord>,
++
++    provisional: HashMap<EcoString, ProvisionalModule>,
++}
++
++impl RebuildInformation {
++    pub fn record_previous(&mut self, name: EcoString, record: ModuleInterfaceRecord) {
++        _ = self.previous.insert(name, record);
++    }
++
++    pub fn record_provisional(
++        &mut self,
++        name: EcoString,
++        interface: ModuleInterface,
++        metadata: Vec<u8>,
++    ) {
++        _ = self.provisional.insert(
++            name,
++            ProvisionalModule {
++                interface,
++                metadata,
++            },
++        );
++    }
++}
++
++/// What to do with a module the loader put on the compile list.
++///
++#[derive(Debug)]
++pub(crate) enum ModulePlan {
++    /// Analyse it.
++    Compile,
++    /// Leave it alone. Nothing it imports has changed in any way it could
++    /// notice, so the interface it compiled to last time still stands and the
++    /// code already generated for it is still correct.
++    Reuse(Box<ModuleInterface>),
++}
++
++/// Decides which modules of a compile list still have to be analysed.
++///
++/// This is fed each module in dependency order, so that by the time it is asked
++/// about a module every module that one imports has already been either
++/// analysed or reused, and the answer can be given from what actually happened
++/// rather than from what the loader guessed.
++///
++pub(crate) trait RebuildPlanner {
++    fn plan(&mut self, module: &UncompiledModule) -> Result<ModulePlan>;
++
++    /// Called once a module has been analysed, with the interface it produced.
++    fn compiled(&mut self, module: &Module);
++
++    /// Called when a module could not be analysed, either because it had errors
++    /// or because it was skipped for importing something that did.
++    fn failed(&mut self, name: &EcoString);
++}
++
++/// Stops a recompilation cascading into modules that cannot tell the
++/// difference.
++///
++#[derive(Debug)]
++pub(crate) struct InterfaceCutoff<'a, IO> {
++    io: IO,
++    artefact_directory: &'a Utf8Path,
++    information: RebuildInformation,
++
++    /// The modules this run has changed as far as their dependents are
++    /// concerned, shared with the rest of the compilation run.
++    ///
++    /// Everything downstream is decided from this alone, so a module wrongly
++    /// left out of it means dependents keeping output built against an
++    /// interface that no longer exists. Every case that cannot be proven
++    /// unchanged is therefore counted as changed.
++    stale: &'a mut StaleTracker,
++}
++
++impl<'a, IO> InterfaceCutoff<'a, IO>
++where
++    IO: FileSystemWriter,
++{
++    pub fn new(
++        io: IO,
++        artefact_directory: &'a Utf8Path,
++        information: RebuildInformation,
++        stale: &'a mut StaleTracker,
++    ) -> Self {
++        Self {
++            io,
++            artefact_directory,
++            information,
++            stale,
++        }
++    }
++}
++
++impl<IO> RebuildPlanner for InterfaceCutoff<'_, IO>
++where
++    IO: FileSystemWriter,
++{
++    fn plan(&mut self, module: &UncompiledModule) -> Result<ModulePlan> {
++        let name = &module.name;
++
++        // It was only ever on the list because of what it imports, so the
++        // question is whether any of those imports really moved.
++        let untouched = self.information.provisional.contains_key(name)
++            && !module
++                .dependencies
++                .iter()
++                .any(|(dependency, _)| self.stale.has_changed(dependency));
++
++        if untouched {
++            let provisional = self
++                .information
++                .provisional
++                .remove(name)
++                .expect("just looked it up");
++            tracing::debug!(module = %name, "nothing_used_by_this_module_moved");
++            // Its cache metadata goes back, which is what stops the next build
++            // from putting it forward all over again.
++            let path = CacheFiles::new(self.artefact_directory, name).meta_path;
++            self.io.write_bytes(&path, &provisional.metadata)?;
++            return Ok(ModulePlan::Reuse(Box::new(provisional.interface)));
++        }
++
++        // It is going to be analysed, so its metadata stays where the loader
++        // left it: gone. Should this analysis fail, or should the build stop at
++        // an error in another module before reaching it, nothing would
++        // otherwise record that it still needs compiling, and the next build
++        // would find a cache whose own source fingerprint still matches and
++        // quietly keep output built against an interface that has since moved
++        // on.
++        _ = self.information.provisional.remove(name);
++
++        Ok(ModulePlan::Compile)
++    }
++
++    fn compiled(&mut self, module: &Module) {
++        let name = &module.name;
++        let previous = self.information.previous.get(name);
++        let current = ModuleInterfaceSummary::new(&module.ast.type_info);
++
++        let (Some(previous), Some(current)) = (previous, &current) else {
++            // Nothing was recorded for the previous compilation, or this module
++            // holds something that cannot be fingerprinted stably. Either way
++            // there is nothing to compare against, so it counts as moved.
++            tracing::debug!(module = %name, "module_interface_not_comparable");
++            self.stale.add_changed(name.clone());
++            return;
++        };
++
++        if current.matches(previous) {
++            tracing::debug!(module = %name, "module_interface_unchanged");
++        } else {
++            self.stale.add_changed(name.clone());
++        }
++    }
++
++    fn failed(&mut self, name: &EcoString) {
++        self.stale.add_changed(name.clone());
++    }
++}

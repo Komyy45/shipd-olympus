@@ -1,0 +1,1513 @@
+diff --git a/compiler-core/src/javascript.rs b/compiler-core/src/javascript.rs
+index 269293755..3b7893532 100644
+--- a/compiler-core/src/javascript.rs
++++ b/compiler-core/src/javascript.rs
+@@ -4,6 +4,7 @@
+ mod decision;
+ mod expression;
+ mod import;
++mod mutual_recursion;
+ #[cfg(test)]
+ mod tests;
+ mod typescript;
+@@ -33,6 +34,7 @@ use itertools::Itertools;
+ use pretty_arena::*;
+ 
+ use self::import::{Imports, Member};
++use self::mutual_recursion::{GroupMember, MODE_PARAMETER, RecursionGroup, RecursionGroups};
+ 
+ const INDENT: isize = 2;
+ 
+@@ -110,6 +112,10 @@ pub struct Generator<'a> {
+     /// Relative path to the module, surrounded in `"`s to make it a string, and with `\`s escaped
+     /// to `\\`.
+     src_path: EcoString,
++    /// The groups of functions in this module that call each other in tail
++    /// position, and which are therefore compiled into shared dispatch loops
++    /// instead of into functions that call one another.
++    recursion_groups: RecursionGroups,
+ }
+ 
+ impl<'a, 'doc> Generator<'a> {
+@@ -137,6 +143,7 @@ impl<'a, 'doc> Generator<'a> {
+             line_numbers,
+             module,
+             src_path,
++            recursion_groups: RecursionGroups::analyse(module),
+             tracker: UsageTracker::default(),
+             module_scope: im::HashMap::new(),
+             typescript,
+@@ -949,6 +956,18 @@ impl<'a, 'doc> Generator<'a> {
+         }
+ 
+         for function in &self.module.definitions.functions {
++            // A dispatch function is emitted just before the first of the
++            // functions that share it, so that the order in which definitions
++            // appear only depends on the order they are written in.
++            let group = function
++                .name
++                .as_ref()
++                .and_then(|(_, name)| self.recursion_groups.group_starting_at(name))
++                .cloned();
++            if let Some(group) = group {
++                definitions.push(self.mutual_dispatcher(arena, &group));
++            }
++
+             if let Some(definition) = self.module_function(arena, function) {
+                 definitions.push(definition);
+             }
+@@ -957,6 +976,244 @@ impl<'a, 'doc> Generator<'a> {
+         definitions
+     }
+ 
++    /// The dispatch function shared by a group of mutually recursive
++    /// functions.
++    ///
++    /// It takes the mode saying which of the functions is running followed by
++    /// the parameters of each of them, and its body is a loop whose branches
++    /// are the bodies of the grouped functions. A call along one of the tail
++    /// edges of the group sets the mode and the parameters of the callee and
++    /// jumps back to the top of the loop rather than pushing a stack frame.
++    fn mutual_dispatcher(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        group: &RecursionGroup,
++    ) -> Document<'a, 'doc> {
++        let parameters = wrap_arguments(
++            arena,
++            std::iter::once(MODE_PARAMETER.to_doc(arena))
++                .chain(group.slots().map(|slot| slot.slot.clone().to_doc(arena))),
++        );
++
++        let mut branches = Vec::with_capacity(group.members.len() * 2 + 1);
++        for (position, member) in group.members.iter().enumerate() {
++            let last = position + 1 == group.members.len();
++
++            let head = if position == 0 {
++                docvec![
++                    arena,
++                    IF_SPACE_OPEN_PAREN_DOCUMENT,
++                    MODE_PARAMETER,
++                    SPACE_TRIPLE_EQUAL_SPACE_DOCUMENT,
++                    eco_format!("{}", member.mode),
++                    CLOSE_PAREN_SPACE_OPEN_CURLY_DOCUMENT
++                ]
++            } else if last {
++                docvec![arena, LINE_DOCUMENT, CLOSE_CURLY_ELSE_OPEN_CURLY_DOCUMENT]
++            } else {
++                docvec![
++                    arena,
++                    LINE_DOCUMENT,
++                    CLOSE_CURLY_ELSE_IF_OPEN_PAREN_DOCUMENT,
++                    MODE_PARAMETER,
++                    SPACE_TRIPLE_EQUAL_SPACE_DOCUMENT,
++                    eco_format!("{}", member.mode),
++                    CLOSE_PAREN_SPACE_OPEN_CURLY_DOCUMENT
++                ]
++            };
++
++            branches.push(head);
++            branches.push(
++                docvec![
++                    arena,
++                    LINE_DOCUMENT,
++                    self.mutual_branch(arena, group, member)
++                ]
++                .nest(arena, INDENT),
++            );
++        }
++        branches.push(docvec![arena, LINE_DOCUMENT, CLOSE_CURLY_DOCUMENT]);
++
++        let body = docvec![
++            arena,
++            WHILE_TRUE_OPEN_PAREN_DOCUMENT,
++            docvec![arena, LINE_DOCUMENT, arena.concat(branches)].nest(arena, INDENT),
++            LINE_DOCUMENT,
++            CLOSE_CURLY_DOCUMENT
++        ];
++
++        docvec![
++            arena,
++            FUNCTION_SPACE_DOCUMENT,
++            group.name.clone(),
++            parameters,
++            SPACE_OPEN_CURLY_DOCUMENT,
++            docvec![arena, LINE_DOCUMENT, body].nest(arena, INDENT),
++            LINE_DOCUMENT,
++            CLOSE_CURLY_DOCUMENT
++        ]
++    }
++
++    /// The body of one of the functions of a group, as it appears inside the
++    /// group's dispatch loop.
++    ///
++    /// Each of the function's parameters is copied into a binding of the name
++    /// the source uses for it. The copy is made inside the loop so that a
++    /// closure created by the body captures the value the parameter had on the
++    /// iteration that created it, rather than whatever it is later set to.
++    fn mutual_branch(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        group: &RecursionGroup,
++        member: &GroupMember,
++    ) -> Document<'a, 'doc> {
++        let module = self.module;
++        let function = module
++            .definitions
++            .functions
++            .iter()
++            .find(|function| {
++                function
++                    .name
++                    .as_ref()
++                    .is_some_and(|(_, name)| name == &member.name)
++            })
++            .expect("a group member is a function of the module");
++
++        let argument_names = function
++            .arguments
++            .iter()
++            .map(|argument| argument.names.get_variable_name())
++            .collect();
++
++        let mut generator = expression::Generator::new_in_recursion_group(
++            module.name.clone(),
++            self.src_path.clone(),
++            self.line_numbers,
++            member.name.clone(),
++            argument_names,
++            &mut self.tracker,
++            self.module_scope.clone(),
++            self.source_map_builder.clone(),
++            self.recursion_groups.dispatch_table(),
++            group.name.clone(),
++        );
++
++        let restores = arena.concat(member.named_parameters().map(|parameter| {
++            docvec![
++                arena,
++                LET_SPACE_DOCUMENT,
++                maybe_escape_identifier(&parameter.local),
++                SPACE_EQUAL_SPACE_DOCUMENT,
++                parameter.slot.clone(),
++                SEMICOLON_DOCUMENT,
++                LINE_DOCUMENT
++            ]
++        }));
++
++        let body = generator.function_body(
++            arena,
++            function.body.as_slice(),
++            function.arguments.as_slice(),
++        );
++
++        docvec![
++            arena,
++            self.source_map_tracker(arena, function.location.start),
++            restores,
++            body
++        ]
++        .force_break(arena)
++    }
++
++    /// The definition of a function that belongs to a group, which keeps the
++    /// name, the visibility and the arity it has in the source but immediately
++    /// hands over to the group's dispatch function.
++    fn mutual_wrapper(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        function: &'a TypedFunction,
++        group: &RecursionGroup,
++        member: &GroupMember,
++    ) -> Document<'a, 'doc> {
++        let head = if function.publicity.is_private() {
++            FUNCTION_SPACE_DOCUMENT
++        } else {
++            EXPORT_FUNCTION_SPACE_DOCUMENT
++        };
++
++        let name = function
++            .name
++            .as_ref()
++            .map(|(_, name)| name)
++            .expect("a group member is a named function");
++
++        // Arguments the function discards have no parameter on the dispatch
++        // function, and the ones belonging to the other functions of the group
++        // are left unset.
++        let arguments = group.slots().map(|slot| {
++            if member
++                .named_parameters()
++                .any(|parameter| parameter.slot == slot.slot)
++            {
++                maybe_escape_identifier(&slot.local).to_doc(arena)
++            } else {
++                UNDEFINED_DOCUMENT
++            }
++        });
++
++        let call = docvec![
++            arena,
++            group.name.clone(),
++            wrap_arguments(
++                arena,
++                std::iter::once(eco_format!("{}", member.mode).to_doc(arena)).chain(arguments),
++            )
++        ];
++
++        docvec![
++            arena,
++            self.function_documentation(arena, function),
++            self.source_map_tracker(arena, function.location.start),
++            head,
++            maybe_escape_identifier(name.as_str()),
++            fun_arguments(arena, function.arguments.as_slice(), false),
++            SPACE_OPEN_CURLY_DOCUMENT,
++            docvec![
++                arena,
++                LINE_DOCUMENT,
++                RETURN_SPACE_DOCUMENT,
++                call,
++                SEMICOLON_DOCUMENT
++            ]
++            .nest(arena, INDENT),
++            LINE_DOCUMENT,
++            CLOSE_CURLY_DOCUMENT,
++            self.source_map_tracker(arena, function.end_position),
++        ]
++    }
++
++    fn function_documentation(
++        &self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        function: &'a TypedFunction,
++    ) -> Document<'a, 'doc> {
++        match &function.documentation {
++            None => EMPTY_DOCUMENT,
++            Some((start, documentation)) => {
++                docvec![
++                    arena,
++                    // 3 is the length of the "///" documentation marker.
++                    // Start is the index of the actual content, so we need to subtract
++                    // the length of the marker.
++                    self.source_map_tracker(arena, *start - 3),
++                    jsdoc_comment(arena, documentation, function.publicity),
++                    LINE_DOCUMENT
++                ]
++            }
++        }
++    }
++
+     fn collect_imports(&mut self, arena: &'doc DocumentArena<'a, 'doc>) -> Imports<'a, 'doc> {
+         let mut imports = Imports::new();
+ 
+@@ -1116,6 +1373,7 @@ impl<'a, 'doc> Generator<'a> {
+             &mut self.tracker,
+             self.module_scope.clone(),
+             self.source_map_builder.clone(),
++            self.recursion_groups.dispatch_table(),
+         );
+ 
+         let document = generator.constant_expression(arena, Context::Constant, value);
+@@ -1176,32 +1434,34 @@ impl<'a, 'doc> Generator<'a> {
+         if !function.implementations.supports(Target::JavaScript) {
+             return None;
+         }
+-        let function_source_mapping = self.source_map_tracker(arena, function.location.start);
+-
+         let (_, name) = function
+             .name
+             .as_ref()
+             .expect("A module's function must be named");
++
++        // A function that shares a dispatch loop with others keeps its name
++        // and its visibility, but its body lives in the dispatch function.
++        let group = self.recursion_groups.group_of(name).cloned();
++        if let Some(group) = group
++            && let Some(member) = group.member(name).cloned()
++        {
++            // Nothing is left that could reach this function by name, so there
++            // is no reason to emit anything for it.
++            if !member.needs_definition {
++                return None;
++            }
++            return Some(self.mutual_wrapper(arena, function, &group, &member));
++        }
++
++        let function_source_mapping = self.source_map_tracker(arena, function.location.start);
++
+         let argument_names = function
+             .arguments
+             .iter()
+             .map(|arg| arg.names.get_variable_name())
+             .collect();
+ 
+-        let function_doc = match &function.documentation {
+-            None => EMPTY_DOCUMENT,
+-            Some((start, documentation)) => {
+-                docvec![
+-                    arena,
+-                    // 3 is the length of the "///" documentation marker.
+-                    // Start is the index of the actual content, so we need to subtract
+-                    // the length of the marker.
+-                    self.source_map_tracker(arena, *start - 3),
+-                    jsdoc_comment(arena, documentation, function.publicity),
+-                    LINE_DOCUMENT
+-                ]
+-            }
+-        };
++        let function_doc = self.function_documentation(arena, function);
+ 
+         let mut generator = expression::Generator::new(
+             self.module.name.clone(),
+@@ -1212,6 +1472,7 @@ impl<'a, 'doc> Generator<'a> {
+             &mut self.tracker,
+             self.module_scope.clone(),
+             self.source_map_builder.clone(),
++            self.recursion_groups.dispatch_table(),
+         );
+ 
+         let head = if function.publicity.is_private() {
+diff --git a/compiler-core/src/javascript/expression.rs b/compiler-core/src/javascript/expression.rs
+index fba9947ed..c45e1d78b 100644
+--- a/compiler-core/src/javascript/expression.rs
++++ b/compiler-core/src/javascript/expression.rs
+@@ -4,7 +4,11 @@
+ use num_bigint::BigInt;
+ use vec1::Vec1;
+ 
+-use super::{decision::ASSIGNMENT_VAR, *};
++use super::{
++    decision::ASSIGNMENT_VAR,
++    mutual_recursion::{DispatchTable, DispatchTarget, MODE_PARAMETER},
++    *,
++};
+ use crate::{
+     ast::*,
+     exhaustiveness::StringEncoding,
+@@ -16,6 +20,10 @@ use crate::{
+ use pretty_arena::*;
+ use std::sync::Arc;
+ 
++/// The name given to an argument that must be evaluated before a call
++/// into a dispatch loop, so that it cannot be overtaken by a later one.
++const ARGUMENT_VARIABLE: &str = "_argument";
++
+ #[derive(Debug, Clone)]
+ pub enum Position {
+     /// We are compiling the last expression in a function, meaning that it should
+@@ -130,6 +138,19 @@ impl CurrentFunction {
+             CurrentFunction::Anonymous => false,
+         }
+     }
++
++    /// Whether a call made here can jump around the dispatch loop of the group
++    /// the function being compiled belongs to. The body of an anonymous
++    /// function is not part of the loop, it is a value the loop creates, so a
++    /// call in its tail position returns from the anonymous function rather
++    /// than from the function of the group.
++    #[inline]
++    fn can_jump(&self) -> bool {
++        match self {
++            CurrentFunction::Module | CurrentFunction::ModuleWithShadowingArgument => true,
++            CurrentFunction::Anonymous => false,
++        }
++    }
+ }
+ 
+ /// The variables in scope while generating the code for a function.
+@@ -245,6 +266,14 @@ pub(crate) struct Generator<'module, 'ast, 'doc> {
+     // at the top level of the function to use in place of pushing new stack
+     // frames.
+     pub tail_recursion_used: bool,
++    /// Every function of the module that belongs to a dispatch loop. A call to
++    /// one of them is compiled differently no matter where it is made from, so
++    /// this is shared by the generators of all the module's functions.
++    dispatch: Rc<DispatchTable>,
++    /// The dispatch function whose loop the code being compiled runs inside,
++    /// if any. A tail call to a function of that same loop is a jump; anything
++    /// else that reaches a grouped function has to call into it.
++    current_dispatcher: Option<EcoString>,
+     /// Statements to be compiled when lifting blocks into statement scope.
+     /// For example, when compiling the following code:
+     /// ```gleam
+@@ -289,6 +318,63 @@ impl<'module, 'a, 'doc> Generator<'module, 'a, 'doc> {
+         tracker: &'module mut UsageTracker,
+         initial_scope_vars: im::HashMap<EcoString, usize>,
+         source_map_builder: Option<Rc<RefCell<DebugIgnore<sourcemap::SourceMapBuilder>>>>,
++        dispatch: Rc<DispatchTable>,
++    ) -> Self {
++        Self::build(
++            module_name,
++            src_path,
++            line_numbers,
++            function_name,
++            function_arguments,
++            tracker,
++            initial_scope_vars,
++            source_map_builder,
++            dispatch,
++            None,
++        )
++    }
++
++    /// A generator for the body of a function that shares a dispatch loop with
++    /// the functions it is mutually recursive with.
++    #[allow(clippy::too_many_arguments)] // TODO: FIXME
++    pub fn new_in_recursion_group(
++        module_name: EcoString,
++        src_path: EcoString,
++        line_numbers: &'module LineNumbers,
++        function_name: EcoString,
++        function_arguments: Vec<Option<&'module EcoString>>,
++        tracker: &'module mut UsageTracker,
++        initial_scope_vars: im::HashMap<EcoString, usize>,
++        source_map_builder: Option<Rc<RefCell<DebugIgnore<sourcemap::SourceMapBuilder>>>>,
++        dispatch: Rc<DispatchTable>,
++        dispatcher: EcoString,
++    ) -> Self {
++        Self::build(
++            module_name,
++            src_path,
++            line_numbers,
++            function_name,
++            function_arguments,
++            tracker,
++            initial_scope_vars,
++            source_map_builder,
++            dispatch,
++            Some(dispatcher),
++        )
++    }
++
++    #[allow(clippy::too_many_arguments)] // TODO: FIXME
++    fn build(
++        module_name: EcoString,
++        src_path: EcoString,
++        line_numbers: &'module LineNumbers,
++        function_name: EcoString,
++        function_arguments: Vec<Option<&'module EcoString>>,
++        tracker: &'module mut UsageTracker,
++        initial_scope_vars: im::HashMap<EcoString, usize>,
++        source_map_builder: Option<Rc<RefCell<DebugIgnore<sourcemap::SourceMapBuilder>>>>,
++        dispatch: Rc<DispatchTable>,
++        current_dispatcher: Option<EcoString>,
+     ) -> Self {
+         let mut current_scope = Scope::new(initial_scope_vars);
+         let mut current_function = CurrentFunction::Module;
+@@ -310,6 +396,8 @@ impl<'module, 'a, 'doc> Generator<'module, 'a, 'doc> {
+             function_name,
+             function_arguments,
+             tail_recursion_used: false,
++            dispatch,
++            current_dispatcher,
+             current_scope,
+             current_function,
+             function_position: Position::Tail,
+@@ -793,6 +881,171 @@ impl<'module, 'a, 'doc> Generator<'module, 'a, 'doc> {
+         }
+     }
+ 
++    /// The dispatch loop a call to the named value would reach, if the call is
++    /// one that has to be compiled specially at all.
++    ///
++    /// A call only reaches a loop when it is in tail position, since anywhere
++    /// else the caller still has work to do once the callee returns. The name
++    /// also has to really refer to a function of the module rather than to
++    /// something local that happens to share its name, which a local binding
++    /// of the same name would shadow in the generated code just as it does in
++    /// the source.
++    fn dispatch_target(
++        &self,
++        name: &EcoString,
++        constructor: &ValueConstructor,
++    ) -> Option<&DispatchTarget> {
++        if !self.function_position.is_tail() {
++            return None;
++        }
++        if self.current_scope.counter(name) != Some(0) {
++            return None;
++        }
++        let ValueConstructorVariant::ModuleFn { module, .. } = &constructor.variant else {
++            return None;
++        };
++        if *module != self.module_name {
++            return None;
++        }
++        self.dispatch.target(name)
++    }
++
++    /// Whether a call to the named value becomes a jump around the loop the
++    /// code being compiled is already running inside.
++    ///
++    /// The body of an anonymous function is a value the loop creates rather
++    /// than part of the loop, so a call in its tail position returns from the
++    /// anonymous function and cannot jump.
++    fn jumps_within_loop(&self, target: &DispatchTarget) -> bool {
++        self.current_function.can_jump()
++            && self.current_dispatcher.as_ref() == Some(&target.dispatcher)
++    }
++
++    /// A call that enters a dispatch loop from outside it.
++    ///
++    /// The definition carrying the callee's name does nothing but forward to
++    /// the dispatch function, so calling it would push a stack frame that a
++    /// tail call is not supposed to need. The parameters belonging to the
++    /// other functions of the loop are left unset.
++    fn dispatch_call(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        target: &DispatchTarget,
++        arguments: Vec<Document<'a, 'doc>>,
++    ) -> Document<'a, 'doc> {
++        // A discarded argument has no parameter to travel through, but the
++        // expression still has to run. Everything is emitted in the order it
++        // was written: a discarded argument becomes a statement of its own,
++        // and any argument written after one is bound first so that it cannot
++        // overtake the effects of the argument before it.
++        // Once any argument is discarded the whole list has to be evaluated up
++        // front, in order: a discarded expression becomes a statement, and the
++        // others are bound first so that the call cannot reorder them around
++        // it. With nothing discarded the arguments are left in the call, where
++        // they are already evaluated left to right.
++        let any_discarded = target.slots.iter().any(Option::is_none);
++        let mut before = Vec::new();
++        let mut given: HashMap<EcoString, Document<'a, 'doc>> = HashMap::new();
++
++        for (slot, argument) in target.slots.iter().zip(arguments) {
++            match slot {
++                None => {
++                    before.push(docvec![arena, argument, SEMICOLON_DOCUMENT, LINE_DOCUMENT]);
++                }
++                Some(slot) if any_discarded => {
++                    let name = self.next_local_var(&ARGUMENT_VARIABLE.into());
++                    before.push(docvec![
++                        arena,
++                        LET_SPACE_DOCUMENT,
++                        name.clone(),
++                        SPACE_EQUAL_SPACE_DOCUMENT,
++                        argument,
++                        SEMICOLON_DOCUMENT,
++                        LINE_DOCUMENT
++                    ]);
++                    let _ = given.insert(slot.clone(), name.to_doc(arena));
++                }
++                Some(slot) => {
++                    let _ = given.insert(slot.clone(), argument);
++                }
++            }
++        }
++
++        let passed = target
++            .all_slots
++            .iter()
++            .map(|slot| match given.remove(slot) {
++                Some(argument) => argument,
++                None => UNDEFINED_DOCUMENT,
++            });
++
++        let call = docvec![
++            arena,
++            target.dispatcher.clone(),
++            call_arguments(
++                arena,
++                std::iter::once(eco_format!("{}", target.mode).to_doc(arena))
++                    .chain(passed)
++                    .collect_vec(),
++            )
++        ];
++        let call = self.wrap_return(arena, call);
++        if before.is_empty() {
++            call
++        } else {
++            docvec![arena, arena.concat(before), call].force_break(arena)
++        }
++    }
++
++    /// A call to another function of the same dispatch loop, compiled as the
++    /// assignments that hand the arguments over plus a jump back to the top of
++    /// the loop.
++    ///
++    /// The arguments have already been compiled by the caller, in order, so
++    /// any side effect they have still happens before the jump. Assigning them
++    /// to the parameters afterwards is safe even when a function passes its own
++    /// arguments along in a different order, because the body of each function
++    /// reads its parameters through bindings made at the top of the loop rather
++    /// than reading the parameters themselves.
++    fn recursion_jump(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        target: &DispatchTarget,
++        arguments: Vec<Document<'a, 'doc>>,
++    ) -> Document<'a, 'doc> {
++        let mut documents = Vec::with_capacity(arguments.len() * 2 + 4);
++
++        documents.push(docvec![
++            arena,
++            MODE_PARAMETER,
++            SPACE_EQUAL_SPACE_DOCUMENT,
++            eco_format!("{}", target.mode),
++            SEMICOLON_DOCUMENT,
++            LINE_DOCUMENT
++        ]);
++
++        for (argument, slot) in arguments.into_iter().zip(&target.slots) {
++            match slot {
++                // The function discards this argument, so there is nothing to
++                // assign it to. The expression is still emitted because it may
++                // have a side effect that has to happen.
++                None => documents.push(docvec![arena, argument, SEMICOLON_DOCUMENT, LINE_DOCUMENT]),
++                Some(slot) => documents.push(docvec![
++                    arena,
++                    slot.clone(),
++                    SPACE_EQUAL_SPACE_DOCUMENT,
++                    argument,
++                    SEMICOLON_DOCUMENT,
++                    LINE_DOCUMENT
++                ]),
++            }
++        }
++
++        documents.push(CONTINUE_SEMICOLON_DOCUMENT);
++
++        arena.concat(documents).force_break(arena)
++    }
++
+     pub fn wrap_return(
+         &mut self,
+         arena: &'doc DocumentArena<'a, 'doc>,
+@@ -1890,6 +2143,25 @@ impl<'module, 'a, 'doc> Generator<'module, 'a, 'doc> {
+                 self.wrap_return(arena, construct_record(arena, None, name, arguments))
+             }
+ 
++            // Tail call optimisation across a group of mutually recursive
++            // functions. They share one dispatch loop, so a call made in tail
++            // position to any of them, including back to the function being
++            // compiled, becomes an assignment of the callee's parameters and a
++            // jump to the top of that loop instead of a new stack frame.
++            TypedExpr::Var {
++                name, constructor, ..
++            } if self.dispatch_target(name, constructor).is_some() => {
++                let target = self
++                    .dispatch_target(name, constructor)
++                    .expect("checked by the guard")
++                    .clone();
++                if self.jumps_within_loop(&target) {
++                    self.recursion_jump(arena, &target, arguments)
++                } else {
++                    self.dispatch_call(arena, &target, arguments)
++                }
++            }
++
+             // Tail call optimisation. If we are calling the current function
+             // and we are in tail position we can avoid creating a new stack
+             // frame, enabling recursion with constant memory usage.
+diff --git a/compiler-core/src/javascript/mutual_recursion.rs b/compiler-core/src/javascript/mutual_recursion.rs
+new file mode 100644
+index 000000000..550160cd2
+--- /dev/null
++++ b/compiler-core/src/javascript/mutual_recursion.rs
+@@ -0,0 +1,790 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++//! Discovery of groups of mutually recursive module functions that can be
++//! compiled into a single JavaScript dispatch loop.
++//!
++//! JavaScript engines do not eliminate tail calls, so the code generator
++//! already rewrites a function that calls *itself* in tail position into a
++//! `while (true)` loop, reassigning the parameters instead of pushing a new
++//! stack frame. That rewrite only ever fires for direct self recursion, so a
++//! pair of functions that call each other still grows the stack:
++//!
++//! ```gleam
++//! pub fn is_even(n) {
++//!   case n {
++//!     0 -> True
++//!     _ -> is_odd(n - 1)
++//!   }
++//! }
++//!
++//! pub fn is_odd(n) {
++//!   case n {
++//!     0 -> False
++//!     _ -> is_even(n - 1)
++//!   }
++//! }
++//! ```
++//!
++//! This module finds those cycles. The functions of a module become the nodes
++//! of a graph whose edges are the calls that sit in *tail position*, and every
++//! strongly connected component of that graph holding more than one function
++//! becomes a [`RecursionGroup`]. The code generator emits one dispatch
++//! function per group; each call along a tail edge inside the group turns into
++//! an assignment of the callee's parameters plus a jump back to the top of the
++//! loop.
++//!
++//! Only tail edges are considered. A component that is only connected by calls
++//! made outside tail position cannot be turned into a loop, as the caller
++//! still has work to do once the callee returns, so it must not be grouped.
++
++use std::collections::{HashMap, HashSet};
++use std::rc::Rc;
++use std::sync::Arc;
++
++use ecow::EcoString;
++
++use crate::{
++    ast::{
++        SrcSpan, Statement, TypedClause, TypedExpr, TypedFunction, TypedModule, TypedStatement,
++        visit::{self, Visit},
++    },
++    build::Target,
++    type_::{Type, ValueConstructor, ValueConstructorVariant},
++};
++
++/// The name given to the parameter of a dispatch function that says which of
++/// the grouped functions is currently being run.
++pub const MODE_PARAMETER: &str = "$fn";
++
++/// The prefix of the name of a generated dispatch function.
++const DISPATCHER_PREFIX: &str = "$mutual$";
++
++/// One parameter of one of the functions in a group.
++///
++/// Each function in a group keeps its own parameters, they are never shared,
++/// so the dispatch function of a group of two single argument functions takes
++/// three parameters: the mode, and one for each of the two functions.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GroupParameter {
++    /// The name of the parameter on the generated dispatch function, which is
++    /// the name of the function that owns it, a `$`, and the name of the
++    /// argument. For example `is_even$n`.
++    ///
++    /// `$` cannot appear in a Gleam name so this can never collide with a name
++    /// written by a programmer.
++    pub slot: EcoString,
++
++    /// The name the argument has in the Gleam source, which is the name the
++    /// body of the function refers to it by.
++    pub local: EcoString,
++}
++
++/// A single function belonging to a [`RecursionGroup`].
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct GroupMember {
++    /// The name of the function in the Gleam source.
++    pub name: EcoString,
++
++    /// The value the mode parameter takes while this function is running. The
++    /// first function of the group is 0, the second 1, and so on.
++    pub mode: usize,
++
++    /// One entry per argument of the function, in order. Discarded arguments
++    /// have no entry as nothing can refer to them, but the code generator must
++    /// still emit the expression passed to them so that any side effect it has
++    /// still happens.
++    pub parameters: Vec<Option<GroupParameter>>,
++
++    /// Whether the function still needs a definition of its own.
++    ///
++    /// Every tail call to a function of a group goes straight to the group's
++    /// dispatch function, so a private function that is only ever tail called
++    /// has nothing left that could reach a definition under its own name and
++    /// one is not emitted for it.
++    pub needs_definition: bool,
++}
++
++impl GroupMember {
++    /// The parameters that the body of the function can refer to, in order.
++    pub fn named_parameters(&self) -> impl Iterator<Item = &GroupParameter> {
++        self.parameters.iter().flatten()
++    }
++}
++
++/// A set of module functions that call each other in tail position, and which
++/// are therefore compiled into a single dispatch function.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct RecursionGroup {
++    /// The name of the generated dispatch function.
++    pub name: EcoString,
++
++    /// The functions of the group, ordered as they are defined in the module.
++    pub members: Vec<GroupMember>,
++}
++
++impl RecursionGroup {
++    /// The member with the given Gleam name, if the group has one.
++    pub fn member(&self, name: &EcoString) -> Option<&GroupMember> {
++        self.members.iter().find(|member| &member.name == name)
++    }
++
++    /// All the parameters of the dispatch function, in order, not counting the
++    /// leading mode parameter.
++    pub fn slots(&self) -> impl Iterator<Item = &GroupParameter> {
++        self.members
++            .iter()
++            .flat_map(|member| member.named_parameters())
++    }
++}
++
++/// Everything the expression generator needs in order to compile a call to a
++/// function that belongs to a group.
++///
++/// A tail call made from inside the group's own dispatch loop becomes a jump
++/// around that loop. A tail call made anywhere else becomes a direct call of
++/// the dispatch function, skipping the definition that carries the callee's
++/// name: that definition does nothing but forward to the dispatch function, so
++/// going through it would push a stack frame a tail call is not supposed to
++/// need.
++#[derive(Debug, Default)]
++pub struct DispatchTable {
++    members: HashMap<EcoString, DispatchTarget>,
++}
++
++impl DispatchTable {
++    pub fn target(&self, name: &EcoString) -> Option<&DispatchTarget> {
++        self.members.get(name)
++    }
++
++    fn insert(&mut self, group: &RecursionGroup) {
++        let all_slots: Rc<Vec<EcoString>> = Rc::new(
++            group
++                .slots()
++                .map(|parameter| parameter.slot.clone())
++                .collect(),
++        );
++
++        for member in &group.members {
++            let target = DispatchTarget {
++                dispatcher: group.name.clone(),
++                mode: member.mode,
++                slots: member
++                    .parameters
++                    .iter()
++                    .map(|parameter| parameter.as_ref().map(|parameter| parameter.slot.clone()))
++                    .collect(),
++                all_slots: Rc::clone(&all_slots),
++            };
++            let _ = self.members.insert(member.name.clone(), target);
++        }
++    }
++}
++
++/// Where a call to a grouped function goes, and which parameters it has to set
++/// on the way.
++#[derive(Debug, Clone)]
++pub struct DispatchTarget {
++    /// The name of the dispatch function the callee belongs to.
++    pub dispatcher: EcoString,
++
++    /// The value the mode parameter takes to run the callee.
++    pub mode: usize,
++
++    /// The name of the dispatch function parameter each argument is passed
++    /// through, in order, or `None` for an argument the callee discards.
++    pub slots: Vec<Option<EcoString>>,
++
++    /// Every parameter of the dispatch function, in order, so that a call
++    /// coming from outside the loop can leave the ones it does not own unset.
++    pub all_slots: Rc<Vec<EcoString>>,
++}
++
++/// Every group of mutually recursive functions in one module.
++#[derive(Debug, Default)]
++pub struct RecursionGroups {
++    groups: Vec<RecursionGroup>,
++
++    /// A map from the name of a function to the group it belongs to, so that
++    /// the code generator can tell whether the function it is compiling, or a
++    /// function it is calling, is part of a group.
++    membership: HashMap<EcoString, usize>,
++
++    /// A map from the name of the first function of a group to that group, so
++    /// that the code generator knows where to emit each dispatch function.
++    starts: HashMap<EcoString, usize>,
++
++    /// Shared by every expression generator of the module, since a call to a
++    /// grouped function is compiled differently wherever it is made from.
++    dispatch: Rc<DispatchTable>,
++}
++
++impl RecursionGroups {
++    /// Find the groups of mutually recursive functions in a module.
++    pub fn analyse(module: &TypedModule) -> Self {
++        let functions = compilable_functions(module);
++        if functions.len() < 2 {
++            return Self::default();
++        }
++
++        let indices: HashMap<&EcoString, usize> = functions
++            .iter()
++            .enumerate()
++            .map(|(index, function)| (function.name, index))
++            .collect();
++
++        let mut tail_calls = HashSet::new();
++        let graph = functions
++            .iter()
++            .map(|function| {
++                tail_call_targets(&module.name, function.function, &indices, &mut tail_calls)
++            })
++            .collect::<Vec<_>>();
++
++        let components = strongly_connected_components(&graph);
++        if components.iter().all(|component| component.len() < 2) {
++            return Self::default();
++        }
++
++        let references = ModuleReferences::of(module, &functions);
++
++        let mut this = Self::default();
++        for component in components {
++            // A component of a single function is either a function that does
++            // not recurse at all or one that only calls itself, which the
++            // existing self recursion optimisation already handles.
++            if component.len() < 2 {
++                continue;
++            }
++            this.add(&functions, &component, &references, &tail_calls);
++        }
++
++        let mut dispatch = DispatchTable::default();
++        for group in &this.groups {
++            dispatch.insert(group);
++        }
++        this.dispatch = Rc::new(dispatch);
++
++        this
++    }
++
++    /// The table every expression generator of the module consults when it
++    /// compiles a call.
++    pub fn dispatch_table(&self) -> Rc<DispatchTable> {
++        Rc::clone(&self.dispatch)
++    }
++
++    /// The group the named function belongs to, if any.
++    pub fn group_of(&self, name: &EcoString) -> Option<&RecursionGroup> {
++        let index = self.membership.get(name)?;
++        self.groups.get(*index)
++    }
++
++    /// The group whose dispatch function must be emitted just before the
++    /// named function, if any. This is the group the function is the first
++    /// member of.
++    pub fn group_starting_at(&self, name: &EcoString) -> Option<&RecursionGroup> {
++        let index = self.starts.get(name)?;
++        self.groups.get(*index)
++    }
++
++    fn add(
++        &mut self,
++        functions: &[CompilableFunction<'_>],
++        component: &[usize],
++        references: &ModuleReferences,
++        tail_calls: &HashSet<SrcSpan>,
++    ) {
++        // The analyser hands the definitions of a module over in the order it
++        // needs to type check them, which is not the order they are written
++        // in. Ordering the group by where each function appears in the source
++        // keeps the generated code stable and predictable for someone reading
++        // the module it came from.
++        let mut in_source_order = component
++            .iter()
++            .filter_map(|index| functions.get(*index))
++            .collect::<Vec<_>>();
++        in_source_order.sort_by_key(|function| function.source_position);
++
++        let members = in_source_order
++            .iter()
++            .enumerate()
++            .map(|(mode, function)| GroupMember {
++                name: function.name.clone(),
++                mode,
++                parameters: parameters(function),
++                needs_definition: needs_definition(function, references, tail_calls),
++            })
++            .collect::<Vec<_>>();
++
++        let name = dispatcher_name(&members);
++        let group = RecursionGroup { name, members };
++
++        let index = self.groups.len();
++        for member in &group.members {
++            let _ = self.membership.insert(member.name.clone(), index);
++        }
++
++        // The dispatch function has to be emitted somewhere, and the code
++        // generator walks the definitions in the order the analyser produced,
++        // so it goes just before whichever of the group's functions that walk
++        // reaches first.
++        let first = component
++            .iter()
++            .min()
++            .and_then(|index| functions.get(*index))
++            .expect("a group always has at least two members");
++        let _ = self.starts.insert(first.name.clone(), index);
++
++        self.groups.push(group);
++    }
++}
++
++/// The name of the dispatch function generated for a group, which is a fixed
++/// prefix followed by the names of the functions of the group separated by
++/// `$`. As `$` cannot appear in a Gleam name this can never collide with
++/// anything the programmer has written.
++fn dispatcher_name(members: &[GroupMember]) -> EcoString {
++    let mut name = EcoString::from(DISPATCHER_PREFIX);
++    for (index, member) in members.iter().enumerate() {
++        if index != 0 {
++            name.push('$');
++        }
++        name.push_str(&member.name);
++    }
++    name
++}
++
++/// The parameters of one function of a group. Discarded arguments produce no
++/// parameter as the body of the function cannot refer to them.
++fn parameters(function: &CompilableFunction<'_>) -> Vec<Option<GroupParameter>> {
++    function
++        .function
++        .arguments
++        .iter()
++        .map(|argument| {
++            let local = argument.get_variable_name()?;
++            Some(GroupParameter {
++                slot: slot_name(function.name, local),
++                local: local.clone(),
++            })
++        })
++        .collect()
++}
++
++fn slot_name(function: &EcoString, argument: &EcoString) -> EcoString {
++    let mut name = function.clone();
++    name.push('$');
++    name.push_str(argument);
++    name
++}
++
++/// Whether a function of a group still needs a definition emitted under its
++/// own name.
++///
++/// An exported function does, as code outside the module reaches it by name. A
++/// private one only does when something inside the module reaches it somewhere
++/// other than a tail call, since every tail call goes to the dispatch function
++/// directly. Being mentioned as a value, in a constant, or called with work
++/// still to do afterwards all count.
++fn needs_definition(
++    function: &CompilableFunction<'_>,
++    references: &ModuleReferences,
++    tail_calls: &HashSet<SrcSpan>,
++) -> bool {
++    if !function.function.publicity.is_private() {
++        return true;
++    }
++    references
++        .of_name(function.name)
++        .iter()
++        .any(|location| !tail_calls.contains(location))
++}
++
++/// Every place a module function is named anywhere in a module, whether it is
++/// being called or just referred to.
++///
++/// The compiler's own syntax tree walker is used so that no kind of expression
++/// or constant is missed: dropping a definition that something still refers to
++/// would leave the generated module with a name that does not exist.
++#[derive(Debug, Default)]
++struct ModuleReferences {
++    locations: HashMap<EcoString, Vec<SrcSpan>>,
++
++    /// Where each of the definitions the code generator actually emits starts.
++    /// A definition that is left out of the generated module cannot reach
++    /// anything, so what it names does not keep that name alive.
++    emitted: HashSet<u32>,
++}
++
++impl ModuleReferences {
++    fn of(module: &TypedModule, functions: &[CompilableFunction<'_>]) -> Self {
++        let mut this = Self {
++            emitted: functions
++                .iter()
++                .map(|function| function.source_position)
++                .collect(),
++            ..Self::default()
++        };
++        this.visit_typed_module(module);
++        this
++    }
++
++    fn of_name(&self, name: &EcoString) -> &[SrcSpan] {
++        self.locations
++            .get(name)
++            .map(Vec::as_slice)
++            .unwrap_or_default()
++    }
++
++    fn record(&mut self, constructor: &ValueConstructor, name: &EcoString, location: SrcSpan) {
++        let ValueConstructorVariant::ModuleFn { .. } = &constructor.variant else {
++            return;
++        };
++        self.locations
++            .entry(name.clone())
++            .or_default()
++            .push(location);
++    }
++}
++
++impl<'ast> Visit<'ast> for ModuleReferences {
++    fn visit_typed_function(&mut self, function: &'ast TypedFunction) {
++        if !self.emitted.contains(&function.location.start) {
++            return;
++        }
++        visit::visit_typed_function(self, function);
++    }
++
++    fn visit_typed_expr_var(
++        &mut self,
++        location: &'ast SrcSpan,
++        constructor: &'ast ValueConstructor,
++        name: &'ast EcoString,
++    ) {
++        self.record(constructor, name, *location);
++        visit::visit_typed_expr_var(self, location, constructor, name);
++    }
++
++    fn visit_typed_constant_var(
++        &mut self,
++        location: &'ast SrcSpan,
++        module: &'ast Option<(EcoString, SrcSpan)>,
++        name: &'ast EcoString,
++        constructor: &'ast Option<Box<ValueConstructor>>,
++        type_: &'ast Arc<Type>,
++    ) {
++        // A constant that names a function of this module holds the function
++        // itself, so the definition it names has to exist.
++        if module.is_none()
++            && let Some(constructor) = constructor
++        {
++            self.record(constructor, name, *location);
++        }
++        visit::visit_typed_constant_var(self, location, module, name, constructor, type_);
++    }
++}
++
++/// A module function that the JavaScript code generator will emit a definition
++/// for, paired with its name and where it is written in the module.
++struct CompilableFunction<'a> {
++    name: &'a EcoString,
++    function: &'a TypedFunction,
++    source_position: u32,
++}
++
++/// The functions of a module that the JavaScript code generator emits a
++/// definition for, in the order they are defined.
++///
++/// Functions that are not emitted cannot take part in a group: an external
++/// function has no Gleam body to inline into a dispatch loop, and a function
++/// that has been removed as unused or as unsupported on this target has no
++/// definition for a dispatch function to jump to.
++fn compilable_functions(module: &TypedModule) -> Vec<CompilableFunction<'_>> {
++    module
++        .definitions
++        .functions
++        .iter()
++        .filter_map(|function| {
++            if module
++                .unused_definition_positions
++                .contains(&function.location.start)
++            {
++                return None;
++            }
++            if function.external_javascript.is_some() {
++                return None;
++            }
++            if !function.implementations.supports(Target::JavaScript) {
++                return None;
++            }
++            let (_, name) = function.name.as_ref()?;
++            Some(CompilableFunction {
++                name,
++                function,
++                source_position: function.location.start,
++            })
++        })
++        .collect()
++}
++
++/// The set of functions of this module that the given function calls in tail
++/// position, as indices into the list of compilable functions.
++///
++/// The location of every one of those calls is added to `tail_calls`, which is
++/// what tells a reference to a function apart from a tail call to it later on.
++fn tail_call_targets(
++    module_name: &EcoString,
++    function: &TypedFunction,
++    indices: &HashMap<&EcoString, usize>,
++    tail_calls: &mut HashSet<SrcSpan>,
++) -> Vec<usize> {
++    let mut finder = TailCallFinder {
++        module_name,
++        indices,
++        found: Vec::new(),
++        seen: HashSet::new(),
++        tail_calls,
++    };
++    finder.statements(&function.body);
++    finder.found
++}
++
++/// Walks the parts of a function body that are in tail position, collecting
++/// the calls to other functions of the same module found there.
++///
++/// Only tail position is followed. An expression that is not in tail position
++/// cannot hold a tail call of this function: the body of an anonymous function
++/// has its own tail position, the value of an assignment is used by the
++/// assignment, and an operand of a binary operation is used by the operation.
++struct TailCallFinder<'a> {
++    module_name: &'a EcoString,
++    indices: &'a HashMap<&'a EcoString, usize>,
++    found: Vec<usize>,
++    seen: HashSet<usize>,
++
++    /// Where every tail call found so far is, across the whole module.
++    tail_calls: &'a mut HashSet<SrcSpan>,
++}
++
++impl<'a> TailCallFinder<'a> {
++    fn record(&mut self, index: usize) {
++        if self.seen.insert(index) {
++            self.found.push(index);
++        }
++    }
++
++    /// The last statement of a block is in tail position, the others are not.
++    fn statements(&mut self, statements: &[TypedStatement]) {
++        let Some(last) = statements.last() else {
++            return;
++        };
++
++        match last {
++            // The value of an assignment is bound to the pattern, so the
++            // assignment is what uses it, not the enclosing function.
++            Statement::Assignment(_) => {}
++
++            // An assertion inspects the value of its expression, so the
++            // expression is not in tail position.
++            Statement::Assert(_) => {}
++
++            Statement::Expression(expression) => self.expression(expression),
++
++            // A `use` is compiled as the call it desugars to, in whatever
++            // position the `use` itself is in, so the call is in tail position
++            // here. The callback the call is given is just an argument.
++            Statement::Use(use_) => self.expression(&use_.call),
++        }
++    }
++
++    fn expression(&mut self, expression: &TypedExpr) {
++        match expression {
++            TypedExpr::Call { fun, .. } => self.call(fun),
++
++            TypedExpr::Block { statements, .. } => self.statements(statements),
++
++            // Every branch of a case is in tail position, and each one binds
++            // its own patterns.
++            TypedExpr::Case { clauses, .. } => {
++                for clause in clauses {
++                    self.clause(clause);
++                }
++            }
++
++            // The steps of a pipeline are assigned to intermediate variables,
++            // only the last one is in tail position.
++            TypedExpr::Pipeline { finally, .. } => self.expression(finally),
++
++            // Nothing else can hold a call in the tail position of the
++            // enclosing function. The body of an anonymous function has a tail
++            // position of its own, and everything else uses the value of its
++            // sub expressions.
++            TypedExpr::Int { .. }
++            | TypedExpr::Float { .. }
++            | TypedExpr::String { .. }
++            | TypedExpr::Var { .. }
++            | TypedExpr::Fn { .. }
++            | TypedExpr::List { .. }
++            | TypedExpr::BinOp { .. }
++            | TypedExpr::RecordAccess { .. }
++            | TypedExpr::PositionalAccess { .. }
++            | TypedExpr::ModuleSelect { .. }
++            | TypedExpr::Tuple { .. }
++            | TypedExpr::TupleIndex { .. }
++            | TypedExpr::Todo { .. }
++            | TypedExpr::Panic { .. }
++            | TypedExpr::Echo { .. }
++            | TypedExpr::BitArray { .. }
++            | TypedExpr::RecordUpdate { .. }
++            | TypedExpr::NegateBool { .. }
++            | TypedExpr::NegateInt { .. }
++            | TypedExpr::Invalid { .. } => {}
++        }
++    }
++
++    fn clause(&mut self, clause: &TypedClause) {
++        self.expression(&clause.then);
++    }
++
++    fn call(&mut self, fun: &TypedExpr) {
++        let TypedExpr::Var {
++            constructor,
++            name,
++            location,
++        } = fun
++        else {
++            return;
++        };
++        let Some(index) = self.module_function(constructor, name) else {
++            return;
++        };
++        let _ = self.tail_calls.insert(*location);
++        self.record(index);
++    }
++
++    /// The index of the function of this module the constructor refers to, if
++    /// it refers to one at all. A local variable that happens to share a name
++    /// with a module function has a different constructor, so this also rules
++    /// out a shadowed name.
++    fn module_function(&self, constructor: &ValueConstructor, name: &EcoString) -> Option<usize> {
++        let ValueConstructorVariant::ModuleFn { module, .. } = &constructor.variant else {
++            return None;
++        };
++        if module != self.module_name {
++            return None;
++        }
++        self.indices.get(name).copied()
++    }
++}
++
++/// Tarjan's algorithm for finding the strongly connected components of a
++/// graph given as a list of the successors of each node.
++///
++/// The components are returned with their nodes sorted, and the components
++/// themselves ordered by their lowest node, so that the code generator emits
++/// the same output every time it is given the same module.
++fn strongly_connected_components(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
++    let mut state = Tarjan {
++        graph,
++        index: 0,
++        indices: vec![None; graph.len()],
++        low_links: vec![0; graph.len()],
++        on_stack: vec![false; graph.len()],
++        stack: Vec::new(),
++        components: Vec::new(),
++    };
++
++    for node in 0..graph.len() {
++        if state.indices.get(node).copied().flatten().is_none() {
++            state.visit(node);
++        }
++    }
++
++    let mut components = state.components;
++    for component in &mut components {
++        component.sort_unstable();
++    }
++    components.sort_unstable_by_key(|component| component.first().copied().unwrap_or_default());
++    components
++}
++
++struct Tarjan<'a> {
++    graph: &'a [Vec<usize>],
++    index: usize,
++    indices: Vec<Option<usize>>,
++    low_links: Vec<usize>,
++    on_stack: Vec<bool>,
++    stack: Vec<usize>,
++    components: Vec<Vec<usize>>,
++}
++
++impl Tarjan<'_> {
++    /// The recursion here is bounded by the number of functions in a module,
++    /// and the compiler already recurses over the syntax tree of each of those
++    /// functions, so this cannot be the first thing to run out of stack.
++    fn visit(&mut self, node: usize) {
++        let index = self.index;
++        self.index += 1;
++        self.set_index(node, Some(index));
++        self.set_low_link(node, index);
++        self.stack.push(node);
++        self.set_on_stack(node, true);
++
++        let successors = self.graph.get(node).cloned().unwrap_or_default();
++        for successor in successors {
++            match self.indices.get(successor).copied().flatten() {
++                None => {
++                    self.visit(successor);
++                    let low = self.low_link(successor);
++                    if low < self.low_link(node) {
++                        self.set_low_link(node, low);
++                    }
++                }
++                Some(successor_index) => {
++                    if self.on_stack.get(successor).copied().unwrap_or_default()
++                        && successor_index < self.low_link(node)
++                    {
++                        self.set_low_link(node, successor_index);
++                    }
++                }
++            }
++        }
++
++        if self.low_link(node) != index {
++            return;
++        }
++
++        let mut component = Vec::new();
++        while let Some(popped) = self.stack.pop() {
++            self.set_on_stack(popped, false);
++            component.push(popped);
++            if popped == node {
++                break;
++            }
++        }
++        self.components.push(component);
++    }
++
++    fn low_link(&self, node: usize) -> usize {
++        self.low_links.get(node).copied().unwrap_or_default()
++    }
++
++    fn set_low_link(&mut self, node: usize, value: usize) {
++        if let Some(slot) = self.low_links.get_mut(node) {
++            *slot = value;
++        }
++    }
++
++    fn set_index(&mut self, node: usize, value: Option<usize>) {
++        if let Some(slot) = self.indices.get_mut(node) {
++            *slot = value;
++        }
++    }
++
++    fn set_on_stack(&mut self, node: usize, value: bool) {
++        if let Some(slot) = self.on_stack.get_mut(node) {
++            *slot = value;
++        }
++    }
++}
+diff --git a/pretty-arena/src/lib.rs b/pretty-arena/src/lib.rs
+index 18e39ee48..02f5793b4 100644
+--- a/pretty-arena/src/lib.rs
++++ b/pretty-arena/src/lib.rs
+@@ -904,6 +904,8 @@ const_str!(
+ );
+ const_str!(CODEPOINT_BITS_OPEN_PAREN_DOCUMENT, "codepointBits(", 14);
+ const_str!(CLOSE_CURLY_ELSE_OPEN_CURLY_DOCUMENT, "} else {", 8);
++const_str!(CLOSE_CURLY_ELSE_IF_OPEN_PAREN_DOCUMENT, "} else if (", 11);
++const_str!(CONTINUE_SEMICOLON_DOCUMENT, "continue;", 9);
+ const_str!(EXCLAMATION_MARK_OPEN_PAREN_DOCUMENT, "!(", 2);
+ const_str!(SPACE_DOUBLE_VERTICAL_BAR_SPACE_DOCUMENT, " || ", 4);
+ const_str!(SPACE_DOUBLE_AMPERSAND_SPACE_DOCUMENT, " && ", 4);

@@ -1,0 +1,1430 @@
+diff --git a/datafusion/core/tests/json_access_5cced3.rs b/datafusion/core/tests/json_access_5cced3.rs
+new file mode 100644
+--- /dev/null
++++ b/datafusion/core/tests/json_access_5cced3.rs
+@@ -0,0 +1,1289 @@
++// Licensed to the Apache Software Foundation (ASF) under one
++// or more contributor license agreements.  See the NOTICE file
++// distributed with this work for additional information
++// regarding copyright ownership.  The ASF licenses this file
++// to you under the Apache License, Version 2.0 (the
++// "License"); you may not use this file except in compliance
++// with the License.  You may obtain a copy of the License at
++//
++//   http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing,
++// software distributed under the License is distributed on an
++// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++// KIND, either express or implied.  See the License for the
++// specific language governing permissions and limitations
++// under the License.
++
++//! Behavioral tests for building and canonicalizing JSON text: json_object,
++//! json_array, json_canonical and the json_group_object aggregate.
++
++use datafusion::arrow::array::{Array, StringArray};
++use datafusion::arrow::compute::cast;
++use datafusion::arrow::datatypes::DataType;
++use datafusion::arrow::record_batch::RecordBatch;
++use datafusion::prelude::{SessionConfig, SessionContext};
++
++/// True if `data_type` is one of DataFusion's string (text) types.
++fn is_text(data_type: &DataType) -> bool {
++    matches!(
++        data_type,
++        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
++    )
++}
++
++/// Evaluate `sql`, expecting a single row and column of text (or NULL) output.
++///
++/// Any DataFusion string type is accepted; the value is read after normalizing
++/// to `Utf8`, so the assertion does not pin a specific physical representation.
++async fn scalar(sql: &str) -> Option<String> {
++    let ctx = SessionContext::new();
++    let batches = ctx
++        .sql(sql)
++        .await
++        .expect("planning failed")
++        .collect()
++        .await
++        .expect("execution failed");
++    assert_eq!(batches.len(), 1, "expected exactly one batch for: {sql}");
++    let column = batches[0].column(0);
++    assert_eq!(column.len(), 1, "expected exactly one row for: {sql}");
++    if column.is_null(0) {
++        return None;
++    }
++    let data_type = column.data_type();
++    assert!(
++        is_text(data_type),
++        "expected a text output for: {sql}, got {data_type:?}"
++    );
++    let utf8 = cast(column, &DataType::Utf8).expect("text output normalizes to Utf8");
++    let strings = utf8.as_any().downcast_ref::<StringArray>().unwrap();
++    Some(strings.value(0).to_string())
++}
++
++async fn assert_scalar(sql: &str, expected: Option<&str>) {
++    let actual = scalar(sql).await;
++    assert_eq!(actual.as_deref(), expected, "unexpected result for: {sql}");
++}
++
++/// Read the single-row, single-column text value from collected batches,
++/// normalizing to `Utf8` so the assertion does not pin a physical string type.
++fn one_text_value(batches: &[RecordBatch]) -> String {
++    let column = batches[0].column(0);
++    let utf8 = cast(column, &DataType::Utf8).expect("text output normalizes to Utf8");
++    utf8.as_any()
++        .downcast_ref::<StringArray>()
++        .unwrap()
++        .value(0)
++        .to_string()
++}
++
++/// True if the query raises an error at planning or execution time.
++async fn query_errors(sql: &str) -> bool {
++    let ctx = SessionContext::new();
++    match ctx.sql(sql).await {
++        Err(_) => true,
++        Ok(df) => df.collect().await.is_err(),
++    }
++}
++
++// ---------------------------------------------------------------------------
++// json_object: build an object from alternating key/value arguments, encoding
++// each value by its SQL type.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_object_builds_sorted_object() {
++    assert_scalar(r#"SELECT json_object('b', 1, 'a', 2)"#, Some(r#"{"a":2,"b":1}"#)).await;
++}
++
++#[tokio::test]
++async fn json_object_encodes_each_value_by_type() {
++    assert_scalar(
++        r#"SELECT json_object('n', 1, 's', 'x', 'f', 1.5, 't', true)"#,
++        Some(r#"{"f":1.5,"n":1,"s":"x","t":true}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_object_encodes_all_integer_and_float_widths() {
++    // Every signed/unsigned integer width and both float widths encode as JSON
++    // numbers.
++    assert_scalar(
++        r#"SELECT json_object('a', arrow_cast(5, 'Int8'), 'b', arrow_cast(200, 'UInt8'))"#,
++        Some(r#"{"a":5,"b":200}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_array(arrow_cast(-3, 'Int16'), arrow_cast(4, 'UInt64'), arrow_cast(1.5, 'Float32'))"#,
++        Some("[-3,4,1.5]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_object_encodes_non_finite_float_as_null() {
++    // Infinity and NaN have no valid JSON number token, so they become JSON null
++    // rather than emitting invalid JSON.
++    assert_scalar(
++        r#"SELECT json_object('a', arrow_cast('inf', 'Float64'))"#,
++        Some(r#"{"a":null}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_array(arrow_cast('nan', 'Float64'), arrow_cast('-inf', 'Float64'))"#,
++        Some("[null,null]"),
++    )
++    .await;
++    assert_scalar(r#"SELECT json_quote(arrow_cast('inf', 'Float32'))"#, Some("null")).await;
++}
++
++#[tokio::test]
++async fn json_object_number_and_string_differ() {
++    // The heart of type-aware construction: an integer is a JSON number, but the
++    // same digits as text are a JSON string.
++    assert_scalar(r#"SELECT json_object('a', 1)"#, Some(r#"{"a":1}"#)).await;
++    assert_scalar(r#"SELECT json_object('a', '1')"#, Some(r#"{"a":"1"}"#)).await;
++}
++
++#[tokio::test]
++async fn json_object_string_values_are_escaped_not_reparsed() {
++    assert_scalar(
++        r#"SELECT json_object('a', 'he"llo')"#,
++        Some(r#"{"a":"he\"llo"}"#),
++    )
++    .await;
++    // A string that looks like JSON is still a string.
++    assert_scalar(
++        r#"SELECT json_object('a', '{"x":1}')"#,
++        Some(r#"{"a":"{\"x\":1}"}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_object_last_value_wins() {
++    assert_scalar(r#"SELECT json_object('a', 1, 'a', 2)"#, Some(r#"{"a":2}"#)).await;
++}
++
++#[tokio::test]
++async fn json_object_skips_null_key_and_keeps_null_value() {
++    assert_scalar(
++        r#"SELECT json_object(CAST(NULL AS VARCHAR), 1, 'a', 2)"#,
++        Some(r#"{"a":2}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_object('a', CAST(NULL AS BIGINT))"#,
++        Some(r#"{"a":null}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_object_odd_argument_count_errors() {
++    assert!(
++        query_errors(r#"SELECT json_object('a', 1, 'b')"#).await,
++        "an odd argument count must error"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// json_array: build an array from value arguments, preserving order and types.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_array_preserves_order_and_types() {
++    assert_scalar(r#"SELECT json_array(1, 2, 3)"#, Some("[1,2,3]")).await;
++    assert_scalar(
++        r#"SELECT json_array('a', CAST(NULL AS BIGINT), true)"#,
++        Some(r#"["a",null,true]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_object_no_arguments_is_empty_object() {
++    assert_scalar(r#"SELECT json_object()"#, Some("{}")).await;
++}
++
++#[tokio::test]
++async fn json_array_no_arguments_is_empty_array() {
++    assert_scalar(r#"SELECT json_array()"#, Some("[]")).await;
++}
++
++#[tokio::test]
++async fn json_array_number_and_string_differ() {
++    assert_scalar(r#"SELECT json_array(1, '1')"#, Some(r#"[1,"1"]"#)).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_canonical: re-serialize a JSON-text document in canonical form.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_canonical_sorts_and_compacts() {
++    assert_scalar(
++        r#"SELECT json_canonical('{ "b":1, "a":2 }')"#,
++        Some(r#"{"a":2,"b":1}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_canonical_sorts_recursively() {
++    assert_scalar(
++        r#"SELECT json_canonical('{"b":{"d":1,"c":2}}')"#,
++        Some(r#"{"b":{"c":2,"d":1}}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_canonical_preserves_number_tokens() {
++    assert_scalar(r#"SELECT json_canonical('{"a":1.50}')"#, Some(r#"{"a":1.50}"#)).await;
++}
++
++#[tokio::test]
++async fn json_canonical_preserves_string_escapes() {
++    // The escaped quote and newline are decoded then re-emitted canonically.
++    assert_scalar(
++        r#"SELECT json_canonical('{"a":"x\"y\nz"}')"#,
++        Some(r#"{"a":"x\"y\nz"}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_canonical_minimal_escaping_backslash_and_controls() {
++    // Minimal escaping: a backslash is emitted doubled, a \u0009
++    // tab collapses to the short \t form, and an empty string stays empty.
++    assert_scalar(r#"SELECT json_canonical('{"a":"\\"}')"#, Some(r#"{"a":"\\"}"#)).await;
++    assert_scalar(r#"SELECT json_canonical('{"a":"\u0009"}')"#, Some(r#"{"a":"\t"}"#))
++        .await;
++    assert_scalar(r#"SELECT json_canonical('{"a":""}')"#, Some(r#"{"a":""}"#))
++        .await;
++}
++
++#[tokio::test]
++async fn json_canonical_short_control_escapes_and_printable_non_ascii() {
++    // Backspace, form feed, and carriage return use their short escapes; a
++    // printable non-ASCII character is left as-is (not \u-escaped).
++    assert_scalar(
++        r#"SELECT json_canonical('{"a":"\b\f\r"}')"#,
++        Some(r#"{"a":"\b\f\r"}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_canonical('{"a":"ä"}')"#,
++        Some("{\"a\":\"\u{e4}\"}"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_quote_minimal_escaping_of_backslash() {
++    // A backslash in a SQL string value is emitted as the escaped token \.
++    assert_scalar(r#"SELECT json_quote('a\b')"#, Some(r#""a\\b""#)).await;
++}
++
++#[tokio::test]
++async fn json_pretty_minimal_escaping_in_strings() {
++    assert_scalar(
++        r#"SELECT json_pretty('{"a":"\u0009"}')"#,
++        Some("{\n  \"a\": \"\\t\"\n}"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_canonical_sorts_by_utf16_code_units() {
++    // U+1F600 encodes to the surrogate pair D83D DE00, so under UTF-16 code
++    // units it orders before a key starting at U+FFFF - the reverse of
++    // scalar-value (codepoint) ordering.
++    assert_scalar(
++        r#"SELECT json_canonical('{"￿":1,"😀":2}')"#,
++        Some("{\"\u{1F600}\":2,\"\u{FFFF}\":1}"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_object_orders_keys_by_utf16_code_units() {
++    // The builder itself sorts keys by UTF-16 code units, so 😀 precedes U+FFFF.
++    assert_scalar(
++        r#"SELECT json_object('￿', 1, '😀', 2)"#,
++        Some("{\"\u{1F600}\":2,\"\u{FFFF}\":1}"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_canonical_invalid_is_null() {
++    assert_scalar(r#"SELECT json_canonical('nope')"#, None).await;
++    assert_scalar(r#"SELECT json_canonical(CAST(NULL AS VARCHAR))"#, None).await;
++}
++
++#[tokio::test]
++async fn json_canonical_top_level_primitive_and_array() {
++    // A document need not be an object: array order is preserved, and a bare
++    // primitive round-trips through canonicalization.
++    assert_scalar(r#"SELECT json_canonical('  [3,1,2] ')"#, Some("[3,1,2]")).await;
++    assert_scalar(r#"SELECT json_canonical(' 42 ')"#, Some("42")).await;
++    assert_scalar(r#"SELECT json_canonical(' "x" ')"#, Some(r#""x""#)).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_pretty: canonical output with two-space indentation.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_pretty_indents_and_sorts() {
++    assert_scalar(
++        r#"SELECT json_pretty('{"b":1,"a":2}')"#,
++        Some("{\n  \"a\": 2,\n  \"b\": 1\n}"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_pretty_nested_and_empty() {
++    assert_scalar(
++        r#"SELECT json_pretty('{"a":[1,{"c":3}]}')"#,
++        Some("{\n  \"a\": [\n    1,\n    {\n      \"c\": 3\n    }\n  ]\n}"),
++    )
++    .await;
++    // Both empty containers stay inline, at the top level and when nested.
++    assert_scalar(r#"SELECT json_pretty('{}')"#, Some("{}")).await;
++    assert_scalar(r#"SELECT json_pretty('[]')"#, Some("[]")).await;
++    assert_scalar(
++        r#"SELECT json_pretty('{"a":[]}')"#,
++        Some("{\n  \"a\": []\n}"),
++    )
++    .await;
++    assert_scalar(r#"SELECT json_pretty('nope')"#, None).await;
++    // A SQL NULL document argument also yields NULL.
++    assert_scalar(r#"SELECT json_pretty(CAST(NULL AS VARCHAR))"#, None).await;
++}
++
++#[tokio::test]
++async fn json_pretty_top_level_array() {
++    // A top-level array is laid out one element per line, like an object.
++    assert_scalar(r#"SELECT json_pretty('[1,2]')"#, Some("[\n  1,\n  2\n]")).await;
++}
++
++#[tokio::test]
++async fn json_pretty_top_level_primitive() {
++    // A top-level primitive document has no members to lay out, so it stays
++    // inline and canonical.
++    assert_scalar(r#"SELECT json_pretty(' 42 ')"#, Some("42")).await;
++    assert_scalar(r#"SELECT json_pretty(' "x" ')"#, Some(r#""x""#)).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_quote: encode a single SQL value as JSON text.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_quote_encodes_by_type() {
++    assert_scalar(r#"SELECT json_quote(1)"#, Some("1")).await;
++    assert_scalar(r#"SELECT json_quote('x')"#, Some(r#""x""#)).await;
++    assert_scalar(r#"SELECT json_quote(true)"#, Some("true")).await;
++    assert_scalar(r#"SELECT json_quote(CAST(NULL AS BIGINT))"#, Some("null")).await;
++    assert_scalar(r#"SELECT json_quote('a"b')"#, Some(r#""a\"b""#)).await;
++    // A float SQL value is emitted as an (unquoted) JSON number.
++    assert_scalar(r#"SELECT json_quote(1.5)"#, Some("1.5")).await;
++    // A printable non-ASCII character is kept as-is, not \u-escaped.
++    assert_scalar(r#"SELECT json_quote('ä')"#, Some("\"\u{e4}\"")).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_concat: merge objects or concatenate arrays.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_concat_objects_and_arrays() {
++    assert_scalar(
++        r#"SELECT json_concat('{"a":1}', '{"b":2}')"#,
++        Some(r#"{"a":1,"b":2}"#),
++    )
++    .await;
++    assert_scalar(r#"SELECT json_concat('[1,2]', '[3,4]')"#, Some("[1,2,3,4]")).await;
++    // A later object wins on a shared key.
++    assert_scalar(
++        r#"SELECT json_concat('{"a":1}', '{"a":2}')"#,
++        Some(r#"{"a":2}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_concat_folds_three_or_more_arguments() {
++    assert_scalar(
++        r#"SELECT json_concat('{"a":1}', '{"b":2}', '{"c":3}')"#,
++        Some(r#"{"a":1,"b":2,"c":3}"#),
++    )
++    .await;
++    assert_scalar(r#"SELECT json_concat('[1]', '[2]', '[3]')"#, Some("[1,2,3]")).await;
++}
++
++#[tokio::test]
++async fn json_concat_mixed_shapes_error_and_null() {
++    assert!(
++        query_errors(r#"SELECT json_concat('{}', '[]')"#).await,
++        "mixing an object and an array must error"
++    );
++    assert_scalar(
++        r#"SELECT json_concat('{"a":1}', CAST(NULL AS VARCHAR))"#,
++        None,
++    )
++    .await;
++    // A malformed argument yields null (in the default, non-strict mode).
++    assert_scalar(r#"SELECT json_concat('nope', '{}')"#, None).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_deep_merge: recursive object merge (null is an ordinary value).
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_deep_merge_recurses() {
++    assert_scalar(
++        r#"SELECT json_deep_merge('{"a":{"x":1}}', '{"a":{"y":2}}')"#,
++        Some(r#"{"a":{"x":1,"y":2}}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_deep_merge('{"a":1}', '{"a":2,"b":3}')"#,
++        Some(r#"{"a":2,"b":3}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_deep_merge_replaces_and_keeps_null() {
++    // A non-object right side replaces the left.
++    assert_scalar(r#"SELECT json_deep_merge('{"a":1}', '5')"#, Some("5")).await;
++    // A null value is kept (not a deletion, unlike a merge patch).
++    assert_scalar(
++        r#"SELECT json_deep_merge('{"a":1}', '{"a":null}')"#,
++        Some(r#"{"a":null}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_deep_merge_invalid_document_is_null() {
++    assert_scalar(r#"SELECT json_deep_merge('nope', '{}')"#, None).await;
++    assert_scalar(r#"SELECT json_deep_merge('{}', 'nope')"#, None).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_strip_nulls: recursively drop null object members, keep null array
++// elements.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_strip_nulls_drops_object_members() {
++    assert_scalar(
++        r#"SELECT json_strip_nulls('{"a":1,"b":null,"c":{"d":null,"e":2}}')"#,
++        Some(r#"{"a":1,"c":{"e":2}}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_strip_nulls_keeps_array_nulls() {
++    assert_scalar(
++        r#"SELECT json_strip_nulls('{"a":[null,1]}')"#,
++        Some(r#"{"a":[null,1]}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_strip_nulls_invalid_document_is_null() {
++    assert_scalar(r#"SELECT json_strip_nulls('nope')"#, None).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_flatten: flatten one level of a JSON array.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_flatten_one_level() {
++    assert_scalar(r#"SELECT json_flatten('[[1,2],[3],4]')"#, Some("[1,2,3,4]")).await;
++    // Only one level is flattened.
++    assert_scalar(r#"SELECT json_flatten('[[1,[2]]]')"#, Some("[1,[2]]")).await;
++}
++
++#[tokio::test]
++async fn json_flatten_non_array_is_null() {
++    assert_scalar(r#"SELECT json_flatten('{"a":1}')"#, None).await;
++    assert_scalar(r#"SELECT json_flatten('nope')"#, None).await;
++}
++
++#[tokio::test]
++async fn json_transforms_pass_through_top_level_primitive() {
++    // A transform whose rule applies only to containers leaves a top-level
++    // primitive document unchanged (and canonical).
++    assert_scalar(r#"SELECT json_strip_nulls('42')"#, Some("42")).await;
++    assert_scalar(r#"SELECT json_sort('42')"#, Some("42")).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_merge_all: fold a recursive merge over several documents.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_merge_all_folds_documents() {
++    assert_scalar(
++        r#"SELECT json_merge_all('{"a":1}', '{"b":2}', '{"c":3}')"#,
++        Some(r#"{"a":1,"b":2,"c":3}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_merge_all('{"a":{"x":1}}', '{"a":{"y":2}}', '{"a":{"z":3}}')"#,
++        Some(r#"{"a":{"x":1,"y":2,"z":3}}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_all_null_argument_is_null() {
++    assert_scalar(
++        r#"SELECT json_merge_all('{"a":1}', CAST(NULL AS VARCHAR), '{"b":2}')"#,
++        None,
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_all_later_document_wins_on_conflict() {
++    assert_scalar(
++        r#"SELECT json_merge_all('{"a":1}', '{"a":2}', '{"a":3}')"#,
++        Some(r#"{"a":3}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_all_invalid_document_is_null() {
++    assert_scalar(r#"SELECT json_merge_all('nope', '{}')"#, None).await;
++}
++
++#[tokio::test]
++async fn json_merge_all_later_non_object_replaces() {
++    // The fold is json_deep_merge, so a later non-object operand replaces the
++    // accumulated value rather than merging into it.
++    assert_scalar(
++        r#"SELECT json_merge_all('{"a":1}', '5', '{"b":2}')"#,
++        Some(r#"{"b":2}"#),
++    )
++    .await;
++    assert_scalar(r#"SELECT json_merge_all('1', '[2]')"#, Some("[2]")).await;
++}
++
++#[tokio::test]
++async fn json_transforms_null_argument_is_null() {
++    assert_scalar(r#"SELECT json_flatten(CAST(NULL AS VARCHAR))"#, None).await;
++    assert_scalar(r#"SELECT json_strip_nulls(CAST(NULL AS VARCHAR))"#, None).await;
++    assert_scalar(r#"SELECT json_deep_merge(CAST(NULL AS VARCHAR), '{}')"#, None).await;
++    assert_scalar(r#"SELECT json_deep_merge('{}', CAST(NULL AS VARCHAR))"#, None).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_group_object aggregate: build one canonical object from a group's rows.
++// The output does not depend on row order (partial/final aggregation
++// round-trips the state).
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_group_object_builds_sorted_object() {
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('b', 1), ('a', 2), ('c', 3)) AS t(k, v)"#,
++        Some(r#"{"a":2,"b":1,"c":3}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_object_is_order_independent() {
++    let forward =
++        scalar(r#"SELECT json_group_object(k, v) FROM (VALUES ('b', 1), ('a', 2)) AS t(k, v)"#)
++            .await;
++    let reversed =
++        scalar(r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 2), ('b', 1)) AS t(k, v)"#)
++            .await;
++    assert_eq!(forward, reversed);
++    assert_eq!(forward.as_deref(), Some(r#"{"a":2,"b":1}"#));
++}
++
++#[tokio::test]
++async fn json_group_object_repeated_key_takes_canonical_max() {
++    // A key repeated across rows resolves to the largest value in canonical
++    // order (3 here), the same regardless of the order the rows arrive in.
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 1), ('a', 3), ('a', 2)) AS t(k, v)"#,
++        Some(r#"{"a":3}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 2), ('a', 3), ('a', 1)) AS t(k, v)"#,
++        Some(r#"{"a":3}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_object_repeated_key_canonical_max_strings() {
++    // The canonical-max rule also applies to non-numeric values: strings are
++    // compared by UTF-16 code units, so "cherry" wins.
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 'apple'), ('a', 'cherry'), ('a', 'banana')) AS t(k, v)"#,
++        Some(r#"{"a":"cherry"}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_object_empty_group_is_null() {
++    // Every row has a null key, so all are skipped; the empty group finalizes to
++    // NULL, as SQL aggregates (array_agg) do on empty input.
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES (CAST(NULL AS VARCHAR), 1)) AS t(k, v)"#,
++        None,
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_object_repeated_key_canonical_max_across_kinds() {
++    // Canonical order ranks JSON kinds (null before number), so under one key a
++    // numeric value wins over a null value, independent of row order.
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', CAST(NULL AS BIGINT)), ('a', 5)) AS t(k, v)"#,
++        Some(r#"{"a":5}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 5), ('a', CAST(NULL AS BIGINT))) AS t(k, v)"#,
++        Some(r#"{"a":5}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_object_zero_row_group_is_null() {
++    // A group with no rows at all (distinct from the all-null-key case) also
++    // finalizes to NULL.
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 1)) AS t(k, v) WHERE v > 100"#,
++        None,
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_object_encodes_values_by_type() {
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 'x'), ('b', 'y')) AS t(k, v)"#,
++        Some(r#"{"a":"x","b":"y"}"#),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', 1), (CAST(NULL AS VARCHAR), 2)) AS t(k, v)"#,
++        Some(r#"{"a":1}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_object_repeated_key_tie_is_row_order_independent() {
++    // -0.0 and 0.0 are numerically equal but have distinct tokens; the winning
++    // value must not depend on which row the aggregate sees first.
++    let forward = scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', CAST(-0.0 AS DOUBLE)), ('a', CAST(0.0 AS DOUBLE))) AS t(k, v)"#,
++    )
++    .await;
++    let reversed = scalar(
++        r#"SELECT json_group_object(k, v) FROM (VALUES ('a', CAST(0.0 AS DOUBLE)), ('a', CAST(-0.0 AS DOUBLE))) AS t(k, v)"#,
++    )
++    .await;
++    assert_eq!(
++        forward, reversed,
++        "repeated-key resolution must be row-order-independent"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// json_group_array aggregate: build one array from a group's rows, honoring an
++// in-aggregate ORDER BY (the ordering is preserved through the partial/final
++// aggregation).
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_aggregates_survive_partial_final_aggregation() {
++    // Force multi-partition aggregation (UNION ALL inputs, target_partitions > 1,
++    // and GROUP BY) so the cross-partition partial/final merge is exercised, not
++    // just a single-partition path.
++    let config = SessionConfig::new().with_target_partitions(4);
++    let ctx = SessionContext::new_with_config(config);
++    // json_group_array: ORDER BY must merge elements across partition boundaries.
++    let array_batches = ctx
++        .sql(
++            r#"SELECT json_group_array(v ORDER BY v) AS a FROM (
++                    SELECT * FROM (VALUES (1,3),(1,1)) AS x(g,v)
++                    UNION ALL
++                    SELECT * FROM (VALUES (1,2),(1,4)) AS y(g,v)
++               ) GROUP BY g"#,
++        )
++        .await
++        .unwrap()
++        .collect()
++        .await
++        .unwrap();
++    assert_eq!(one_text_value(&array_batches), "[1,2,3,4]");
++    // The ordered-state merge must also honor DESC across partitions.
++    let desc_batches = ctx
++        .sql(
++            r#"SELECT json_group_array(v ORDER BY v DESC) AS a FROM (
++                    SELECT * FROM (VALUES (1,3),(1,1)) AS x(g,v)
++                    UNION ALL
++                    SELECT * FROM (VALUES (1,2),(1,4)) AS y(g,v)
++               ) GROUP BY g"#,
++        )
++        .await
++        .unwrap()
++        .collect()
++        .await
++        .unwrap();
++    assert_eq!(one_text_value(&desc_batches), "[4,3,2,1]");
++    // json_group_object: a key repeated across partitions must resolve to the
++    // canonical-max value, and members stay canonically ordered.
++    let object_batches = ctx
++        .sql(
++            r#"SELECT json_group_object(k, v) AS o FROM (
++                    SELECT * FROM (VALUES ('g','a',1),('g','b',2)) AS x(g,k,v)
++                    UNION ALL
++                    SELECT * FROM (VALUES ('g','a',5),('g','c',3)) AS y(g,k,v)
++               ) GROUP BY g"#,
++        )
++        .await
++        .unwrap()
++        .collect()
++        .await
++        .unwrap();
++    assert_eq!(one_text_value(&object_batches), r#"{"a":5,"b":2,"c":3}"#);
++}
++
++#[tokio::test]
++async fn json_group_array_keeps_null_values() {
++    // A SQL NULL grouped value is kept as a JSON null element, in ORDER BY order.
++    assert_scalar(
++        r#"SELECT json_group_array(v ORDER BY o) FROM (VALUES (1, 'a'), (2, CAST(NULL AS VARCHAR)), (3, 'b')) AS t(o, v)"#,
++        Some(r#"["a",null,"b"]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_array_orders_ascending() {
++    assert_scalar(
++        r#"SELECT json_group_array(v ORDER BY v) FROM (VALUES (3), (1), (2)) AS t(v)"#,
++        Some("[1,2,3]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_array_orders_descending() {
++    assert_scalar(
++        r#"SELECT json_group_array(v ORDER BY v DESC) FROM (VALUES (1), (2), (3)) AS t(v)"#,
++        Some("[3,2,1]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_array_orders_by_other_column() {
++    // Ordered by k ascending: a's value then b's value.
++    assert_scalar(
++        r#"SELECT json_group_array(v ORDER BY k) FROM (VALUES ('b', 'x'), ('a', 'y')) AS t(k, v)"#,
++        Some(r#"["y","x"]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_array_encodes_values_by_type() {
++    assert_scalar(
++        r#"SELECT json_group_array(v ORDER BY v) FROM (VALUES ('b'), ('a')) AS t(v)"#,
++        Some(r#"["a","b"]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_group_array_empty_group_is_null() {
++    // A group with no rows finalizes to NULL, mirroring array_agg.
++    assert_scalar(
++        r#"SELECT json_group_array(v) FROM (VALUES (1)) AS t(v) WHERE v > 100"#,
++        None,
++    )
++    .await;
++}
++
++// ---------------------------------------------------------------------------
++// json_sort: canonicalize and order every array by the canonical value order.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_sort_orders_numbers_by_value() {
++    // Numeric, not lexical: 10 sorts after 2, not between 1 and 2.
++    assert_scalar(r#"SELECT json_sort('[10,2,1]')"#, Some("[1,2,10]")).await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_across_kinds() {
++    // null < bool < number < string < array.
++    assert_scalar(
++        r#"SELECT json_sort('["b",1,null,true,[]]')"#,
++        Some(r#"[null,true,1,"b",[]]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_booleans_false_before_true() {
++    // Within the boolean kind, false orders before true.
++    assert_scalar(r#"SELECT json_sort('[true,false]')"#, Some("[false,true]")).await;
++}
++
++#[tokio::test]
++async fn json_sort_recurses_and_canonicalizes() {
++    assert_scalar(
++        r#"SELECT json_sort('{"b":[3,1,2],"a":1}')"#,
++        Some(r#"{"a":1,"b":[1,2,3]}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_large_integers_beyond_f64() {
++    // These differ only past f64's 53-bit exact range, so a float-based sort
++    // would treat them as equal and leave the order untouched.
++    assert_scalar(
++        r#"SELECT json_sort('[9007199254740993,9007199254740992]')"#,
++        Some("[9007199254740992,9007199254740993]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_extreme_exponent_without_overflow() {
++    // A well-formed number whose exponent is far beyond i64 range must not
++    // panic or error; it orders by magnitude (it dwarfs the small values) and
++    // its token is reproduced exactly.
++    assert_scalar(
++        r#"SELECT json_sort('[1e999999999999999999999,2,1]')"#,
++        Some("[1,2,1e999999999999999999999]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_distinct_extreme_exponents() {
++    // Two exponents both far beyond i64/i128 must still order by true value,
++    // not collapse to an equal saturated magnitude.
++    assert_scalar(
++        r#"SELECT json_sort('[1e1000000000000000000000,1e999999999999999999999]')"#,
++        Some("[1e999999999999999999999,1e1000000000000000000000]"),
++    )
++    .await;
++    assert_scalar(
++        r#"SELECT json_sort('[1e-1000000000000000000000,1e-999999999999999999999,0]')"#,
++        Some("[0,1e-1000000000000000000000,1e-999999999999999999999]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_zero_against_tiny_and_extreme_magnitudes() {
++    // Zero must sit between negatives and positives at every magnitude: a
++    // positive below 1.0 (which has a negative exponent) must not rank below
++    // zero, and the same holds at extreme magnitudes on both signs.
++    assert_scalar(r#"SELECT json_sort('[0,0.05]')"#, Some("[0,0.05]")).await;
++    assert_scalar(r#"SELECT json_sort('[0.05,0]')"#, Some("[0,0.05]")).await;
++    assert_scalar(
++        r#"SELECT json_sort('[1e100000,-1e100000,0,-1e-100000,1e-100000]')"#,
++        Some("[-1e100000,-1e-100000,0,1e-100000,1e100000]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_exponent_and_plain_forms_by_value() {
++    // 2e2 == 200 and 1e3 == 1000 numerically; ordering is by value while the
++    // original tokens are reproduced exactly.
++    assert_scalar(r#"SELECT json_sort('[1e3,2e2,50]')"#, Some("[50,2e2,1e3]")).await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_arrays_element_by_element() {
++    // Arrays compare element by element, a shorter array ordering before a
++    // longer one that shares its prefix: [1] < [1,2] < [2]. (The inner arrays
++    // are already sorted, so the recursion leaves them unchanged.)
++    assert_scalar(r#"SELECT json_sort('[[2],[1],[1,2]]')"#, Some("[[1],[1,2],[2]]")).await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_arrays_before_objects() {
++    // Kind rank places numbers before arrays before objects.
++    assert_scalar(
++        r#"SELECT json_sort('[{"a":1},[1],2]')"#,
++        Some(r#"[2,[1],{"a":1}]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_objects_by_members() {
++    // Objects compare as their canonical member sequence, so {"a":1} < {"b":1}.
++    assert_scalar(
++        r#"SELECT json_sort('[{"b":1},{"a":1}]')"#,
++        Some(r#"[{"a":1},{"b":1}]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_objects_same_key_and_prefix() {
++    // Same key, differing value orders by value; a shorter member sequence that
++    // is a prefix of a longer one orders first.
++    assert_scalar(
++        r#"SELECT json_sort('[{"a":2},{"a":1},{"a":1,"b":9}]')"#,
++        Some(r#"[{"a":1},{"a":1,"b":9},{"a":2}]"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_orders_string_values_by_utf16() {
++    // String values order by UTF-16 code units just like keys: U+1F600 encodes
++    // to the surrogate pair D83D DE00, so it sorts before a value at U+FFFF.
++    assert_scalar(
++        r#"SELECT json_sort('["￿","😀"]')"#,
++        Some("[\"\u{1F600}\",\"\u{FFFF}\"]"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_sort_invalid_is_null() {
++    assert_scalar(r#"SELECT json_sort('nope')"#, None).await;
++    // A SQL NULL document argument also yields NULL.
++    assert_scalar(r#"SELECT json_sort(CAST(NULL AS VARCHAR))"#, None).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_merge_patch: RFC 7396 merge patch, where a null member deletes a key.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_merge_patch_recurses_and_deletes() {
++    assert_scalar(
++        r#"SELECT json_merge_patch('{"a":1,"b":2}', '{"b":null,"c":3}')"#,
++        Some(r#"{"a":1,"c":3}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_patch_recurses_into_nested_objects() {
++    assert_scalar(
++        r#"SELECT json_merge_patch('{"a":{"x":1,"y":2}}', '{"a":{"y":3}}')"#,
++        Some(r#"{"a":{"x":1,"y":3}}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_patch_non_object_patch_replaces() {
++    assert_scalar(r#"SELECT json_merge_patch('{"a":1}', '[1,2]')"#, Some("[1,2]")).await;
++}
++
++#[tokio::test]
++async fn json_merge_patch_replaces_array_member_atomically() {
++    // Under RFC 7396 an array is a non-object value, so a patched array member
++    // is replaced wholesale rather than merged element by element.
++    assert_scalar(
++        r#"SELECT json_merge_patch('{"a":[1,2],"b":1}', '{"a":[3]}')"#,
++        Some(r#"{"a":[3],"b":1}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_patch_null_deletes_unlike_deep_merge() {
++    // The discriminating case: json_merge_patch treats a null as a deletion,
++    // while json_deep_merge stores the null as an ordinary value.
++    assert_scalar(r#"SELECT json_merge_patch('{"a":1}', '{"a":null}')"#, Some("{}"))
++        .await;
++    assert_scalar(
++        r#"SELECT json_deep_merge('{"a":1}', '{"a":null}')"#,
++        Some(r#"{"a":null}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_patch_strips_nulls_in_added_subtree() {
++    assert_scalar(
++        r#"SELECT json_merge_patch('{}', '{"a":{"b":null,"c":1}}')"#,
++        Some(r#"{"a":{"c":1}}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_merge_patch_null_argument_is_null() {
++    assert_scalar(
++        r#"SELECT json_merge_patch(CAST(NULL AS VARCHAR), '{}')"#,
++        None,
++    )
++    .await;
++    assert_scalar(r#"SELECT json_merge_patch('nope', '{}')"#, None).await;
++}
++
++// ---------------------------------------------------------------------------
++// json_diff: the RFC 7396 merge patch turning one document into another.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_diff_records_changes_additions_and_deletions() {
++    assert_scalar(
++        r#"SELECT json_diff('{"a":1,"b":2}', '{"a":1,"c":3}')"#,
++        Some(r#"{"b":null,"c":3}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_diff_recurses_into_nested_objects() {
++    assert_scalar(
++        r#"SELECT json_diff('{"a":{"x":1,"y":2}}', '{"a":{"x":1,"y":3}}')"#,
++        Some(r#"{"a":{"y":3}}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_diff_ignores_reordered_nested_members() {
++    // Object member order is insignificant, so documents that differ only by key
++    // order are unchanged and omitted -- change detection must be canonical, not
++    // a textual/positional comparison, at every depth.
++    assert_scalar(r#"SELECT json_diff('{"x":1,"y":2}', '{"y":2,"x":1}')"#, Some("{}"))
++        .await;
++    assert_scalar(
++        r#"SELECT json_diff('{"a":{"x":1,"y":2}}', '{"a":{"y":2,"x":1}}')"#,
++        Some("{}"),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_diff_of_equal_documents_is_empty() {
++    assert_scalar(r#"SELECT json_diff('{"a":1}', '{"a":1}')"#, Some("{}")).await;
++}
++
++#[tokio::test]
++async fn json_diff_non_object_side_is_the_new_value() {
++    assert_scalar(r#"SELECT json_diff('{"a":1}', '[1,2]')"#, Some("[1,2]")).await;
++}
++
++#[tokio::test]
++async fn json_diff_treats_changed_array_as_whole_value() {
++    // A changed array member is recorded as the whole new array (arrays are not
++    // diffed element by element), while an unchanged array is omitted.
++    assert_scalar(
++        r#"SELECT json_diff('{"a":[1,2]}', '{"a":[1,2,3]}')"#,
++        Some(r#"{"a":[1,2,3]}"#),
++    )
++    .await;
++    assert_scalar(r#"SELECT json_diff('{"a":[1,2]}', '{"a":[1,2]}')"#, Some("{}")).await;
++}
++
++#[tokio::test]
++async fn json_diff_distinguishes_number_tokens() {
++    // Canonical JSON reproduces number tokens exactly, so 1 and 1.0 are distinct
++    // documents; the diff must record the change rather than treat them as equal.
++    assert_scalar(
++        r#"SELECT json_diff('{"a":1}', '{"a":1.0}')"#,
++        Some(r#"{"a":1.0}"#),
++    )
++    .await;
++    assert_scalar(r#"SELECT json_diff('{"a":1}', '{"a":1}')"#, Some("{}")).await;
++}
++
++#[tokio::test]
++async fn json_diff_with_null_valued_members() {
++    // A member that is null on both sides is unchanged and omitted; changing a
++    // value to null records that null as the diff value.
++    assert_scalar(r#"SELECT json_diff('{"a":null}', '{"a":null}')"#, Some("{}")).await;
++    assert_scalar(
++        r#"SELECT json_diff('{"a":1}', '{"a":null}')"#,
++        Some(r#"{"a":null}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_diff_then_merge_patch_round_trips() {
++    // Applying the diff to the original reproduces the target (which has no
++    // null-valued members, the case a merge patch can represent).
++    assert_scalar(
++        r#"SELECT json_merge_patch('{"a":1,"b":2}', json_diff('{"a":1,"b":2}', '{"a":1,"c":3}'))"#,
++        Some(r#"{"a":1,"c":3}"#),
++    )
++    .await;
++}
++
++#[tokio::test]
++async fn json_diff_null_argument_is_null() {
++    assert_scalar(r#"SELECT json_diff(CAST(NULL AS VARCHAR), '{}')"#, None).await;
++    assert_scalar(r#"SELECT json_diff('{}', 'nope')"#, None).await;
++}
++
++// ---------------------------------------------------------------------------
++// Strict mode: a session option turns malformed JSON text into an error for the
++// document-parsing function.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_strict_mode_errors_on_invalid_document() {
++    let config =
++        SessionConfig::new().set_bool("datafusion.execution.json_strict", true);
++    let ctx = SessionContext::new_with_config(config);
++    for sql in [
++        r#"SELECT json_canonical(v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_pretty(v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_strip_nulls(v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_deep_merge(v, '{}') FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_concat(v, '{}') FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_flatten(v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_merge_all(v, '{}') FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_sort(v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_merge_patch(v, '{}') FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_diff(v, '{}') FROM (VALUES ('nope')) AS t(v)"#,
++        // The malformed document may also be a non-first operand.
++        r#"SELECT json_concat('{}', v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_merge_patch('{}', v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_diff('{}', v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_deep_merge('{}', v) FROM (VALUES ('nope')) AS t(v)"#,
++        r#"SELECT json_merge_all('{}', v) FROM (VALUES ('nope')) AS t(v)"#,
++    ] {
++        let errored = match ctx.sql(sql).await {
++            Err(_) => true,
++            Ok(df) => df.collect().await.is_err(),
++        };
++        assert!(errored, "strict mode should error for: {sql}");
++    }
++}
++
++#[tokio::test]
++async fn json_strict_mode_keeps_null_argument_null() {
++    // Strict mode only rejects malformed text; a NULL argument still propagates
++    // to NULL by ordinary SQL semantics.
++    let config =
++        SessionConfig::new().set_bool("datafusion.execution.json_strict", true);
++    let ctx = SessionContext::new_with_config(config);
++    // Covers the unary document readers, including json_pretty and json_sort, to
++    // catch a parse-before-NULL mistake that would error on a NULL argument.
++    for sql in [
++        r#"SELECT json_canonical(CAST(NULL AS VARCHAR)) AS c"#,
++        r#"SELECT json_pretty(CAST(NULL AS VARCHAR)) AS c"#,
++        r#"SELECT json_sort(CAST(NULL AS VARCHAR)) AS c"#,
++    ] {
++        let batches = ctx
++            .sql(sql)
++            .await
++            .expect("planning failed")
++            .collect()
++            .await
++            .unwrap_or_else(|e| panic!("a NULL argument must not error in strict mode: {sql}: {e}"));
++        assert!(batches[0].column(0).is_null(0), "expected NULL for: {sql}");
++    }
++}
++
++#[tokio::test]
++async fn json_strict_mode_null_argument_beats_invalid_sibling() {
++    // A NULL argument yields NULL even in strict mode and even when a sibling
++    // argument is malformed, in either operand position (binary and variadic).
++    let config =
++        SessionConfig::new().set_bool("datafusion.execution.json_strict", true);
++    let ctx = SessionContext::new_with_config(config);
++    let src = "FROM (VALUES (CAST(NULL AS VARCHAR))) AS t(v)";
++    for sql in [
++        format!("SELECT json_deep_merge('nope', v) {src}"),
++        format!("SELECT json_deep_merge(v, 'nope') {src}"),
++        format!("SELECT json_concat('nope', v) {src}"),
++        format!("SELECT json_concat(v, 'nope') {src}"),
++        // A three-argument (variadic) call with a NULL and a malformed sibling.
++        format!("SELECT json_concat('[1]', v, 'nope') {src}"),
++        format!("SELECT json_merge_all('nope', v) {src}"),
++        format!("SELECT json_merge_all(v, 'nope') {src}"),
++        format!("SELECT json_merge_patch('nope', v) {src}"),
++        format!("SELECT json_merge_patch(v, 'nope') {src}"),
++        format!("SELECT json_diff('nope', v) {src}"),
++        format!("SELECT json_diff(v, 'nope') {src}"),
++    ] {
++        let batches = ctx
++            .sql(&sql)
++            .await
++            .expect("planning failed")
++            .collect()
++            .await
++            .unwrap_or_else(|e| {
++                panic!("a NULL argument must not error in strict mode: {sql}: {e}")
++            });
++        assert!(batches[0].column(0).is_null(0), "expected NULL for: {sql}");
++    }
++}
++
++#[tokio::test]
++async fn json_default_mode_returns_null_on_invalid_document() {
++    let ctx = SessionContext::new();
++    let batches = ctx
++        .sql(r#"SELECT json_canonical(v) AS c FROM (VALUES ('nope')) AS t(v)"#)
++        .await
++        .unwrap()
++        .collect()
++        .await
++        .unwrap();
++    assert!(batches[0].column(0).is_null(0));
++}
++
++// ---------------------------------------------------------------------------
++// The builders work per row, not only over constant-folded literals.
++// ---------------------------------------------------------------------------
++
++#[tokio::test]
++async fn json_object_applies_per_row() {
++    let ctx = SessionContext::new();
++    let sql = r#"
++        SELECT json_object(k, v) AS o
++        FROM (VALUES (1, 'x', 10), (2, 'y', 20)) AS t(id, k, v)
++        ORDER BY id
++    "#;
++    let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
++    let column = batches[0].column(0);
++    assert!(is_text(column.data_type()), "expected text output per row");
++    // Normalize to Utf8 so the assertion does not pin a specific string type.
++    let utf8 = cast(column, &DataType::Utf8).expect("text output normalizes to Utf8");
++    let strings = utf8.as_any().downcast_ref::<StringArray>().unwrap();
++    assert_eq!(strings.len(), 2);
++    assert_eq!(strings.value(0), r#"{"x":10}"#);
++    assert_eq!(strings.value(1), r#"{"y":20}"#);
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,131 @@
++#!/usr/bin/env bash
++# Runs the JSON test targets and writes a JUnit report.
++#
++#   test.sh base|new
++#   test.sh --output_path <path> base|new
++#
++# base : regression check over the existing tests of the crates and package this
++#        change touches -- config in datafusion-common, scalar functions in
++#        datafusion-functions, aggregates in datafusion-functions-aggregate, and
++#        the datafusion core package (config_from_env). Runs without fail-fast.
++# new  : the JSON behavioral tests added by the test patch.
++#
++# The report is produced by cargo-nextest (installed at image build time). The
++# test cache is warmed at build time so the run works with no network.
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++    case "$1" in
++        --output_path) OUTPUT_PATH="$2"; shift 2;;
++        --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++        base|new) MODE="$1"; shift;;
++        *) echo "unknown arg: $1" >&2; exit 2;;
++    esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <path>] base|new" >&2; exit 2; }
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$SCRIPT_DIR" || exit 2
++
++TARGET_DIR="${CARGO_TARGET_DIR:-$SCRIPT_DIR/target}"
++JUNIT_SRC="$TARGET_DIR/nextest/ci/junit.xml"
++DEST="${OUTPUT_PATH:-$SCRIPT_DIR/test-report.xml}"
++REPORT_NAME="json_${MODE}"
++
++write_failing_report() {
++    local reason="$1"
++    mkdir -p "$(dirname "$DEST")" 2>/dev/null
++    cat > "$DEST" <<XML
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites tests="1" failures="0" errors="1">
++  <testsuite name="${REPORT_NAME}" tests="1" failures="0" errors="1">
++    <testcase name="harness" classname="${REPORT_NAME}">
++      <error message="${reason}">${reason}</error>
++    </testcase>
++  </testsuite>
++</testsuites>
++XML
++}
++
++# Probe for a usable cargo.
++CARGO_BIN=""
++for candidate in \
++    "$(command -v cargo 2>/dev/null)" \
++    "$HOME/.cargo/bin/cargo" \
++    "/usr/local/cargo/bin/cargo" \
++    "/usr/local/bin/cargo" \
++    "/root/.cargo/bin/cargo"; do
++    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
++        CARGO_BIN="$candidate"
++        break
++    fi
++done
++if [ -z "$CARGO_BIN" ]; then
++    write_failing_report "cargo toolchain not found"
++    exit 127
++fi
++if ! "$CARGO_BIN" nextest --version >/dev/null 2>&1; then
++    write_failing_report "cargo-nextest not found"
++    exit 127
++fi
++
++NEXTEST_CFG="$(mktemp)"
++cat > "$NEXTEST_CFG" <<'CFG'
++[profile.ci.junit]
++path = "junit.xml"
++CFG
++
++# Run one nextest invocation, copying its JUnit report to $1.
++COLLECTED=()
++STATUS=0
++run_nextest() {
++    local out="$1"; shift
++    rm -f "$JUNIT_SRC" 2>/dev/null
++    "$CARGO_BIN" nextest run --profile ci --config-file "$NEXTEST_CFG" "$@"
++    local st=$?
++    if [ -f "$JUNIT_SRC" ]; then
++        cp "$JUNIT_SRC" "$out"
++        COLLECTED+=("$out")
++    else
++        st=1
++    fi
++    [ "$st" -ne 0 ] && STATUS=1
++}
++
++if [ "$MODE" = "base" ]; then
++    run_nextest "$(mktemp)" \
++        -p datafusion-common -p datafusion-functions \
++        -p datafusion-functions-aggregate --lib --no-fail-fast
++    run_nextest "$(mktemp)" \
++        -p datafusion --test config_from_env --no-fail-fast
++else
++    run_nextest "$(mktemp)" -p datafusion --test json_access_5cced3
++fi
++
++rm -f "$NEXTEST_CFG" 2>/dev/null
++
++if [ "${#COLLECTED[@]}" -eq 0 ]; then
++    write_failing_report "no JUnit report produced by nextest"
++    exit 1
++fi
++
++# Merge the collected reports: concatenate their <testsuite> blocks under one
++# <testsuites> wrapper with summed aggregate counts.
++BODY="$(for f in "${COLLECTED[@]}"; do
++    awk '/<\/testsuites>/{f=0} f{print} /<testsuites/{f=1}' "$f"
++done)"
++sum_attr() {
++    printf '%s\n' "$BODY" | grep -oE "$1=\"[0-9]+\"" | grep -oE '[0-9]+' \
++        | awk '{s+=$1} END{print s+0}'
++}
++mkdir -p "$(dirname "$DEST")" 2>/dev/null
++{
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites name=\"${REPORT_NAME}\" tests=\"$(sum_attr tests)\" failures=\"$(sum_attr failures)\" errors=\"$(sum_attr errors)\">"
++    printf '%s\n' "$BODY"
++    echo '</testsuites>'
++} > "$DEST"
++
++exit "$STATUS"

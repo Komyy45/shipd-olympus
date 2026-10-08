@@ -1,0 +1,1595 @@
+diff --git a/crates/swc_typescript/tests/expando_merge_q9w2z7.rs b/crates/swc_typescript/tests/expando_merge_q9w2z7.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_typescript/tests/expando_merge_q9w2z7.rs
+@@ -0,0 +1,1384 @@
++//! Behavioral tests for expando-function declaration merging in the isolated
++//! declarations emitter.
++//!
++//! Test names are prefixed `base_` (feature-scoped smoke/regression tests that
++//! hold on the clean tree and after the solution) and `new_` (behavioral tests
++//! that fail on the clean tree and pass after the solution). The runner selects
++//! each group by the name prefix.
++
++use swc_common::{comments::SingleThreadedComments, Mark};
++use swc_ecma_codegen::to_code_with_comments;
++use swc_ecma_parser::{parse_file_as_program, Syntax, TsSyntax};
++use swc_ecma_transforms_base::{fixer::paren_remover, resolver};
++use swc_typescript::fast_dts::{FastDts, FastDtsOptions};
++
++/// Emit isolated declarations for `src` and return the generated code
++/// (whitespace-normalized) together with the diagnostic messages. This mirrors
++/// the existing isolated-declarations test harness in this crate.
++fn dts_of(src: &str) -> (String, Vec<String>) {
++    let mut result = (String::new(), Vec::new());
++    let ran = testing::run_test2(false, |cm, _handler| {
++        let fm = cm.new_source_file(
++            swc_common::FileName::Real("input.ts".into()).into(),
++            src.to_string(),
++        );
++        let unresolved_mark = Mark::new();
++        let top_level_mark = Mark::new();
++        let comments = SingleThreadedComments::default();
++        let mut program = parse_file_as_program(
++            &fm,
++            Syntax::Typescript(TsSyntax::default()),
++            Default::default(),
++            Some(&comments),
++            &mut Vec::new(),
++        )
++        .map(|p| p.apply(resolver(unresolved_mark, top_level_mark, true)))
++        .map(|p| p.apply(paren_remover(None)))
++        .unwrap();
++
++        let mut checker = FastDts::new(fm.name.clone(), unresolved_mark, FastDtsOptions::default());
++        let issues = checker.transform(&mut program);
++        let code = to_code_with_comments(Some(&comments), &program);
++        result = (
++            collapse_ws(&code),
++            issues.into_iter().map(|i| i.message.to_string()).collect(),
++        );
++        Ok(())
++    });
++    ran.unwrap();
++    result
++}
++
++/// Collapse all runs of whitespace to single spaces so assertions match the
++/// emitted structure without depending on the formatter's exact spacing.
++fn collapse_ws(code: &str) -> String {
++    code.split_whitespace().collect::<Vec<_>>().join(" ")
++}
++
++// --- base: feature-scoped regression on the emitter the solution modifies ---
++
++#[test]
++fn base_plain_function_still_emits() {
++    let (code, issues) = dts_of("export function f(a: number): number { return a; }");
++    assert!(
++        code.contains("declare function f(a: number): number"),
++        "got: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn base_plain_const_still_emits() {
++    let (code, issues) = dts_of("export const answer: number = 42;");
++    assert!(code.contains("declare const answer: number"), "got: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn base_function_without_properties_has_no_namespace() {
++    let (code, issues) = dts_of("export function lonely(): void {}");
++    assert!(code.contains("declare function lonely"), "got: {code}");
++    assert!(!code.contains("namespace"), "got: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_exported_function_gets_namespace() {
++    let (code, _) = dts_of("export function foo(): void {}\nfoo.x = 1;");
++    assert!(code.contains("export declare namespace foo"), "got: {code}");
++    assert!(code.contains("x: number"), "got: {code}");
++}
++
++#[test]
++fn new_function_typed_const_is_a_target() {
++    let (code, _) = dts_of("export const foo: () => void = () => {};\nfoo.x = 1;");
++    assert!(code.contains("export declare namespace foo"), "got: {code}");
++    assert!(code.contains("x: number"), "got: {code}");
++}
++
++#[test]
++fn new_unused_unexported_function_is_dropped() {
++    let (code, _) = dts_of(
++        "function unused(): void {}\nunused.x = 1;\nexport function kept(): void {}\nkept.y = 1;",
++    );
++    assert!(code.contains("namespace kept"), "anchor missing: {code}");
++    // Dropped means gone: the declaration itself goes too, not just its
++    // namespace, so checking only for the namespace would be too weak.
++    assert!(
++        !code.contains("unused"),
++        "the unused function and its namespace should both be dropped: {code}"
++    );
++}
++
++#[test]
++fn new_member_type_is_precise() {
++    // A stub that emits `any` would pass a presence-only check; require the type.
++    let (code, _) = dts_of("export function foo(): void {}\nfoo.count = 7;");
++    assert!(code.contains("count: number"), "got: {code}");
++    assert!(!code.contains("count: any"), "got: {code}");
++}
++
++#[test]
++fn new_nonexported_namespace_is_not_exported() {
++    // `foo` is exported by name, not inline, so its namespace is not re-exported.
++    let (code, _) = dts_of("function foo(): void {}\nfoo.x = 1;\nexport { foo };");
++    assert!(code.contains("declare namespace foo"), "got: {code}");
++    assert!(
++        !code.contains("export declare namespace foo"),
++        "got: {code}"
++    );
++}
++
++#[test]
++fn new_nested_paths_become_nested_namespaces() {
++    let (code, _) = dts_of("export function foo(): void {}\nfoo.a.b = 1;\nfoo.a.c = 'h';");
++    // Containment, not mere presence: hoisting the members out of `a` and
++    // leaving it empty would still satisfy a presence-only check.
++    assert!(
++        code.contains("namespace a { let b: number; let c: string; }"),
++        "members must sit inside the nested namespace: {code}"
++    );
++}
++
++#[test]
++fn new_members_keep_first_seen_order() {
++    // Names chosen so source order and alphabetical order disagree: a member
++    // list that is merely sorted would put `apple` first.
++    let (code, _) = dts_of("export function foo(): void {}\nfoo.zebra = 1;\nfoo.apple = 's';");
++    let zebra = code.find("zebra").expect("zebra present");
++    let apple = code.find("apple").expect("apple present");
++    assert!(zebra < apple, "expected source order, got: {code}");
++}
++
++#[test]
++fn new_last_assignment_wins() {
++    let (code, _) = dts_of("export function foo(): void {}\nfoo.x = 1;\nfoo.x = 'str';");
++    assert!(code.contains("x: string"), "got: {code}");
++    assert!(!code.contains("x: number"), "got: {code}");
++}
++
++#[test]
++fn new_function_valued_property_becomes_function() {
++    let (code, _) = dts_of("export function foo(): void {}\nfoo.run = (n: number): string => 's';");
++    assert!(
++        code.contains("function run(n: number): string"),
++        "got: {code}"
++    );
++    assert!(!code.contains("const run"), "got: {code}");
++}
++
++#[test]
++fn new_uninferable_value_is_rejected() {
++    let (code, issues) = dts_of(
++        "export function foo(): void {}\nfoo.x = bar();\nexport function ok(): void {}\nok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "foo should be rejected: {code}"
++    );
++    assert!(
++        code.contains("declare function foo"),
++        "rejection drops the reconstruction, not the declaration: {code}"
++    );
++    assert!(
++        !issues.is_empty(),
++        "expected a rejection diagnostic: {code}"
++    );
++}
++
++#[test]
++fn new_value_and_namespace_conflict_is_rejected() {
++    let (code, issues) = dts_of(
++        "export function foo(): void {}\nfoo.a = 1;\nfoo.a.b = 2;\nexport function ok(): void \
++         {}\nok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "foo should be rejected: {code}"
++    );
++    assert!(
++        code.contains("declare function foo"),
++        "rejection drops the reconstruction, not the declaration: {code}"
++    );
++    assert!(
++        !issues.is_empty(),
++        "expected a rejection diagnostic: {code}"
++    );
++}
++
++#[test]
++fn new_class_static_side_merges() {
++    let (code, _) = dts_of("export class Foo {}\nFoo.x = 1;");
++    assert!(code.contains("declare class Foo"), "got: {code}");
++    assert!(code.contains("namespace Foo"), "got: {code}");
++    assert!(code.contains("x: number"), "got: {code}");
++}
++
++#[test]
++fn new_repeated_function_values_become_overloads() {
++    let (code, _) = dts_of(
++        "export function foo(): void {}\nfoo.p = (s: string): number => 0;\nfoo.p = (n: number): \
++         number => 1;",
++    );
++    assert!(
++        code.contains("function p(s: string): number"),
++        "got: {code}"
++    );
++    assert!(
++        code.contains("function p(n: number): number"),
++        "got: {code}"
++    );
++    let first = code.find("p(s: string)").expect("string overload present");
++    let second = code.find("p(n: number)").expect("number overload present");
++    assert!(first < second, "overloads keep source order: {code}");
++}
++
++#[test]
++fn new_function_and_value_for_one_property_is_rejected() {
++    let (code, issues) = dts_of(
++        "export function foo(): void {}\nfoo.p = (s: string): number => 0;\nfoo.p = 5;\nexport \
++         function ok(): void {}\nok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "foo should be rejected: {code}"
++    );
++    assert!(
++        code.contains("declare function foo"),
++        "rejection drops the reconstruction, not the declaration: {code}"
++    );
++    assert!(
++        !issues.is_empty(),
++        "expected a rejection diagnostic: {code}"
++    );
++}
++
++#[test]
++fn new_dollar_and_underscore_keys_are_accepted() {
++    // `$` and `_` start valid identifiers, so these keys are members, unlike
++    // the hyphenated and reserved-word keys that are rejected.
++    let (code, _) = dts_of("export function foo(): void {}\nfoo.$x = 1;\nfoo._y = 's';");
++    assert!(code.contains("$x: number"), "got: {code}");
++    assert!(code.contains("_y: string"), "got: {code}");
++}
++
++#[test]
++fn new_prototype_members_become_an_instance_interface() {
++    let (code, _) = dts_of(
++        "export function Foo(): void {}\nFoo.prototype.greet = (n: string): string => \
++         n;\nFoo.prototype.size = 3;",
++    );
++    // The interface merges with the function, so both are emitted.
++    assert!(code.contains("declare function Foo"), "got: {code}");
++    assert!(code.contains("interface Foo"), "got: {code}");
++    assert!(
++        code.contains("greet(n: string): string"),
++        "function is a method: {code}"
++    );
++    assert!(
++        code.contains("size: number"),
++        "other values are properties: {code}"
++    );
++}
++
++#[test]
++fn new_prototype_and_static_sides_are_separate() {
++    let (code, _) = dts_of(
++        "export function Foo(): void {}\nFoo.make = (): void => {};\nFoo.prototype.run = (): \
++         number => 1;",
++    );
++    // Membership, not mere presence: putting both members on both sides, or
++    // emitting an empty interface, would satisfy a presence-only check.
++    assert!(
++        code.contains("interface Foo { run(): number; }"),
++        "instance side holds exactly the prototype member: {code}"
++    );
++    assert!(
++        code.contains("namespace Foo { function make(): void; }"),
++        "static side holds exactly the static member: {code}"
++    );
++}
++
++#[test]
++fn new_prototype_repeated_functions_become_method_overloads() {
++    let (code, _) = dts_of(
++        "export function Foo(): void {}\nFoo.prototype.m = (a: string): void => \
++         {};\nFoo.prototype.m = (a: number): void => {};",
++    );
++    assert!(code.contains("m(a: string): void"), "got: {code}");
++    assert!(code.contains("m(a: number): void"), "got: {code}");
++}
++
++#[test]
++fn new_assigning_the_prototype_itself_is_rejected() {
++    let (code, issues) = dts_of(
++        "export function Foo(): void {}\nFoo.prototype = 1;\nexport function ok(): void {}\nok.g \
++         = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("interface Foo"),
++        "Foo should be rejected: {code}"
++    );
++    assert!(
++        code.contains("declare function Foo"),
++        "rejection drops the reconstruction, not the declaration: {code}"
++    );
++    assert!(
++        !issues.is_empty(),
++        "expected a rejection diagnostic: {code}"
++    );
++}
++
++#[test]
++fn new_deep_prototype_path_is_rejected() {
++    let (code, issues) = dts_of(
++        "export function Foo(): void {}\nFoo.prototype.a.b = 1;\nexport function ok(): void \
++         {}\nok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("interface Foo"),
++        "Foo should be rejected: {code}"
++    );
++    assert!(
++        code.contains("declare function Foo"),
++        "rejection drops the reconstruction, not the declaration: {code}"
++    );
++    assert!(
++        !issues.is_empty(),
++        "expected a rejection diagnostic: {code}"
++    );
++}
++
++#[test]
++fn new_prototype_non_function_last_write_wins() {
++    // The last-write-wins rule for non-functions applies on the instance side too.
++    let (code, _) =
++        dts_of("export function Foo(): void {}\nFoo.prototype.x = 1;\nFoo.prototype.x = 's';");
++    assert!(code.contains("interface Foo { x: string; }"), "got: {code}");
++}
++
++#[test]
++fn new_function_typed_let_and_var_are_targets() {
++    let (code, issues) = dts_of(
++        "export let f: () => void = () => {}; f.x = 1; export var g: () => void; g.y = 's';",
++    );
++    assert!(code.contains("namespace f { let x: number; }"), "{code}");
++    assert!(code.contains("namespace g { let y: string; }"), "{code}");
++    assert!(issues.is_empty(), "{issues:?}");
++}
++
++#[test]
++fn new_value_then_function_mixing_rejects() {
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.p = 1; foo.p = (s: string): void => {};\nexport \
++         function ok(): void {} ok.g = 1;",
++    );
++    // Anchor: `ok` reconstructs, which only the solution produces.
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("namespace foo"), "{code}");
++    assert!(
++        code.contains("declare function foo"),
++        "declaration survives: {code}"
++    );
++    assert!(!issues.is_empty());
++}
++
++#[test]
++fn new_unusable_key_drops_prior_reconstruction() {
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.good = 1; foo['bad-key'] = 2;\nexport function ok(): \
++         void {} ok.g = 1;",
++    );
++    // Anchor: `ok` reconstructs, which only the solution produces.
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "prior reconstruction dropped: {code}"
++    );
++    assert!(
++        code.contains("declare function foo"),
++        "declaration survives: {code}"
++    );
++    assert!(!issues.is_empty());
++}
++
++#[test]
++fn new_invalid_prototype_path_drops_static_reconstruction() {
++    let (code, issues) = dts_of(
++        "export function Foo(): void {} Foo.good = 1; Foo.prototype.a.b = 2;\nexport function \
++         ok(): void {} ok.g = 1;",
++    );
++    // Anchor: `ok` reconstructs, which only the solution produces.
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace Foo"),
++        "static reconstruction dropped: {code}"
++    );
++    assert!(!code.contains("interface Foo"), "{code}");
++    assert!(
++        code.contains("declare function Foo"),
++        "declaration survives: {code}"
++    );
++    assert!(!issues.is_empty());
++}
++
++#[test]
++fn new_noninline_exported_class_is_a_target() {
++    let (code, issues) = dts_of("class Foo {} Foo.x = 1; export { Foo };");
++    assert!(
++        code.contains("declare namespace Foo { let x: number; }"),
++        "{code}"
++    );
++    assert!(!code.contains("export declare namespace Foo"));
++    assert!(issues.is_empty());
++}
++
++#[test]
++fn new_other_inferable_value_kinds_are_typed() {
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.flag = true; foo.obj = { a: 1 }; foo.nil = null; \
++         foo.big = 1n;",
++    );
++    for expected in [
++        "flag: boolean",
++        "obj: { a: number; }",
++        "nil: null",
++        "big: bigint",
++    ] {
++        assert!(code.contains(expected), "missing {expected}: {code}");
++    }
++    assert!(issues.is_empty());
++}
++
++#[test]
++fn new_exported_class_namespace_is_exported() {
++    let (code, issues) = dts_of("export class Foo {} Foo.x = 1;");
++    assert!(
++        code.contains("export declare namespace Foo"),
++        "an inline-exported class needs an inline-exported merged namespace: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_overloads_keep_source_order() {
++    let (code, issues) = dts_of(
++        "export function Foo(): void {} Foo.prototype.m = (z: string): void => {}; \
++         Foo.prototype.m = (a: number): void => {};",
++    );
++    let first = code.find("m(z: string)").expect("first overload present");
++    let second = code.find("m(a: number)").expect("second overload present");
++    assert!(
++        first < second,
++        "prototype overloads must keep source order: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_members_keep_first_seen_order() {
++    let (code, issues) =
++        dts_of("export function Foo(): void {} Foo.prototype.zebra = 1; Foo.prototype.apple = 2;");
++    let zebra = code.find("zebra").expect("zebra present");
++    let apple = code.find("apple").expect("apple present");
++    assert!(
++        zebra < apple,
++        "prototype members must keep first-seen order: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_function_value_mixing_is_rejected() {
++    let (code, issues) = dts_of(
++        "export function Foo(): void {} Foo.prototype.p = (s: string): void => {}; \
++         Foo.prototype.p = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("interface Foo"),
++        "mixing a method and property must reject the instance reconstruction: {code}"
++    );
++    assert!(
++        code.contains("declare function Foo"),
++        "the target declaration must survive rejection: {code}"
++    );
++    assert!(
++        !issues.is_empty(),
++        "expected a rejection diagnostic: {code}"
++    );
++}
++
++#[test]
++fn new_script_prototype_assignments_become_a_merging_interface() {
++    // A script input (no import or export, so the whole program is a script,
++    // not a module) still reconstructs prototype assignments as an instance
++    // interface, exactly as a module does, and keeps static members separate.
++    let (code, issues) = dts_of(
++        "function Foo(): void {} Foo.prototype.run = (): number => 1; Foo.make = (): void => {};",
++    );
++    assert!(
++        code.contains("declare function Foo"),
++        "the function declaration must survive: {code}"
++    );
++    assert!(
++        code.contains("interface Foo { run(): number; }"),
++        "prototype members must form a merging interface in scripts too: {code}"
++    );
++    assert!(
++        code.contains("namespace Foo { function make(): void; }"),
++        "static members stay on the namespace side: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_class_reachable_only_via_type_keeps_namespace() {
++    // A class kept alive only by a type reference is still a reconstruction
++    // target: only an unused, unexported function is dropped, never a class.
++    let (code, issues) =
++        dts_of("class Model {} Model.kind = 'model'; export type PublicModel = Model;");
++    assert!(
++        code.contains("declare class Model"),
++        "the class must be emitted: {code}"
++    );
++    assert!(
++        code.contains("namespace Model"),
++        "the static reconstruction must survive for a type-reachable class: {code}"
++    );
++    assert!(
++        code.contains("let kind: string"),
++        "the assigned member must be present: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_namespace_then_value_conflict_is_rejected() {
++    // A name used as both a value and a namespace is rejected regardless of the
++    // order the two assignments appear in.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.a.b = 2; foo.a = 1; export function ok(): void {} \
++         ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "the value/namespace conflict must reject the target: {code}"
++    );
++    assert!(
++        code.contains("declare function foo"),
++        "the target declaration must survive rejection: {code}"
++    );
++    assert!(
++        !issues.is_empty(),
++        "expected a rejection diagnostic: {code}"
++    );
++}
++
++#[test]
++fn new_class_prototype_members_build_instance_interface() {
++    // A class is a reconstruction target on the prototype side too: prototype
++    // assignments build a merging instance interface while static assignments
++    // build the namespace.
++    let (code, issues) =
++        dts_of("export class Foo {} Foo.prototype.greet = (n: string): string => n; Foo.stat = 1;");
++    assert!(
++        code.contains("declare class Foo"),
++        "the class must be emitted: {code}"
++    );
++    assert!(
++        code.contains("interface Foo { greet(n: string): string; }"),
++        "prototype members form a merging instance interface: {code}"
++    );
++    assert!(
++        code.contains("namespace Foo { let stat: number; }"),
++        "static members form the namespace: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_parenthesized_function_typed_var_is_a_target() {
++    // A function-typed variable is a target even when its type is parenthesized;
++    // parentheses are only grouping, so `(() => void)` is still a function type.
++    let (code, issues) =
++        dts_of("const foo: (() => void) = (() => {}); foo.x = 1; export const r: typeof foo = foo;");
++    assert!(
++        code.contains("namespace foo { let x: number; }"),
++        "a parenthesized function-typed variable must reconstruct: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_non_function_typed_variable_is_not_a_target() {
++    // Only a function-typed variable is a target; a plain value variable with an
++    // assigned property is left alone, never turned into a namespace.
++    let (code, issues) = dts_of(
++        "export const foo = 5; foo.x = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "a non-function variable must not become an expando target: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_uninferable_function_valued_member_is_rejected() {
++    // A function-valued member whose own signature cannot be inferred (an
++    // untyped parameter) rejects the whole target, like any other uninferable
++    // value; the original declaration remains.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.run = (x) => x; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("namespace foo"), "foo should be rejected: {code}");
++    assert!(
++        code.contains("declare function foo"),
++        "rejection drops the reconstruction, not the declaration: {code}"
++    );
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_class_invalid_prototype_path_is_rejected() {
++    // A class target rejects invalid `prototype` forms exactly as a function
++    // target does: assigning `prototype` itself, or reaching past it.
++    for src in [
++        "export class Foo {} Foo.prototype = 1; export function ok(): void {} ok.g = 1;",
++        "export class Foo {} Foo.prototype.a.b = 1; export function ok(): void {} ok.g = 1;",
++    ] {
++        let (code, issues) = dts_of(src);
++        assert!(code.contains("namespace ok"), "anchor missing: {code}");
++        assert!(!code.contains("namespace Foo"), "static reconstruction dropped: {code}");
++        assert!(!code.contains("interface Foo"), "instance reconstruction dropped: {code}");
++        assert!(
++            code.contains("declare class Foo"),
++            "the class declaration survives rejection: {code}"
++        );
++        assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++    }
++}
++
++#[test]
++fn new_unused_unexported_targets_are_dropped() {
++    // Unused-declaration removal applies to every target kind, not only
++    // functions: an unused, unexported function-typed variable or class with an
++    // expando assignment is dropped whole, just like an unused function.
++    for decl in [
++        "const Gone: () => void = () => {}; Gone.x = 1;",
++        "class Gone {} Gone.x = 1;",
++    ] {
++        let src = format!("{decl} export function kept(): void {{}} kept.y = 1;");
++        let (code, _) = dts_of(&src);
++        assert!(code.contains("namespace kept"), "anchor missing: {code}");
++        assert!(
++            !code.contains("Gone"),
++            "the unused target and its namespace must both be dropped: {code}"
++        );
++    }
++}
++
++#[test]
++fn new_member_already_declared_in_namespace_is_left_to_declaration() {
++    // A member the target already declares in an existing merging namespace is
++    // left to that declaration, not synthesized again into a duplicate member.
++    let (code, issues) = dts_of(
++        "function qux(): void {} namespace qux { export let woo = 42; } qux.woo = 42; export { qux }; \
++         export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert_eq!(
++        code.matches("woo").count(),
++        1,
++        "the already-declared member must appear exactly once: {code}"
++    );
++    assert!(issues.is_empty(), "reusing the declaration must not diagnose: {issues:?}");
++}
++
++#[test]
++fn new_class_existing_static_member_is_not_redeclared() {
++    // A member the class already declares on its static side is left to that
++    // declaration; only genuinely new members are synthesized. This mirrors the
++    // existing-namespace dedup case for the class static side.
++    let (code, issues) = dts_of("export class Foo { static x(): void {} } Foo.x = 1; Foo.y = 2;");
++    assert!(code.contains("static x(): void"), "the class static member is kept: {code}");
++    assert!(
++        code.contains("namespace Foo { let y: number; }"),
++        "a genuinely new member is still synthesized: {code}"
++    );
++    assert!(
++        !code.contains("let x"),
++        "the already-declared static member must not be re-synthesized: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_function_expression_values_become_function_declarations() {
++    // A property assigned a function expression (not only an arrow) becomes a
++    // function declaration, and repeats accumulate as overloads.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.bar = function (a: string): void {}; foo.bar = function (a: number): void {};",
++    );
++    assert!(code.contains("function bar(a: string): void"), "{code}");
++    assert!(code.contains("function bar(a: number): void"), "{code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_unannotated_function_initializer_is_not_a_target() {
++    // A variable is a target only when its type ANNOTATION is a function type; a
++    // variable merely initialized with a function, without an annotation, is not.
++    let (code, issues) = dts_of(
++        "const foo = () => {}; foo.x = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "an unannotated variable is not a function-typed target: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_nested_path_last_write_and_overloads_apply_recursively() {
++    // Inside a nested namespace path, last-write-wins for non-functions and
++    // overload accumulation for functions apply just as at the root.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.a.b = 1; foo.a.b = 's'; foo.a.m = (): void => {}; foo.a.m = (): number => 1;",
++    );
++    assert!(code.contains("namespace a { let b: string;"), "nested last-write must win: {code}");
++    assert!(
++        code.contains("function m(): void; function m(): number;"),
++        "nested functions must overload in order: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_computed_key_is_rejected_even_when_the_text_is_a_valid_identifier() {
++    // Rejection is about the key being COMPUTED, not about invalid spelling:
++    // `foo['x']` has valid-identifier text yet is still rejected.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo['x'] = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "a computed key must reject the target even with valid text: {code}"
++    );
++    assert!(code.contains("declare function foo"), "the declaration survives: {code}");
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_script_targets_and_rejection_across_kinds() {
++    // A script (no import/export) keeps every declaration and reconstructs a
++    // function-typed variable and a class just as a module does, and applies the
++    // same rejection plus diagnostic to an uninferable value.
++    let (code, issues) = dts_of(
++        "const v: () => void = () => {}; v.x = 1; class C {} C.y = 2; function bad(): void {} bad.z = oops();",
++    );
++    assert!(code.contains("namespace v { let x: number; }"), "script variable target: {code}");
++    assert!(code.contains("namespace C { let y: number; }"), "script class target: {code}");
++    assert!(code.contains("declare function bad"), "script keeps the rejected declaration: {code}");
++    assert!(!code.contains("namespace bad"), "script rejection drops the reconstruction: {code}");
++    assert!(!issues.is_empty(), "script applies the rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_nested_failure_drops_the_entire_target() {
++    // A failure anywhere in the path, even nested, rejects the WHOLE target,
++    // including earlier valid root and nested members.
++    for src in [
++        "export function foo(): void {} foo.ok = 1; foo.a.bad = oops(); export function anchor(): void {} anchor.g = 1;",
++        "export function foo(): void {} foo.ok = 1; foo.a.p = 1; foo.a.p = (): void => {}; export function anchor(): void {} anchor.g = 1;",
++    ] {
++        let (code, issues) = dts_of(src);
++        assert!(code.contains("namespace anchor"), "anchor missing: {code}");
++        assert!(!code.contains("namespace foo"), "the whole target must be dropped: {code}");
++        assert!(!code.contains("let ok"), "earlier valid members must be dropped too: {code}");
++        assert!(code.contains("declare function foo"), "the declaration survives: {code}");
++        assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++    }
++}
++
++#[test]
++fn new_non_function_type_annotated_variable_is_not_a_target() {
++    // A variable is a target only when its annotation is a FUNCTION type; an
++    // annotation of some other type (here `number`) does not make it one.
++    let (code, issues) = dts_of(
++        "export const foo: number = 5; foo.x = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "a non-function-typed annotation must not make a variable a target: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_repeated_member_keeps_first_position_with_last_type() {
++    // A member re-assigned after a later member keeps its original position but
++    // takes the last type: `x` stays before `y` yet becomes `string`.
++    let (code, _) = dts_of("export function foo(): void {} foo.x = 1; foo.y = 2; foo.x = 's';");
++    assert!(code.contains("namespace foo"), "anchor missing: {code}");
++    let x = code.find("x:").expect("x present");
++    let y = code.find("y:").expect("y present");
++    assert!(x < y, "x must keep its first-seen position before y: {code}");
++    assert!(code.contains("x: string"), "x must take the last type: {code}");
++    assert!(!code.contains("x: number"), "x must not keep the earlier type: {code}");
++}
++
++#[test]
++fn new_existing_member_dedup_is_by_name_across_declaration_forms() {
++    // Dedup is by declared member NAME, not by a particular AST form: a static
++    // field (not only a method) and a namespace function (not only a `let`) are
++    // each left to their existing declaration.
++    let (field, fi) =
++        dts_of("export class Foo { static x: number = 1; } Foo.x = 2; Foo.y = 3;");
++    assert!(field.contains("static x: number"), "the static field is kept: {field}");
++    assert!(
++        field.contains("namespace Foo { let y: number; }"),
++        "only the genuinely new member is synthesized: {field}"
++    );
++    assert!(!field.contains("let x"), "the declared static field must not be re-synthesized: {field}");
++    assert!(fi.is_empty(), "unexpected issues: {fi:?}");
++
++    let (func, ui) = dts_of(
++        "function qux(): void {} namespace qux { export function m(): void; } qux.m = (): void => {}; qux.n = 1; export { qux };",
++    );
++    assert_eq!(
++        func.matches("m(").count(),
++        1,
++        "the declared namespace function must not be duplicated: {func}"
++    );
++    assert!(func.contains("let n: number"), "only the new member is synthesized: {func}");
++    assert!(ui.is_empty(), "unexpected issues: {ui:?}");
++}
++
++#[test]
++fn new_prototype_not_first_in_path_is_not_an_instance_member() {
++    // `prototype` gets instance (interface) treatment only as the exact
++    // `target.prototype.name` form. A member named `prototype` nested under
++    // another segment (`foo.a.prototype`) is not that form, so it never becomes
++    // an instance interface. (Whether the reference then rejects or treats it as
++    // a static member is left unpinned; only the no-interface promise is pinned.)
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.a.prototype = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("interface foo"),
++        "a nested `prototype` must not become an instance member: {code}"
++    );
++    // A `prototype` segment anywhere but exactly `target.prototype.name` rejects
++    // the whole target.
++    assert!(!code.contains("namespace foo"), "the whole target must reject: {code}");
++    assert!(code.contains("declare function foo"), "the declaration survives: {code}");
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_string_named_static_member_is_deduplicated() {
++    // A class static declared with a string-literal key (`static "x"`) names the
++    // same member as `Foo.x`, so an assignment to it is left to that declaration
++    // and not re-synthesized into a duplicate.
++    let (code, issues) =
++        dts_of("export class Foo { static \"x\"(): void {} } Foo.x = 1; Foo.y = 2;");
++    assert!(
++        code.contains("namespace Foo { let y: number; }"),
++        "only the genuinely new member is synthesized: {code}"
++    );
++    assert!(!code.contains("let x"), "the string-named static must not be re-synthesized: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_computed_key_on_prototype_is_rejected() {
++    // The computed-key rejection applies to instance (prototype) paths too, not
++    // only static members.
++    let (code, issues) = dts_of(
++        "export function Foo(): void {} Foo.prototype['x'] = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("interface Foo"), "a computed prototype key must reject: {code}");
++    assert!(!code.contains("namespace Foo"), "no static reconstruction either: {code}");
++    assert!(code.contains("declare function Foo"), "the declaration survives: {code}");
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_nested_existing_namespace_member_is_deduplicated() {
++    // The existing-namespace dedup rule works below the root: an assignment to a
++    // member a nested namespace already declares is left to that declaration.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} export namespace foo { export namespace a { export let b: number; } } foo.a.b = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert_eq!(
++        code.matches("let b").count(),
++        1,
++        "the nested declared member must not be duplicated: {code}"
++    );
++    assert!(
++        code.contains("namespace a { let b: number; }"),
++        "the existing nested member remains: {code}"
++    );
++    assert!(issues.is_empty(), "reusing the declaration must not diagnose: {issues:?}");
++}
++
++#[test]
++fn new_prototype_value_then_function_mixing_is_rejected() {
++    // Mixing is order-independent on the instance side too: a property followed
++    // by a method (the reverse of the covered method-then-property case) rejects.
++    let (code, issues) = dts_of(
++        "export function Foo(): void {} Foo.prototype.p = 1; Foo.prototype.p = (): void => {}; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("interface Foo"), "reverse-order instance mixing must reject: {code}");
++    assert!(code.contains("declare function Foo"), "the declaration survives: {code}");
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_uninferable_prototype_value_rejects_the_target() {
++    // Inferability rejection and whole-target rollback apply on the instance
++    // side too: an uninferable prototype value drops the entire reconstruction.
++    let (code, issues) = dts_of(
++        "export function Foo(): void {} Foo.prototype.x = bar(); export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("interface Foo"), "an uninferable prototype value must reject: {code}");
++    assert!(code.contains("declare function Foo"), "the declaration survives: {code}");
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_noninline_exported_variable_namespace_is_not_exported() {
++    // The export-form rule holds for a function-typed variable: exported later
++    // via `export { f }`, its synthesized namespace is not inline-exported.
++    let (code, issues) = dts_of("const f: () => void = () => {}; f.x = 1; export { f };");
++    assert!(code.contains("declare namespace f { let x: number; }"), "got: {code}");
++    assert!(
++        !code.contains("export declare namespace f"),
++        "the namespace must not be inline-exported: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_class_static_function_overloads_accumulate_in_order() {
++    // Overload accumulation and source order apply to a class static property,
++    // not only to a function target.
++    let (code, issues) = dts_of(
++        "export class Foo {} Foo.m = (a: string): void => {}; Foo.m = (a: number): void => {};",
++    );
++    assert!(
++        code.contains("function m(a: string): void; function m(a: number): void;"),
++        "class static function overloads must accumulate in source order: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_function_typed_variable_prototype_builds_interface() {
++    // Prototype behavior applies to a function-typed variable too: it builds a
++    // same-named merging interface, and an invalid prototype form rejects it.
++    let (code, issues) = dts_of(
++        "const v: () => void = () => {}; v.prototype.m = (): number => 1; export const r: typeof v = v;",
++    );
++    assert!(code.contains("interface v { m(): number; }"), "prototype members form an interface: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++
++    let (bad, bi) = dts_of(
++        "const w: () => void = () => {}; w.prototype = 1; export const r: typeof w = w; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(bad.contains("namespace ok"), "anchor missing: {bad}");
++    assert!(!bad.contains("interface w"), "assigning prototype itself must reject: {bad}");
++    assert!(!bi.is_empty(), "expected a rejection diagnostic: {bad}");
++}
++
++#[test]
++fn new_reserved_word_key_is_rejected() {
++    // A reserved word is a legal member access but cannot be a namespace binding,
++    // so a reserved-word key rejects the target. The WHOLE enumeration is looped
++    // (general plus strict-mode reserved words): an incomplete list would accept
++    // any omitted word and emit an invalid `let <word>`.
++    for word in [
++        "break", "case", "catch", "class", "const", "continue", "debugger",
++        "default", "delete", "do", "else", "enum", "export", "extends", "false",
++        "finally", "for", "function", "if", "import", "in", "instanceof", "new",
++        "null", "return", "super", "switch", "this", "throw", "true", "try",
++        "typeof", "var", "void", "while", "with", "implements", "interface",
++        "let", "package", "private", "protected", "public", "static", "yield",
++        "await",
++    ] {
++        let src = format!(
++            "export function foo(): void {{}} foo.{word} = 1; export function ok(): void {{}} ok.g = 1;"
++        );
++        let (code, issues) = dts_of(&src);
++        assert!(code.contains("namespace ok"), "anchor missing for {word}: {code}");
++        assert!(
++            !code.contains("namespace foo"),
++            "a reserved-word key ({word}) must reject the target: {code}"
++        );
++        assert!(!issues.is_empty(), "expected a rejection diagnostic for {word}: {code}");
++    }
++}
++
++#[test]
++fn new_assignment_before_declaration_is_collected() {
++    // Collection is whole-program, not source-order dependent: a function is
++    // hoisted, so an assignment appearing before its declaration is still
++    // reconstructed.
++    let (code, issues) = dts_of("foo.x = 1; export function foo(): void {}");
++    assert!(
++        code.contains("namespace foo { let x: number; }"),
++        "an assignment before the declaration must still be collected: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_multiple_rejected_targets_are_isolated() {
++    // Rejection is isolated per target: two independently rejected targets each
++    // keep their own declaration while a third valid target still reconstructs.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.x = bar(); export function baz(): void {} baz.y = qux(); export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "the valid target must reconstruct: {code}");
++    assert!(!code.contains("namespace foo"), "the first rejected target must not reconstruct: {code}");
++    assert!(!code.contains("namespace baz"), "the second rejected target must not reconstruct: {code}");
++    assert!(code.contains("declare function foo"), "the first rejected declaration survives: {code}");
++    assert!(code.contains("declare function baz"), "the second rejected declaration survives: {code}");
++    assert!(issues.len() >= 2, "each rejected target reports its own diagnostic: {issues:?}");
++}
++
++#[test]
++fn new_assignment_before_declaration_across_target_kinds() {
++    // Whole-program collection is uniform across target kinds: an assignment
++    // before a function-typed variable or a class declaration is collected too.
++    let (v, vi) = dts_of("f.x = 1; export const f: () => void = () => {};");
++    assert!(v.contains("namespace f { let x: number; }"), "variable before declaration: {v}");
++    assert!(vi.is_empty(), "unexpected issues: {vi:?}");
++
++    let (c, ci) = dts_of("C.x = 1; export class C {}");
++    assert!(c.contains("namespace C { let x: number; }"), "class before declaration: {c}");
++    assert!(ci.is_empty(), "unexpected issues: {ci:?}");
++}
++
++#[test]
++fn new_non_ascii_identifier_key_is_accepted() {
++    // The non-reserved-identifier rule spans the full identifier grammar, not
++    // only ASCII: a Unicode-letter key is a valid member.
++    let (code, issues) = dts_of("export function foo(): void {} foo.\u{e9} = 1;");
++    assert!(code.contains("\u{e9}: number"), "a non-ASCII identifier key is a member: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_assignment_before_declaration_is_collected() {
++    // Whole-program collection covers the instance side too: a prototype
++    // assignment appearing before the declaration still builds the interface.
++    let (code, issues) = dts_of("Foo.prototype.m = (): number => 1; export function Foo(): void {}");
++    assert!(
++        code.contains("interface Foo { m(): number; }"),
++        "a prototype assignment before the declaration must be collected: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_contextual_keyword_key_is_accepted() {
++    // Contextual keywords (async, of, get) are valid identifiers, not reserved
++    // words, so they are accepted as members.
++    let (code, issues) =
++        dts_of("export function foo(): void {} foo.async = 1; foo.of = 2; foo.get = 3;");
++    assert!(code.contains("let async: number"), "got: {code}");
++    assert!(code.contains("let of: number"), "got: {code}");
++    assert!(code.contains("let get: number"), "got: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_only_target_has_no_static_namespace() {
++    // A target with only prototype members builds the interface and no empty
++    // static namespace.
++    let (code, issues) = dts_of("export function Foo(): void {} Foo.prototype.m = (): number => 1;");
++    assert!(code.contains("interface Foo { m(): number; }"), "the interface is built: {code}");
++    assert!(!code.contains("namespace Foo"), "no empty static namespace must be synthesized: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_constructor_typed_variable_is_a_target() {
++    // A variable annotated with a constructor type is a target, like one with a
++    // function type.
++    let (code, issues) =
++        dts_of("const foo: (new () => object) = null as any; foo.x = 1; export const r: typeof foo = foo;");
++    assert!(code.contains("namespace foo { let x: number; }"), "a constructor-typed variable is a target: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_call_signature_object_type_variable_is_not_a_target() {
++    // The annotation must be a function or constructor TYPE; an object type that
++    // merely has a call signature does not make a variable a target.
++    let (code, issues) = dts_of(
++        "const foo: { (): void } = () => {}; foo.x = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("namespace foo"), "a call-signature object type is not a function type: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_named_member_is_an_instance_member() {
++    // `target.prototype.name` works even when name is itself `prototype`.
++    let (code, issues) = dts_of("export function Foo(): void {} Foo.prototype.prototype = 1;");
++    assert!(
++        code.contains("interface Foo { prototype: number; }"),
++        "a member named `prototype` is a valid instance member: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_property_is_not_readonly() {
++    // A prototype property is writable, never readonly.
++    let (code, _) = dts_of("export function Foo(): void {} Foo.prototype.p = 1;");
++    assert!(code.contains("interface Foo { p: number; }"), "the property is emitted: {code}");
++    assert!(!code.contains("readonly"), "a prototype property must not be readonly: {code}");
++}
++
++#[test]
++fn new_nested_prototype_segment_is_rejected() {
++    // A `prototype` segment away from the target root AND followed by another
++    // segment (`foo.a.prototype.b`) is not the exact form, so it rejects.
++    let (code, issues) = dts_of(
++        "export function foo(): void {} foo.a.prototype.b = 1; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("namespace foo"), "the whole target must reject: {code}");
++    assert!(!code.contains("interface foo"), "not an instance member either: {code}");
++    assert!(code.contains("declare function foo"), "the declaration survives: {code}");
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_inference_boundary_template_literal_and_binary_expression() {
++    // Reconstruction reuses the repository's inference boundary beyond literals:
++    // a template literal is a usable string value, while a non-call expression it
++    // cannot infer (a binary expression) rejects the target.
++    let (ok, oi) = dts_of("export function foo(): void {} foo.s = `hi`;");
++    assert!(ok.contains("s: string"), "a template literal is inferred as string: {ok}");
++    assert!(oi.is_empty(), "unexpected issues: {oi:?}");
++
++    let (bad, bi) = dts_of(
++        "export function foo(): void {} foo.x = 1 + 2; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(bad.contains("namespace ok"), "anchor missing: {bad}");
++    assert!(!bad.contains("namespace foo"), "an uninferable binary expression rejects: {bad}");
++    assert!(!bi.is_empty(), "expected a rejection diagnostic: {bad}");
++}
++
++#[test]
++fn new_constructor_typed_variable_prototype_builds_interface() {
++    // A constructor-typed variable supports the prototype side too, building a
++    // same-named interface, not only the static namespace.
++    let (code, issues) = dts_of(
++        "const Foo: (new () => object) = null as any; Foo.prototype.m = (): number => 1; export const r: typeof Foo = Foo;",
++    );
++    assert!(
++        code.contains("interface Foo { m(): number; }"),
++        "a constructor-typed variable's prototype must build an interface: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_invalid_key_at_depth_rejects_the_target() {
++    // Key validation is recursive, not root-only: a reserved-word or computed
++    // segment at a deeper path rejects the whole target.
++    for src in [
++        "export function foo(): void {} foo.a.default = 1; export function ok(): void {} ok.g = 1;",
++        "export function foo(): void {} foo.a['x'] = 1; export function ok(): void {} ok.g = 1;",
++    ] {
++        let (code, issues) = dts_of(src);
++        assert!(code.contains("namespace ok"), "anchor missing: {code}");
++        assert!(!code.contains("namespace foo"), "an invalid key at depth must reject the target: {code}");
++        assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++    }
++}
++
++#[test]
++fn new_template_literal_with_substitution_is_string() {
++    // The same string inference applies to a template literal with an
++    // interpolation, not only a no-substitution one.
++    let (code, issues) = dts_of("export function foo(): void {} foo.s = `x${1}`;");
++    assert!(code.contains("s: string"), "an interpolated template literal is inferred as string: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_only_class_and_constructor_var_have_no_static_namespace() {
++    // The no-empty-namespace rule holds across target kinds: a class or a
++    // constructor-typed variable with only prototype members emits just the
++    // interface, with no static namespace.
++    let (c, ci) = dts_of("export class Foo {} Foo.prototype.m = (): number => 1;");
++    assert!(c.contains("interface Foo { m(): number; }"), "class interface: {c}");
++    assert!(!c.contains("namespace Foo"), "no empty class namespace: {c}");
++    assert!(ci.is_empty(), "unexpected issues: {ci:?}");
++
++    let (v, vi) = dts_of(
++        "const Foo: (new () => object) = null as any; Foo.prototype.m = (): number => 1; export const r: typeof Foo = Foo;",
++    );
++    assert!(v.contains("interface Foo { m(): number; }"), "constructor-var interface: {v}");
++    assert!(!v.contains("namespace Foo"), "no empty constructor-var namespace: {v}");
++    assert!(vi.is_empty(), "unexpected issues: {vi:?}");
++}
++
++#[test]
++fn new_function_referenced_only_via_type_is_kept() {
++    // A function or function-typed variable has no type-only reference: a typeof
++    // query is a value use, so one referenced only through typeof is kept, not
++    // dropped like an entirely unused target. (The class-only survival exception
++    // exists because only a class can be referenced as a pure type.)
++    let (code, issues) = dts_of("function foo(): void {} foo.x = 1; export type T = typeof foo;");
++    assert!(
++        code.contains("namespace foo { let x: number; }"),
++        "a typeof-referenced function is kept, not dropped: {code}"
++    );
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_repeated_assignments_to_declared_member_stay_suppressed() {
++    // Every assignment to a member the target already declares is left to that
++    // declaration, so repeated (would-be-overload) assignments are all
++    // suppressed, with no duplicate and no diagnostic.
++    let (code, issues) = dts_of(
++        "function qux(): void {} namespace qux { export function m(): void; } qux.m = (): void => {}; qux.m = (): number => 1; export { qux }; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert_eq!(
++        code.matches("function m").count(),
++        1,
++        "the declared member must stay single across repeated assignments: {code}"
++    );
++    assert!(issues.is_empty(), "reusing the declaration must not diagnose: {issues:?}");
++}
++
++#[test]
++fn new_valid_prototype_then_invalid_static_rolls_back_both_sides() {
++    // A failure on the static side rolls back BOTH the static namespace and the
++    // instance interface, the mirror of the invalid-prototype-drops-static case.
++    let (code, issues) = dts_of(
++        "export function Foo(): void {} Foo.prototype.m = (): number => 1; Foo.bad = bar(); export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(!code.contains("interface Foo"), "the interface must roll back: {code}");
++    assert!(!code.contains("namespace Foo"), "the namespace must roll back: {code}");
++    assert!(code.contains("declare function Foo"), "the declaration survives: {code}");
++    assert!(!issues.is_empty(), "expected a rejection diagnostic: {code}");
++}
++
++#[test]
++fn new_prototype_repeated_member_keeps_first_position_with_last_type() {
++    // On the instance side too, a member re-assigned after a later member keeps
++    // its first position but takes the last type.
++    let (code, _) = dts_of(
++        "export function Foo(): void {} Foo.prototype.x = 1; Foo.prototype.y = 2; Foo.prototype.x = 's';",
++    );
++    assert!(code.contains("interface Foo"), "anchor missing: {code}");
++    let x = code.find("x:").expect("x present");
++    let y = code.find("y:").expect("y present");
++    assert!(x < y, "x must keep its first-seen position before y: {code}");
++    assert!(code.contains("x: string"), "x must take the last type: {code}");
++    assert!(!code.contains("x: number"), "x must not keep the earlier type: {code}");
++}
++
++#[test]
++fn new_unused_prototype_only_target_is_dropped_in_module_kept_in_script() {
++    // A prototype-only target is subject to unused-removal like any other: an
++    // unused, unexported one is dropped in a module, but a script keeps it.
++    let (m, _) = dts_of(
++        "function Foo(): void {} Foo.prototype.m = (): number => 1; export function kept(): void {} kept.y = 1;",
++    );
++    assert!(m.contains("namespace kept"), "anchor missing: {m}");
++    assert!(!m.contains("Foo"), "an unused prototype-only target is dropped in a module: {m}");
++
++    let (s, _) = dts_of("function Foo(): void {} Foo.prototype.m = (): number => 1;");
++    assert!(
++        s.contains("interface Foo { m(): number; }"),
++        "a script keeps the prototype-only target: {s}"
++    );
++}
++
++#[test]
++fn new_inline_exported_constructor_typed_variable_namespace_is_exported() {
++    // The export-form rule holds for a constructor-typed variable: an inline
++    // export gives `export declare namespace`.
++    let (code, issues) = dts_of("export const Foo: (new () => object) = null as any; Foo.x = 1;");
++    assert!(code.contains("export declare namespace Foo"), "got: {code}");
++    assert!(issues.is_empty(), "unexpected issues: {issues:?}");
++}
++
++#[test]
++fn new_prototype_interface_follows_the_export_form() {
++    // The prototype interface carries `export` exactly when the target has an
++    // inline export, mirroring the namespace's export form.
++    let (inline, _) = dts_of("export function Foo(): void {} Foo.prototype.m = (): number => 1;");
++    assert!(inline.contains("export interface Foo { m(): number; }"), "inline export: {inline}");
++
++    let (noninline, _) =
++        dts_of("function Foo(): void {} Foo.prototype.m = (): number => 1; export { Foo };");
++    assert!(noninline.contains("interface Foo { m(): number; }"), "non-inline: {noninline}");
++    assert!(!noninline.contains("export interface Foo"), "non-inline must not export the interface: {noninline}");
++}
++
++#[test]
++fn new_target_referenced_only_in_a_stripped_position_is_dropped() {
++    // A value reference that does not survive in the emitted declarations (a
++    // stripped initializer) does not keep a target alive, so it is dropped like
++    // an unused one; only a surviving reference (typeof, re-export) keeps it.
++    let (code, _) = dts_of(
++        "function foo(): void {} foo.x = 1; export const g: () => void = foo; export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("namespace foo"),
++        "a target referenced only in a stripped initializer is dropped: {code}"
++    );
++    assert!(
++        !code.contains("declare function foo"),
++        "the target declaration itself is dropped, not only its namespace: {code}"
++    );
++}
++
++#[test]
++fn new_target_referenced_only_from_a_stripped_body_is_dropped() {
++    // A reference from a function body, which is stripped from the declarations
++    // output, does not keep a target alive either: both the declaration and its
++    // namespace are dropped, like an entirely unused target.
++    let (code, _) = dts_of(
++        "function foo(): void {} foo.x = 1; export function g(): void { foo(); } export function ok(): void {} ok.g = 1;",
++    );
++    assert!(code.contains("namespace ok"), "anchor missing: {code}");
++    assert!(
++        !code.contains("declare function foo"),
++        "a target referenced only from a stripped body is dropped: {code}"
++    );
++    assert!(!code.contains("namespace foo"), "the target namespace is dropped too: {code}");
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,201 @@
++#!/usr/bin/env bash
++# Test runner for the expando-function declaration merging problem.
++#
++# Usage:
++#   test.sh base|new
++#   test.sh --output_path <p> base|new
++#
++# `base` runs the pass-to-pass gate: the feature-scoped smoke/regression tests
++# AND the repository's existing isolated-declarations fixture suites (the
++# `typescript` and `deno_test` targets, which drive the `oxc_fixture` snapshots
++# including the existing `expando-function` fixture). This catches regressions
++# in the directly touched area, not only the challenge-owned smoke tests.
++#
++# `new` runs the behavioral tests (they fail on the clean tree and pass after
++# the solution).
++#
++# The report is a JUnit XML written to --output_path. When nextest is present
++# its native JUnit reporter is used, so failing tests carry the real panic and
++# assertion output in <failure>/<system-out>/<system-err> rather than a
++# placeholder message.
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift ;;
++    base|new) MODE="$1"; shift ;;
++    *) echo "unknown arg: $1" >&2; exit 2 ;;
++  esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <p>] base|new" >&2; exit 2; }
++
++# Run from the repository root (this script's directory), CWD-independent.
++cd "$(cd "$(dirname "$0")" && pwd)"
++
++CRATE="swc_typescript"
++TEST_BIN="expando_merge_q9w2z7"
++TEST_SRC="crates/swc_typescript/tests/${TEST_BIN}.rs"
++
++# The existing isolated-declarations fixture targets in this crate. Base mode
++# runs them so a regression in the touched area fails the pass-to-pass gate.
++EXISTING_BINS="typescript deno_test"
++
++# Per-mode selection. `NEXTEST_FILTER` is a nextest filterset; `SELECTIONS` is
++# the equivalent for the plain-cargo-test fallback, one "<bin> <name-prefix>"
++# entry per line (an empty prefix runs the whole binary).
++if [ "$MODE" = "base" ]; then
++  NEXTEST_FILTER="(binary(${TEST_BIN}) & test(/^base_/)) | binary(typescript) | binary(deno_test)"
++  SELECTIONS=$(printf '%s base_\ntypescript \ndeno_test \n' "$TEST_BIN")
++else
++  NEXTEST_FILTER="binary(${TEST_BIN}) & test(/^new_/)"
++  SELECTIONS=$(printf '%s new_\n' "$TEST_BIN")
++fi
++
++xml_escape() {
++  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++# The captured stdout block a plain `cargo test` run prints for a failing test,
++# so the fallback report can carry the real assertion output too.
++failure_detail() {
++  local name="$1" log="$2"
++  awk -v hdr="---- ${name} stdout ----" '
++    $0 == hdr { cap = 1; next }
++    cap && /^---- .* stdout ----$/ { cap = 0 }
++    cap && /^failures:$/ { cap = 0 }
++    cap { print }
++  ' "$log"
++}
++
++# Write a JUnit report to OUTPUT_PATH from "PASS <name>" / "FAIL <name>" lines on
++# stdin. A second argument, when given, is a cargo-test log a failing testcase's
++# real output is extracted from.
++write_report() {
++  local dest="$1" log="${2:-}"
++  [ -z "$dest" ] && return 0
++  local tmp total fails
++  tmp="$(mktemp)"
++  cat > "$tmp"
++  total="$(grep -c . "$tmp" || true)"
++  fails="$(grep -c '^FAIL ' "$tmp" || true)"
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites><testsuite name=\"${TEST_BIN}\" tests=\"${total}\" failures=\"${fails}\">"
++    while IFS=' ' read -r status name; do
++      [ -z "$name" ] && continue
++      local esc_name
++      esc_name="$(printf '%s' "$name" | xml_escape)"
++      if [ "$status" = "PASS" ]; then
++        echo "  <testcase name=\"${esc_name}\" classname=\"${CRATE}::${TEST_BIN}\"/>"
++      elif [ -n "$log" ]; then
++        local detail
++        detail="$(failure_detail "$name" "$log" | xml_escape)"
++        [ -z "$detail" ] && detail="test failed"
++        printf '  <testcase name="%s" classname="%s::%s"><failure message="assertion failed">%s</failure><system-err>%s</system-err></testcase>\n' \
++          "$esc_name" "$CRATE" "$TEST_BIN" "$detail" "$detail"
++      else
++        echo "  <testcase name=\"${esc_name}\" classname=\"${CRATE}::${TEST_BIN}\"><failure message=\"test failed\"/></testcase>"
++      fi
++    done < "$tmp"
++    echo '</testsuite></testsuites>'
++  } > "$dest"
++  rm -f "$tmp"
++}
++
++# Synthesize an all-failing report (used when the build itself fails and the
++# runner emits nothing) so the run cannot read as a pass.
++synth_failing_report() {
++  local dest="$1"
++  [ -z "$dest" ] && return 0
++  local names
++  names="$(grep -oE "fn ${MODE}_[a-z0-9_]+" "$TEST_SRC" 2>/dev/null | sed 's/^fn //')"
++  [ -z "$names" ] && names="build_failure"
++  printf '%s\n' "$names" | while read -r n; do
++    [ -n "$n" ] && printf 'FAIL %s\n' "$n"
++  done | write_report "$dest"
++}
++
++# Locate a cargo toolchain; hard-fail if absent.
++CARGO=""
++for candidate in cargo "${CARGO_HOME:-}/bin/cargo" "$HOME/.cargo/bin/cargo" \
++  /usr/local/cargo/bin/cargo /root/.cargo/bin/cargo /usr/local/bin/cargo; do
++  [ -n "$candidate" ] || continue
++  if command -v "$candidate" >/dev/null 2>&1; then CARGO="$candidate"; break; fi
++done
++if [ -z "$CARGO" ]; then
++  echo "error: cargo toolchain not found" >&2
++  synth_failing_report "$OUTPUT_PATH"
++  exit 127
++fi
++
++TARGET_DIR="${CARGO_TARGET_DIR:-target}"
++RUN_LOG="$(mktemp)"
++
++if "$CARGO" nextest --version >/dev/null 2>&1; then
++  # Preferred: nextest's native JUnit reporter, which records the real failure
++  # message plus captured stdout/stderr for every failing test.
++  find "$TARGET_DIR/nextest" -name junit.xml -delete 2>/dev/null || true
++  NEXTEST_CFG="$(mktemp).toml"
++  printf '[profile.default.junit]\npath = "junit.xml"\n' > "$NEXTEST_CFG"
++
++  "$CARGO" nextest run --no-fail-fast --config-file "$NEXTEST_CFG" \
++    -p "$CRATE" -E "$NEXTEST_FILTER" > "$RUN_LOG" 2>&1
++  STATUS=$?
++  cat "$RUN_LOG"
++  rm -f "$NEXTEST_CFG"
++
++  JUNIT_SRC="$(find "$TARGET_DIR/nextest" -name junit.xml 2>/dev/null | head -1)"
++  [ -z "$JUNIT_SRC" ] && JUNIT_SRC="$(find target -name junit.xml 2>/dev/null | head -1)"
++
++  if [ -n "$JUNIT_SRC" ] && [ -s "$JUNIT_SRC" ]; then
++    if [ -n "$OUTPUT_PATH" ]; then cp "$JUNIT_SRC" "$OUTPUT_PATH"; fi
++    rm -f "$RUN_LOG"
++    exit "$STATUS"
++  fi
++
++  # No JUnit produced: a compile/link failure. Report failing and fail.
++  synth_failing_report "$OUTPUT_PATH"
++  rm -f "$RUN_LOG"
++  exit 1
++fi
++
++# Fallback: plain cargo test across the same selections, parsing "test <name>
++# ... ok|FAILED" and embedding the real failure output in the report.
++: > "$RUN_LOG"
++STATUS=0
++while IFS= read -r sel; do
++  [ -z "$sel" ] && continue
++  # shellcheck disable=SC2086
++  set -- $sel
++  bin="$1"
++  name_prefix="${2:-}"
++  if [ -n "$name_prefix" ]; then
++    "$CARGO" test -p "$CRATE" --test "$bin" "$name_prefix" -- --test-threads=1 \
++      >> "$RUN_LOG" 2>&1 || STATUS=$?
++  else
++    "$CARGO" test -p "$CRATE" --test "$bin" -- --test-threads=1 \
++      >> "$RUN_LOG" 2>&1 || STATUS=$?
++  fi
++done <<EOF
++$SELECTIONS
++EOF
++
++cat "$RUN_LOG"
++
++RESULTS="$(grep -E '^test [A-Za-z0-9_:]+ \.\.\. (ok|FAILED)' "$RUN_LOG" \
++  | sed -E 's/^test ([A-Za-z0-9_:]+) \.\.\. ok/PASS \1/; s/^test ([A-Za-z0-9_:]+) \.\.\. FAILED/FAIL \1/')"
++
++if [ -z "$RESULTS" ]; then
++  # No test lines at all: a compile/link failure. Report failing and fail.
++  synth_failing_report "$OUTPUT_PATH"
++  rm -f "$RUN_LOG"
++  exit 1
++fi
++
++# Deduplicate by test name, then write the report with real failure detail.
++printf '%s\n' "$RESULTS" | awk 'NF && !seen[$2]++' | write_report "$OUTPUT_PATH" "$RUN_LOG"
++rm -f "$RUN_LOG"
++exit "$STATUS"

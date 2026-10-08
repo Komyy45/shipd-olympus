@@ -1,0 +1,1693 @@
+diff --git a/crates/biome_cli/src/execute/migrate/eslint_any_rule_to_biome.rs b/crates/biome_cli/src/execute/migrate/eslint_any_rule_to_biome.rs
+index 4f328e5670..10b2555999 100644
+--- a/crates/biome_cli/src/execute/migrate/eslint_any_rule_to_biome.rs
++++ b/crates/biome_cli/src/execute/migrate/eslint_any_rule_to_biome.rs
+@@ -1055,6 +1055,42 @@ pub(crate) fn migrate_eslint_any_rule(
+                 .get_or_insert(Default::default());
+             rule.set_level(rule.level().max(rule_severity.into()));
+         }
++        "@typescript-eslint/no-unsafe-argument" => {
++            if !options.include_nursery {
++                results.add(eslint_name, eslint_to_biome::RuleMigrationResult::Nursery);
++                return false;
++            }
++            let group = rules.nursery.get_or_insert_with(Default::default);
++            let rule = group
++                .unwrap_group_as_mut()
++                .no_unsafe_argument
++                .get_or_insert(Default::default());
++            rule.set_level(rule.level().max(rule_severity.into()));
++        }
++        "@typescript-eslint/no-unsafe-assignment" => {
++            if !options.include_nursery {
++                results.add(eslint_name, eslint_to_biome::RuleMigrationResult::Nursery);
++                return false;
++            }
++            let group = rules.nursery.get_or_insert_with(Default::default);
++            let rule = group
++                .unwrap_group_as_mut()
++                .no_unsafe_assignment
++                .get_or_insert(Default::default());
++            rule.set_level(rule.level().max(rule_severity.into()));
++        }
++        "@typescript-eslint/no-unsafe-call" => {
++            if !options.include_nursery {
++                results.add(eslint_name, eslint_to_biome::RuleMigrationResult::Nursery);
++                return false;
++            }
++            let group = rules.nursery.get_or_insert_with(Default::default);
++            let rule = group
++                .unwrap_group_as_mut()
++                .no_unsafe_call
++                .get_or_insert(Default::default());
++            rule.set_level(rule.level().max(rule_severity.into()));
++        }
+         "@typescript-eslint/no-unsafe-declaration-merging" => {
+             let group = rules.suspicious.get_or_insert_with(Default::default);
+             let rule = group
+@@ -1075,6 +1111,30 @@ pub(crate) fn migrate_eslint_any_rule(
+                 .get_or_insert(Default::default());
+             rule.set_level(rule.level().max(rule_severity.into()));
+         }
++        "@typescript-eslint/no-unsafe-member-access" => {
++            if !options.include_nursery {
++                results.add(eslint_name, eslint_to_biome::RuleMigrationResult::Nursery);
++                return false;
++            }
++            let group = rules.nursery.get_or_insert_with(Default::default);
++            let rule = group
++                .unwrap_group_as_mut()
++                .no_unsafe_member_access
++                .get_or_insert(Default::default());
++            rule.set_level(rule.level().max(rule_severity.into()));
++        }
++        "@typescript-eslint/no-unsafe-return" => {
++            if !options.include_nursery {
++                results.add(eslint_name, eslint_to_biome::RuleMigrationResult::Nursery);
++                return false;
++            }
++            let group = rules.nursery.get_or_insert_with(Default::default);
++            let rule = group
++                .unwrap_group_as_mut()
++                .no_unsafe_return
++                .get_or_insert(Default::default());
++            rule.set_level(rule.level().max(rule_severity.into()));
++        }
+         "@typescript-eslint/no-unused-vars" => {
+             let group = rules.correctness.get_or_insert_with(Default::default);
+             let rule = group
+diff --git a/crates/biome_configuration/src/analyzer/linter/rules.rs b/crates/biome_configuration/src/analyzer/linter/rules.rs
+index baa38c5dd5..6889f63e3a 100644
+--- a/crates/biome_configuration/src/analyzer/linter/rules.rs
++++ b/crates/biome_configuration/src/analyzer/linter/rules.rs
+@@ -358,11 +358,16 @@ pub enum RuleName {
+     NoUnreachable,
+     NoUnreachableSuper,
+     NoUnresolvedImports,
++    NoUnsafeArgument,
++    NoUnsafeAssignment,
++    NoUnsafeCall,
+     NoUnsafeDeclarationMerging,
+     NoUnsafeFinally,
++    NoUnsafeMemberAccess,
+     NoUnsafeNegation,
+     NoUnsafeOptionalChaining,
+     NoUnsafePlusOperands,
++    NoUnsafeReturn,
+     NoUntrustedLicenses,
+     NoUnusedClasses,
+     NoUnusedExpressions,
+@@ -877,11 +882,16 @@ impl RuleName {
+             Self::NoUnreachable => "noUnreachable",
+             Self::NoUnreachableSuper => "noUnreachableSuper",
+             Self::NoUnresolvedImports => "noUnresolvedImports",
++            Self::NoUnsafeArgument => "noUnsafeArgument",
++            Self::NoUnsafeAssignment => "noUnsafeAssignment",
++            Self::NoUnsafeCall => "noUnsafeCall",
+             Self::NoUnsafeDeclarationMerging => "noUnsafeDeclarationMerging",
+             Self::NoUnsafeFinally => "noUnsafeFinally",
++            Self::NoUnsafeMemberAccess => "noUnsafeMemberAccess",
+             Self::NoUnsafeNegation => "noUnsafeNegation",
+             Self::NoUnsafeOptionalChaining => "noUnsafeOptionalChaining",
+             Self::NoUnsafePlusOperands => "noUnsafePlusOperands",
++            Self::NoUnsafeReturn => "noUnsafeReturn",
+             Self::NoUntrustedLicenses => "noUntrustedLicenses",
+             Self::NoUnusedClasses => "noUnusedClasses",
+             Self::NoUnusedExpressions => "noUnusedExpressions",
+@@ -1392,11 +1402,16 @@ impl RuleName {
+             Self::NoUnreachable => RuleGroup::Correctness,
+             Self::NoUnreachableSuper => RuleGroup::Correctness,
+             Self::NoUnresolvedImports => RuleGroup::Correctness,
++            Self::NoUnsafeArgument => RuleGroup::Nursery,
++            Self::NoUnsafeAssignment => RuleGroup::Nursery,
++            Self::NoUnsafeCall => RuleGroup::Nursery,
+             Self::NoUnsafeDeclarationMerging => RuleGroup::Suspicious,
+             Self::NoUnsafeFinally => RuleGroup::Correctness,
++            Self::NoUnsafeMemberAccess => RuleGroup::Nursery,
+             Self::NoUnsafeNegation => RuleGroup::Suspicious,
+             Self::NoUnsafeOptionalChaining => RuleGroup::Correctness,
+             Self::NoUnsafePlusOperands => RuleGroup::Nursery,
++            Self::NoUnsafeReturn => RuleGroup::Nursery,
+             Self::NoUntrustedLicenses => RuleGroup::Nursery,
+             Self::NoUnusedClasses => RuleGroup::Nursery,
+             Self::NoUnusedExpressions => RuleGroup::Suspicious,
+@@ -1916,11 +1931,16 @@ impl std::str::FromStr for RuleName {
+             "noUnreachable" => Ok(Self::NoUnreachable),
+             "noUnreachableSuper" => Ok(Self::NoUnreachableSuper),
+             "noUnresolvedImports" => Ok(Self::NoUnresolvedImports),
++            "noUnsafeArgument" => Ok(Self::NoUnsafeArgument),
++            "noUnsafeAssignment" => Ok(Self::NoUnsafeAssignment),
++            "noUnsafeCall" => Ok(Self::NoUnsafeCall),
+             "noUnsafeDeclarationMerging" => Ok(Self::NoUnsafeDeclarationMerging),
+             "noUnsafeFinally" => Ok(Self::NoUnsafeFinally),
++            "noUnsafeMemberAccess" => Ok(Self::NoUnsafeMemberAccess),
+             "noUnsafeNegation" => Ok(Self::NoUnsafeNegation),
+             "noUnsafeOptionalChaining" => Ok(Self::NoUnsafeOptionalChaining),
+             "noUnsafePlusOperands" => Ok(Self::NoUnsafePlusOperands),
++            "noUnsafeReturn" => Ok(Self::NoUnsafeReturn),
+             "noUntrustedLicenses" => Ok(Self::NoUntrustedLicenses),
+             "noUnusedClasses" => Ok(Self::NoUnusedClasses),
+             "noUnusedExpressions" => Ok(Self::NoUnusedExpressions),
+diff --git a/crates/biome_configuration/src/generated/domain_selector.rs b/crates/biome_configuration/src/generated/domain_selector.rs
+index ca9a2a99e3..3f75b4e78c 100644
+--- a/crates/biome_configuration/src/generated/domain_selector.rs
++++ b/crates/biome_configuration/src/generated/domain_selector.rs
+@@ -135,7 +135,12 @@ static TYPES_FILTERS: LazyLock<Vec<RuleFilter<'static>>> = LazyLock::new(|| {
+         RuleFilter::Rule("nursery", "noFloatingPromises"),
+         RuleFilter::Rule("nursery", "noMisleadingReturnType"),
+         RuleFilter::Rule("nursery", "noMisusedPromises"),
++        RuleFilter::Rule("nursery", "noUnsafeArgument"),
++        RuleFilter::Rule("nursery", "noUnsafeAssignment"),
++        RuleFilter::Rule("nursery", "noUnsafeCall"),
++        RuleFilter::Rule("nursery", "noUnsafeMemberAccess"),
+         RuleFilter::Rule("nursery", "noUnsafePlusOperands"),
++        RuleFilter::Rule("nursery", "noUnsafeReturn"),
+         RuleFilter::Rule("nursery", "noUselessTypeConversion"),
+         RuleFilter::Rule("nursery", "useAwaitThenable"),
+         RuleFilter::Rule("nursery", "useDisposables"),
+diff --git a/crates/biome_configuration/src/generated/linter_options_check.rs b/crates/biome_configuration/src/generated/linter_options_check.rs
+index 34b06ecb04..909dd1d2dc 100644
+--- a/crates/biome_configuration/src/generated/linter_options_check.rs
++++ b/crates/biome_configuration/src/generated/linter_options_check.rs
+@@ -1276,6 +1276,21 @@ pub fn config_side_rule_options_types() -> Vec<(&'static str, &'static str, Type
+         "noUnresolvedImports",
+         TypeId::of::<biome_rule_options::no_unresolved_imports::NoUnresolvedImportsOptions>(),
+     ));
++    result.push((
++        "nursery",
++        "noUnsafeArgument",
++        TypeId::of::<biome_rule_options::no_unsafe_argument::NoUnsafeArgumentOptions>(),
++    ));
++    result.push((
++        "nursery",
++        "noUnsafeAssignment",
++        TypeId::of::<biome_rule_options::no_unsafe_assignment::NoUnsafeAssignmentOptions>(),
++    ));
++    result.push((
++        "nursery",
++        "noUnsafeCall",
++        TypeId::of::<biome_rule_options::no_unsafe_call::NoUnsafeCallOptions>(),
++    ));
+     result.push((
+         "suspicious",
+         "noUnsafeDeclarationMerging",
+@@ -1288,6 +1303,11 @@ pub fn config_side_rule_options_types() -> Vec<(&'static str, &'static str, Type
+         "noUnsafeFinally",
+         TypeId::of::<biome_rule_options::no_unsafe_finally::NoUnsafeFinallyOptions>(),
+     ));
++    result.push((
++        "nursery",
++        "noUnsafeMemberAccess",
++        TypeId::of::<biome_rule_options::no_unsafe_member_access::NoUnsafeMemberAccessOptions>(),
++    ));
+     result.push((
+         "suspicious",
+         "noUnsafeNegation",
+@@ -1305,6 +1325,11 @@ pub fn config_side_rule_options_types() -> Vec<(&'static str, &'static str, Type
+         "noUnsafePlusOperands",
+         TypeId::of::<biome_rule_options::no_unsafe_plus_operands::NoUnsafePlusOperandsOptions>(),
+     ));
++    result.push((
++        "nursery",
++        "noUnsafeReturn",
++        TypeId::of::<biome_rule_options::no_unsafe_return::NoUnsafeReturnOptions>(),
++    ));
+     result.push((
+         "nursery",
+         "noUntrustedLicenses",
+diff --git a/crates/biome_diagnostics_categories/src/categories.rs b/crates/biome_diagnostics_categories/src/categories.rs
+index 75d496c26e..601f53dc17 100644
+--- a/crates/biome_diagnostics_categories/src/categories.rs
++++ b/crates/biome_diagnostics_categories/src/categories.rs
+@@ -200,7 +200,6 @@ define_categories! {
+     "lint/correctness/useVueValidVPre": "https://biomejs.dev/linter/rules/use-vue-valid-v-pre",
+     "lint/correctness/useVueValidVText": "https://biomejs.dev/linter/rules/use-vue-valid-v-text",
+     "lint/correctness/useYield": "https://biomejs.dev/linter/rules/use-yield",
+-    "lint/nursery/noRestrictedDependencies": "https://biomejs.dev/linter/rules/no-restricted-dependencies",
+     "lint/nursery/noBaseToString": "https://biomejs.dev/linter/rules/no-base-to-string",
+     "lint/nursery/noColorInvalidHex": "https://biomejs.dev/linter/rules/no-color-invalid-hex",
+     "lint/nursery/noComponentHookFactories": "https://biomejs.dev/linter/rules/no-component-hook-factories",
+@@ -237,11 +236,17 @@ define_categories! {
+     "lint/nursery/noReactNativeLiteralColors": "https://biomejs.dev/linter/rules/no-react-native-literal-colors",
+     "lint/nursery/noReactNativeRawText": "https://biomejs.dev/linter/rules/no-react-native-raw-text",
+     "lint/nursery/noReactStringRefs": "https://biomejs.dev/linter/rules/no-react-string-refs",
++    "lint/nursery/noRestrictedDependencies": "https://biomejs.dev/linter/rules/no-restricted-dependencies",
+     "lint/nursery/noSvelteUnnecessaryStateWrap": "https://biomejs.dev/linter/rules/no-svelte-unnecessary-state-wrap",
+     "lint/nursery/noTopLevelLiterals": "https://biomejs.dev/linter/rules/no-top-level-literals",
+     "lint/nursery/noUndeclaredClasses": "https://biomejs.dev/linter/rules/no-undeclared-classes",
+     "lint/nursery/noUnnecessaryTemplateExpression": "https://biomejs.dev/linter/rules/no-unnecessary-template-expression",
++    "lint/nursery/noUnsafeArgument": "https://biomejs.dev/linter/rules/no-unsafe-argument",
++    "lint/nursery/noUnsafeAssignment": "https://biomejs.dev/linter/rules/no-unsafe-assignment",
++    "lint/nursery/noUnsafeCall": "https://biomejs.dev/linter/rules/no-unsafe-call",
++    "lint/nursery/noUnsafeMemberAccess": "https://biomejs.dev/linter/rules/no-unsafe-member-access",
+     "lint/nursery/noUnsafePlusOperands": "https://biomejs.dev/linter/rules/no-unsafe-plus-operands",
++    "lint/nursery/noUnsafeReturn": "https://biomejs.dev/linter/rules/no-unsafe-return",
+     "lint/nursery/noUntrustedLicenses": "https://biomejs.dev/linter/rules/no-untrusted-licenses",
+     "lint/nursery/noUnusedClasses": "https://biomejs.dev/linter/rules/no-unused-classes",
+     "lint/nursery/noUnwantedPolyfillio": "https://biomejs.dev/linter/rules/no-unwanted-polyfillio",
+@@ -265,7 +270,6 @@ define_categories! {
+     "lint/nursery/useExplicitReturnType": "https://biomejs.dev/linter/rules/use-explicit-return-type",
+     "lint/nursery/useExplicitType": "https://biomejs.dev/linter/rules/use-explicit-type",
+     "lint/nursery/useFind": "https://biomejs.dev/linter/rules/use-find",
+-    "lint/nursery/useReactFunctionComponentDefinition": "https://biomejs.dev/linter/rules/use-react-function-component-definition",
+     "lint/nursery/useGlobalThis": "https://biomejs.dev/linter/rules/use-global-this",
+     "lint/nursery/useIframeSandbox": "https://biomejs.dev/linter/rules/use-iframe-sandbox",
+     "lint/nursery/useImportRestrictions": "https://biomejs.dev/linter/rules/use-import-restrictions",
+@@ -281,6 +285,7 @@ define_categories! {
+     "lint/nursery/useQwikMethodUsage": "https://biomejs.dev/linter/rules/use-qwik-method-usage",
+     "lint/nursery/useQwikValidLexicalScope": "https://biomejs.dev/linter/rules/use-qwik-valid-lexical-scope",
+     "lint/nursery/useReactAsyncServerFunction": "https://biomejs.dev/linter/rules/use-react-async-server-function",
++    "lint/nursery/useReactFunctionComponentDefinition": "https://biomejs.dev/linter/rules/use-react-function-component-definition",
+     "lint/nursery/useReactNativePlatformComponents": "https://biomejs.dev/linter/rules/use-react-native-platform-components",
+     "lint/nursery/useReduceTypeParameter": "https://biomejs.dev/linter/rules/use-reduce-type-parameter",
+     "lint/nursery/useRegexpExec": "https://biomejs.dev/linter/rules/use-regexp-exec",
+diff --git a/crates/biome_js_type_info/src/type.rs b/crates/biome_js_type_info/src/type.rs
+index 3c6bafbcc6..9865fe0bb2 100644
+--- a/crates/biome_js_type_info/src/type.rs
++++ b/crates/biome_js_type_info/src/type.rs
+@@ -287,6 +287,29 @@ impl Type {
+             .is_some_and(|ty| ty.is_instance_of(self.resolver.as_ref(), GLOBAL_PROMISE_ID))
+     }
+ 
++    /// Returns whether this type is `any`, or a union that contains an `any`
++    /// variant.
++    ///
++    /// TypeScript collapses a union such as `string | any` down to `any`, so a
++    /// union containing `any` is treated as `any` for the purpose of unsafe
++    /// usage analysis.
++    pub fn is_any(&self) -> bool {
++        self.is_any_keyword() || self.has_variant(|variant| variant.is_any_keyword())
++    }
++
++    /// Returns whether this type opts out of type checking, meaning it is
++    /// either `any` or our internal `unknown` inference fallback.
++    ///
++    /// A target with this property cannot meaningfully constrain a value, so
++    /// the unsafe-usage rules must not report values flowing into it.
++    pub fn is_any_or_inference_failure(&self) -> bool {
++        self.is_any()
++            || self.is_unknown_keyword()
++            || self
++                .resolved_data()
++                .is_none_or(|ty| matches!(ty.as_raw_data(), TypeData::Unknown))
++    }
++
+     /// Returns whether this type is an instance of `RegExp`.
+     pub fn is_regexp_instance(&self) -> bool {
+         self.resolved_data()
+diff --git a/crates/biome_rule_options/src/lib.rs b/crates/biome_rule_options/src/lib.rs
+index 0679b7513c..d16a62ce50 100644
+--- a/crates/biome_rule_options/src/lib.rs
++++ b/crates/biome_rule_options/src/lib.rs
+@@ -270,11 +270,16 @@ pub mod no_unnecessary_template_expression;
+ pub mod no_unreachable;
+ pub mod no_unreachable_super;
+ pub mod no_unresolved_imports;
++pub mod no_unsafe_argument;
++pub mod no_unsafe_assignment;
++pub mod no_unsafe_call;
+ pub mod no_unsafe_declaration_merging;
+ pub mod no_unsafe_finally;
++pub mod no_unsafe_member_access;
+ pub mod no_unsafe_negation;
+ pub mod no_unsafe_optional_chaining;
+ pub mod no_unsafe_plus_operands;
++pub mod no_unsafe_return;
+ pub mod no_untrusted_licenses;
+ pub mod no_unused_classes;
+ pub mod no_unused_expressions;
+diff --git a/packages/@biomejs/backend-jsonrpc/src/workspace.ts b/packages/@biomejs/backend-jsonrpc/src/workspace.ts
+index 27b05d23c0..c0b7eb1619 100644
+--- a/packages/@biomejs/backend-jsonrpc/src/workspace.ts
++++ b/packages/@biomejs/backend-jsonrpc/src/workspace.ts
+@@ -2549,11 +2549,36 @@ See https://biomejs.dev/linter/rules/no-unnecessary-template-expression
+ 	 */
+ 	noUnnecessaryTemplateExpression?: NoUnnecessaryTemplateExpressionConfiguration;
+ 	/**
++	* Disallow passing a value typed any to a parameter with a more specific type.
++See https://biomejs.dev/linter/rules/no-unsafe-argument 
++	 */
++	noUnsafeArgument?: NoUnsafeArgumentConfiguration;
++	/**
++	* Disallow assigning a value typed any to a target with a more specific type.
++See https://biomejs.dev/linter/rules/no-unsafe-assignment 
++	 */
++	noUnsafeAssignment?: NoUnsafeAssignmentConfiguration;
++	/**
++	* Disallow calling a value typed any.
++See https://biomejs.dev/linter/rules/no-unsafe-call 
++	 */
++	noUnsafeCall?: NoUnsafeCallConfiguration;
++	/**
++	* Disallow member access on a value typed any.
++See https://biomejs.dev/linter/rules/no-unsafe-member-access 
++	 */
++	noUnsafeMemberAccess?: NoUnsafeMemberAccessConfiguration;
++	/**
+ 	* Disallow + operations with operands that are known to be unsafe.
+ See https://biomejs.dev/linter/rules/no-unsafe-plus-operands 
+ 	 */
+ 	noUnsafePlusOperands?: NoUnsafePlusOperandsConfiguration;
+ 	/**
++	* Disallow returning a value typed any from a function with a more specific return type.
++See https://biomejs.dev/linter/rules/no-unsafe-return 
++	 */
++	noUnsafeReturn?: NoUnsafeReturnConfiguration;
++	/**
+ 	* Disallow dependencies with untrusted licenses.
+ See https://biomejs.dev/linter/rules/no-untrusted-licenses 
+ 	 */
+@@ -4746,9 +4771,24 @@ export type NoUndeclaredClassesConfiguration =
+ export type NoUnnecessaryTemplateExpressionConfiguration =
+ 	| RulePlainConfiguration
+ 	| RuleWithNoUnnecessaryTemplateExpressionOptions;
++export type NoUnsafeArgumentConfiguration =
++	| RulePlainConfiguration
++	| RuleWithNoUnsafeArgumentOptions;
++export type NoUnsafeAssignmentConfiguration =
++	| RulePlainConfiguration
++	| RuleWithNoUnsafeAssignmentOptions;
++export type NoUnsafeCallConfiguration =
++	| RulePlainConfiguration
++	| RuleWithNoUnsafeCallOptions;
++export type NoUnsafeMemberAccessConfiguration =
++	| RulePlainConfiguration
++	| RuleWithNoUnsafeMemberAccessOptions;
+ export type NoUnsafePlusOperandsConfiguration =
+ 	| RulePlainConfiguration
+ 	| RuleWithNoUnsafePlusOperandsOptions;
++export type NoUnsafeReturnConfiguration =
++	| RulePlainConfiguration
++	| RuleWithNoUnsafeReturnOptions;
+ export type NoUntrustedLicensesConfiguration =
+ 	| RulePlainConfiguration
+ 	| RuleWithNoUntrustedLicensesOptions;
+@@ -6629,10 +6669,30 @@ export interface RuleWithNoUnnecessaryTemplateExpressionOptions {
+ 	level: RulePlainConfiguration;
+ 	options?: NoUnnecessaryTemplateExpressionOptions;
+ }
++export interface RuleWithNoUnsafeArgumentOptions {
++	level: RulePlainConfiguration;
++	options?: NoUnsafeArgumentOptions;
++}
++export interface RuleWithNoUnsafeAssignmentOptions {
++	level: RulePlainConfiguration;
++	options?: NoUnsafeAssignmentOptions;
++}
++export interface RuleWithNoUnsafeCallOptions {
++	level: RulePlainConfiguration;
++	options?: NoUnsafeCallOptions;
++}
++export interface RuleWithNoUnsafeMemberAccessOptions {
++	level: RulePlainConfiguration;
++	options?: NoUnsafeMemberAccessOptions;
++}
+ export interface RuleWithNoUnsafePlusOperandsOptions {
+ 	level: RulePlainConfiguration;
+ 	options?: NoUnsafePlusOperandsOptions;
+ }
++export interface RuleWithNoUnsafeReturnOptions {
++	level: RulePlainConfiguration;
++	options?: NoUnsafeReturnOptions;
++}
+ export interface RuleWithNoUntrustedLicensesOptions {
+ 	level: RulePlainConfiguration;
+ 	options?: NoUntrustedLicensesOptions;
+@@ -8331,7 +8391,12 @@ export type NoTopLevelLiteralsOptions = {};
+  */
+ export type NoUndeclaredClassesOptions = {};
+ export type NoUnnecessaryTemplateExpressionOptions = {};
++export type NoUnsafeArgumentOptions = {};
++export type NoUnsafeAssignmentOptions = {};
++export type NoUnsafeCallOptions = {};
++export type NoUnsafeMemberAccessOptions = {};
+ export type NoUnsafePlusOperandsOptions = {};
++export type NoUnsafeReturnOptions = {};
+ export interface NoUntrustedLicensesOptions {
+ 	/**
+ 	* Additional license identifiers to trust, beyond valid SPDX identifiers.
+@@ -9660,7 +9725,6 @@ export type Category =
+ 	| "lint/correctness/useVueValidVPre"
+ 	| "lint/correctness/useVueValidVText"
+ 	| "lint/correctness/useYield"
+-	| "lint/nursery/noRestrictedDependencies"
+ 	| "lint/nursery/noBaseToString"
+ 	| "lint/nursery/noColorInvalidHex"
+ 	| "lint/nursery/noComponentHookFactories"
+@@ -9697,11 +9761,17 @@ export type Category =
+ 	| "lint/nursery/noReactNativeLiteralColors"
+ 	| "lint/nursery/noReactNativeRawText"
+ 	| "lint/nursery/noReactStringRefs"
++	| "lint/nursery/noRestrictedDependencies"
+ 	| "lint/nursery/noSvelteUnnecessaryStateWrap"
+ 	| "lint/nursery/noTopLevelLiterals"
+ 	| "lint/nursery/noUndeclaredClasses"
+ 	| "lint/nursery/noUnnecessaryTemplateExpression"
++	| "lint/nursery/noUnsafeArgument"
++	| "lint/nursery/noUnsafeAssignment"
++	| "lint/nursery/noUnsafeCall"
++	| "lint/nursery/noUnsafeMemberAccess"
+ 	| "lint/nursery/noUnsafePlusOperands"
++	| "lint/nursery/noUnsafeReturn"
+ 	| "lint/nursery/noUntrustedLicenses"
+ 	| "lint/nursery/noUnusedClasses"
+ 	| "lint/nursery/noUnwantedPolyfillio"
+@@ -9725,7 +9795,6 @@ export type Category =
+ 	| "lint/nursery/useExplicitReturnType"
+ 	| "lint/nursery/useExplicitType"
+ 	| "lint/nursery/useFind"
+-	| "lint/nursery/useReactFunctionComponentDefinition"
+ 	| "lint/nursery/useGlobalThis"
+ 	| "lint/nursery/useIframeSandbox"
+ 	| "lint/nursery/useImportRestrictions"
+@@ -9741,6 +9810,7 @@ export type Category =
+ 	| "lint/nursery/useQwikMethodUsage"
+ 	| "lint/nursery/useQwikValidLexicalScope"
+ 	| "lint/nursery/useReactAsyncServerFunction"
++	| "lint/nursery/useReactFunctionComponentDefinition"
+ 	| "lint/nursery/useReactNativePlatformComponents"
+ 	| "lint/nursery/useReduceTypeParameter"
+ 	| "lint/nursery/useRegexpExec"
+diff --git a/packages/@biomejs/biome/configuration_schema.json b/packages/@biomejs/biome/configuration_schema.json
+index 0b20742e78..517bdc9870 100644
+--- a/packages/@biomejs/biome/configuration_schema.json
++++ b/packages/@biomejs/biome/configuration_schema.json
+@@ -5887,6 +5887,33 @@
+ 			"type": "object",
+ 			"additionalProperties": false
+ 		},
++		"NoUnsafeArgumentConfiguration": {
++			"oneOf": [
++				{ "$ref": "#/$defs/RulePlainConfiguration" },
++				{ "$ref": "#/$defs/RuleWithNoUnsafeArgumentOptions" }
++			]
++		},
++		"NoUnsafeArgumentOptions": {
++			"type": "object",
++			"additionalProperties": false
++		},
++		"NoUnsafeAssignmentConfiguration": {
++			"oneOf": [
++				{ "$ref": "#/$defs/RulePlainConfiguration" },
++				{ "$ref": "#/$defs/RuleWithNoUnsafeAssignmentOptions" }
++			]
++		},
++		"NoUnsafeAssignmentOptions": {
++			"type": "object",
++			"additionalProperties": false
++		},
++		"NoUnsafeCallConfiguration": {
++			"oneOf": [
++				{ "$ref": "#/$defs/RulePlainConfiguration" },
++				{ "$ref": "#/$defs/RuleWithNoUnsafeCallOptions" }
++			]
++		},
++		"NoUnsafeCallOptions": { "type": "object", "additionalProperties": false },
+ 		"NoUnsafeDeclarationMergingConfiguration": {
+ 			"oneOf": [
+ 				{ "$ref": "#/$defs/RulePlainConfiguration" },
+@@ -5907,6 +5934,16 @@
+ 			"type": "object",
+ 			"additionalProperties": false
+ 		},
++		"NoUnsafeMemberAccessConfiguration": {
++			"oneOf": [
++				{ "$ref": "#/$defs/RulePlainConfiguration" },
++				{ "$ref": "#/$defs/RuleWithNoUnsafeMemberAccessOptions" }
++			]
++		},
++		"NoUnsafeMemberAccessOptions": {
++			"type": "object",
++			"additionalProperties": false
++		},
+ 		"NoUnsafeNegationConfiguration": {
+ 			"oneOf": [
+ 				{ "$ref": "#/$defs/RulePlainConfiguration" },
+@@ -5937,6 +5974,16 @@
+ 			"type": "object",
+ 			"additionalProperties": false
+ 		},
++		"NoUnsafeReturnConfiguration": {
++			"oneOf": [
++				{ "$ref": "#/$defs/RulePlainConfiguration" },
++				{ "$ref": "#/$defs/RuleWithNoUnsafeReturnOptions" }
++			]
++		},
++		"NoUnsafeReturnOptions": {
++			"type": "object",
++			"additionalProperties": false
++		},
+ 		"NoUntrustedLicensesConfiguration": {
+ 			"oneOf": [
+ 				{ "$ref": "#/$defs/RulePlainConfiguration" },
+@@ -6821,6 +6868,34 @@
+ 						{ "type": "null" }
+ 					]
+ 				},
++				"noUnsafeArgument": {
++					"description": "Disallow passing a value typed any to a parameter with a more specific type.\nSee https://biomejs.dev/linter/rules/no-unsafe-argument",
++					"anyOf": [
++						{ "$ref": "#/$defs/NoUnsafeArgumentConfiguration" },
++						{ "type": "null" }
++					]
++				},
++				"noUnsafeAssignment": {
++					"description": "Disallow assigning a value typed any to a target with a more specific type.\nSee https://biomejs.dev/linter/rules/no-unsafe-assignment",
++					"anyOf": [
++						{ "$ref": "#/$defs/NoUnsafeAssignmentConfiguration" },
++						{ "type": "null" }
++					]
++				},
++				"noUnsafeCall": {
++					"description": "Disallow calling a value typed any.\nSee https://biomejs.dev/linter/rules/no-unsafe-call",
++					"anyOf": [
++						{ "$ref": "#/$defs/NoUnsafeCallConfiguration" },
++						{ "type": "null" }
++					]
++				},
++				"noUnsafeMemberAccess": {
++					"description": "Disallow member access on a value typed any.\nSee https://biomejs.dev/linter/rules/no-unsafe-member-access",
++					"anyOf": [
++						{ "$ref": "#/$defs/NoUnsafeMemberAccessConfiguration" },
++						{ "type": "null" }
++					]
++				},
+ 				"noUnsafePlusOperands": {
+ 					"description": "Disallow + operations with operands that are known to be unsafe.\nSee https://biomejs.dev/linter/rules/no-unsafe-plus-operands",
+ 					"anyOf": [
+@@ -6828,6 +6903,13 @@
+ 						{ "type": "null" }
+ 					]
+ 				},
++				"noUnsafeReturn": {
++					"description": "Disallow returning a value typed any from a function with a more specific return type.\nSee https://biomejs.dev/linter/rules/no-unsafe-return",
++					"anyOf": [
++						{ "$ref": "#/$defs/NoUnsafeReturnConfiguration" },
++						{ "type": "null" }
++					]
++				},
+ 				"noUntrustedLicenses": {
+ 					"description": "Disallow dependencies with untrusted licenses.\nSee https://biomejs.dev/linter/rules/no-untrusted-licenses",
+ 					"anyOf": [
+@@ -10293,6 +10375,33 @@
+ 			"additionalProperties": false,
+ 			"required": ["level"]
+ 		},
++		"RuleWithNoUnsafeArgumentOptions": {
++			"type": "object",
++			"properties": {
++				"level": { "$ref": "#/$defs/RulePlainConfiguration" },
++				"options": { "$ref": "#/$defs/NoUnsafeArgumentOptions" }
++			},
++			"additionalProperties": false,
++			"required": ["level"]
++		},
++		"RuleWithNoUnsafeAssignmentOptions": {
++			"type": "object",
++			"properties": {
++				"level": { "$ref": "#/$defs/RulePlainConfiguration" },
++				"options": { "$ref": "#/$defs/NoUnsafeAssignmentOptions" }
++			},
++			"additionalProperties": false,
++			"required": ["level"]
++		},
++		"RuleWithNoUnsafeCallOptions": {
++			"type": "object",
++			"properties": {
++				"level": { "$ref": "#/$defs/RulePlainConfiguration" },
++				"options": { "$ref": "#/$defs/NoUnsafeCallOptions" }
++			},
++			"additionalProperties": false,
++			"required": ["level"]
++		},
+ 		"RuleWithNoUnsafeDeclarationMergingOptions": {
+ 			"type": "object",
+ 			"properties": {
+@@ -10311,6 +10420,15 @@
+ 			"additionalProperties": false,
+ 			"required": ["level"]
+ 		},
++		"RuleWithNoUnsafeMemberAccessOptions": {
++			"type": "object",
++			"properties": {
++				"level": { "$ref": "#/$defs/RulePlainConfiguration" },
++				"options": { "$ref": "#/$defs/NoUnsafeMemberAccessOptions" }
++			},
++			"additionalProperties": false,
++			"required": ["level"]
++		},
+ 		"RuleWithNoUnsafeNegationOptions": {
+ 			"type": "object",
+ 			"properties": {
+@@ -10339,6 +10457,15 @@
+ 			"additionalProperties": false,
+ 			"required": ["level"]
+ 		},
++		"RuleWithNoUnsafeReturnOptions": {
++			"type": "object",
++			"properties": {
++				"level": { "$ref": "#/$defs/RulePlainConfiguration" },
++				"options": { "$ref": "#/$defs/NoUnsafeReturnOptions" }
++			},
++			"additionalProperties": false,
++			"required": ["level"]
++		},
+ 		"RuleWithNoUntrustedLicensesOptions": {
+ 			"type": "object",
+ 			"properties": {
+diff --git a/.changeset/add-no-unsafe-any-rules.md b/.changeset/add-no-unsafe-any-rules.md
+new file mode 100644
+index 0000000000..ffaadc8f82
+--- /dev/null
++++ b/.changeset/add-no-unsafe-any-rules.md
+@@ -0,0 +1,14 @@
++---
++"@biomejs/biome": patch
++---
++
++Added the new nursery rules [`noUnsafeMemberAccess`](https://biomejs.dev/linter/rules/no-unsafe-member-access/), [`noUnsafeCall`](https://biomejs.dev/linter/rules/no-unsafe-call/), [`noUnsafeReturn`](https://biomejs.dev/linter/rules/no-unsafe-return/), [`noUnsafeArgument`](https://biomejs.dev/linter/rules/no-unsafe-argument/), and [`noUnsafeAssignment`](https://biomejs.dev/linter/rules/no-unsafe-assignment/). These type-aware rules report values typed `any` being used in ways that silently defeat type checking: reading a member of an `any`, calling or constructing an `any`, returning an `any` from a function with a more specific return type, passing an `any` to a parameter with a more specific type, and assigning an `any` to a more specific target.
++
++```ts
++declare const value: any;
++value.property; // noUnsafeMemberAccess
++value(); // noUnsafeCall
++function example(): string {
++    return value; // noUnsafeReturn
++}
++```
+diff --git a/crates/biome_js_analyze/src/lint/nursery/no_unsafe_member_access.rs b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_member_access.rs
+new file mode 100644
+index 0000000000..dd1464372d
+--- /dev/null
++++ b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_member_access.rs
+@@ -0,0 +1,170 @@
++use crate::services::typed::Typed;
++
++use biome_analyze::{
++    Rule, RuleDiagnostic, RuleDomain, RuleSource, context::RuleContext, declare_lint_rule,
++};
++use biome_console::markup;
++use biome_js_syntax::{
++    AnyJsExpression, JsComputedMemberExpression, JsStaticMemberExpression,
++};
++use biome_rowan::{AstNode, TextRange, declare_node_union};
++use biome_rule_options::no_unsafe_member_access::NoUnsafeMemberAccessOptions;
++
++declare_lint_rule! {
++    /// Disallow member access on a value typed `any`.
++    ///
++    /// When a value is typed `any`, reading a property from it produces another
++    /// `any` and bypasses every guarantee the type checker would otherwise make.
++    /// The `any` then propagates through the rest of the expression, so what
++    /// looks like a typed program is silently untyped from this point on.
++    ///
++    /// This rule reports reading a property or element from an `any` value, as
++    /// well as computed member access where the key itself is typed `any`.
++    ///
++    /// A value whose type could not be inferred is left as an internal unknown
++    /// type rather than `any`, and is never reported, so that code Biome cannot
++    /// fully resolve does not turn into noise.
++    ///
++    /// ## Examples
++    ///
++    /// ### Invalid
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-static.ts
++    /// declare const value: any;
++    /// value.property;
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-computed.ts
++    /// declare const value: any;
++    /// value["property"];
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-key.ts
++    /// declare const key: any;
++    /// const record: Record<string, number> = {};
++    /// record[key];
++    /// ```
++    ///
++    /// ### Valid
++    ///
++    /// ```ts,file=valid.ts
++    /// declare const value: { property: number };
++    /// value.property;
++    ///
++    /// declare const unknownValue: unknown;
++    /// // Reading from `unknown` is a type error, not unsafe access.
++    /// ```
++    pub NoUnsafeMemberAccess {
++        version: "next",
++        name: "noUnsafeMemberAccess",
++        language: "js",
++        recommended: false,
++        sources: &[RuleSource::EslintTypeScript("no-unsafe-member-access").same()],
++        domains: &[RuleDomain::Types],
++    }
++}
++
++declare_node_union! {
++    pub AnyMemberAccess = JsStaticMemberExpression | JsComputedMemberExpression
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct RuleState {
++    range: TextRange,
++    kind: AccessKind,
++}
++
++#[derive(Clone, Copy, Debug)]
++enum AccessKind {
++    /// The object being accessed is typed `any`.
++    Object,
++    /// The computed key used to index the object is typed `any`.
++    ComputedKey,
++}
++
++impl Rule for NoUnsafeMemberAccess {
++    type Query = Typed<AnyMemberAccess>;
++    type State = RuleState;
++    type Signals = Option<Self::State>;
++    type Options = NoUnsafeMemberAccessOptions;
++
++    fn run(ctx: &RuleContext<Self>) -> Self::Signals {
++        match ctx.query() {
++            AnyMemberAccess::JsStaticMemberExpression(node) => {
++                run_static_member(ctx, node)
++            }
++            AnyMemberAccess::JsComputedMemberExpression(node) => {
++                run_computed_member(ctx, node)
++            }
++        }
++    }
++
++    fn diagnostic(_ctx: &RuleContext<Self>, state: &Self::State) -> Option<RuleDiagnostic> {
++        let diagnostic = match state.kind {
++            AccessKind::Object => RuleDiagnostic::new(
++                rule_category!(),
++                state.range,
++                markup! {
++                    "Unsafe member access on a value typed "<Emphasis>"any"</Emphasis>"."
++                },
++            )
++            .note(markup! {
++                "Give the value a more specific type."
++            }),
++            AccessKind::ComputedKey => RuleDiagnostic::new(
++                rule_category!(),
++                state.range,
++                markup! {
++                    "Unsafe computed member access with a key typed "<Emphasis>"any"</Emphasis>"."
++                },
++            )
++            .note(markup! {
++                "Give the key a more specific type."
++            }),
++        };
++
++        Some(diagnostic)
++    }
++}
++
++fn run_static_member(
++    ctx: &RuleContext<NoUnsafeMemberAccess>,
++    node: &JsStaticMemberExpression,
++) -> Option<RuleState> {
++    let object = node.object().ok()?;
++    if is_any_expression(ctx, &object) {
++        return Some(RuleState {
++            range: node.member().ok()?.range(),
++            kind: AccessKind::Object,
++        });
++    }
++
++    None
++}
++
++fn run_computed_member(
++    ctx: &RuleContext<NoUnsafeMemberAccess>,
++    node: &JsComputedMemberExpression,
++) -> Option<RuleState> {
++    let object = node.object().ok()?;
++    if is_any_expression(ctx, &object) {
++        return Some(RuleState {
++            range: node.member().ok()?.range(),
++            kind: AccessKind::Object,
++        });
++    }
++
++    let member = node.member().ok()?;
++    if is_any_expression(ctx, &member) {
++        return Some(RuleState {
++            range: member.range(),
++            kind: AccessKind::ComputedKey,
++        });
++    }
++
++    None
++}
++
++fn is_any_expression(ctx: &RuleContext<NoUnsafeMemberAccess>, expression: &AnyJsExpression) -> bool {
++    ctx.type_of_expression(expression).is_any()
++}
+diff --git a/crates/biome_js_analyze/src/lint/nursery/no_unsafe_call.rs b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_call.rs
+new file mode 100644
+index 0000000000..37584c8a3b
+--- /dev/null
++++ b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_call.rs
+@@ -0,0 +1,144 @@
++use crate::services::typed::Typed;
++
++use biome_analyze::{
++    Rule, RuleDiagnostic, RuleDomain, RuleSource, context::RuleContext, declare_lint_rule,
++};
++use biome_console::markup;
++use biome_js_syntax::{AnyJsExpression, JsCallExpression, JsNewExpression, JsTemplateExpression};
++use biome_rowan::{AstNode, TextRange, declare_node_union};
++use biome_rule_options::no_unsafe_call::NoUnsafeCallOptions;
++
++declare_lint_rule! {
++    /// Disallow calling a value typed `any`.
++    ///
++    /// Calling a value typed `any`, constructing it with `new`, or using it as a
++    /// tagged template tag all type-check silently and yield another `any`. None
++    /// of the call's arguments are checked against a signature, and the result is
++    /// untyped, so the `any` spreads further with no diagnostic from the checker.
++    ///
++    /// This rule reports each of those call positions when the callee is typed
++    /// `any`. A callee whose type could not be inferred is left as an internal
++    /// unknown type rather than `any` and is never reported.
++    ///
++    /// ## Examples
++    ///
++    /// ### Invalid
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-call.ts
++    /// declare const value: any;
++    /// value();
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-new.ts
++    /// declare const Value: any;
++    /// new Value();
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-tag.ts
++    /// declare const tag: any;
++    /// tag`template`;
++    /// ```
++    ///
++    /// ### Valid
++    ///
++    /// ```ts,file=valid.ts
++    /// declare const value: () => void;
++    /// value();
++    /// ```
++    pub NoUnsafeCall {
++        version: "next",
++        name: "noUnsafeCall",
++        language: "js",
++        recommended: false,
++        sources: &[RuleSource::EslintTypeScript("no-unsafe-call").same()],
++        domains: &[RuleDomain::Types],
++    }
++}
++
++declare_node_union! {
++    pub AnyUnsafeCall = JsCallExpression | JsNewExpression | JsTemplateExpression
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct RuleState {
++    range: TextRange,
++    kind: CallKind,
++}
++
++#[derive(Clone, Copy, Debug)]
++enum CallKind {
++    Call,
++    New,
++    TaggedTemplate,
++}
++
++impl Rule for NoUnsafeCall {
++    type Query = Typed<AnyUnsafeCall>;
++    type State = RuleState;
++    type Signals = Option<Self::State>;
++    type Options = NoUnsafeCallOptions;
++
++    fn run(ctx: &RuleContext<Self>) -> Self::Signals {
++        match ctx.query() {
++            AnyUnsafeCall::JsCallExpression(node) => {
++                let callee = node.callee().ok()?;
++                check_callee(ctx, &callee, CallKind::Call)
++            }
++            AnyUnsafeCall::JsNewExpression(node) => {
++                let callee = node.callee().ok()?;
++                check_callee(ctx, &callee, CallKind::New)
++            }
++            AnyUnsafeCall::JsTemplateExpression(node) => {
++                // Only tagged templates invoke a callable; untagged template
++                // literals are plain strings.
++                let tag = node.tag()?;
++                check_callee(ctx, &tag, CallKind::TaggedTemplate)
++            }
++        }
++    }
++
++    fn diagnostic(_ctx: &RuleContext<Self>, state: &Self::State) -> Option<RuleDiagnostic> {
++        let diagnostic = match state.kind {
++            CallKind::Call => RuleDiagnostic::new(
++                rule_category!(),
++                state.range,
++                markup! {
++                    "Unsafe call of a value typed "<Emphasis>"any"</Emphasis>"."
++                },
++            ),
++            CallKind::New => RuleDiagnostic::new(
++                rule_category!(),
++                state.range,
++                markup! {
++                    "Unsafe construction of a value typed "<Emphasis>"any"</Emphasis>"."
++                },
++            ),
++            CallKind::TaggedTemplate => RuleDiagnostic::new(
++                rule_category!(),
++                state.range,
++                markup! {
++                    "Unsafe tagged template invocation of a value typed "<Emphasis>"any"</Emphasis>"."
++                },
++            ),
++        };
++
++        Some(diagnostic.note(markup! {
++            "Give the callee a callable type."
++        }))
++    }
++}
++
++fn check_callee(
++    ctx: &RuleContext<NoUnsafeCall>,
++    callee: &AnyJsExpression,
++    kind: CallKind,
++) -> Option<RuleState> {
++    if ctx.type_of_expression(callee).is_any() {
++        Some(RuleState {
++            range: callee.range(),
++            kind,
++        })
++    } else {
++        None
++    }
++}
+diff --git a/crates/biome_js_analyze/src/lint/nursery/no_unsafe_return.rs b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_return.rs
+new file mode 100644
+index 0000000000..d79900b4d8
+--- /dev/null
++++ b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_return.rs
+@@ -0,0 +1,214 @@
++use crate::services::typed::Typed;
++
++use biome_analyze::{
++    Rule, RuleDiagnostic, RuleDomain, RuleSource, context::RuleContext, declare_lint_rule,
++};
++use biome_console::markup;
++use biome_js_syntax::{
++    AnyJsExpression, AnyJsFunction, AnyJsFunctionBody, JsArrowFunctionExpression, JsFunctionBody,
++    JsGetterClassMember, JsGetterObjectMember, JsMethodClassMember, JsMethodObjectMember,
++    JsReturnStatement, JsSyntaxNode,
++};
++use biome_js_type_info::{ResolvedTypeData, Type, TypeData};
++use biome_rowan::{AstNode, TextRange, declare_node_union};
++use biome_rule_options::no_unsafe_return::NoUnsafeReturnOptions;
++
++declare_lint_rule! {
++    /// Disallow returning a value typed `any` from a function with a more specific return type.
++    ///
++    /// Returning an `any` from a function whose return type is more specific
++    /// launders the `any` into that narrower type at the call site. Every caller
++    /// then trusts a type that was never actually checked.
++    ///
++    /// The return is only reported when the containing function's return type is
++    /// something more specific than `any` or `unknown`. When the function itself
++    /// returns `any` (or the return type could not be inferred), returning an
++    /// `any` changes nothing and is not reported. For `async` functions the
++    /// awaited result type is compared, so returning `any` from a function typed
++    /// to return a concrete promise is reported. The same applies to returns
++    /// inside class and object methods and getters.
++    ///
++    /// ## Examples
++    ///
++    /// ### Invalid
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-return.ts
++    /// declare const value: any;
++    /// function example(): string {
++    ///     return value;
++    /// }
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-arrow.ts
++    /// declare const value: any;
++    /// const example = (): string => value;
++    /// ```
++    ///
++    /// ### Valid
++    ///
++    /// ```ts,file=valid.ts
++    /// declare const value: any;
++    /// function example(): any {
++    ///     return value;
++    /// }
++    /// ```
++    pub NoUnsafeReturn {
++        version: "next",
++        name: "noUnsafeReturn",
++        language: "js",
++        recommended: false,
++        sources: &[RuleSource::EslintTypeScript("no-unsafe-return").same()],
++        domains: &[RuleDomain::Types],
++    }
++}
++
++declare_node_union! {
++    pub AnyUnsafeReturn = JsReturnStatement | JsArrowFunctionExpression
++}
++
++impl Rule for NoUnsafeReturn {
++    type Query = Typed<AnyUnsafeReturn>;
++    type State = TextRange;
++    type Signals = Option<Self::State>;
++    type Options = NoUnsafeReturnOptions;
++
++    fn run(ctx: &RuleContext<Self>) -> Self::Signals {
++        match ctx.query() {
++            AnyUnsafeReturn::JsReturnStatement(node) => run_return_statement(ctx, node),
++            AnyUnsafeReturn::JsArrowFunctionExpression(node) => run_arrow_body(ctx, node),
++        }
++    }
++
++    fn diagnostic(_ctx: &RuleContext<Self>, range: &Self::State) -> Option<RuleDiagnostic> {
++        Some(
++            RuleDiagnostic::new(
++                rule_category!(),
++                *range,
++                markup! {
++                    "Unsafe return of a value typed "<Emphasis>"any"</Emphasis>"."
++                },
++            )
++            .note(markup! {
++                "Give the value a more specific type."
++            }),
++        )
++    }
++}
++
++fn run_return_statement(
++    ctx: &RuleContext<NoUnsafeReturn>,
++    node: &JsReturnStatement,
++) -> Option<TextRange> {
++    let argument = node.argument()?;
++    let return_type = enclosing_return_type(ctx, node.syntax())?;
++    check_returned_value(ctx, &argument, &return_type)
++}
++
++fn run_arrow_body(
++    ctx: &RuleContext<NoUnsafeReturn>,
++    arrow: &JsArrowFunctionExpression,
++) -> Option<TextRange> {
++    // Only arrows with an expression body have an implicit return; block-bodied
++    // arrows surface their returns through `JsReturnStatement` instead.
++    let AnyJsFunctionBody::AnyJsExpression(expression) = arrow.body().ok()? else {
++        return None;
++    };
++
++    let function_type = ctx.type_of_function(&AnyJsFunction::from(arrow.clone()));
++    let return_type = signature_return_type(&function_type)?;
++    check_returned_value(ctx, &expression, &return_type)
++}
++
++fn check_returned_value(
++    ctx: &RuleContext<NoUnsafeReturn>,
++    expression: &AnyJsExpression,
++    return_type: &Type,
++) -> Option<TextRange> {
++    if !ctx.type_of_expression(expression).is_any() {
++        return None;
++    }
++
++    // Reporting only makes sense when the function promises something the `any`
++    // is laundered into. A function that already returns `any` (or whose return
++    // type we could not infer) loses nothing.
++    if return_type.is_any_or_inference_failure() {
++        return None;
++    }
++
++    Some(expression.range())
++}
++
++/// Resolves the declared (or inferred) return type of the function-like that
++/// owns a `return`, whether it is a plain function, a class or object method, or
++/// an accessor.
++fn enclosing_return_type(
++    ctx: &RuleContext<NoUnsafeReturn>,
++    node: &JsSyntaxNode,
++) -> Option<Type> {
++    // Stop at the nearest function body so a `return` inside a method or accessor
++    // is attributed to that member rather than an outer function.
++    let body = node.ancestors().find_map(JsFunctionBody::cast)?;
++    let owner = body.syntax().parent()?;
++
++    if let Some(function) = AnyJsFunction::cast(owner.clone()) {
++        return signature_return_type(&ctx.type_of_function(&function));
++    }
++
++    if let Some(method) = JsMethodClassMember::cast(owner.clone()) {
++        let name = method.name().ok()?.name()?;
++        return signature_return_type(&ctx.type_of_member(method.syntax(), name.text()));
++    }
++
++    if let Some(method) = JsMethodObjectMember::cast(owner.clone()) {
++        let name = method.name().ok()?.name()?;
++        return signature_return_type(&ctx.type_of_member(method.syntax(), name.text()));
++    }
++
++    // A getter's member type is the type it returns.
++    if let Some(getter) = JsGetterClassMember::cast(owner.clone()) {
++        let name = getter.name().ok()?.name()?;
++        return Some(ctx.type_of_member(getter.syntax(), name.text()));
++    }
++
++    if let Some(getter) = JsGetterObjectMember::cast(owner) {
++        let name = getter.name().ok()?.name()?;
++        return Some(ctx.type_of_member(getter.syntax(), name.text()));
++    }
++
++    None
++}
++
++/// Extracts the return type from a function or method signature type.
++///
++/// For `async` signatures the promised value type is returned, since that is the
++/// type the returned expression is compared against.
++fn signature_return_type(function_type: &Type) -> Option<Type> {
++    let signature = function_type.as_function()?;
++    let return_reference = signature.return_type.as_type()?;
++    let return_type = function_type.resolve(return_reference)?;
++
++    if signature.is_async {
++        if let Some(inner) = promise_value_type(&return_type) {
++            return Some(inner);
++        }
++    }
++
++    Some(return_type)
++}
++
++/// Returns the `T` of a `Promise<T>` instance type.
++fn promise_value_type(ty: &Type) -> Option<Type> {
++    if !ty.is_promise_instance() {
++        return None;
++    }
++
++    let TypeData::InstanceOf(instance) = ty.resolved_data().map(ResolvedTypeData::as_raw_data)?
++    else {
++        return None;
++    };
++
++    instance
++        .type_parameters
++        .first()
++        .and_then(|reference| ty.resolve(reference))
++}
+diff --git a/crates/biome_js_analyze/src/lint/nursery/no_unsafe_argument.rs b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_argument.rs
+new file mode 100644
+index 0000000000..4f4035c9d0
+--- /dev/null
++++ b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_argument.rs
+@@ -0,0 +1,215 @@
++use crate::services::typed::Typed;
++
++use biome_analyze::{
++    Rule, RuleDiagnostic, RuleDomain, RuleSource, context::RuleContext, declare_lint_rule,
++};
++use biome_console::markup;
++use biome_js_syntax::{
++    AnyJsCallArgument, AnyJsExpression, JsCallArguments, JsCallExpression, JsNewExpression,
++};
++use biome_js_type_info::{FunctionParameter, ResolvedTypeData, Type, TypeData};
++use biome_rowan::{AstNode, AstSeparatedList, TextRange, declare_node_union};
++use biome_rule_options::no_unsafe_argument::NoUnsafeArgumentOptions;
++
++declare_lint_rule! {
++    /// Disallow passing a value typed `any` to a parameter with a more specific type.
++    ///
++    /// When an `any` value is passed to a parameter that expects a more specific
++    /// type, the call type-checks and the `any` is silently treated as that
++    /// type inside the callee. The argument is never actually verified against
++    /// what the function requires.
++    ///
++    /// Each argument is mapped onto the matching parameter of the callee's
++    /// signature, accounting for rest parameters, and reported when the argument
++    /// is typed `any` while the parameter is more specific than `any` or
++    /// `unknown`. An argument whose type could not be inferred, or a parameter
++    /// that is itself `any`, is not reported.
++    ///
++    /// ## Examples
++    ///
++    /// ### Invalid
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-argument.ts
++    /// declare const value: any;
++    /// function example(parameter: string) {}
++    /// example(value);
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-rest.ts
++    /// declare const value: any;
++    /// function example(...parameters: number[]) {}
++    /// example(1, value);
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-new.ts
++    /// declare const value: any;
++    /// declare const Box: new (size: number) => object;
++    /// new Box(value);
++    /// ```
++    ///
++    /// ### Valid
++    ///
++    /// ```ts,file=valid.ts
++    /// declare const value: any;
++    /// function example(parameter: any) {}
++    /// example(value);
++    /// ```
++    pub NoUnsafeArgument {
++        version: "next",
++        name: "noUnsafeArgument",
++        language: "js",
++        recommended: false,
++        sources: &[RuleSource::EslintTypeScript("no-unsafe-argument").same()],
++        domains: &[RuleDomain::Types],
++    }
++}
++
++declare_node_union! {
++    pub AnyUnsafeArgumentCall = JsCallExpression | JsNewExpression
++}
++
++impl Rule for NoUnsafeArgument {
++    type Query = Typed<AnyUnsafeArgumentCall>;
++    type State = TextRange;
++    type Signals = Box<[Self::State]>;
++    type Options = NoUnsafeArgumentOptions;
++
++    fn run(ctx: &RuleContext<Self>) -> Self::Signals {
++        let (callee, arguments) = match ctx.query() {
++            AnyUnsafeArgumentCall::JsCallExpression(call) => {
++                (call.callee().ok(), call.arguments().ok())
++            }
++            AnyUnsafeArgumentCall::JsNewExpression(new) => (new.callee().ok(), new.arguments()),
++        };
++
++        match (callee, arguments) {
++            (Some(callee), Some(arguments)) => collect_unsafe_arguments(ctx, &callee, &arguments)
++                .unwrap_or_default()
++                .into_boxed_slice(),
++            _ => Box::default(),
++        }
++    }
++
++    fn diagnostic(_ctx: &RuleContext<Self>, range: &Self::State) -> Option<RuleDiagnostic> {
++        Some(
++            RuleDiagnostic::new(
++                rule_category!(),
++                *range,
++                markup! {
++                    "Unsafe argument typed "<Emphasis>"any"</Emphasis>" passed to a parameter with a more specific type."
++                },
++            )
++            .note(markup! {
++                "Give the value a more specific type."
++            }),
++        )
++    }
++}
++
++fn collect_unsafe_arguments(
++    ctx: &RuleContext<NoUnsafeArgument>,
++    callee: &AnyJsExpression,
++    arguments: &JsCallArguments,
++) -> Option<Vec<TextRange>> {
++    let callee_type = ctx.type_of_expression(callee);
++    let parameters = callee_parameters(&callee_type)?;
++    let parameters = parameters.as_slice();
++
++    let mut results = Vec::new();
++    let mut parameter_index = 0usize;
++
++    for argument in arguments.args().iter() {
++        let Ok(argument) = argument else { continue };
++
++        match argument {
++            // A spread distributes an unknown number of elements, so positions
++            // after it can no longer be aligned with parameters. Stop here
++            // rather than risk blaming the wrong parameter.
++            AnyJsCallArgument::JsSpread(_) => break,
++            AnyJsCallArgument::AnyJsExpression(expression) => {
++                if let Some(target) =
++                    parameter_type_at(&callee_type, parameters, parameter_index)
++                    && ctx.type_of_expression(&expression).is_any()
++                    && !target.is_any_or_inference_failure()
++                {
++                    results.push(expression.range());
++                }
++
++                if !is_rest_parameter(parameters, parameter_index) {
++                    parameter_index += 1;
++                }
++            }
++        }
++    }
++
++    Some(results)
++}
++
++/// Collects the call parameters of `callee_type`, whether it is a plain
++/// function (for call expressions) or a constructor (for `new` expressions).
++///
++/// Constructor parameters wrap an ordinary function parameter alongside an
++/// optional field visibility, so the inner parameter is reused directly.
++fn callee_parameters(callee_type: &Type) -> Option<Vec<FunctionParameter>> {
++    match callee_type.resolved_data().map(ResolvedTypeData::as_raw_data)? {
++        TypeData::Function(function) => Some(function.parameters.to_vec()),
++        TypeData::Constructor(constructor) => Some(
++            constructor
++                .parameters
++                .iter()
++                .map(|parameter| parameter.parameter.clone())
++                .collect(),
++        ),
++        _ => None,
++    }
++}
++
++/// Resolves the type of the parameter an argument at `index` maps onto.
++///
++/// Once the fixed parameters are exhausted, a trailing rest parameter absorbs
++/// every remaining argument, so its element type is used.
++fn parameter_type_at(
++    callee_type: &Type,
++    parameters: &[FunctionParameter],
++    index: usize,
++) -> Option<Type> {
++    if let Some(parameter) = parameters.get(index) {
++        if parameter.is_rest() {
++            return rest_element_type(callee_type, parameter);
++        }
++        return callee_type.resolve(parameter.ty());
++    }
++
++    match parameters.last() {
++        Some(parameter) if parameter.is_rest() => rest_element_type(callee_type, parameter),
++        _ => None,
++    }
++}
++
++fn is_rest_parameter(parameters: &[FunctionParameter], index: usize) -> bool {
++    parameters
++        .get(index)
++        .is_some_and(FunctionParameter::is_rest)
++}
++
++/// Returns the element type `T` of a rest parameter declared as `T[]`.
++fn rest_element_type(callee_type: &Type, parameter: &FunctionParameter) -> Option<Type> {
++    let parameter_type = callee_type.resolve(parameter.ty())?;
++    array_element_type(&parameter_type)
++}
++
++fn array_element_type(ty: &Type) -> Option<Type> {
++    if !ty.is_array_of(|_| true) {
++        return None;
++    }
++
++    let TypeData::InstanceOf(instance) = ty.resolved_data().map(ResolvedTypeData::as_raw_data)?
++    else {
++        return None;
++    };
++
++    instance
++        .type_parameters
++        .first()
++        .and_then(|reference| ty.resolve(reference))
++}
+diff --git a/crates/biome_js_analyze/src/lint/nursery/no_unsafe_assignment.rs b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_assignment.rs
+new file mode 100644
+index 0000000000..c272e6f359
+--- /dev/null
++++ b/crates/biome_js_analyze/src/lint/nursery/no_unsafe_assignment.rs
+@@ -0,0 +1,183 @@
++use crate::services::typed::Typed;
++
++use biome_analyze::{
++    Rule, RuleDiagnostic, RuleDomain, RuleSource, context::RuleContext, declare_lint_rule,
++};
++use biome_console::markup;
++use biome_js_syntax::{
++    AnyJsAssignment, AnyJsAssignmentPattern, AnyJsBinding, AnyJsBindingPattern,
++    JsAssignmentExpression, JsAssignmentOperator, JsVariableDeclarator,
++};
++use biome_js_type_info::Type;
++use biome_rowan::{AstNode, TextRange, declare_node_union};
++use biome_rule_options::no_unsafe_assignment::NoUnsafeAssignmentOptions;
++
++declare_lint_rule! {
++    /// Disallow assigning a value typed `any` to a target with a more specific type.
++    ///
++    /// Assigning an `any` value to a variable or location that has a more
++    /// specific type silently relabels the `any` as that type. From then on the
++    /// type checker trusts a value it never actually verified.
++    ///
++    /// This rule reports the initializer of a typed variable declaration and the
++    /// right-hand side of an assignment when the value is typed `any` while the
++    /// target is more specific than `any` or `unknown`. A target that is itself
++    /// `any`, or whose type could not be inferred, is not reported, and neither
++    /// is a value whose type could not be inferred.
++    ///
++    /// ## Examples
++    ///
++    /// ### Invalid
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-declaration.ts
++    /// declare const value: any;
++    /// const text: string = value;
++    /// ```
++    ///
++    /// ```ts,expect_diagnostic,file=invalid-assignment.ts
++    /// declare const value: any;
++    /// let count = 0;
++    /// count = value;
++    /// ```
++    ///
++    /// ### Valid
++    ///
++    /// ```ts,file=valid.ts
++    /// declare const value: any;
++    /// const passthrough: any = value;
++    /// ```
++    pub NoUnsafeAssignment {
++        version: "next",
++        name: "noUnsafeAssignment",
++        language: "js",
++        recommended: false,
++        sources: &[RuleSource::EslintTypeScript("no-unsafe-assignment").same()],
++        domains: &[RuleDomain::Types],
++    }
++}
++
++declare_node_union! {
++    pub AnyUnsafeAssignment = JsVariableDeclarator | JsAssignmentExpression
++}
++
++impl Rule for NoUnsafeAssignment {
++    type Query = Typed<AnyUnsafeAssignment>;
++    type State = TextRange;
++    type Signals = Option<Self::State>;
++    type Options = NoUnsafeAssignmentOptions;
++
++    fn run(ctx: &RuleContext<Self>) -> Self::Signals {
++        match ctx.query() {
++            AnyUnsafeAssignment::JsVariableDeclarator(node) => run_declarator(ctx, node),
++            AnyUnsafeAssignment::JsAssignmentExpression(node) => run_assignment(ctx, node),
++        }
++    }
++
++    fn diagnostic(_ctx: &RuleContext<Self>, range: &Self::State) -> Option<RuleDiagnostic> {
++        Some(
++            RuleDiagnostic::new(
++                rule_category!(),
++                *range,
++                markup! {
++                    "Unsafe assignment of a value typed "<Emphasis>"any"</Emphasis>" to a more specific type."
++                },
++            )
++            .note(markup! {
++                "Give the value a more specific type."
++            }),
++        )
++    }
++}
++
++fn run_declarator(
++    ctx: &RuleContext<NoUnsafeAssignment>,
++    node: &JsVariableDeclarator,
++) -> Option<TextRange> {
++    let initializer = node.initializer()?.expression().ok()?;
++    if !ctx.type_of_expression(&initializer).is_any() {
++        return None;
++    }
++
++    // Only a simple, named binding has a single type to compare against. The
++    // declared type is whatever the binding resolves to, which reflects the
++    // annotation when one is present and the inferred type otherwise.
++    let target = declared_binding_type(ctx, &node.id().ok()?)?;
++    if target.is_any_or_inference_failure() {
++        return None;
++    }
++
++    Some(initializer.range())
++}
++
++fn run_assignment(
++    ctx: &RuleContext<NoUnsafeAssignment>,
++    node: &JsAssignmentExpression,
++) -> Option<TextRange> {
++    // Only plain assignment relabels the value directly; compound operators such
++    // as `+=` coerce instead.
++    if node.operator().ok()? != JsAssignmentOperator::Assign {
++        return None;
++    }
++
++    let right = node.right().ok()?;
++    if !ctx.type_of_expression(&right).is_any() {
++        return None;
++    }
++
++    let target = assignment_target_type(ctx, &node.left().ok()?)?;
++    if target.is_any_or_inference_failure() {
++        return None;
++    }
++
++    Some(right.range())
++}
++
++fn declared_binding_type(
++    ctx: &RuleContext<NoUnsafeAssignment>,
++    pattern: &AnyJsBindingPattern,
++) -> Option<Type> {
++    let AnyJsBindingPattern::AnyJsBinding(AnyJsBinding::JsIdentifierBinding(identifier)) = pattern
++    else {
++        return None;
++    };
++
++    let name = identifier.name_token().ok()?;
++    Some(ctx.type_of_named_value(name.text_trimmed_range(), name.text_trimmed()))
++}
++
++fn assignment_target_type(
++    ctx: &RuleContext<NoUnsafeAssignment>,
++    pattern: &AnyJsAssignmentPattern,
++) -> Option<Type> {
++    let AnyJsAssignmentPattern::AnyJsAssignment(assignment) = pattern else {
++        return None;
++    };
++
++    let mut current = assignment.clone();
++    loop {
++        match current {
++            AnyJsAssignment::JsIdentifierAssignment(identifier) => {
++                let name = identifier.name_token().ok()?;
++                return Some(
++                    ctx.type_of_named_value(name.text_trimmed_range(), name.text_trimmed()),
++                );
++            }
++            AnyJsAssignment::JsParenthesizedAssignment(parenthesized) => {
++                current = parenthesized.assignment().ok()?;
++            }
++            AnyJsAssignment::TsAsAssignment(ts_as) => {
++                current = ts_as.assignment().ok()?;
++            }
++            AnyJsAssignment::TsNonNullAssertionAssignment(non_null) => {
++                current = non_null.assignment().ok()?;
++            }
++            AnyJsAssignment::TsSatisfiesAssignment(satisfies) => {
++                current = satisfies.assignment().ok()?;
++            }
++            AnyJsAssignment::TsTypeAssertionAssignment(assertion) => {
++                current = assertion.assignment().ok()?;
++            }
++            _ => return None,
++        }
++    }
++}
+diff --git a/crates/biome_rule_options/src/no_unsafe_member_access.rs b/crates/biome_rule_options/src/no_unsafe_member_access.rs
+new file mode 100644
+index 0000000000..4941ad74c1
+--- /dev/null
++++ b/crates/biome_rule_options/src/no_unsafe_member_access.rs
+@@ -0,0 +1,6 @@
++use biome_deserialize_macros::{Deserializable, Merge};
++use serde::{Deserialize, Serialize};
++#[derive(Default, Clone, Debug, Deserialize, Deserializable, Merge, Eq, PartialEq, Serialize)]
++#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
++#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
++pub struct NoUnsafeMemberAccessOptions {}
+diff --git a/crates/biome_rule_options/src/no_unsafe_call.rs b/crates/biome_rule_options/src/no_unsafe_call.rs
+new file mode 100644
+index 0000000000..9c5ae2603b
+--- /dev/null
++++ b/crates/biome_rule_options/src/no_unsafe_call.rs
+@@ -0,0 +1,6 @@
++use biome_deserialize_macros::{Deserializable, Merge};
++use serde::{Deserialize, Serialize};
++#[derive(Default, Clone, Debug, Deserialize, Deserializable, Merge, Eq, PartialEq, Serialize)]
++#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
++#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
++pub struct NoUnsafeCallOptions {}
+diff --git a/crates/biome_rule_options/src/no_unsafe_return.rs b/crates/biome_rule_options/src/no_unsafe_return.rs
+new file mode 100644
+index 0000000000..f2bf91dddd
+--- /dev/null
++++ b/crates/biome_rule_options/src/no_unsafe_return.rs
+@@ -0,0 +1,6 @@
++use biome_deserialize_macros::{Deserializable, Merge};
++use serde::{Deserialize, Serialize};
++#[derive(Default, Clone, Debug, Deserialize, Deserializable, Merge, Eq, PartialEq, Serialize)]
++#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
++#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
++pub struct NoUnsafeReturnOptions {}
+diff --git a/crates/biome_rule_options/src/no_unsafe_argument.rs b/crates/biome_rule_options/src/no_unsafe_argument.rs
+new file mode 100644
+index 0000000000..19728cba5f
+--- /dev/null
++++ b/crates/biome_rule_options/src/no_unsafe_argument.rs
+@@ -0,0 +1,6 @@
++use biome_deserialize_macros::{Deserializable, Merge};
++use serde::{Deserialize, Serialize};
++#[derive(Default, Clone, Debug, Deserialize, Deserializable, Merge, Eq, PartialEq, Serialize)]
++#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
++#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
++pub struct NoUnsafeArgumentOptions {}
+diff --git a/crates/biome_rule_options/src/no_unsafe_assignment.rs b/crates/biome_rule_options/src/no_unsafe_assignment.rs
+new file mode 100644
+index 0000000000..7d17907413
+--- /dev/null
++++ b/crates/biome_rule_options/src/no_unsafe_assignment.rs
+@@ -0,0 +1,6 @@
++use biome_deserialize_macros::{Deserializable, Merge};
++use serde::{Deserialize, Serialize};
++#[derive(Default, Clone, Debug, Deserialize, Deserializable, Merge, Eq, PartialEq, Serialize)]
++#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
++#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
++pub struct NoUnsafeAssignmentOptions {}

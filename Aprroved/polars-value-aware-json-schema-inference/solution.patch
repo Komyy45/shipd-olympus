@@ -1,0 +1,1908 @@
+diff --git a/crates/polars-io/src/json/infer.rs b/crates/polars-io/src/json/infer.rs
+--- a/crates/polars-io/src/json/infer.rs
++++ b/crates/polars-io/src/json/infer.rs
+@@ -1,36 +1,16 @@
+-use std::num::NonZeroUsize;
+-
+ use polars_core::prelude::DataType;
+ use polars_core::utils::try_get_supertype;
+ use polars_error::{PolarsResult, polars_bail};
+-use simd_json::BorrowedValue;
+-
+-pub(crate) fn json_values_to_supertype(
+-    values: &[BorrowedValue],
+-    infer_schema_len: NonZeroUsize,
+-) -> PolarsResult<DataType> {
+-    // struct types may have missing fields so find supertype
+-    values
+-        .iter()
+-        .take(infer_schema_len.into())
+-        .map(|value| polars_json::json::infer(value).map(|dt| DataType::from_arrow_dtype(&dt)))
+-        .reduce(|l, r| {
+-            let l = l?;
+-            let r = r?;
+-            try_get_supertype(&l, &r)
+-        })
+-        .unwrap_or_else(|| polars_bail!(ComputeError: "could not infer data-type"))
+-}
+ 
+ pub(crate) fn dtypes_to_supertype<I: Iterator<Item = DataType>>(
+     datatypes: I,
+ ) -> PolarsResult<DataType> {
+     datatypes
+         .map(Ok)
+         .reduce(|l, r| {
+             let l = l?;
+             let r = r?;
+             try_get_supertype(&l, &r)
+         })
+         .unwrap_or_else(|| polars_bail!(ComputeError: "could not infer data-type"))
+ }
+diff --git a/crates/polars-io/src/json/mod.rs b/crates/polars-io/src/json/mod.rs
+--- a/crates/polars-io/src/json/mod.rs
++++ b/crates/polars-io/src/json/mod.rs
+@@ -63,31 +63,31 @@
+ //! ```
+ //!
+ pub(crate) mod infer;
+ 
+ use std::io::Write;
+ use std::num::NonZeroUsize;
+ use std::ops::Deref;
+ 
+ use arrow::array::LIST_VALUES_NAME;
+ use arrow::legacy::conversion::chunk_to_struct;
+ use polars_core::chunked_array::cast::CastOptions;
+ use polars_core::error::to_compute_err;
+ use polars_core::prelude::*;
+ use polars_error::{PolarsResult, polars_bail};
+ use polars_json::json::write::FallibleStreamingIterator;
+-use simd_json::BorrowedValue;
++use simd_json::{BorrowedValue, StaticNode};
+ 
+ use crate::mmap::{MmapBytesReader, ReaderBytes};
+ use crate::prelude::*;
+ 
+ /// The format to use to write the DataFrame to JSON: `Json` (a JSON array)
+ /// or `JsonLines` (each row output on a separate line).
+ ///
+ /// In either case, each row is serialized as a JSON object whose keys are the column names and
+ /// whose values are the row's corresponding values.
+ pub enum JsonFormat {
+     /// A single JSON array containing each DataFrame row as an object. The length of the array is the number of rows in
+     /// the DataFrame.
+     ///
+     /// Use this to create valid JSON that can be deserialized back into an array in one fell swoop.
+     Json,
+@@ -204,109 +204,290 @@ where
+ /// Reads JSON in one of the formats in [`JsonFormat`] into a DataFrame.
+ #[must_use]
+ pub struct JsonReader<'a, R>
+ where
+     R: MmapBytesReader,
+ {
+     reader: R,
+     rechunk: bool,
+     ignore_errors: bool,
+     infer_schema_len: Option<NonZeroUsize>,
+     batch_size: NonZeroUsize,
+     projection: Option<Vec<PlSmallStr>>,
+     schema: Option<SchemaRef>,
+     schema_overwrite: Option<&'a Schema>,
+     json_format: JsonFormat,
++    infer_options: polars_json::json::InferOptions,
+ }
+ 
+ pub fn remove_bom(bytes: &[u8]) -> PolarsResult<&[u8]> {
+     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+         // UTF-8 BOM
+         Ok(&bytes[3..])
+     } else if bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE]) {
+         // UTF-16 BOM
+         polars_bail!(ComputeError: "utf-16 not supported")
+     } else {
+         Ok(bytes)
+     }
+ }
++/// Whether `s` is a placeholder the reader should read as a null.
++fn is_null_placeholder(s: &str) -> bool {
++    s.is_empty() || s == "null"
++}
++
++/// Turn a numeric-looking string into the JSON scalar it denotes, mirroring the
++/// grammar schema inference used to classify it. A plain base-10 integer becomes
++/// an `I64`/`I128`; a value with a fractional part or exponent (or one too large
++/// for 128 bits) becomes an `F64`. Returns `None` for anything that is not
++/// numeric, leaving the original string in place so deserialization reports the
++/// conflict rather than silently dropping it.
++fn parse_numeric_scalar(s: &str) -> Option<StaticNode> {
++    let bytes = s.as_bytes();
++    if bytes.is_empty() {
++        return None;
++    }
++    let digits = if bytes[0] == b'-' { &s[1..] } else { s };
++    let all_digits = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
++    // Reject a leading `+`, surrounding whitespace and multi-digit leading zeros
++    // so zero-padded identifiers are never read as numbers.
++    let integer_shaped = all_digits && !(digits.len() > 1 && digits.as_bytes()[0] == b'0');
++    if integer_shaped {
++        if let Ok(v) = s.parse::<i128>() {
++            return Some(if (i64::MIN as i128..=i64::MAX as i128).contains(&v) {
++                StaticNode::I64(v as i64)
++            } else {
++                StaticNode::I128(v)
++            });
++        }
++        // A pure-digit value beyond 128 bits stays numeric, as a lossy float.
++        if all_digits {
++            if let Ok(v) = s.parse::<f64>() {
++                if v.is_finite() {
++                    return Some(StaticNode::F64(v));
++                }
++            }
++        }
++        return None;
++    }
++    // A float must carry a fractional point or exponent and no inf/nan/hex token.
++    if !s.contains(['.', 'e', 'E']) {
++        return None;
++    }
++    let lower = s.to_ascii_lowercase();
++    if lower.contains("inf") || lower.contains("nan") || lower.contains('x') {
++        return None;
++    }
++    match s.parse::<f64>() {
++        Ok(v) if v.is_finite() => Some(StaticNode::F64(v)),
++        _ => None,
++    }
++}
++
++/// Whether `dtype` is a plain integer or float leaf whose string values the
++/// deserializer cannot read on its own (so they must be pre-parsed here).
++fn is_plain_number(dtype: &ArrowDataType) -> bool {
++    matches!(
++        dtype,
++        ArrowDataType::Int8
++            | ArrowDataType::Int16
++            | ArrowDataType::Int32
++            | ArrowDataType::Int64
++            | ArrowDataType::Int128
++            | ArrowDataType::UInt8
++            | ArrowDataType::UInt16
++            | ArrowDataType::UInt32
++            | ArrowDataType::UInt64
++            | ArrowDataType::UInt128
++            | ArrowDataType::Float16
++            | ArrowDataType::Float32
++            | ArrowDataType::Float64
++    )
++}
++
++/// Rewrite string leaves in `value` into the native JSON scalars implied by the
++/// inferred `dtype` and the enabled string switches, so the plain deserializer
++/// materializes the values. A null placeholder (empty or `null`) becomes a JSON
++/// null for *any* leaf type, so `parse_null_strings` is honoured uniformly across
++/// text, decimal, temporal and numeric columns rather than leaving a placeholder
++/// to be stored literally or to fail parsing. Numeric and boolean leaves are then
++/// parsed from their strings (the deserializer cannot read those itself); temporal
++/// and decimal leaves keep their strings, which the deserializer parses directly.
++/// Each switch acts only on the leaves its column was inferred for, so the options
++/// stay independent.
++fn coerce_string_leaves(
++    value: &mut BorrowedValue,
++    dtype: &ArrowDataType,
++    parse_numbers: bool,
++    parse_bools: bool,
++    parse_nulls: bool,
++    parse_dates: bool,
++) {
++    match dtype {
++        ArrowDataType::Struct(fields) => {
++            if let BorrowedValue::Object(map) = value {
++                for field in fields {
++                    if let Some(v) = map.get_mut(field.name.as_str()) {
++                        coerce_string_leaves(v, field.dtype(), parse_numbers, parse_bools, parse_nulls, parse_dates);
++                    }
++                }
++            }
++        },
++        ArrowDataType::LargeList(inner) | ArrowDataType::List(inner) => {
++            if let BorrowedValue::Array(items) = value {
++                for item in items.iter_mut() {
++                    coerce_string_leaves(item, inner.dtype(), parse_numbers, parse_bools, parse_nulls, parse_dates);
++                }
++            }
++        },
++        leaf => {
++            // A null placeholder becomes a real null regardless of the leaf type.
++            if parse_nulls {
++                if let BorrowedValue::String(s) = value {
++                    if is_null_placeholder(s) {
++                        *value = BorrowedValue::Static(StaticNode::Null);
++                        return;
++                    }
++                }
++            }
++            // A bare date that landed in a naive-timestamp column (because a date
++            // string joined a datetime) is midnight of that day: give it an explicit
++            // time so the timestamp parser materializes it instead of nulling it.
++            if parse_dates && matches!(leaf, ArrowDataType::Timestamp(_, None)) {
++                if let BorrowedValue::String(s) = value {
++                    if !s.is_empty() && !s.contains('T') && !s.contains(' ') {
++                        *value = BorrowedValue::String(std::borrow::Cow::Owned(format!(
++                            "{s}T00:00:00"
++                        )));
++                    }
++                }
++                return;
++            }
++            if matches!(leaf, ArrowDataType::Boolean) {
++                if parse_bools {
++                    if let BorrowedValue::String(s) = value {
++                        match s.as_ref() {
++                            "true" => *value = BorrowedValue::Static(StaticNode::Bool(true)),
++                            "false" => *value = BorrowedValue::Static(StaticNode::Bool(false)),
++                            _ => {},
++                        }
++                    }
++                }
++            } else if is_plain_number(leaf) {
++                if let BorrowedValue::String(s) = value {
++                    // A numeric column can be reached by joining numbers with
++                    // booleans, so honor each enabled switch independently: a
++                    // numeric string materializes as its number, and a boolean
++                    // literal as a boolean scalar (the deserializer stores it as
++                    // its numeric value, true=1/false=0), matching the rule that a
++                    // boolean combines with a number as that number.
++                    let node = if parse_numbers {
++                        parse_numeric_scalar(s)
++                    } else {
++                        None
++                    }
++                    .or_else(|| {
++                        if parse_bools {
++                            match s.as_ref() {
++                                "true" => Some(StaticNode::Bool(true)),
++                                "false" => Some(StaticNode::Bool(false)),
++                                _ => None,
++                            }
++                        } else {
++                            None
++                        }
++                    });
++                    if let Some(node) = node {
++                        *value = BorrowedValue::Static(node);
++                    }
++                }
++            }
++        },
++    }
++}
++
+ impl<R> SerReader<R> for JsonReader<'_, R>
+ where
+     R: MmapBytesReader,
+ {
+     fn new(reader: R) -> Self {
+         JsonReader {
+             reader,
+             rechunk: true,
+             ignore_errors: false,
+             infer_schema_len: Some(NonZeroUsize::new(100).unwrap()),
+             batch_size: NonZeroUsize::new(8192).unwrap(),
+             projection: None,
+             schema: None,
+             schema_overwrite: None,
+             json_format: JsonFormat::Json,
++            infer_options: polars_json::json::InferOptions::default(),
+         }
+     }
+ 
+     fn set_rechunk(mut self, rechunk: bool) -> Self {
+         self.rechunk = rechunk;
+         self
+     }
+ 
+     /// Take the SerReader and return a parsed DataFrame.
+     ///
+     /// Because JSON values specify their types (number, string, etc), no upcasting or conversion is performed between
+     /// incompatible types in the input. In the event that a column contains mixed dtypes, is it unspecified whether an
+     /// error is returned or whether elements of incompatible dtypes are replaced with `null`.
+     fn finish(mut self) -> PolarsResult<DataFrame> {
+         let pre_rb: ReaderBytes = (&mut self.reader).into();
+         let bytes = remove_bom(pre_rb.deref())?;
+         let rb = ReaderBytes::Borrowed(bytes);
+         let out = match self.json_format {
+             JsonFormat::Json => {
+                 polars_ensure!(!self.ignore_errors, InvalidOperation: "'ignore_errors' only supported in ndjson");
+                 let mut bytes = rb.deref().to_vec();
+                 let owned = &mut vec![];
+                 #[expect(deprecated)] // JSON is not a row-format
+                 compression::maybe_decompress_bytes(&bytes, owned)?;
+                 // the easiest way to avoid ownership issues is by implicitly figuring out if
+                 // decompression happened (owned is only populated on decompress), then pick which bytes to parse
+-                let json_value = if owned.is_empty() {
++                let mut json_value = if owned.is_empty() {
+                     simd_json::to_borrowed_value(&mut bytes).map_err(to_compute_err)?
+                 } else {
+                     simd_json::to_borrowed_value(owned).map_err(to_compute_err)?
+                 };
+                 if let BorrowedValue::Array(array) = &json_value {
+                     if array.is_empty() & self.schema.is_none() & self.schema_overwrite.is_none() {
+                         return Ok(DataFrame::empty());
+                     }
+                 }
+ 
+                 let allow_extra_fields_in_struct = self.schema.is_some();
+ 
+                 let mut schema = if let Some(schema) = self.schema {
+                     Arc::unwrap_or_clone(schema)
+                 } else {
+-                    // Infer.
++                    // Infer, honouring the value-aware options.
+                     let inner_dtype = if let BorrowedValue::Array(values) = &json_value {
+-                        infer::json_values_to_supertype(
++                        let arrow_dt = polars_json::json::infer_records(
+                             values,
+-                            self.infer_schema_len
+-                                .unwrap_or(NonZeroUsize::new(usize::MAX).unwrap()),
+-                        )?
++                            &self.infer_options,
++                            self.infer_schema_len.map(|n| n.get()),
++                        )?;
++                        DataType::from_arrow_dtype(&arrow_dt)
+                     } else {
+-                        DataType::from_arrow_dtype(&polars_json::json::infer(&json_value)?)
++                        DataType::from_arrow_dtype(&polars_json::json::infer_with_options(
++                            &json_value,
++                            &self.infer_options,
++                        )?)
+                     };
+ 
+                     let DataType::Struct(fields) = inner_dtype else {
+                         polars_bail!(ComputeError: "can only deserialize json objects")
+                     };
+ 
+                     Schema::from_iter(fields)
+                 };
+ 
+                 if let Some(overwrite) = self.schema_overwrite {
+                     overwrite_schema(&mut schema, overwrite)?;
+                 }
+ 
+                 let mut needs_cast = false;
+                 let deserialize_schema = schema
+@@ -330,30 +511,53 @@ where
+                     .collect();
+ 
+                 let arrow_dtype =
+                     DataType::Struct(deserialize_schema).to_arrow(CompatLevel::newest());
+ 
+                 let arrow_dtype = if let BorrowedValue::Array(_) = &json_value {
+                     ArrowDataType::LargeList(Box::new(arrow::datatypes::Field::new(
+                         LIST_VALUES_NAME,
+                         arrow_dtype,
+                         true,
+                     )))
+                 } else {
+                     arrow_dtype
+                 };
+ 
++                // Rewrite string leaves into the native scalars (or normalized
++                // strings) the inferred dtype needs, for the switches actually
++                // enabled, so e.g. a numeric-string column is unaffected by boolean
++                // parsing. `infer_decimals` counts as numeric coercion because a
++                // decimal string can land in a Float64 column once it joins a float,
++                // and `try_parse_dates` is needed so a bare date in a timestamp
++                // column (date joined a datetime) still materializes.
++                let coerce_numbers =
++                    self.infer_options.parse_numeric_strings || self.infer_options.infer_decimals;
++                let parse_bools = self.infer_options.parse_bool_strings;
++                let parse_nulls = self.infer_options.parse_null_strings;
++                let parse_dates = self.infer_options.try_parse_dates;
++                if coerce_numbers || parse_bools || parse_nulls || parse_dates {
++                    coerce_string_leaves(
++                        &mut json_value,
++                        &arrow_dtype,
++                        coerce_numbers,
++                        parse_bools,
++                        parse_nulls,
++                        parse_dates,
++                    );
++                }
++
+                 let arr = polars_json::json::deserialize(
+                     &json_value,
+                     arrow_dtype,
+                     allow_extra_fields_in_struct,
+                 )?;
+ 
+                 let arr = arr.as_any().downcast_ref::<StructArray>().ok_or_else(
+                     || polars_err!(ComputeError: "can only deserialize json objects"),
+                 )?;
+ 
+                 let mut df = DataFrame::try_from(arr.clone())?;
+ 
+                 if df.width() == 0 && df.height() <= 1 {
+                     // read_json("{}")
+                     unsafe { df.set_height(0) };
+@@ -456,16 +660,25 @@ where
+     pub fn with_projection(mut self, projection: Option<Vec<PlSmallStr>>) -> Self {
+         self.projection = projection;
+         self
+     }
+ 
+     pub fn with_json_format(mut self, format: JsonFormat) -> Self {
+         self.json_format = format;
+         self
+     }
+ 
+     /// Return a `null` if an error occurs during parsing.
+     pub fn with_ignore_errors(mut self, ignore: bool) -> Self {
+         self.ignore_errors = ignore;
+         self
+     }
++
++    /// Set value-aware inference options honoured by the JSON-array reader
++    /// (`JsonFormat::Json`) when no explicit schema is given: the options steer
++    /// schema inference and the string-parsing ones are also applied while
++    /// deserializing the values. The JSON-lines reader is unaffected.
++    pub fn with_infer_options(mut self, options: polars_json::json::InferOptions) -> Self {
++        self.infer_options = options;
++        self
++    }
+ }
+diff --git a/crates/polars-json/Cargo.toml b/crates/polars-json/Cargo.toml
+--- a/crates/polars-json/Cargo.toml
++++ b/crates/polars-json/Cargo.toml
+@@ -13,22 +13,26 @@ polars-compute = { workspace = true, features = ["cast"] }
+ polars-error = { workspace = true }
+ polars-utils = { workspace = true }
+ 
+ arrow = { workspace = true }
+ chrono = { workspace = true }
+ chrono-tz = { workspace = true, optional = true }
+ fallible-streaming-iterator = { version = "0.1" }
+ hashbrown = { workspace = true }
+ indexmap = { workspace = true }
+ itoa = { workspace = true }
+ num-traits = { workspace = true }
+ simd-json = { workspace = true }
+ streaming-iterator = { workspace = true }
+ zmij = { workspace = true }
+ 
++[dev-dependencies]
++arrow = { workspace = true }
++simd-json = { workspace = true }
++
+ [features]
+ chrono-tz = ["dep:chrono-tz", "arrow/chrono-tz"]
+ dtype-decimal = ["arrow/dtype-decimal", "polars-compute/dtype-decimal"]
+ timezones = ["arrow/chrono-tz"]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/polars-json/src/json/infer_schema.rs b/crates/polars-json/src/json/infer_schema.rs
+--- a/crates/polars-json/src/json/infer_schema.rs
++++ b/crates/polars-json/src/json/infer_schema.rs
+@@ -1,183 +1,83 @@
+ use std::borrow::Borrow;
+ 
+-use arrow::datatypes::{ArrowDataType, Field};
+-use indexmap::map::Entry;
+-use polars_utils::pl_str::PlSmallStr;
+-use simd_json::borrowed::Object;
+-use simd_json::{BorrowedValue, StaticNode};
++use arrow::datatypes::ArrowDataType;
++use polars_error::PolarsResult;
++use simd_json::BorrowedValue;
+ 
+-use super::*;
++use super::type_lattice::{coerce_many, supertype};
++use super::value_infer::{InferOptions, infer_with_options};
+ 
+-const ITEM_NAME: &str = "item";
+-
+-/// Infers [`ArrowDataType`] from [`Value`][Value].
++/// Infers [`ArrowDataType`] from [`Value`][Value] using the conservative,
++/// kind-only rules (see [`InferOptions`]).
+ ///
+ /// [Value]: simd_json::value::Value
+ pub fn infer(json: &BorrowedValue) -> PolarsResult<ArrowDataType> {
+-    Ok(match json {
+-        BorrowedValue::Static(StaticNode::Bool(_)) => ArrowDataType::Boolean,
+-        BorrowedValue::Static(StaticNode::I64(_)) => ArrowDataType::Int64,
+-        BorrowedValue::Static(StaticNode::U64(x)) if *x <= i64::MAX as u64 => ArrowDataType::Int64,
+-        BorrowedValue::Static(StaticNode::U64(_) | StaticNode::U128(_) | StaticNode::I128(_)) => {
+-            ArrowDataType::Int128
+-        },
+-        BorrowedValue::Static(StaticNode::F64(_)) => ArrowDataType::Float64,
+-        BorrowedValue::Static(StaticNode::Null) => ArrowDataType::Null,
+-        BorrowedValue::Array(array) => infer_array(array)?,
+-        BorrowedValue::String(_) => ArrowDataType::LargeUtf8,
+-        BorrowedValue::Object(inner) => infer_object(inner)?,
+-    })
+-}
+-
+-fn infer_object(inner: &Object) -> PolarsResult<ArrowDataType> {
+-    let fields = inner
+-        .iter()
+-        .map(|(key, value)| infer(value).map(|dt| (key, dt)))
+-        .map(|maybe_dt| {
+-            let (key, dt) = maybe_dt?;
+-            Ok(Field::new(key.as_ref().into(), dt, true))
+-        })
+-        .collect::<PolarsResult<Vec<_>>>()?;
+-    Ok(ArrowDataType::Struct(fields))
++    infer_with_options(json, &InferOptions::default())
+ }
+ 
+-fn infer_array(values: &[BorrowedValue]) -> PolarsResult<ArrowDataType> {
+-    let types = values
+-        .iter()
+-        .map(infer)
+-        // deduplicate entries
+-        .collect::<PolarsResult<PlIndexSet<_>>>()?;
+-
+-    let dt = if !types.is_empty() {
+-        let types = types.into_iter().collect::<Vec<_>>();
+-        coerce_dtype(&types)
+-    } else {
+-        ArrowDataType::Null
+-    };
+-
+-    Ok(ArrowDataType::LargeList(Box::new(Field::new(
+-        PlSmallStr::from_static(ITEM_NAME),
+-        dt,
+-        true,
+-    ))))
+-}
+-
+-/// Coerce an heterogeneous set of [`ArrowDataType`] into a single one. Rules:
++/// Coerce a heterogeneous set of [`ArrowDataType`] into a single one using the
++/// conservative join lattice. Rules:
+ /// * The empty set is coerced to `Null`
+ /// * `Int64` and `Float64` are `Float64`
+ /// * Lists and scalars are coerced to a list of a compatible scalar
+ /// * Structs contain the union of all fields
+ /// * All other types are coerced to `Utf8`
+ pub(crate) fn coerce_dtype<A: Borrow<ArrowDataType>>(datatypes: &[A]) -> ArrowDataType {
+-    use ArrowDataType::*;
+-
+-    if datatypes.is_empty() {
+-        return Null;
+-    }
+-
+-    let are_all_equal = datatypes.windows(2).all(|w| w[0].borrow() == w[1].borrow());
++    let owned = datatypes
++        .iter()
++        .map(|dt| dt.borrow().clone())
++        .collect::<Vec<_>>();
++    // The conservative options never raise, so the fold cannot fail.
++    coerce_many(&owned, &InferOptions::default()).unwrap_or(ArrowDataType::LargeUtf8)
++}
+ 
+-    if are_all_equal {
+-        return datatypes[0].borrow().clone();
+-    }
+-    let mut are_all_structs = true;
+-    let mut are_all_lists = true;
+-    for dt in datatypes {
+-        are_all_structs &= matches!(dt.borrow(), Struct(_));
+-        are_all_lists &= matches!(dt.borrow(), LargeList(_));
+-    }
++/// Join two inferred types with explicit options; exposed so the readers can
++/// reconcile per-record types with the same lattice used within a record.
++pub fn coerce_pair(
++    lhs: &ArrowDataType,
++    rhs: &ArrowDataType,
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    supertype(lhs, rhs, options)
++}
+ 
+-    if are_all_structs {
+-        // all are structs => union of all fields (that may have equal names)
+-        let fields = datatypes.iter().fold(vec![], |mut acc, dt| {
+-            if let Struct(new_fields) = dt.borrow() {
+-                acc.extend(new_fields);
+-            };
+-            acc
+-        });
+-        // group fields by unique
+-        let fields = fields.iter().fold(
+-            PlIndexMap::<&str, PlHashSet<&ArrowDataType>>::default(),
+-            |mut acc, field| {
+-                match acc.entry(field.name.as_str()) {
+-                    Entry::Occupied(mut v) => {
+-                        v.get_mut().insert(&field.dtype);
+-                    },
+-                    Entry::Vacant(v) => {
+-                        let mut a = PlHashSet::default();
+-                        a.insert(&field.dtype);
+-                        v.insert(a);
+-                    },
+-                }
+-                acc
+-            },
+-        );
+-        // and finally, coerce each of the fields within the same name
+-        let fields = fields
+-            .into_iter()
+-            .map(|(name, dts)| {
+-                let dts = dts.into_iter().collect::<Vec<_>>();
+-                Field::new(name.into(), coerce_dtype(&dts), true)
+-            })
+-            .collect();
+-        return Struct(fields);
+-    } else if are_all_lists {
+-        let inner_types: Vec<&ArrowDataType> = datatypes
+-            .iter()
+-            .map(|dt| {
+-                if let LargeList(inner) = dt.borrow() {
+-                    inner.dtype()
+-                } else {
+-                    unreachable!();
+-                }
+-            })
+-            .collect();
+-        return LargeList(Box::new(Field::new(
+-            PlSmallStr::from_static(ITEM_NAME),
+-            coerce_dtype(inner_types.as_slice()),
+-            true,
+-        )));
+-    } else if datatypes.len() > 2 {
+-        return datatypes
+-            .iter()
+-            .map(|t| t.borrow().clone())
+-            .reduce(|a, b| coerce_dtype(&[a, b]))
+-            .expect("not empty");
+-    }
+-    let (lhs, rhs) = (datatypes[0].borrow(), datatypes[1].borrow());
++/// Reconcile a whole set of types into one via the join lattice. Unlike the
++/// infallible [`coerce_dtype`], this honours strict mode and reports conflicts.
++pub fn common_supertype(
++    datatypes: &[ArrowDataType],
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    coerce_many(datatypes, options)
++}
+ 
+-    match (lhs, rhs) {
+-        (lhs, rhs) if lhs == rhs => lhs.clone(),
+-        (LargeList(lhs), LargeList(rhs)) => {
+-            let inner = coerce_dtype(&[lhs.dtype(), rhs.dtype()]);
+-            LargeList(Box::new(Field::new(
+-                PlSmallStr::from_static(ITEM_NAME),
+-                inner,
+-                true,
+-            )))
+-        },
+-        (scalar, LargeList(list)) => {
+-            let inner = coerce_dtype(&[scalar, list.dtype()]);
+-            LargeList(Box::new(Field::new(
+-                PlSmallStr::from_static(ITEM_NAME),
+-                inner,
+-                true,
+-            )))
+-        },
+-        (LargeList(list), scalar) => {
+-            let inner = coerce_dtype(&[scalar, list.dtype()]);
+-            LargeList(Box::new(Field::new(
+-                PlSmallStr::from_static(ITEM_NAME),
+-                inner,
+-                true,
+-            )))
+-        },
+-        (Float64, Int64) => Float64,
+-        (Int64, Float64) => Float64,
+-        (Int64, Boolean) => Int64,
+-        (Boolean, Int64) => Int64,
+-        (Null, rhs) => rhs.clone(),
+-        (lhs, Null) => lhs.clone(),
+-        (_, _) => LargeUtf8,
++/// Infer a single type covering a sequence of top-level records by folding each
++/// record's inferred type through the join lattice. Records beyond `max_records`
++/// (when given) are not inspected, matching the readers' schema-inference bound.
++///
++/// The fold uses the same lattice as within-record inference, so a field that is
++/// an integer in one record and a float in another reconciles to a float, a
++/// field missing from some records becomes nullable, and conflicting shapes fall
++/// back to string (or raise, in strict mode) exactly as they do inside a record.
++pub fn infer_records(
++    values: &[BorrowedValue],
++    options: &InferOptions,
++    max_records: Option<usize>,
++) -> PolarsResult<ArrowDataType> {
++    if options.shrink_integers {
++        // Folding per-record integer widths over-widens a column that is
++        // non-negative in one record and negative in another. Infer the structure
++        // with shrinking off, then narrow each integer leaf from its true observed
++        // range across the inspected records, matching the within-array behaviour.
++        let mut wide = *options;
++        wide.shrink_integers = false;
++        let inferrer = super::inference::JsonSchemaInferrer::from_records(values, wide, max_records)?;
++        let dtype = inferrer.dtype();
++        let inspected = max_records.map_or(values.len(), |n| values.len().min(n));
++        let records: Vec<&BorrowedValue> = values[..inspected].iter().collect();
++        Ok(super::value_infer::shrink_by_range(&dtype, &records, options))
++    } else {
++        let inferrer =
++            super::inference::JsonSchemaInferrer::from_records(values, *options, max_records)?;
++        Ok(inferrer.dtype())
+     }
+ }
+diff --git a/crates/polars-json/src/json/inference.rs b/crates/polars-json/src/json/inference.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-json/src/json/inference.rs
+@@ -0,0 +1,84 @@
++//! An incremental schema inferrer.
++//!
++//! Both readers infer a schema by walking a bounded prefix of the records and
++//! reconciling each record's type into a running result. This driver captures
++//! that pattern once: feed it records with [`JsonSchemaInferrer::update`] and it
++//! folds each through the join lattice, stopping once the record budget is
++//! exhausted.
++
++use arrow::datatypes::ArrowDataType;
++use polars_error::PolarsResult;
++use simd_json::BorrowedValue;
++
++use super::type_lattice::supertype;
++use super::value_infer::{InferOptions, infer_with_options};
++
++/// Folds a sequence of records into a single inferred type under fixed options.
++#[derive(Clone)]
++pub struct JsonSchemaInferrer {
++    options: InferOptions,
++    budget: Option<usize>,
++    accumulated: Option<ArrowDataType>,
++    seen: usize,
++}
++
++impl JsonSchemaInferrer {
++    /// Create an inferrer. `max_records` bounds how many records are inspected;
++    /// `None` inspects every record it is given.
++    pub fn new(options: InferOptions, max_records: Option<usize>) -> Self {
++        JsonSchemaInferrer {
++            options,
++            budget: max_records,
++            accumulated: None,
++            seen: 0,
++        }
++    }
++
++    /// Build an inferrer and immediately fold a slice of records into it.
++    pub fn from_records(
++        values: &[BorrowedValue],
++        options: InferOptions,
++        max_records: Option<usize>,
++    ) -> PolarsResult<Self> {
++        let mut inferrer = JsonSchemaInferrer::new(options, max_records);
++        inferrer.update_all(values)?;
++        Ok(inferrer)
++    }
++
++    /// Whether the record budget has been reached and further records will be
++    /// ignored.
++    pub fn is_full(&self) -> bool {
++        matches!(self.budget, Some(limit) if self.seen >= limit)
++    }
++
++    /// Fold one record into the running type. Records offered after the budget
++    /// is exhausted are ignored.
++    pub fn update(&mut self, value: &BorrowedValue) -> PolarsResult<()> {
++        if self.is_full() {
++            return Ok(());
++        }
++        let dtype = infer_with_options(value, &self.options)?;
++        self.accumulated = Some(match self.accumulated.take() {
++            None => dtype,
++            Some(prev) => supertype(&prev, &dtype, &self.options)?,
++        });
++        self.seen += 1;
++        Ok(())
++    }
++
++    /// Fold every record of a slice, honouring the budget.
++    pub fn update_all(&mut self, values: &[BorrowedValue]) -> PolarsResult<()> {
++        for value in values {
++            if self.is_full() {
++                break;
++            }
++            self.update(value)?;
++        }
++        Ok(())
++    }
++
++    /// The inferred type so far. An inferrer that saw no record yields `Null`.
++    pub fn dtype(&self) -> ArrowDataType {
++        self.accumulated.clone().unwrap_or(ArrowDataType::Null)
++    }
++}
+diff --git a/crates/polars-json/src/json/mod.rs b/crates/polars-json/src/json/mod.rs
+--- a/crates/polars-json/src/json/mod.rs
++++ b/crates/polars-json/src/json/mod.rs
+@@ -1,8 +1,17 @@
+ pub mod deserialize;
++pub(crate) mod inference;
+ pub(crate) mod infer_schema;
++pub(crate) mod numeric;
++pub(crate) mod string_classify;
++pub(crate) mod type_lattice;
++pub(crate) mod value_infer;
+ 
++// The public surface of this ticket: the value-aware entry points and the join
++// lattice. Everything else (the incremental inferrer, string classifiers) stays
++// crate-internal.
+ pub use deserialize::deserialize;
+-pub use infer_schema::infer;
++pub use infer_schema::{coerce_pair, common_supertype, infer, infer_records};
++pub use value_infer::{InferOptions, infer_with_options};
+ use polars_error::*;
+ use polars_utils::aliases::*;
+ pub mod write;
+diff --git a/crates/polars-json/src/json/numeric.rs b/crates/polars-json/src/json/numeric.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-json/src/json/numeric.rs
+@@ -0,0 +1,177 @@
++//! The numeric tower shared by JSON inference.
++//!
++//! JSON integer literals arrive as 64- or 128-bit values and floats as `f64`,
++//! but a schema may want a narrower faithful width, and reconciling two numeric
++//! types (say a signed integer and an unsigned one, or an integer and a float)
++//! needs a single rule. This module models the tower explicitly as a
++//! [`NumericType`] and provides the promotion (join) used everywhere numeric
++//! types meet, keeping that logic in one place.
++
++use arrow::datatypes::ArrowDataType;
++
++/// A numeric arrow type abstracted to its signedness and bit width. Booleans sit
++/// at the bottom of the tower: they combine with any numeric type by yielding
++/// that type.
++#[derive(Copy, Clone, PartialEq, Eq, Debug)]
++pub(crate) enum NumericType {
++    Bool,
++    Signed(u8),
++    Unsigned(u8),
++    Float(u8),
++}
++
++impl NumericType {
++    /// Classify an arrow type, or return `None` for a non-numeric type.
++    pub(crate) fn from_dtype(dt: &ArrowDataType) -> Option<Self> {
++        use ArrowDataType::*;
++        Some(match dt {
++            Boolean => NumericType::Bool,
++            UInt8 => NumericType::Unsigned(8),
++            UInt16 => NumericType::Unsigned(16),
++            UInt32 => NumericType::Unsigned(32),
++            UInt64 => NumericType::Unsigned(64),
++            UInt128 => NumericType::Unsigned(128),
++            Int8 => NumericType::Signed(8),
++            Int16 => NumericType::Signed(16),
++            Int32 => NumericType::Signed(32),
++            Int64 => NumericType::Signed(64),
++            Int128 => NumericType::Signed(128),
++            Float16 => NumericType::Float(16),
++            Float32 => NumericType::Float(32),
++            Float64 => NumericType::Float(64),
++            _ => return None,
++        })
++    }
++
++    /// The arrow type for this classification.
++    pub(crate) fn to_dtype(self) -> ArrowDataType {
++        use ArrowDataType::*;
++        match self {
++            NumericType::Bool => Boolean,
++            NumericType::Unsigned(8) => UInt8,
++            NumericType::Unsigned(16) => UInt16,
++            NumericType::Unsigned(32) => UInt32,
++            NumericType::Unsigned(64) => UInt64,
++            NumericType::Unsigned(_) => UInt128,
++            NumericType::Signed(8) => Int8,
++            NumericType::Signed(16) => Int16,
++            NumericType::Signed(32) => Int32,
++            NumericType::Signed(64) => Int64,
++            NumericType::Signed(_) => Int128,
++            NumericType::Float(16) => Float16,
++            NumericType::Float(32) => Float32,
++            NumericType::Float(_) => Float64,
++        }
++    }
++
++    /// The inclusive range of integer values this type can hold, or `None` for a
++    /// non-integer type.
++    pub(crate) fn integer_bounds(self) -> Option<(i128, i128)> {
++        match self {
++            NumericType::Signed(bits) => {
++                Some((-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1))
++            },
++            NumericType::Unsigned(bits) => Some((0, unsigned_max(bits) as i128)),
++            _ => None,
++        }
++    }
++
++    /// Whether this integer type can hold `value`.
++    pub(crate) fn can_hold(self, value: i128) -> bool {
++        matches!(self.integer_bounds(), Some((lo, hi)) if value >= lo && value <= hi)
++    }
++
++    /// The narrowest signed type able to hold `value`.
++    pub(crate) fn smallest_signed(value: i128) -> Self {
++        for bits in [8u8, 16, 32, 64] {
++            let candidate = NumericType::Signed(bits);
++            if candidate.can_hold(value) {
++                return candidate;
++            }
++        }
++        NumericType::Signed(128)
++    }
++
++    /// The narrowest unsigned type able to hold `value`.
++    pub(crate) fn smallest_unsigned(value: u128) -> Self {
++        // A 128-bit unsigned may exceed `i128`, so bounds-check on `u128`.
++        for bits in [8u8, 16, 32, 64] {
++            if value <= unsigned_max(bits) {
++                return NumericType::Unsigned(bits);
++            }
++        }
++        NumericType::Unsigned(128)
++    }
++
++    /// The narrowest integer type able to hold every value in the inclusive range
++    /// `[min, max]`: an unsigned type when the range is entirely non-negative,
++    /// otherwise a signed type wide enough for both ends.
++    pub(crate) fn smallest_for_range(min: i128, max: i128) -> Self {
++        if min >= 0 {
++            NumericType::smallest_unsigned(max as u128)
++        } else {
++            for bits in [8u8, 16, 32, 64] {
++                let candidate = NumericType::Signed(bits);
++                if candidate.can_hold(min) && candidate.can_hold(max) {
++                    return candidate;
++                }
++            }
++            NumericType::Signed(128)
++        }
++    }
++
++    /// Join two numeric classifications into one able to represent both.
++    ///
++    /// Booleans defer to the other type; two integers of the same signedness
++    /// keep the wider width; a signed and an unsigned integer widen to a signed
++    /// type large enough to hold the unsigned range (falling back to float when
++    /// no signed type is wide enough); and any float participation promotes to a
++    /// float wide enough that integer magnitudes are not truncated.
++    pub(crate) fn promote(self, other: Self) -> Self {
++        use NumericType::*;
++        match (self, other) {
++            (Bool, x) | (x, Bool) => x,
++            (Float(a), Float(b)) => Float(a.max(b)),
++            // An integer met with a float widens to Float64. A narrower float
++            // would keep the result order-dependent: a signed/unsigned widening
++            // (e.g. Int8 with UInt16 -> Int32) can inflate the integer width
++            // between one grouping and another, so committing to Float64 is the
++            // only choice that stays associative and never truncates the integer.
++            (Float(_), Signed(_))
++            | (Signed(_), Float(_))
++            | (Float(_), Unsigned(_))
++            | (Unsigned(_), Float(_)) => Float(64),
++            (Signed(a), Signed(b)) => Signed(a.max(b)),
++            (Unsigned(a), Unsigned(b)) => Unsigned(a.max(b)),
++            (Signed(iw), Unsigned(uw)) | (Unsigned(uw), Signed(iw)) => {
++                // Widen to a signed type large enough for the unsigned range. No
++                // signed width fully covers a 128-bit unsigned, but the contract
++                // is to reach for the widest integer rather than a lossy float,
++                // so the largest unsigned still promotes to a 128-bit integer.
++                let sw = signed_width_covering_unsigned(uw).unwrap_or(128);
++                Signed(iw.max(sw))
++            },
++        }
++    }
++}
++
++/// The largest value an unsigned integer of `bits` bits can hold.
++fn unsigned_max(bits: u8) -> u128 {
++    if bits >= 128 {
++        u128::MAX
++    } else {
++        (1u128 << bits) - 1
++    }
++}
++
++/// The smallest signed width able to hold every value of an unsigned width, or
++/// `None` when no signed type is wide enough (a full 128-bit unsigned).
++fn signed_width_covering_unsigned(uw: u8) -> Option<u8> {
++    match uw {
++        8 => Some(16),
++        16 => Some(32),
++        32 => Some(64),
++        64 => Some(128),
++        _ => None,
++    }
++}
+diff --git a/crates/polars-json/src/json/string_classify.rs b/crates/polars-json/src/json/string_classify.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-json/src/json/string_classify.rs
+@@ -0,0 +1,239 @@
++//! Recognising typed values that a JSON document encodes as strings.
++//!
++//! JSON has no native date, decimal or high-precision integer type, so those
++//! values arrive as strings. When the corresponding inference knob is enabled we
++//! try to recover the intended type from the textual form. The recognisers here
++//! are deliberately strict: a string is only reclassified when its whole content
++//! matches the expected grammar, so ordinary text is never misread as a number
++//! or a date. Each recogniser returns the concrete [`ArrowDataType`] a matching
++//! string should contribute to inference.
++
++use arrow::datatypes::{ArrowDataType, TimeUnit};
++use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
++
++use super::value_infer::InferOptions;
++
++/// Maximum precision representable by a 128-bit backed decimal.
++const DECIMAL128_MAX_PRECISION: usize = 38;
++
++/// The timezone marker attached to offset-aware timestamps. Instants are stored
++/// normalised to UTC, so every offset collapses to the same marker and two
++/// offset-aware timestamps always share a type.
++const UTC_MARKER: &str = "+00:00";
++
++/// Recognise an ISO-8601 calendar date such as `2021-07-04`.
++pub(crate) fn as_date(value: &str) -> Option<ArrowDataType> {
++    value.parse::<NaiveDate>().ok().map(|_| ArrowDataType::Date32)
++}
++
++/// Recognise a time-of-day such as `23:59:59` or `08:30:00.250`.
++pub(crate) fn as_time(value: &str) -> Option<ArrowDataType> {
++    value
++        .parse::<NaiveTime>()
++        .ok()
++        .map(|_| ArrowDataType::Time64(TimeUnit::Nanosecond))
++}
++
++/// Recognise a date-time. Both the `T` and space separators are accepted, an
++/// optional fractional second is allowed, and a trailing `Z` or numeric offset
++/// marks the value as offset-aware (stored as UTC). Offset-aware and naive
++/// date-times are intentionally different types: one denotes an absolute instant
++/// and the other a wall-clock reading.
++pub(crate) fn as_datetime(value: &str) -> Option<ArrowDataType> {
++    // Offset-aware: RFC-3339 covers the `T` separator; the space-separated forms
++    // are tried explicitly so a wall-clock-with-offset string is still an
++    // absolute instant. Any offset is normalised to UTC.
++    const OFFSET_FORMATS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%:z"];
++    if DateTime::parse_from_rfc3339(value).is_ok()
++        || OFFSET_FORMATS
++            .iter()
++            .any(|fmt| DateTime::parse_from_str(value, fmt).is_ok())
++    {
++        return Some(ArrowDataType::Timestamp(
++            datetime_unit(value),
++            Some(UTC_MARKER.into()),
++        ));
++    }
++    // Naive: both separators, with or without a fractional second.
++    const NAIVE_FORMATS: [&str; 4] = [
++        "%Y-%m-%dT%H:%M:%S%.f",
++        "%Y-%m-%dT%H:%M:%S",
++        "%Y-%m-%d %H:%M:%S%.f",
++        "%Y-%m-%d %H:%M:%S",
++    ];
++    for fmt in NAIVE_FORMATS {
++        if NaiveDateTime::parse_from_str(value, fmt).is_ok() {
++            return Some(ArrowDataType::Timestamp(datetime_unit(value), None));
++        }
++    }
++    None
++}
++
++/// Choose the timestamp unit from the number of fractional-second digits: values
++/// with sub-microsecond precision are kept as nanoseconds, everything else as
++/// microseconds (the polars default).
++fn datetime_unit(value: &str) -> TimeUnit {
++    match fractional_digits(value) {
++        Some(n) if n > 6 => TimeUnit::Nanosecond,
++        _ => TimeUnit::Microsecond,
++    }
++}
++
++/// Count the digits in a trailing fractional-second group, if any.
++fn fractional_digits(value: &str) -> Option<usize> {
++    let dot = value.find('.')?;
++    let rest = &value[dot + 1..];
++    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
++    if digits == 0 { None } else { Some(digits) }
++}
++
++/// Recognise a fixed-point decimal of the form `[-+]?<int>.<frac>` and return
++/// the decimal type able to hold it. Integer-shaped strings, exponents and
++/// values needing more than 38 digits of precision are rejected.
++pub(crate) fn as_decimal(value: &str) -> Option<ArrowDataType> {
++    let (precision, scale) = decimal_shape(value)?;
++    if precision > DECIMAL128_MAX_PRECISION {
++        return None;
++    }
++    Some(ArrowDataType::Decimal(precision, scale))
++}
++
++fn decimal_shape(value: &str) -> Option<(usize, usize)> {
++    let bytes = value.as_bytes();
++    let mut idx = 0;
++    if idx < bytes.len() && (bytes[idx] == b'-' || bytes[idx] == b'+') {
++        idx += 1;
++    }
++    let int_start = idx;
++    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
++        idx += 1;
++    }
++    let int_digits = idx - int_start;
++    if idx >= bytes.len() || bytes[idx] != b'.' {
++        return None;
++    }
++    idx += 1;
++    let frac_start = idx;
++    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
++        idx += 1;
++    }
++    let frac_digits = idx - frac_start;
++    // The whole string must be consumed (no exponent, no trailing text) and both
++    // an integer and a fractional digit must be present.
++    if idx != bytes.len() || frac_digits == 0 || int_digits == 0 {
++        return None;
++    }
++    let significant_int = value[int_start..int_start + int_digits]
++        .trim_start_matches('0')
++        .len()
++        .max(1);
++    let scale = frac_digits;
++    let precision = significant_int + scale;
++    Some((precision, scale))
++}
++
++/// Parse a plain base-10 integer. A leading `+`, surrounding whitespace, an
++/// exponent, a fractional part, or a multi-digit value with a leading zero are
++/// all rejected so that zero-padded identifiers are not mistaken for numbers.
++pub(crate) fn as_integer(value: &str) -> Option<i128> {
++    let bytes = value.as_bytes();
++    if bytes.is_empty() {
++        return None;
++    }
++    let digits = if bytes[0] == b'-' { &value[1..] } else { value };
++    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    if digits.len() > 1 && digits.as_bytes()[0] == b'0' {
++        return None;
++    }
++    value.parse::<i128>().ok()
++}
++
++/// Report whether a string matches the integer grammar but is too large for a
++/// 128-bit integer while still being a finite float. Such a value is
++/// unambiguously numeric -- it just cannot be held exactly -- so a numeric-string
++/// column keeps it as a float rather than mistaking a very large number for text.
++pub(crate) fn is_overflowing_integer(value: &str) -> bool {
++    let bytes = value.as_bytes();
++    if bytes.is_empty() {
++        return false;
++    }
++    let digits = if bytes[0] == b'-' { &value[1..] } else { value };
++    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
++        return false;
++    }
++    if digits.len() > 1 && digits.as_bytes()[0] == b'0' {
++        return false;
++    }
++    value.parse::<i128>().is_err() && matches!(value.parse::<f64>(), Ok(v) if v.is_finite())
++}
++
++/// Report whether a string is a finite float. A float must carry a fractional
++/// point or an exponent (so integer-shaped strings, including zero-padded ones,
++/// are handled by [`as_integer`] instead), must contain a digit, and must not be
++/// a non-finite token such as `inf` or `nan`.
++pub(crate) fn is_float(value: &str) -> bool {
++    if !value.bytes().any(|b| b.is_ascii_digit()) {
++        return false;
++    }
++    if !value.contains(['.', 'e', 'E']) {
++        return false;
++    }
++    let lower = value.to_ascii_lowercase();
++    if lower.contains("inf") || lower.contains("nan") || lower.contains('x') {
++        return false;
++    }
++    matches!(value.parse::<f64>(), Ok(v) if v.is_finite())
++}
++
++/// Recognise the boolean literals `true` and `false`.
++pub(crate) fn as_bool(value: &str) -> Option<ArrowDataType> {
++    match value {
++        "true" | "false" => Some(ArrowDataType::Boolean),
++        _ => None,
++    }
++}
++
++/// The type a lone string infers to under `options`, or `None` when it stays
++/// text. The recognisers are consulted in a fixed precedence: null placeholder,
++/// then temporal, then decimal, then plain number, then boolean.
++///
++/// Integer strings are reported at their natural (unshrunk) width here; a caller
++/// that shrinks integers narrows the width afterwards using the parsed value, so
++/// that the shrink decision stays in one place.
++pub(crate) fn classify(value: &str, options: &InferOptions) -> Option<ArrowDataType> {
++    if options.parse_null_strings && (value.is_empty() || value == "null") {
++        return Some(ArrowDataType::Null);
++    }
++    if options.try_parse_dates {
++        if let Some(dt) = as_date(value).or_else(|| as_datetime(value)).or_else(|| as_time(value))
++        {
++            return Some(dt);
++        }
++    }
++    if options.infer_decimals {
++        if let Some(dt) = as_decimal(value) {
++            return Some(dt);
++        }
++    }
++    if options.parse_numeric_strings {
++        if let Some(v) = as_integer(value) {
++            return Some(if (i64::MIN as i128..=i64::MAX as i128).contains(&v) {
++                ArrowDataType::Int64
++            } else {
++                ArrowDataType::Int128
++            });
++        }
++        // A pure-digit value beyond 128 bits stays numeric, as a lossy float.
++        if is_overflowing_integer(value) || is_float(value) {
++            return Some(ArrowDataType::Float64);
++        }
++    }
++    if options.parse_bool_strings {
++        if let Some(dt) = as_bool(value) {
++            return Some(dt);
++        }
++    }
++    None
++}
+diff --git a/crates/polars-json/src/json/type_lattice.rs b/crates/polars-json/src/json/type_lattice.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-json/src/json/type_lattice.rs
+@@ -0,0 +1,316 @@
++//! A well-defined join semilattice over [`ArrowDataType`] used to reconcile the
++//! heterogeneous types observed while inferring a schema from JSON data.
++//!
++//! JSON is dynamically typed: the same array position or object field may hold
++//! values of different shapes across records. To infer a single column type we
++//! need a rule that, given two observed types, returns the tightest type able to
++//! represent both without losing information where a lossless representation
++//! exists. That rule is a *join* on a lattice whose bottom element is `Null`
++//! (it carries no information and is absorbed by anything) and whose top element
++//! is a string (every JSON scalar has a faithful textual form, so it is the
++//! universal fallback).
++//!
++//! The join implemented here is commutative, associative and idempotent, so the
++//! inferred type does not depend on the order in which values are visited. Those
++//! invariants are what make schema inference deterministic.
++
++use arrow::datatypes::{ArrowDataType, Field, TimeUnit};
++use polars_error::{PolarsResult, polars_bail};
++use polars_utils::aliases::{PlIndexMap, PlIndexSet};
++use polars_utils::pl_str::PlSmallStr;
++
++use super::numeric::NumericType;
++use super::value_infer::InferOptions;
++
++pub(crate) const ITEM_NAME: &str = "item";
++
++/// The finer of two temporal units (nanoseconds are finest, seconds coarsest).
++fn finer_unit(a: TimeUnit, b: TimeUnit) -> TimeUnit {
++    fn rank(u: TimeUnit) -> u8 {
++        match u {
++            TimeUnit::Second => 0,
++            TimeUnit::Millisecond => 1,
++            TimeUnit::Microsecond => 2,
++            TimeUnit::Nanosecond => 3,
++        }
++    }
++    if rank(a) >= rank(b) { a } else { b }
++}
++
++fn is_temporal(dt: &ArrowDataType) -> bool {
++    matches!(
++        dt,
++        ArrowDataType::Date32
++            | ArrowDataType::Date64
++            | ArrowDataType::Timestamp(_, _)
++            | ArrowDataType::Time32(_)
++            | ArrowDataType::Time64(_)
++    )
++}
++
++/// Join two temporal types. A calendar date is representable as a timestamp, so
++/// mixing the two widens to a timestamp; a date mixed with a time-of-day has no
++/// common temporal representation and returns `None` so the caller can fall back
++/// to the universal string top.
++fn join_temporal(a: &ArrowDataType, b: &ArrowDataType) -> Option<ArrowDataType> {
++    use ArrowDataType::*;
++    match (a, b) {
++        (Date32 | Date64, Date32 | Date64) => Some(Date32),
++        (Timestamp(ua, za), Timestamp(ub, zb)) => {
++            if za == zb {
++                Some(Timestamp(finer_unit(*ua, *ub), za.clone()))
++            } else if za.is_some() && zb.is_some() {
++                // Two offset-aware timestamps in different zones each denote an
++                // absolute instant, so they unify by normalising to UTC rather
++                // than conflicting.
++                Some(Timestamp(
++                    finer_unit(*ua, *ub),
++                    Some(PlSmallStr::from_static("+00:00")),
++                ))
++            } else {
++                // A naive timestamp mixed with an offset-aware one is genuinely
++                // ambiguous and does not unify.
++                None
++            }
++        },
++        (Date32 | Date64, Timestamp(tu, tz)) | (Timestamp(tu, tz), Date32 | Date64) => {
++            Some(Timestamp(*tu, tz.clone()))
++        },
++        (Time32(ua) | Time64(ua), Time32(ub) | Time64(ub)) => Some(Time64(finer_unit(*ua, *ub))),
++        _ => None,
++    }
++}
++
++/// Compute the number of decimal digits before and after the point required to
++/// represent a `Decimal(precision, scale)` value, returned as `(integer_digits,
++/// scale)`.
++fn decimal_parts(dt: &ArrowDataType) -> Option<(usize, usize)> {
++    match dt {
++        ArrowDataType::Decimal(precision, scale) => Some((precision.saturating_sub(*scale), *scale)),
++        _ => None,
++    }
++}
++
++/// Join two decimal types (or a decimal and an integer) into a decimal wide
++/// enough to hold both, keeping the largest scale and enough integer digits.
++fn join_decimal(a: &ArrowDataType, b: &ArrowDataType) -> Option<ArrowDataType> {
++    let a = decimal_or_integer_parts(a)?;
++    let b = decimal_or_integer_parts(b)?;
++    let scale = a.1.max(b.1);
++    let int_digits = a.0.max(b.0);
++    let precision = (int_digits + scale).max(1);
++    // A 128-bit decimal holds at most 38 significant digits. When reconciling two
++    // decimals needs more precision than that, the exact type cannot represent
++    // every value, so the join falls back to a float rather than a truncated
++    // decimal or a lossy string.
++    if precision > DECIMAL128_MAX_PRECISION {
++        return Some(ArrowDataType::Float64);
++    }
++    Some(ArrowDataType::Decimal(precision, scale))
++}
++
++/// The largest precision a 128-bit decimal can represent.
++const DECIMAL128_MAX_PRECISION: usize = 38;
++
++/// Interpret integers (and booleans, the bottom of the numeric tower) as
++/// zero-scale decimals so a decimal column that also saw whole numbers keeps a
++/// decimal type instead of collapsing to string. Treating a boolean as a single
++/// digit here is what keeps the join associative: `bool v int` is an integer and
++/// `int v decimal` is a decimal, so `bool v decimal` must be a decimal too.
++fn decimal_or_integer_parts(dt: &ArrowDataType) -> Option<(usize, usize)> {
++    if let Some(parts) = decimal_parts(dt) {
++        return Some(parts);
++    }
++    let digits = match dt {
++        ArrowDataType::Boolean => 1,
++        ArrowDataType::Int8 | ArrowDataType::UInt8 => 3,
++        ArrowDataType::Int16 | ArrowDataType::UInt16 => 5,
++        ArrowDataType::Int32 | ArrowDataType::UInt32 => 10,
++        ArrowDataType::Int64 | ArrowDataType::UInt64 => 20,
++        ArrowDataType::Int128 | ArrowDataType::UInt128 => 39,
++        _ => return None,
++    };
++    Some((digits, 0))
++}
++
++/// The join of the lattice: the tightest type representing both `a` and `b`.
++///
++/// In non-strict mode incompatible types fall back to a large string, matching
++/// JSON's guarantee that any scalar has a textual form. In strict mode the same
++/// situation raises, so callers can reject ambiguous data instead of silently
++/// stringifying it.
++pub(crate) fn supertype(
++    a: &ArrowDataType,
++    b: &ArrowDataType,
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    use ArrowDataType::*;
++
++    if a == b {
++        return Ok(a.clone());
++    }
++
++    // `Null` is the bottom of the lattice and is absorbed by everything.
++    match (a, b) {
++        (Null, other) | (other, Null) => return Ok(other.clone()),
++        _ => {},
++    }
++
++    // Numeric tower (integers, unsigned integers, floats and booleans).
++    if let (Some(ka), Some(kb)) = (NumericType::from_dtype(a), NumericType::from_dtype(b)) {
++        return Ok(ka.promote(kb).to_dtype());
++    }
++
++    // A decimal met with a float becomes a 64-bit float: the float already
++    // approximates the decimal's values, and this keeps the join associative once
++    // a wide decimal has itself overflowed to Float64.
++    match (a, b) {
++        (Decimal(_, _), Float16 | Float32 | Float64)
++        | (Float16 | Float32 | Float64, Decimal(_, _)) => return Ok(Float64),
++        _ => {},
++    }
++
++    // Decimals combine with each other and with integers.
++    if matches!(a, Decimal(_, _)) || matches!(b, Decimal(_, _)) {
++        if let Some(dt) = join_decimal(a, b) {
++            return Ok(dt);
++        }
++    }
++
++    // Temporal types.
++    if is_temporal(a) && is_temporal(b) {
++        if let Some(dt) = join_temporal(a, b) {
++            return Ok(dt);
++        }
++        return incompatible(a, b, options);
++    }
++
++    match (a, b) {
++        (LargeList(lhs), LargeList(rhs)) => {
++            let inner = supertype(lhs.dtype(), rhs.dtype(), options)
++                .map_err(|e| prefix_conflict(e, "[]"))?;
++            let nullable = list_item_nullable(lhs.is_nullable || rhs.is_nullable, options);
++            Ok(large_list_nullable(inner, nullable))
++        },
++        // A bare scalar seen next to a list is wrapped into that list, matching
++        // the historical behaviour of treating a lone value as a length-one row.
++        (scalar, LargeList(list)) | (LargeList(list), scalar) => {
++            let inner = supertype(scalar, list.dtype(), options)?;
++            let nullable = list_item_nullable(list.is_nullable, options);
++            Ok(large_list_nullable(inner, nullable))
++        },
++        (Struct(lhs), Struct(rhs)) => union_structs(lhs, rhs, options),
++        _ => incompatible(a, b, options),
++    }
++}
++
++/// A list element is unconditionally nullable unless nullability is being
++/// tracked, in which case the observed nullability is preserved.
++fn list_item_nullable(observed: bool, options: &InferOptions) -> bool {
++    !options.track_nullability || observed
++}
++
++fn incompatible(
++    a: &ArrowDataType,
++    b: &ArrowDataType,
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    if options.strict {
++        polars_bail!(
++            ComputeError:
++            "conflicting JSON types {a:?} and {b:?}; \
++             disable strict inference to fall back to string"
++        );
++    }
++    Ok(ArrowDataType::LargeUtf8)
++}
++
++/// Prepend the path segment where a strict-mode conflict was detected, so the
++/// final message names the offending field or list element rather than only the
++/// leaf types.
++fn prefix_conflict(error: polars_error::PolarsError, segment: &str) -> polars_error::PolarsError {
++    match &error {
++        polars_error::PolarsError::ComputeError(msg) if msg.contains("conflicting JSON types") => {
++            polars_error::PolarsError::ComputeError(
++                format!("at '{segment}': {msg}").into(),
++            )
++        },
++        _ => error,
++    }
++}
++
++pub(crate) fn large_list_nullable(inner: ArrowDataType, nullable: bool) -> ArrowDataType {
++    ArrowDataType::LargeList(Box::new(Field::new(
++        PlSmallStr::from_static(ITEM_NAME),
++        inner,
++        nullable,
++    )))
++}
++
++/// Union two struct types field by field. Fields keep first-seen order so the
++/// inferred schema is stable, fields present in only one operand are carried
++/// over, and matching fields are joined recursively.
++///
++/// A field's nullability is the union of its nullability on each side; a field
++/// missing from one side is nullable there, so it becomes nullable overall.
++/// When nullability tracking is off every field is nullable, matching the
++/// historical behaviour.
++fn union_structs(
++    lhs: &[Field],
++    rhs: &[Field],
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    let mut names: Vec<PlSmallStr> = Vec::new();
++    let mut merged: PlIndexMap<PlSmallStr, (ArrowDataType, bool)> = PlIndexMap::default();
++    let lhs_names: PlIndexSet<&PlSmallStr> = lhs.iter().map(|f| &f.name).collect();
++    let rhs_names: PlIndexSet<&PlSmallStr> = rhs.iter().map(|f| &f.name).collect();
++
++    for field in lhs.iter().chain(rhs.iter()) {
++        // A field absent from the other struct is null in the records that
++        // produced that struct, hence nullable.
++        let present_in_both = lhs_names.contains(&field.name) && rhs_names.contains(&field.name);
++        let field_nullable = field.is_nullable || !present_in_both;
++        match merged.get_mut(&field.name) {
++            Some((existing, nullable)) => {
++                *existing = supertype(existing, field.dtype(), options)
++                    .map_err(|e| prefix_conflict(e, field.name.as_str()))?;
++                *nullable |= field_nullable;
++            },
++            None => {
++                names.push(field.name.clone());
++                merged.insert(field.name.clone(), (field.dtype().clone(), field_nullable));
++            },
++        }
++    }
++
++    let fields = names
++        .into_iter()
++        .map(|name| {
++            let (dtype, nullable) = merged.swap_remove(&name).unwrap();
++            let nullable = if options.track_nullability { nullable } else { true };
++            Field::new(name, dtype, nullable)
++        })
++        .collect();
++    Ok(ArrowDataType::Struct(fields))
++}
++
++/// Fold a whole set of observed types into one via the lattice join. Because the
++/// join is associative and commutative the result is independent of iteration
++/// order; de-duplicating first keeps the fold cheap.
++pub(crate) fn coerce_many(
++    datatypes: &[ArrowDataType],
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    let mut unique: PlIndexSet<ArrowDataType> = PlIndexSet::default();
++    for dt in datatypes {
++        unique.insert(dt.clone());
++    }
++    let mut iter = unique.into_iter();
++    let Some(mut acc) = iter.next() else {
++        return Ok(ArrowDataType::Null);
++    };
++    for dt in iter {
++        acc = supertype(&acc, &dt, options)?;
++    }
++    Ok(acc)
++}
+diff --git a/crates/polars-json/src/json/value_infer.rs b/crates/polars-json/src/json/value_infer.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-json/src/json/value_infer.rs
+@@ -0,0 +1,311 @@
++//! Value-aware schema inference for JSON.
++//!
++//! The historical inference looked only at the *kind* of each JSON value (a
++//! string is a string, an integer is a 64-bit integer) and reconciled those
++//! kinds with a small set of ad-hoc rules. This module keeps that behaviour as
++//! the default but lets callers opt into looking at the actual values: shrinking
++//! integers to their narrowest faithful width, recognising date, time and
++//! date-time strings, and recognising fixed-scale decimal strings. Whatever the
++//! options, the per-value types are reconciled through the join lattice in
++//! [`super::type_lattice`], so the result stays order-independent.
++
++use arrow::datatypes::{ArrowDataType, Field};
++use polars_error::PolarsResult;
++use polars_utils::pl_str::PlSmallStr;
++use simd_json::{BorrowedValue, StaticNode};
++
++use super::numeric::NumericType;
++use super::string_classify;
++use super::type_lattice::{coerce_many, large_list_nullable};
++
++/// Knobs controlling how much of a value's content inference is allowed to use.
++///
++/// The default leaves every knob off, reproducing the conservative behaviour of
++/// treating each JSON kind as a single wide type and every string as text.
++///
++/// When several string-parsing knobs are enabled the classification of a string
++/// follows a fixed precedence: temporal shapes are recognised first, then
++/// fixed-point decimals, then plain numbers, then booleans, and finally the
++/// string is kept as text. The precedence is what makes the result unambiguous
++/// when, for example, both decimal and number parsing are enabled.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub struct InferOptions {
++    /// Interpret strings that uniformly parse as ISO-8601 dates, times or
++    /// date-times as the corresponding temporal type rather than as text.
++    pub try_parse_dates: bool,
++    /// Pick the narrowest integer width that faithfully holds each observed
++    /// integer instead of always using a 64/128-bit integer.
++    pub shrink_integers: bool,
++    /// Interpret strings shaped like fixed-point decimals as a decimal type.
++    pub infer_decimals: bool,
++    /// Interpret strings that parse as integers or finite floats as numbers.
++    pub parse_numeric_strings: bool,
++    /// Interpret the strings `true` and `false` as booleans.
++    pub parse_bool_strings: bool,
++    /// Interpret the empty string and the literal `null` as a JSON null, so a
++    /// placeholder does not force an otherwise-typed column to text.
++    pub parse_null_strings: bool,
++    /// Mark a struct field non-nullable when no record leaves it null or absent,
++    /// instead of marking every field nullable.
++    pub track_nullability: bool,
++    /// Raise on genuinely conflicting types instead of falling back to string.
++    pub strict: bool,
++}
++
++impl Default for InferOptions {
++    fn default() -> Self {
++        InferOptions {
++            try_parse_dates: false,
++            shrink_integers: false,
++            infer_decimals: false,
++            parse_numeric_strings: false,
++            parse_bool_strings: false,
++            parse_null_strings: false,
++            track_nullability: false,
++            strict: false,
++        }
++    }
++}
++
++/// The narrowest signed integer type able to hold `v`.
++fn smallest_signed(v: i128) -> ArrowDataType {
++    NumericType::smallest_signed(v).to_dtype()
++}
++
++/// The narrowest unsigned integer type able to hold `v`.
++fn smallest_unsigned(v: u128) -> ArrowDataType {
++    NumericType::smallest_unsigned(v).to_dtype()
++}
++
++/// The narrowest integer type for a single value: unsigned when it is
++/// non-negative, signed otherwise.
++fn smallest_for_value(v: i128) -> ArrowDataType {
++    if v >= 0 {
++        smallest_unsigned(v as u128)
++    } else {
++        smallest_signed(v)
++    }
++}
++
++/// Choose the integer type for a value: the narrowest signed/unsigned type when
++/// integer shrinking is enabled, otherwise the wide type inference uses by default.
++fn infer_signed(v: i128, options: &InferOptions, wide: ArrowDataType) -> ArrowDataType {
++    if options.shrink_integers {
++        smallest_for_value(v)
++    } else {
++        wide
++    }
++}
++
++/// Classify a string value. With no options a string is always text. The
++/// enabled recognisers are consulted in a fixed precedence (temporal, decimal,
++/// number, boolean) so that a string like `1.5` maps to a decimal when decimal
++/// inference is on and to a float otherwise.
++fn infer_string(value: &str, options: &InferOptions) -> ArrowDataType {
++    match string_classify::classify(value, options) {
++        // An integer recovered from a string is shrunk here, once, using the
++        // parsed value, so the width decision lives in a single place.
++        Some(dt @ (ArrowDataType::Int64 | ArrowDataType::Int128)) if options.shrink_integers => {
++            match string_classify::as_integer(value) {
++                Some(v) => smallest_for_value(v),
++                None => dt,
++            }
++        },
++        Some(dt) => dt,
++        None => ArrowDataType::LargeUtf8,
++    }
++}
++
++/// Infer the arrow type of a single JSON value under the given options.
++pub fn infer_with_options(
++    json: &BorrowedValue,
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    Ok(match json {
++        BorrowedValue::Static(StaticNode::Bool(_)) => ArrowDataType::Boolean,
++        BorrowedValue::Static(StaticNode::I64(v)) => {
++            infer_signed(*v as i128, options, ArrowDataType::Int64)
++        },
++        BorrowedValue::Static(StaticNode::U64(v)) if *v <= i64::MAX as u64 => {
++            infer_signed(*v as i128, options, ArrowDataType::Int64)
++        },
++        BorrowedValue::Static(StaticNode::U64(_)) => {
++            // Larger than i64 but always within i128.
++            ArrowDataType::Int128
++        },
++        BorrowedValue::Static(StaticNode::I128(v)) => {
++            infer_signed(*v, options, ArrowDataType::Int128)
++        },
++        BorrowedValue::Static(StaticNode::U128(v)) => {
++            if *v <= i128::MAX as u128 {
++                infer_signed(*v as i128, options, ArrowDataType::Int128)
++            } else if options.shrink_integers {
++                smallest_unsigned(*v)
++            } else {
++                ArrowDataType::Int128
++            }
++        },
++        BorrowedValue::Static(StaticNode::F64(_)) => ArrowDataType::Float64,
++        BorrowedValue::Static(StaticNode::Null) => ArrowDataType::Null,
++        BorrowedValue::String(s) => infer_string(s, options),
++        BorrowedValue::Array(array) => infer_array(array, options)?,
++        BorrowedValue::Object(inner) => infer_object(inner, options)?,
++    })
++}
++
++/// Classify one value for integer-range purposes: `None` means the value is not
++/// an integer (nor an integer string when enabled, nor a null), so its column is
++/// not a pure integer column; `Some(None)` is a null or null placeholder that is
++/// skipped; `Some(Some(v))` is an integer value.
++fn integer_value(value: &BorrowedValue, options: &InferOptions) -> Option<Option<i128>> {
++    use simd_json::StaticNode;
++    Some(match value {
++        BorrowedValue::Static(StaticNode::Null) => None,
++        BorrowedValue::Static(StaticNode::I64(x)) => Some(*x as i128),
++        BorrowedValue::Static(StaticNode::U64(x)) => Some(*x as i128),
++        BorrowedValue::Static(StaticNode::I128(x)) => Some(*x),
++        BorrowedValue::Static(StaticNode::U128(x)) if *x <= i128::MAX as u128 => Some(*x as i128),
++        // A null placeholder is skipped (matching the classifier's precedence)
++        // before an integer string is considered.
++        BorrowedValue::String(s)
++            if options.parse_null_strings && (s.is_empty() || s.as_ref() == "null") =>
++        {
++            None
++        },
++        BorrowedValue::String(s) if options.parse_numeric_strings => {
++            Some(string_classify::as_integer(s)?)
++        },
++        _ => return None,
++    })
++}
++
++/// The inclusive integer range across `values`, or `None` when they are not all
++/// integers (ignoring nulls). Integer strings count when numeric-string parsing
++/// is enabled, so shrinking sees them too.
++fn integer_range<'a, B: std::borrow::Borrow<BorrowedValue<'a>>>(
++    values: &[B],
++    options: &InferOptions,
++) -> Option<(i128, i128)> {
++    let mut lo = i128::MAX;
++    let mut hi = i128::MIN;
++    let mut seen = false;
++    for value in values {
++        match integer_value(value.borrow(), options)? {
++            None => continue,
++            Some(iv) => {
++                lo = lo.min(iv);
++                hi = hi.max(iv);
++                seen = true;
++            },
++        }
++    }
++    if seen { Some((lo, hi)) } else { None }
++}
++
++/// Narrow the integer leaves of an already-inferred `dtype` to the tightest width
++/// that holds every value observed at each leaf across `records`.
++///
++/// Folding per-record types (as the record inferrer does) loses the observed
++/// range: a non-negative value shrinks to an unsigned width that then over-widens
++/// when joined with a negative value from another record. Re-deriving each integer
++/// leaf's width from the true cross-record range restores the same tightness that
++/// [`infer_array`] gives within a single array. Non-integer leaves are untouched.
++pub(crate) fn shrink_by_range(
++    dtype: &ArrowDataType,
++    records: &[&BorrowedValue],
++    options: &InferOptions,
++) -> ArrowDataType {
++    match dtype {
++        ArrowDataType::Struct(fields) => {
++            let fields = fields
++                .iter()
++                .map(|f| {
++                    let child: Vec<&BorrowedValue> = records
++                        .iter()
++                        .filter_map(|v| match v {
++                            BorrowedValue::Object(map) => map.get(f.name.as_str()),
++                            _ => None,
++                        })
++                        .collect();
++                    Field::new(
++                        f.name.clone(),
++                        shrink_by_range(f.dtype(), &child, options),
++                        f.is_nullable,
++                    )
++                })
++                .collect();
++            ArrowDataType::Struct(fields)
++        },
++        ArrowDataType::LargeList(inner) => {
++            let child: Vec<&BorrowedValue> = records
++                .iter()
++                .filter_map(|v| match v {
++                    BorrowedValue::Array(items) => Some(items.iter()),
++                    _ => None,
++                })
++                .flatten()
++                .collect();
++            large_list_nullable(
++                shrink_by_range(inner.dtype(), &child, options),
++                inner.is_nullable,
++            )
++        },
++        ArrowDataType::Int64 | ArrowDataType::Int128 => match integer_range(records, options) {
++            Some((lo, hi)) => NumericType::smallest_for_range(lo, hi).to_dtype(),
++            None => dtype.clone(),
++        },
++        other => other.clone(),
++    }
++}
++
++fn infer_array(
++    values: &[BorrowedValue],
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    // The element is nullable when nullability is not tracked or when the array
++    // actually contains a JSON null.
++    let nullable = !options.track_nullability
++        || values
++            .iter()
++            .any(|value| matches!(value, BorrowedValue::Static(simd_json::StaticNode::Null)));
++
++    // A pure array of integers is typed from its observed range so the width is
++    // the narrowest that fits every value, not the per-value maximum.
++    if options.shrink_integers {
++        if let Some((lo, hi)) = integer_range(values, options) {
++            let inner = NumericType::smallest_for_range(lo, hi).to_dtype();
++            return Ok(large_list_nullable(inner, nullable));
++        }
++    }
++
++    let types = values
++        .iter()
++        .map(|value| infer_with_options(value, options))
++        .collect::<PolarsResult<Vec<_>>>()?;
++
++    let inner = if types.is_empty() {
++        ArrowDataType::Null
++    } else {
++        coerce_many(&types, options)?
++    };
++    Ok(large_list_nullable(inner, nullable))
++}
++
++fn infer_object(
++    inner: &simd_json::borrowed::Object,
++    options: &InferOptions,
++) -> PolarsResult<ArrowDataType> {
++    let fields = inner
++        .iter()
++        .map(|(key, value)| {
++            let dt = infer_with_options(value, options)?;
++            // When nullability is tracked a present, non-null value starts out
++            // non-nullable; the struct union widens it to nullable if any other
++            // record leaves the field null or absent.
++            let nullable = !options.track_nullability
++                || matches!(value, BorrowedValue::Static(simd_json::StaticNode::Null));
++            Ok(Field::new(PlSmallStr::from(key.as_ref()), dt, nullable))
++        })
++        .collect::<PolarsResult<Vec<_>>>()?;
++    Ok(ArrowDataType::Struct(fields))
++}

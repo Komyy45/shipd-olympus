@@ -1,0 +1,743 @@
+diff --git a/ml_collections/config_flags/__init__.py b/ml_collections/config_flags/__init__.py
+index 45e4430..948b2f9 100644
+--- a/ml_collections/config_flags/__init__.py
++++ b/ml_collections/config_flags/__init__.py
+@@ -22,13 +22,17 @@ from .config_flags import get_override_values
+ from .config_flags import OverrideMode
+ from .config_flags import register_flag_parser
+ from .config_flags import register_flag_parser_for_type
++from .overrides import compute_overrides
++from .overrides import get_overrides
+ 
+ __all__ = (
++    "compute_overrides",
+     "DEFINE_config_dataclass",
+     "DEFINE_config_dict",
+     "DEFINE_config_file",
+     "get_config_filename",
+     "get_override_values",
++    "get_overrides",
+     "OverrideMode",
+     "register_flag_parser",
+     "register_flag_parser_for_type",
+diff --git a/ml_collections/config_flags/config_flags.py b/ml_collections/config_flags/config_flags.py
+index f8ee3b0..54ff86f 100644
+--- a/ml_collections/config_flags/config_flags.py
++++ b/ml_collections/config_flags/config_flags.py
+@@ -15,6 +15,7 @@
+ """Configuration commmand line parser."""
+ 
+ import ast
++from collections import abc as collections_abc
+ import contextlib
+ import copy
+ import dataclasses
+@@ -676,6 +677,124 @@ def _MakeDefaultOrNone(kls, config, allow_none=True, field_path=''):
+                    f'for {field_path} values allowed are [0/none, or 1]')
+ 
+ 
++def _get_field_parser(field_path, field_type, config, override_mode):
++  """Returns the parser used for an override of `field_path`, or None."""
++  field_type_origin = config_path.get_origin(field_type)
++  if override_mode == OverrideMode.ALWAYS:
++    return _LiteralParser()
++  if field_type in _FIELD_TYPE_TO_PARSER:
++    return _FIELD_TYPE_TO_PARSER[field_type]
++  if isinstance(field_type, type) and issubclass(
++      field_type, config_dict.ConfigDict
++  ):
++    # Supports ConfigDict sub-classes.
++    return _FIELD_TYPE_TO_PARSER[config_dict.ConfigDict]
++  if field_type_origin and field_type_origin in _FIELD_TYPE_TO_PARSER:
++    return _FIELD_TYPE_TO_PARSER[field_type_origin]
++  if field_type_origin is typing.Literal:
++    # Literal types like Literal["a", "b"] should be treated as string-like.
++    return _LiteralParser()
++  if isinstance(field_type, type) and issubclass(field_type, enum.Enum):
++    return flags.EnumClassParser(field_type, case_sensitive=False)
++  if dataclasses.is_dataclass(field_type):
++    # For dataclasses-valued fields allow default instance creation.
++    is_optional = config_path.is_optional(field_path, config)
++    return _DataclassParser(
++        name=field_path,
++        dataclass_type=field_type,
++        parse_fn=ft.partial(
++            _MakeDefaultOrNone,
++            field_type,
++            allow_none=is_optional,
++            field_path=field_path,
++        ),
++    )
++  return None
++
++
++def _get_field_serializer(field_type):
++  """Returns the serializer used for an override of a `field_type` field."""
++  field_type_origin = config_path.get_origin(field_type)
++  if field_type_origin in _FIELD_TYPE_TO_SERIALIZER:
++    return _FIELD_TYPE_TO_SERIALIZER[field_type_origin]
++  if field_type in _FIELD_TYPE_TO_SERIALIZER:
++    return _FIELD_TYPE_TO_SERIALIZER[field_type]
++  return flags.ArgumentSerializer()
++
++
++def _copy_config(config):
++  """Returns a deep copy of `config`.
++
++  Values that `copy.deepcopy` rejects are rebuilt with their registered parser
++  and serializer where that gives an equal value, and shared otherwise.
++  """
++  try:
++    return copy.deepcopy(config)
++  except (TypeError, copy.Error):
++    pass
++  memo = {}
++  for value in _config_leaves(config):
++    if not _is_copyable(value):
++      rebuilt = _rebuild(value)
++      memo[id(value)] = value if rebuilt is None else rebuilt
++  return copy.deepcopy(config, memo)
++
++
++def _config_leaves(config):
++  """Yields the values held in `config` that are not configs or containers."""
++  seen = set()
++  pending = [config]
++  while pending:
++    value = pending.pop()
++    if id(value) in seen:
++      continue
++    seen.add(id(value))
++    if isinstance(value, config_dict.FieldReference):
++      pending.append(value._value)  # pylint: disable=protected-access
++      for op in value._ops:  # pylint: disable=protected-access
++        pending.extend(op.args)
++    elif isinstance(value, config_dict.ConfigDict):
++      pending.extend(
++          stored for _, stored in value.items(preserve_field_references=True)
++      )
++    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
++      pending.extend(getattr(value, f.name) for f in dataclasses.fields(value))
++    elif isinstance(value, collections_abc.Mapping):
++      pending.extend(value.keys())
++      pending.extend(value.values())
++    elif isinstance(
++        value,
++        (tuple, collections_abc.MutableSequence, collections_abc.Set),
++    ):
++      pending.extend(value)
++    else:
++      yield value
++
++
++def _is_copyable(value):
++  try:
++    copy.deepcopy(value)
++  except (TypeError, copy.Error):
++    return False
++  return True
++
++
++def _rebuild(value):
++  """Returns an equal copy of `value` made by its registered parser, or None."""
++  kind = type(value)
++  if kind not in _FIELD_TYPE_TO_SERIALIZER:
++    return None
++  try:
++    rebuilt = _FIELD_TYPE_TO_PARSER[kind].parse(
++        _FIELD_TYPE_TO_SERIALIZER[kind].serialize(value)
++    )
++  except (AttributeError, TypeError, ValueError):
++    return None
++  if rebuilt is value or type(rebuilt) is not kind or rebuilt != value:
++    return None
++  return rebuilt
++
++
+ def _LoadConfigModule(name: str, path: str):
+   """Loads a script from external file specified by path.
+ 
+@@ -915,6 +1034,12 @@ class _ConfigFlag(flags.Flag):
+   def _parse(self, argument):
+     # Parse config
+     config = super(_ConfigFlag, self)._parse(argument)
++    if isinstance(config, config_dict.ConfigDict) or (
++        dataclasses.is_dataclass(config) and not isinstance(config, type)
++    ):
++      self._loaded_config = _copy_config(config)
++    else:
++      self._loaded_config = config
+ 
+     # Get list or overrides
+     overrides = self._GetOverrides(self._GetArgv())
+@@ -934,40 +1059,13 @@ class _ConfigFlag(flags.Flag):
+       field_type = config_path.get_type(
+           field_path, config, default_type=default_type
+       )
+-      field_type_origin = config_path.get_origin(field_type)
+       field_help = 'An override of {}\'s field {}'.format(self.name, field_path)
+       field_name = '{}.{}'.format(self.name, field_path)
+ 
+-      parser = None
+-      if self._override_mode == OverrideMode.ALWAYS:
+-        parser = _LiteralParser()
+-      elif field_type in _FIELD_TYPE_TO_PARSER:
+-        parser = _FIELD_TYPE_TO_PARSER[field_type]
+-      elif isinstance(field_type, type) and issubclass(
+-          field_type, config_dict.ConfigDict
+-      ):
+-        # Supports ConfigDict sub-classes.
+-        parser = _FIELD_TYPE_TO_PARSER[config_dict.ConfigDict]
+-      elif field_type_origin and field_type_origin in _FIELD_TYPE_TO_PARSER:
+-        parser = _FIELD_TYPE_TO_PARSER[field_type_origin]
+-      elif field_type_origin is typing.Literal:
+-        # Literal types like Literal["a", "b"] should be treated as string-like.
+-        parser = _LiteralParser()
+-      elif isinstance(field_type, type) and issubclass(field_type, enum.Enum):
+-        parser = flags.EnumClassParser(field_type, case_sensitive=False)
+-      elif dataclasses.is_dataclass(field_type):
+-        # For dataclasses-valued fields allow default instance creation.
+-        is_optional = config_path.is_optional(field_path, config)
+-        parser = _DataclassParser(
+-            name=field_path, dataclass_type=field_type,
+-            parse_fn=ft.partial(_MakeDefaultOrNone, field_type,
+-                                allow_none=is_optional, field_path=field_path))
+-
+-      serializer = flags.ArgumentSerializer()
+-      if field_type in _FIELD_TYPE_TO_SERIALIZER:
+-        serializer = _FIELD_TYPE_TO_SERIALIZER[field_type]
+-      if field_type_origin in _FIELD_TYPE_TO_SERIALIZER:
+-        serializer = _FIELD_TYPE_TO_SERIALIZER[field_type_origin]
++      parser = _get_field_parser(
++          field_path, field_type, config, self._override_mode
++      )
++      serializer = _get_field_serializer(field_type)
+ 
+       if parser:
+         if not isinstance(parser, tuple_parser.TupleParser):
+@@ -1125,6 +1223,22 @@ class _ConfigFlag(flags.Flag):
+       raise UnparsedFlagError('The flag has not been parsed yet')
+     return self._override_values
+ 
++  @property
++  def loaded_config(self):
++    """Returns the config as it was loaded, before any override was applied.
++
++    Raises:
++      UnparsedFlagError: if the flag has not been parsed.
++    """
++    if not hasattr(self, '_loaded_config'):
++      raise UnparsedFlagError('The flag has not been parsed yet')
++    return self._loaded_config
++
++  @property
++  def override_mode(self):
++    """Returns the `OverrideMode` used to parse overrides of this flag."""
++    return self._override_mode
++
+ 
+ def is_config_flag(flag: flags.Flag | flags.FlagHolder) -> bool:  # pylint: disable=g-bad-name
+   """Returns True iff `flag` is an instance of `_ConfigFlag`.
+diff --git a/ml_collections/config_flags/overrides.py b/ml_collections/config_flags/overrides.py
+new file mode 100644
+index 0000000..640085f
+--- /dev/null
++++ b/ml_collections/config_flags/overrides.py
+@@ -0,0 +1,497 @@
++# Copyright 2026 The ML Collections Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Computes the command-line overrides that turn one config into another."""
++
++from collections import abc as collections_abc
++import contextlib
++import dataclasses
++import keyword
++import math
++from typing import Any, List, Optional, Tuple
++
++from absl import flags
++from ml_collections import config_dict
++from ml_collections.config_flags import config_flags
++from ml_collections.config_flags import config_path
++from ml_collections.config_flags import tuple_parser
++
++_MISSING = object()
++
++
++@dataclasses.dataclass
++class _Slot:
++  path: Tuple[Any, ...]
++  reference: Optional[config_dict.FieldReference] = None
++  text: Optional[str] = None
++  holds: List[config_dict.FieldReference] = dataclasses.field(
++      default_factory=list
++  )
++
++
++def get_overrides(
++    config_flag: flags.Flag | flags.FlagHolder, target: Any = None
++) -> List[str]:
++  """Returns the overrides that make a parsed config flag produce `target`.
++
++  Args:
++    config_flag: The flag instance obtained from FLAGS, e.g. FLAGS['config'],
++      or the FlagHolder returned by one of the DEFINE_config_* functions.
++    target: The config to reproduce, by default the current value of the flag.
++
++  Returns:
++    Command-line arguments that, given to the program instead of the overrides
++    it was run with, make the flag produce `target`.
++  """
++  config_flag = config_flags._resolve_flag(config_flag)  # pylint: disable=protected-access
++  if not config_flags.is_config_flag(config_flag):
++    raise TypeError('expect a config flag, found {}'.format(type(config_flag)))
++  if target is None:
++    target = config_flag.value
++  return compute_overrides(
++      config_flag.loaded_config,
++      target,
++      name=config_flag.name,
++      override_mode=config_flag.override_mode,
++  )
++
++
++def compute_overrides(
++    base: Any,
++    target: Any,
++    name: str = 'config',
++    override_mode: Optional[config_flags.OverrideMode] = None,
++) -> List[str]:
++  """Returns the overrides that make a config flag produce `target`.
++
++  Args:
++    base: The config the flag is defined with, a `ConfigDict` or a dataclass.
++    target: The config the overrides should produce.
++    name: The name of the config flag.
++    override_mode: The `OverrideMode` the flag is defined with.
++
++  Returns:
++    Command-line arguments of the form `--<name>.<path>=<value>`.
++
++  Raises:
++    ValueError: If no list of overrides turns `base` into `target`.
++  """
++  mode = override_mode or config_flags.OverrideMode.NEVER
++  if not (isinstance(base, config_dict.ConfigDict) or _is_instance(base)):
++    raise TypeError(
++        f'Expected a ConfigDict or a dataclass, found {type(base).__name__}.'
++    )
++  if type(target) is not type(base):
++    raise ValueError(
++        f'The target of a {type(base).__name__} must be a '
++        f'{type(base).__name__}, not a {type(target).__name__}.'
++    )
++  if isinstance(base, config_dict.ConfigDict):
++    removed = [key for key in base.keys() if key not in target]
++    added = [key for key in target.keys() if key not in base]
++    if removed:
++      raise ValueError(f'Overrides cannot remove the fields {removed}.')
++    if added and mode == config_flags.OverrideMode.NEVER:
++      raise ValueError(f'Overrides cannot add the fields {added}.')
++  slots = []
++  _collect(base, target, (), slots, mode, {})
++
++  config = config_flags._copy_config(base)  # pylint: disable=protected-access
++  overrides = []
++  for slot in _order(slots):
++    current = _lookup(config, slot.path)
++    wanted = None
++    if slot.text is None:
++      wanted = _lookup(target, slot.path)
++      if _same(current, wanted):
++        continue
++    elif (slot.text == 'none') == (current is None):
++      continue
++    field_path = _format_path(slot.path)
++    try:
++      text = _apply(config, field_path, slot.text, wanted, mode)
++    except (
++        AttributeError,
++        KeyError,
++        TypeError,
++        ValueError,
++        config_dict.MutabilityError,
++        config_dict.RequiredValueError,
++    ) as e:
++      raise ValueError(f'No override can set {field_path}: {e}') from None
++    if slot.text is None and not _same(_lookup(config, slot.path), wanted):
++      raise ValueError(f'No override can set {field_path} to {wanted!r}.')
++    overrides.append(f'--{name}.{field_path}={text}')
++
++  if not _same(config, target):
++    raise ValueError(
++        'The target cannot be reached with overrides: fields that share a '
++        'reference or a nested config are given different values, or a '
++        'value changes when the field stores it.'
++    )
++  return overrides
++
++
++def _apply(config, field_path, text, wanted, mode):
++  """Applies an override of `field_path` to `config` and returns its text."""
++  extensible = mode != config_flags.OverrideMode.NEVER
++  field_type = config_path.get_type(
++      field_path, config, default_type=object if extensible else None
++  )
++  parser = config_flags._get_field_parser(  # pylint: disable=protected-access
++      field_path, field_type, config, mode
++  )
++  if parser is None:
++    raise ValueError(f'no override parser handles {field_type}')
++  if text is None:
++    serializer = config_flags._get_field_serializer(field_type)  # pylint: disable=protected-access
++    if mode != config_flags.OverrideMode.ALWAYS and _is_registered(field_type):
++      text = serializer.serialize(wanted)
++    else:
++      text = _render(parser, serializer, wanted)
++  value = parser.parse(text)
++  with _type_context(config, mode):
++    config_path.set_value(
++        field_path, config, value, accept_new_attributes=extensible
++    )
++  return text
++
++
++def _items(node):
++  """Yields the key, stored value, value and parsed type of each field."""
++  if isinstance(node, config_dict.ConfigDict):
++    for key, stored in node.items(preserve_field_references=True):
++      if isinstance(stored, config_dict.FieldReference):
++        yield key, stored, _get(node, key), stored.get_type()
++      else:
++        yield key, stored, stored, type(stored)
++  elif _is_instance(node):
++    for field in dataclasses.fields(node):
++      value = getattr(node, field.name)
++      yield field.name, value, value, _declared_type(field)
++  elif isinstance(node, collections_abc.Mapping):
++    for key, value in node.items():
++      yield key, value, value, type(value)
++  else:
++    for index, value in enumerate(node):
++      yield index, value, value, type(value)
++
++
++def _declared_type(field):
++  """Returns the type of a dataclass field the way the flag reads it."""
++  try:
++    return config_path.normalize_type(field.type)
++  except TypeError:
++    return field.type
++
++
++def _same_shape(value, wanted, extensible):
++  """Returns whether `wanted` can be reached by overriding inside `value`."""
++  if type(wanted) is not type(value):
++    return False
++  if isinstance(value, config_dict.ConfigDict):
++    keys, wanted_keys = _tagged_keys(value), _tagged_keys(wanted)
++    return keys == wanted_keys or (extensible and keys < wanted_keys)
++  if _is_instance(value):
++    return True
++  if isinstance(value, collections_abc.MutableMapping):
++    return _tagged_keys(value) == _tagged_keys(wanted)
++  if isinstance(value, collections_abc.MutableSequence):
++    return len(value) == len(wanted)
++  return False
++
++
++def _collect(base, target, path, slots, mode, seen):
++  """Appends a slot for every field that an override may have to set."""
++  if id(base) in seen:
++    return
++  seen[id(base)] = base
++  extensible = mode != config_flags.OverrideMode.NEVER
++  literal = mode == config_flags.OverrideMode.ALWAYS
++  for key, stored, value, field_type in _items(base):
++    field = path + (key,)
++    wanted = _lookup(target, (key,))
++    reference = None
++    if isinstance(stored, config_dict.FieldReference):
++      reference = stored
++    whole = not literal and _is_registered(field_type)
++    walk = not whole and _keeps_writes(reference)
++    start = len(slots)
++    if (
++        walk
++        and _same_shape(value, wanted, extensible)
++        and _addresses(base, key)
++        and _entries_addressable(value)
++    ):
++      _collect(value, wanted, field, slots, mode, seen)
++    elif walk and not literal and value is None and _is_instance(wanted):
++      slots.append(_Slot(field, text='build'))
++      try:
++        built = type(wanted)()
++      except TypeError as e:
++        raise ValueError(f'Cannot build {_format_path(field)}: {e}') from None
++      _collect(built, wanted, field, slots, mode, seen)
++    elif walk and not literal and _is_instance(value) and wanted is None:
++      slots.append(_Slot(field, text='none'))
++    else:
++      slots.append(_Slot(field, reference=reference))
++      continue
++    if reference is not None:
++      for slot in slots[start:]:
++        slot.holds.append(reference)
++  if isinstance(base, config_dict.ConfigDict):
++    slots.extend(
++        _Slot(path + (key,)) for key in target.keys() if key not in base
++    )
++
++
++def _is_instance(value):
++  return dataclasses.is_dataclass(value) and not isinstance(value, type)
++
++
++def _addresses(node, key):
++  """Returns whether an override path step `key` from `node` reaches its entry."""
++  if _is_instance(node) or not (isinstance(key, str) and hasattr(node, key)):
++    return True
++  return getattr(node, key) is _get(node, key)
++
++
++def _entries_addressable(node):
++  """Returns whether every entry of a plain mapping can end an override path."""
++  if isinstance(node, config_dict.ConfigDict) or not isinstance(
++      node, collections_abc.Mapping
++  ):
++    return True
++  return all(_addresses(node, key) for key in node)
++
++
++def _keeps_writes(reference):
++  """Returns whether a write inside the value of `reference` is kept."""
++  # pylint: disable=protected-access
++  return reference is None or (
++      not reference._ops
++      and not isinstance(reference._value, config_dict.FieldReference)
++  )
++
++
++def _is_registered(field_type):
++  """Returns whether `field_type` has a parser registered for its overrides."""
++  registered = config_flags._FIELD_TYPE_TO_SERIALIZER  # pylint: disable=protected-access
++  return (
++      field_type in registered
++      or config_path.get_origin(field_type) in registered
++  )
++
++
++def _followed(reference, holders):
++  """Returns the field references that `reference` takes its value from."""
++  found = []
++  seen = set()
++  pending = _read_references(reference)
++  while pending:
++    source = pending.pop()
++    if id(source) in seen:
++      continue
++    seen.add(id(source))
++    if id(source) in holders:
++      found.append(source)
++    else:
++      pending.extend(_read_references(source))
++  return found
++
++
++def _read_references(reference):
++  """Returns the references `reference` reads directly."""
++  # pylint: disable=protected-access
++  read = []
++  if isinstance(reference._value, config_dict.FieldReference):
++    read.append(reference._value)
++  for op in reference._ops:
++    read.extend(
++        arg for arg in op.args if isinstance(arg, config_dict.FieldReference)
++    )
++  return read
++
++
++def _order(slots):
++  """Orders slots by position, each follower right after its last source."""
++  holders = {}
++  for index, slot in enumerate(slots):
++    for reference in slot.holds + [slot.reference]:
++      if reference is None:
++        continue
++      holders.setdefault(id(reference), []).append(index)
++  followers = [set() for _ in slots]
++  waiting = [0] * len(slots)
++  for index, slot in enumerate(slots):
++    if slot.reference is None:
++      continue
++    for source in _followed(slot.reference, holders):
++      for source_index in holders[id(source)]:
++        if index not in followers[source_index]:
++          followers[source_index].add(index)
++          waiting[index] += 1
++  ordered = []
++  for root in [index for index, count in enumerate(waiting) if not count]:
++    pending = [root]
++    while pending:
++      index = pending.pop()
++      ordered.append(slots[index])
++      ready = []
++      for follower in sorted(followers[index]):
++        waiting[follower] -= 1
++        if not waiting[follower]:
++          ready.append(follower)
++      pending.extend(reversed(ready))
++  return ordered
++
++
++def _lookup(config, path):
++  value = config
++  for key in path:
++    if _is_instance(value):
++      value = getattr(value, key)
++    elif isinstance(value, collections_abc.Sequence) or key in value:
++      value = _get(value, key)
++    else:
++      return _MISSING
++  return value
++
++
++def _get(node, key):
++  """Returns `node[key]`, or None for a required field that is not set yet."""
++  try:
++    return node[key]
++  except config_dict.RequiredValueError:
++    return None
++
++
++def _same(value, wanted, pairs=None):
++  """Returns whether two config values are equal, types included.
++
++  A pair of values met again while it is still being compared counts as equal,
++  so configs that contain themselves are compared without recursing forever.
++  """
++  if type(wanted) is not type(value):
++    return False
++  if pairs is None:
++    pairs = set()
++  if (id(value), id(wanted)) in pairs:
++    return True
++  pairs.add((id(value), id(wanted)))
++  if isinstance(value, config_dict.ConfigDict):
++    return _tagged_keys(value) == _tagged_keys(wanted) and all(
++        _same(_get(value, key), _get(wanted, key), pairs)
++        for key in value.keys()
++    )
++  if isinstance(value, collections_abc.Mapping):
++    return _tagged_keys(value) == _tagged_keys(wanted) and all(
++        _same(value[key], wanted[key], pairs) for key in value
++    )
++  if isinstance(value, collections_abc.Set):
++    return set(map(_tagged, value)) == set(map(_tagged, wanted))
++  if isinstance(value, (tuple, collections_abc.MutableSequence)):
++    return len(value) == len(wanted) and all(
++        _same(item, wanted_item, pairs)
++        for item, wanted_item in zip(value, wanted)
++    )
++  if _is_instance(value):
++    return all(
++        _same(getattr(value, field.name), getattr(wanted, field.name), pairs)
++        for field in dataclasses.fields(value)
++    )
++  if isinstance(value, float) and math.isnan(value):
++    return math.isnan(wanted)
++  return value == wanted
++
++
++def _tagged(value):
++  """Returns a hashable form of `value` that also tells equal types apart."""
++  if isinstance(value, tuple):
++    return tuple, tuple(map(_tagged, value))
++  if isinstance(value, frozenset):
++    return frozenset, frozenset(map(_tagged, value))
++  return type(value), value
++
++
++def _tagged_keys(mapping):
++  return set(map(_tagged, mapping.keys()))
++
++
++def _is_attribute(key):
++  return (
++      isinstance(key, str) and key.isidentifier() and not keyword.iskeyword(key)
++  )
++
++
++def _format_path(path):
++  """Writes a field path the way `config_path.split` reads it."""
++  head, *rest = path
++  if not _is_attribute(head):
++    raise ValueError(f'No override can name the top-level field {head!r}.')
++  text = head + ''.join(
++      f'.{key}' if _is_attribute(key) else f'[{_literal(key)}]' for key in rest
++  )
++  try:
++    read = config_path.split(text)
++  except (SyntaxError, TypeError, ValueError):
++    read = None
++  if read is None or list(map(_tagged, read)) != list(map(_tagged, path)):
++    raise ValueError(f'No override can name the field {text}.')
++  return text
++
++
++def _literal(key):
++  """Writes `key` as a literal with no `=`, which would end the flag name."""
++  return repr(key).replace('=', '\\x3d')
++
++
++def _render(parser, serializer, value):
++  """Writes `value` as the text `parser` reads back into it."""
++  if isinstance(parser, flags.BooleanParser):
++    return 'true' if value else 'false'
++  if isinstance(parser, flags.EnumClassParser):
++    if not isinstance(value, parser.enum_class):
++      raise ValueError(f'{value!r} is not a member of {parser.enum_class}')
++    return value.name
++  if type(parser) is flags.ArgumentParser:  # pylint: disable=unidiomatic-typecheck
++    if not isinstance(value, str):
++      raise ValueError(f'A text field cannot hold {value!r}.')
++    return value
++  if isinstance(
++      parser,
++      (
++          flags.IntegerParser,
++          flags.FloatParser,
++          tuple_parser.TupleParser,
++          config_flags._LiteralParser,  # pylint: disable=protected-access
++          config_flags._ConfigDictParser,  # pylint: disable=protected-access
++      ),
++  ):
++    if isinstance(value, config_dict.ConfigDict):
++      value = value.to_dict()
++    return repr(value)
++  return serializer.serialize(value)
++
++
++def _type_context(config, mode):
++  """Returns the context the flag sets a field of `config` in."""
++  if mode != config_flags.OverrideMode.ALWAYS:
++    return contextlib.nullcontext()
++  if not isinstance(config, config_dict.ConfigDict):
++    raise ValueError(
++        f'a {type(config).__name__} flag cannot take overrides in '
++        'OverrideMode.ALWAYS'
++    )
++  return config.ignore_type()

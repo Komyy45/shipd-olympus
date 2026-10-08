@@ -1,0 +1,852 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..01e65ba
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,132 @@
++#!/usr/bin/env bash
++set -uo pipefail
++export PATH="/root/.cargo/bin:$PATH"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++run_and_produce_junit() {
++    local output_path="$1"; shift
++    local test_output exit_code=0
++    test_output=$("$@" 2>&1) || exit_code=$?
++    echo "$test_output"
++    local passed=0 failed=0 testcases=""
++    while IFS= read -r line; do
++        if [[ "$line" =~ ^test\ (.+)\ \.\.\.\ ok ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\" />"$'\n'
++            ((passed++)) || true
++        elif [[ "$line" =~ ^test\ (.+)\ \.\.\.\ FAILED ]]; then
++            testcases+="    <testcase name=\"${BASH_REMATCH[1]}\" classname=\"cargo-test\"><failure message=\"test failed\"/></testcase>"$'\n'
++            ((failed++)) || true
++        fi
++    done <<< "$test_output"
++
++    if [ -n "$output_path" ]; then
++        mkdir -p "$(dirname "$output_path")"
++        cat > "$output_path" <<XMLEOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++  <testsuite name="cargo-test" tests="$((passed + failed))" failures="${failed}" errors="0">
++${testcases}  </testsuite>
++</testsuites>
++XMLEOF
++    fi
++    return $exit_code
++}
++
++emit_synthetic_failures() {
++    local output_path="$1"
++    if [ -z "$output_path" ]; then
++        return 0
++    fi
++    python3 -c '
++import sys
++tests = [
++  "sum_over_divisors_resolves_target_property",
++  "min_max_sum_same_fold_resolve_uniformly",
++  "min_and_max_over_divisors_exact",
++  "sum_over_branching_multiple_edge_exact",
++  "empty_fold_divergent_defaults_sum_zero_min_max_null",
++  "nonexistent_optional_fold_all_aggregates_null",
++  "post_filter_on_sum_keeps_row_when_satisfied",
++  "post_filter_on_sum_drops_row_when_unsatisfied",
++  "post_filter_on_sum_boundary_strictly_greater",
++  "aggregate_tag_imports_real_scalar_into_sibling_filter",
++  "aggregate_tag_filter_drops_when_unsatisfied",
++  "count_still_works_alongside_value_aggregate_on_sibling_fold",
++  "sum_missing_target_is_rejected",
++  "min_missing_target_is_rejected",
++  "max_missing_target_is_rejected",
++  "average_missing_target_is_rejected",
++  "target_naming_absent_property_is_rejected",
++  "target_naming_non_numeric_property_is_rejected",
++  "target_naming_list_property_is_rejected",
++  "unknown_transform_op_is_rejected",
++  "median_over_odd_count_is_middle_value_as_float",
++  "median_over_even_count_is_mean_of_two_middles",
++  "median_empty_fold_and_nonexistent_optional_are_null",
++  "median_missing_target_is_rejected",
++  "product_over_divisors_exact",
++  "average_over_divisors_is_float",
++  "empty_fold_product_is_one_average_is_null",
++  "nonexistent_optional_product_and_average_are_null",
++  "product_missing_target_is_rejected",
++  "average_post_filter_on_aggregate",
++  "sum_min_max_product_over_negative_value_fold",
++  "average_over_negative_value_fold_is_signed_float",
++  "median_over_negative_value_fold_is_signed_float",
++  "bag_sum_skips_null_over_signed_values",
++  "bag_min_and_max_over_signed_values",
++  "bag_product_over_signed_values",
++  "bag_average_divides_by_non_null_count",
++  "bag_median_sorts_unsorted_input",
++  "range_over_signed_fold_is_max_minus_min",
++  "distinct_count_dedups_and_skips_null",
++  "mode_returns_most_frequent_value",
++  "mode_breaks_frequency_tie_by_smallest_value",
++  "variance_is_population_not_sample",
++  "stddev_is_sqrt_of_population_variance",
++  "first_returns_first_non_null_in_emission_order",
++  "last_returns_last_non_null_in_emission_order",
++  "count_non_null_excludes_null_valued_elements",
++  "midrange_is_float_mean_of_extremes",
++  "sample_variance_divides_by_n_minus_one",
++  "sample_variance_of_single_element_is_null",
++  "float_target_is_rejected",
++  "empty_fold_defaults_for_new_operators",
++  "variance_and_stddev_skip_null_values",
++]
++with open(sys.argv[1], "w") as f:
++    f.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites>\n")
++    f.write(f"  <testsuite name=\"cargo-test\" tests=\"{len(tests)}\" failures=\"{len(tests)}\" errors=\"0\">\n")
++    for t in tests:
++        f.write(f"    <testcase classname=\"cargo-test\" name=\"{t}\"><failure message=\"solution not applied\"/></testcase>\n")
++    f.write("  </testsuite>\n</testsuites>\n")
++' "$output_path"
++}
++
++case "$MODE" in
++  base)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --features __private --lib
++    ;;
++  new)
++    run_and_produce_junit "$OUTPUT_PATH" cargo test -p trustfall_core --features __private --test numeric_reduction_directives_9f3a2c
++    ec=$?
++    if [ -n "$OUTPUT_PATH" ] && { [ ! -f "$OUTPUT_PATH" ] || ! grep -q '<testcase' "$OUTPUT_PATH"; }; then
++        emit_synthetic_failures "$OUTPUT_PATH"
++        ec=1
++    fi
++    exit $ec
++    ;;
++esac
+diff --git a/trustfall_core/tests/numeric_reduction_directives_9f3a2c.rs b/trustfall_core/tests/numeric_reduction_directives_9f3a2c.rs
+new file mode 100644
+index 0000000..20ef6c6
+--- /dev/null
++++ b/trustfall_core/tests/numeric_reduction_directives_9f3a2c.rs
+@@ -0,0 +1,708 @@
++use std::{collections::BTreeMap, sync::Arc};
++
++use trustfall_core::{
++    frontend::{error::FrontendError, parse},
++    graphql_query::error::ParseError,
++    interpreter::{
++        execution::interpret_ir,
++        helpers::{resolve_coercion_with, resolve_neighbors_with, resolve_property_with},
++        Adapter, AsVertex, ContextIterator, ContextOutcomeIterator, ResolveEdgeInfo, ResolveInfo,
++        VertexIterator,
++    },
++    ir::{EdgeParameters, FieldValue},
++    numbers_interpreter::NumbersAdapter,
++    schema::Schema,
++};
++
++const BAG_SCHEMA: &str = r#"
++schema { query: RootSchemaQuery }
++directive @filter(op: String!, value: [String!]) repeatable on FIELD | INLINE_FRAGMENT
++directive @tag(name: String) on FIELD
++directive @output(name: String) on FIELD
++directive @optional on FIELD
++directive @recurse(depth: Int!) on FIELD
++directive @fold on FIELD
++directive @transform(op: String!, target: String) on FIELD
++
++type RootSchemaQuery {
++    Bag: Bag!
++    Pair: Bag!
++    Single: Bag!
++    NullPair: Bag!
++}
++
++type Bag {
++    item: [Item!]!
++}
++
++type Item {
++    value: Int
++    fval: Float
++}
++"#;
++
++const BAG_ITEMS: [Option<i64>; 6] = [Some(3), Some(-1), None, Some(5), Some(-1), Some(2)];
++const PAIR_ITEMS: [Option<i64>; 2] = [Some(1), Some(5)];
++const SINGLE_ITEMS: [Option<i64>; 1] = [Some(7)];
++const NULL_PAIR_ITEMS: [Option<i64>; 3] = [Some(1), None, Some(5)];
++
++#[derive(Debug, Clone)]
++enum BagVertex {
++    Bag(u8),
++    Item(Option<i64>),
++}
++
++struct BagAdapter;
++
++impl<'a> Adapter<'a> for BagAdapter {
++    type Vertex = BagVertex;
++
++    fn resolve_starting_vertices(
++        &self,
++        edge_name: &Arc<str>,
++        _parameters: &EdgeParameters,
++        _resolve_info: &ResolveInfo,
++    ) -> VertexIterator<'a, Self::Vertex> {
++        match edge_name.as_ref() {
++            "Bag" => Box::new(std::iter::once(BagVertex::Bag(0))),
++            "Pair" => Box::new(std::iter::once(BagVertex::Bag(1))),
++            "Single" => Box::new(std::iter::once(BagVertex::Bag(2))),
++            "NullPair" => Box::new(std::iter::once(BagVertex::Bag(3))),
++            _ => unreachable!("{edge_name}"),
++        }
++    }
++
++    fn resolve_property<V: AsVertex<Self::Vertex> + 'a>(
++        &self,
++        contexts: ContextIterator<'a, V>,
++        type_name: &Arc<str>,
++        property_name: &Arc<str>,
++        _resolve_info: &ResolveInfo,
++    ) -> ContextOutcomeIterator<'a, V, FieldValue> {
++        match property_name.as_ref() {
++            "__typename" => {
++                let type_name = type_name.clone();
++                resolve_property_with(contexts, move |_| type_name.as_ref().into())
++            }
++            "value" => resolve_property_with(contexts, |vertex| match vertex {
++                BagVertex::Item(Some(n)) => FieldValue::Int64(*n),
++                _ => FieldValue::Null,
++            }),
++            "fval" => resolve_property_with(contexts, |vertex| match vertex {
++                BagVertex::Item(Some(n)) => FieldValue::Float64(*n as f64),
++                _ => FieldValue::Null,
++            }),
++            _ => unreachable!("{property_name}"),
++        }
++    }
++
++    fn resolve_neighbors<V: AsVertex<Self::Vertex> + 'a>(
++        &self,
++        contexts: ContextIterator<'a, V>,
++        _type_name: &Arc<str>,
++        edge_name: &Arc<str>,
++        _parameters: &EdgeParameters,
++        _resolve_info: &ResolveEdgeInfo,
++    ) -> ContextOutcomeIterator<'a, V, VertexIterator<'a, Self::Vertex>> {
++        match edge_name.as_ref() {
++            "item" => resolve_neighbors_with(contexts, |vertex| match vertex {
++                BagVertex::Bag(1) => Box::new(PAIR_ITEMS.iter().copied().map(BagVertex::Item)),
++                BagVertex::Bag(2) => Box::new(SINGLE_ITEMS.iter().copied().map(BagVertex::Item)),
++                BagVertex::Bag(3) => Box::new(NULL_PAIR_ITEMS.iter().copied().map(BagVertex::Item)),
++                _ => Box::new(BAG_ITEMS.iter().copied().map(BagVertex::Item)),
++            }),
++            _ => unreachable!("{edge_name}"),
++        }
++    }
++
++    fn resolve_coercion<V: AsVertex<Self::Vertex> + 'a>(
++        &self,
++        contexts: ContextIterator<'a, V>,
++        _type_name: &Arc<str>,
++        _coerce_to_type: &Arc<str>,
++        _resolve_info: &ResolveInfo,
++    ) -> ContextOutcomeIterator<'a, V, bool> {
++        resolve_coercion_with(contexts, |_| false)
++    }
++}
++
++fn run_bag(query: &str) -> Vec<BTreeMap<Arc<str>, FieldValue>> {
++    let schema = Schema::parse(BAG_SCHEMA).expect("bag schema should parse");
++    let indexed = parse(&schema, query).expect("query should parse");
++    interpret_ir(Arc::new(BagAdapter), indexed, Arc::new(BTreeMap::new()))
++        .expect("execution succeeds")
++        .collect()
++}
++
++fn schema() -> Schema {
++    NumbersAdapter::new().schema().clone()
++}
++
++fn run(query: &str) -> Vec<BTreeMap<Arc<str>, FieldValue>> {
++    let schema = schema();
++    let indexed = parse(&schema, query).expect("query should parse");
++    let adapter = Arc::new(NumbersAdapter::new());
++    interpret_ir(adapter, indexed, Arc::new(BTreeMap::new())).expect("execution succeeds").collect()
++}
++
++fn run_with(
++    query: &str,
++    variables: BTreeMap<Arc<str>, FieldValue>,
++) -> Vec<BTreeMap<Arc<str>, FieldValue>> {
++    let schema = schema();
++    let indexed = parse(&schema, query).expect("query should parse");
++    let adapter = Arc::new(NumbersAdapter::new());
++    interpret_ir(adapter, indexed, Arc::new(variables)).expect("execution succeeds").collect()
++}
++
++fn parse_err(query: &str) -> FrontendError {
++    parse(&schema(), query).expect_err("query should be rejected")
++}
++
++fn reject_not_unrecognized_arg(query: &str) {
++    let error = parse_err(query);
++    assert!(
++        !matches!(error, FrontendError::ParseError(ParseError::UnrecognizedDirectiveArgument(..))),
++        "expected a semantic rejection of the target, not an unrecognized-argument error: {error:?}"
++    );
++}
++
++fn reject_not_unsupported_op(query: &str) {
++    let error = parse_err(query);
++    assert!(
++        !matches!(error, FrontendError::ParseError(ParseError::UnsupportedTransformOperator(..))),
++        "expected a missing-target rejection, not an unsupported-operator error: {error:?}"
++    );
++}
++
++fn reject_bag_not_unrecognized_arg(query: &str) {
++    let schema = Schema::parse(BAG_SCHEMA).expect("bag schema should parse");
++    match parse(&schema, query) {
++        Ok(_) => panic!("expected query to be rejected but it was accepted: {query}"),
++        Err(error) => assert!(
++            !matches!(error, FrontendError::ParseError(ParseError::UnrecognizedDirectiveArgument(..))),
++            "expected a semantic rejection of the target, not an unrecognized-argument error: {error:?}"
++        ),
++    }
++}
++
++fn only(rows: Vec<BTreeMap<Arc<str>, FieldValue>>) -> BTreeMap<Arc<str>, FieldValue> {
++    assert_eq!(rows.len(), 1, "expected exactly one row, got {}", rows.len());
++    rows.into_iter().next().unwrap()
++}
++
++#[test]
++fn sum_over_divisors_resolves_target_property() {
++    let row = only(run(
++        r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum", target: "value") @output(name: "s") } } }"#,
++    ));
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(16));
++}
++
++#[test]
++fn min_max_sum_same_fold_resolve_uniformly() {
++    let row = only(run(
++        r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum", target: "value") @output(name: "s") predecessor @fold @transform(op: "min", target: "value") @output(name: "mn") successor @fold @transform(op: "max", target: "value") @output(name: "mx") } } }"#,
++    ));
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(16));
++    assert_eq!(row.get("mn").unwrap().as_i64(), Some(11));
++    assert_eq!(row.get("mx").unwrap().as_i64(), Some(13));
++}
++
++#[test]
++fn min_and_max_over_divisors_exact() {
++    let row = only(run(
++        r#"{ Number(min: 30, max: 30) { ... on Composite { divisor @fold @transform(op: "min", target: "value") @output(name: "mn") } } }"#,
++    ));
++    assert_eq!(row.get("mn").unwrap().as_i64(), Some(1));
++    let row = only(run(
++        r#"{ Number(min: 30, max: 30) { ... on Composite { divisor @fold @transform(op: "max", target: "value") @output(name: "mx") } } }"#,
++    ));
++    assert_eq!(row.get("mx").unwrap().as_i64(), Some(15));
++}
++
++#[test]
++fn sum_over_branching_multiple_edge_exact() {
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { multiple(max: 5) @fold @transform(op: "sum", target: "value") @output(name: "s") } }"#,
++    ));
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(98));
++}
++
++#[test]
++fn empty_fold_divergent_defaults_sum_zero_min_max_null() {
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { value @output multiple(max: 1) @fold @transform(op: "sum", target: "value") @output(name: "s") } }"#,
++    ));
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(0));
++
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { value @output multiple(max: 1) @fold @transform(op: "min", target: "value") @output(name: "mn") } }"#,
++    ));
++    assert_eq!(row.get("mn").cloned().unwrap(), FieldValue::Null);
++
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { value @output multiple(max: 1) @fold @transform(op: "max", target: "value") @output(name: "mx") } }"#,
++    ));
++    assert_eq!(row.get("mx").cloned().unwrap(), FieldValue::Null);
++}
++
++#[test]
++fn nonexistent_optional_fold_all_aggregates_null() {
++    let row = only(run(
++        r#"{ Number(min: 0, max: 0) { value @output predecessor @optional { successor @fold @transform(op: "sum", target: "value") @output(name: "s") } } }"#,
++    ));
++    assert_eq!(row.get("s").cloned().unwrap(), FieldValue::Null);
++
++    let row = only(run(
++        r#"{ Number(min: 0, max: 0) { value @output predecessor @optional { successor @fold @transform(op: "min", target: "value") @output(name: "mn") } } }"#,
++    ));
++    assert_eq!(row.get("mn").cloned().unwrap(), FieldValue::Null);
++
++    let row = only(run(
++        r#"{ Number(min: 0, max: 0) { value @output predecessor @optional { successor @fold @transform(op: "max", target: "value") @output(name: "mx") } } }"#,
++    ));
++    assert_eq!(row.get("mx").cloned().unwrap(), FieldValue::Null);
++}
++
++#[test]
++fn post_filter_on_sum_keeps_row_when_satisfied() {
++    let mut vars = BTreeMap::new();
++    vars.insert(Arc::from("forty"), FieldValue::Int64(40));
++    let rows = run_with(
++        r#"{ Number(min: 30, max: 30) { ... on Composite { value @output divisor @fold @transform(op: "sum", target: "value") @filter(op: ">", value: ["$forty"]) @output(name: "s") } } }"#,
++        vars,
++    );
++    let row = only(rows);
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(42));
++}
++
++#[test]
++fn post_filter_on_sum_drops_row_when_unsatisfied() {
++    let mut vars = BTreeMap::new();
++    vars.insert(Arc::from("fifty"), FieldValue::Int64(50));
++    let rows = run_with(
++        r#"{ Number(min: 30, max: 30) { ... on Composite { value @output divisor @fold @transform(op: "sum", target: "value") @filter(op: ">", value: ["$fifty"]) @output(name: "s") } } }"#,
++        vars,
++    );
++    assert_eq!(rows.len(), 0);
++}
++
++#[test]
++fn post_filter_on_sum_boundary_strictly_greater() {
++    let mut vars = BTreeMap::new();
++    vars.insert(Arc::from("n"), FieldValue::Int64(42));
++    let rows = run_with(
++        r#"{ Number(min: 30, max: 30) { ... on Composite { divisor @fold @transform(op: "sum", target: "value") @filter(op: ">", value: ["$n"]) @output(name: "s") } } }"#,
++        vars,
++    );
++    assert_eq!(rows.len(), 0);
++    let mut vars = BTreeMap::new();
++    vars.insert(Arc::from("n"), FieldValue::Int64(42));
++    let rows = run_with(
++        r#"{ Number(min: 30, max: 30) { ... on Composite { divisor @fold @transform(op: "sum", target: "value") @filter(op: ">=", value: ["$n"]) @output(name: "s") } } }"#,
++        vars,
++    );
++    assert_eq!(only(rows).get("s").unwrap().as_i64(), Some(42));
++}
++
++#[test]
++fn aggregate_tag_imports_real_scalar_into_sibling_filter() {
++    let row = only(run(
++        r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum", target: "value") @tag(name: "dsum") @output(name: "s") successor { sv: value @output @filter(op: "<", value: ["%dsum"]) } } } }"#,
++    ));
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(16));
++    assert_eq!(row.get("sv").unwrap().as_i64(), Some(13));
++}
++
++#[test]
++fn aggregate_tag_filter_drops_when_unsatisfied() {
++    let rows = run(
++        r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum", target: "value") @tag(name: "dsum") successor { sv: value @output @filter(op: ">", value: ["%dsum"]) } } } }"#,
++    );
++    assert_eq!(rows.len(), 0);
++}
++
++#[test]
++fn count_still_works_alongside_value_aggregate_on_sibling_fold() {
++    let row = only(run(
++        r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "count") @output(name: "c") predecessor @fold @transform(op: "sum", target: "value") @output(name: "s") } } }"#,
++    ));
++    assert_eq!(row.get("c").unwrap().as_i64(), Some(5));
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(11));
++}
++
++#[test]
++fn sum_missing_target_is_rejected() {
++    reject_not_unsupported_op(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn min_missing_target_is_rejected() {
++    reject_not_unsupported_op(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "min") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn max_missing_target_is_rejected() {
++    reject_not_unsupported_op(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "max") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn average_missing_target_is_rejected() {
++    reject_not_unsupported_op(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "average") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn target_naming_absent_property_is_rejected() {
++    reject_not_unrecognized_arg(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum", target: "nonsuch") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn target_naming_non_numeric_property_is_rejected() {
++    reject_not_unrecognized_arg(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum", target: "name") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn target_naming_list_property_is_rejected() {
++    reject_not_unrecognized_arg(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "sum", target: "vowelsInName") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn unknown_transform_op_is_rejected() {
++    reject_not_unrecognized_arg(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "geomean", target: "value") @output(name: "s") } } }"#);
++}
++
++#[test]
++fn median_over_odd_count_is_middle_value_as_float() {
++    let row = only(run(
++        r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "median", target: "value") @output(name: "m") } } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Float64(3.0));
++
++    let row = only(run(
++        r#"{ Number(min: 6, max: 6) { ... on Composite { divisor @fold @transform(op: "median", target: "value") @output(name: "m") } } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Float64(2.0));
++}
++
++#[test]
++fn median_over_even_count_is_mean_of_two_middles() {
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { multiple(max: 5) @fold @transform(op: "median", target: "value") @output(name: "m") } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Float64(24.5));
++}
++
++#[test]
++fn median_empty_fold_and_nonexistent_optional_are_null() {
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { value @output multiple(max: 1) @fold @transform(op: "median", target: "value") @output(name: "m") } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Null);
++
++    let row = only(run(
++        r#"{ Number(min: 0, max: 0) { value @output predecessor @optional { successor @fold @transform(op: "median", target: "value") @output(name: "m") } } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Null);
++}
++
++#[test]
++fn median_missing_target_is_rejected() {
++    reject_not_unsupported_op(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "median") @output(name: "m") } } }"#);
++}
++
++#[test]
++fn product_over_divisors_exact() {
++    let row = only(run(
++        r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "product", target: "value") @output(name: "p") } } }"#,
++    ));
++    assert_eq!(row.get("p").unwrap().as_i64(), Some(144));
++}
++
++#[test]
++fn average_over_divisors_is_float() {
++    let row = only(run(
++        r#"{ Number(min: 6, max: 6) { ... on Composite { divisor @fold @transform(op: "average", target: "value") @output(name: "a") } } }"#,
++    ));
++    assert_eq!(row.get("a").cloned().unwrap(), FieldValue::Float64(2.0));
++
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { multiple(max: 5) @fold @transform(op: "average", target: "value") @output(name: "a") } }"#,
++    ));
++    assert_eq!(row.get("a").cloned().unwrap(), FieldValue::Float64(24.5));
++}
++
++#[test]
++fn empty_fold_product_is_one_average_is_null() {
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { value @output multiple(max: 1) @fold @transform(op: "product", target: "value") @output(name: "p") } }"#,
++    ));
++    assert_eq!(row.get("p").unwrap().as_i64(), Some(1));
++
++    let row = only(run(
++        r#"{ Number(min: 7, max: 7) { value @output multiple(max: 1) @fold @transform(op: "average", target: "value") @output(name: "a") } }"#,
++    ));
++    assert_eq!(row.get("a").cloned().unwrap(), FieldValue::Null);
++}
++
++#[test]
++fn nonexistent_optional_product_and_average_are_null() {
++    let row = only(run(
++        r#"{ Number(min: 0, max: 0) { value @output predecessor @optional { successor @fold @transform(op: "product", target: "value") @output(name: "p") } } }"#,
++    ));
++    assert_eq!(row.get("p").cloned().unwrap(), FieldValue::Null);
++
++    let row = only(run(
++        r#"{ Number(min: 0, max: 0) { value @output predecessor @optional { successor @fold @transform(op: "average", target: "value") @output(name: "a") } } }"#,
++    ));
++    assert_eq!(row.get("a").cloned().unwrap(), FieldValue::Null);
++}
++
++#[test]
++fn product_missing_target_is_rejected() {
++    reject_not_unsupported_op(r#"{ Number(min: 12, max: 12) { ... on Composite { divisor @fold @transform(op: "product") @output(name: "p") } } }"#);
++}
++
++#[test]
++fn average_post_filter_on_aggregate() {
++    let mut vars = BTreeMap::new();
++    vars.insert(Arc::from("two"), FieldValue::Float64(2.0));
++    let rows = run_with(
++        r#"{ Number(min: 6, max: 6) { ... on Composite { divisor @fold @transform(op: "average", target: "value") @filter(op: ">", value: ["$two"]) @output(name: "a") } } }"#,
++        vars,
++    );
++    assert_eq!(rows.len(), 0);
++    let mut vars = BTreeMap::new();
++    vars.insert(Arc::from("two"), FieldValue::Float64(2.0));
++    let rows = run_with(
++        r#"{ Number(min: 6, max: 6) { ... on Composite { divisor @fold @transform(op: "average", target: "value") @filter(op: ">=", value: ["$two"]) @output(name: "a") } } }"#,
++        vars,
++    );
++    assert_eq!(only(rows).get("a").cloned().unwrap(), FieldValue::Float64(2.0));
++}
++
++#[test]
++fn sum_min_max_product_over_negative_value_fold() {
++    let row = only(run(
++        r#"{ Number(min: -5, max: -5) { successor @fold @transform(op: "sum", target: "value") @output(name: "x") } }"#,
++    ));
++    assert_eq!(row.get("x").unwrap().as_i64(), Some(-4));
++
++    let row = only(run(
++        r#"{ Number(min: -5, max: -5) { successor @fold @transform(op: "min", target: "value") @output(name: "x") } }"#,
++    ));
++    assert_eq!(row.get("x").unwrap().as_i64(), Some(-4));
++
++    let row = only(run(
++        r#"{ Number(min: -5, max: -5) { successor @fold @transform(op: "max", target: "value") @output(name: "x") } }"#,
++    ));
++    assert_eq!(row.get("x").unwrap().as_i64(), Some(-4));
++
++    let row = only(run(
++        r#"{ Number(min: -5, max: -5) { successor @fold @transform(op: "product", target: "value") @output(name: "x") } }"#,
++    ));
++    assert_eq!(row.get("x").unwrap().as_i64(), Some(-4));
++}
++
++#[test]
++fn average_over_negative_value_fold_is_signed_float() {
++    let row = only(run(
++        r#"{ Number(min: -5, max: -5) { successor @fold @transform(op: "average", target: "value") @output(name: "x") } }"#,
++    ));
++    assert_eq!(row.get("x").cloned().unwrap(), FieldValue::Float64(-4.0));
++}
++
++#[test]
++fn median_over_negative_value_fold_is_signed_float() {
++    let row = only(run(
++        r#"{ Number(min: -5, max: -5) { successor @fold @transform(op: "median", target: "value") @output(name: "x") } }"#,
++    ));
++    assert_eq!(row.get("x").cloned().unwrap(), FieldValue::Float64(-4.0));
++}
++
++#[test]
++fn bag_sum_skips_null_over_signed_values() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "sum", target: "value") @output(name: "s") } }"#,
++    ));
++    assert_eq!(row.get("s").unwrap().as_i64(), Some(8));
++}
++
++#[test]
++fn bag_min_and_max_over_signed_values() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "min", target: "value") @output(name: "mn") } }"#,
++    ));
++    assert_eq!(row.get("mn").unwrap().as_i64(), Some(-1));
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "max", target: "value") @output(name: "mx") } }"#,
++    ));
++    assert_eq!(row.get("mx").unwrap().as_i64(), Some(5));
++}
++
++#[test]
++fn bag_product_over_signed_values() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "product", target: "value") @output(name: "p") } }"#,
++    ));
++    assert_eq!(row.get("p").unwrap().as_i64(), Some(30));
++}
++
++#[test]
++fn bag_average_divides_by_non_null_count() {
++    let row = only(run_bag(
++        r#"{ NullPair { item @fold @transform(op: "average", target: "value") @output(name: "a") } }"#,
++    ));
++    assert_eq!(row.get("a").cloned().unwrap(), FieldValue::Float64(3.0));
++}
++
++#[test]
++fn bag_median_sorts_unsorted_input() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "median", target: "value") @output(name: "m") } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Float64(2.0));
++}
++
++#[test]
++fn range_over_signed_fold_is_max_minus_min() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "range", target: "value") @output(name: "r") } }"#,
++    ));
++    assert_eq!(row.get("r").unwrap().as_i64(), Some(6));
++}
++
++#[test]
++fn distinct_count_dedups_and_skips_null() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "distinctCount", target: "value") @output(name: "d") } }"#,
++    ));
++    assert_eq!(row.get("d").unwrap().as_i64(), Some(4));
++}
++
++#[test]
++fn mode_returns_most_frequent_value() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "mode", target: "value") @output(name: "m") } }"#,
++    ));
++    assert_eq!(row.get("m").unwrap().as_i64(), Some(-1));
++}
++
++#[test]
++fn mode_breaks_frequency_tie_by_smallest_value() {
++    let row = only(run_bag(
++        r#"{ Pair { item @fold @transform(op: "mode", target: "value") @output(name: "m") } }"#,
++    ));
++    assert_eq!(row.get("m").unwrap().as_i64(), Some(1));
++}
++
++#[test]
++fn variance_is_population_not_sample() {
++    let row = only(run_bag(
++        r#"{ Pair { item @fold @transform(op: "variance", target: "value") @output(name: "v") } }"#,
++    ));
++    assert_eq!(row.get("v").cloned().unwrap(), FieldValue::Float64(4.0));
++}
++
++#[test]
++fn stddev_is_sqrt_of_population_variance() {
++    let row = only(run_bag(
++        r#"{ Pair { item @fold @transform(op: "stddev", target: "value") @output(name: "s") } }"#,
++    ));
++    assert_eq!(row.get("s").cloned().unwrap(), FieldValue::Float64(2.0));
++}
++
++#[test]
++fn first_returns_first_non_null_in_emission_order() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "first", target: "value") @output(name: "f") } }"#,
++    ));
++    assert_eq!(row.get("f").unwrap().as_i64(), Some(3));
++}
++
++#[test]
++fn last_returns_last_non_null_in_emission_order() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "last", target: "value") @output(name: "l") } }"#,
++    ));
++    assert_eq!(row.get("l").unwrap().as_i64(), Some(2));
++}
++
++#[test]
++fn count_non_null_excludes_null_valued_elements() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "countNonNull", target: "value") @output(name: "c") } }"#,
++    ));
++    assert_eq!(row.get("c").unwrap().as_i64(), Some(5));
++}
++
++#[test]
++fn midrange_is_float_mean_of_extremes() {
++    let row = only(run_bag(
++        r#"{ Bag { item @fold @transform(op: "midrange", target: "value") @output(name: "m") } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Float64(2.0));
++    let row = only(run_bag(
++        r#"{ Pair { item @fold @transform(op: "midrange", target: "value") @output(name: "m") } }"#,
++    ));
++    assert_eq!(row.get("m").cloned().unwrap(), FieldValue::Float64(3.0));
++}
++
++#[test]
++fn sample_variance_divides_by_n_minus_one() {
++    let row = only(run_bag(
++        r#"{ Pair { item @fold @transform(op: "sampleVariance", target: "value") @output(name: "v") } }"#,
++    ));
++    assert_eq!(row.get("v").cloned().unwrap(), FieldValue::Float64(8.0));
++}
++
++#[test]
++fn sample_variance_of_single_element_is_null() {
++    let row = only(run_bag(
++        r#"{ Single { item @fold @transform(op: "sampleVariance", target: "value") @output(name: "v") } }"#,
++    ));
++    assert_eq!(row.get("v").cloned().unwrap(), FieldValue::Null);
++}
++
++#[test]
++fn float_target_is_rejected() {
++    reject_bag_not_unrecognized_arg(
++        r#"{ Bag { item @fold @transform(op: "sum", target: "fval") @output(name: "s") } }"#,
++    );
++}
++
++#[test]
++fn empty_fold_defaults_for_new_operators() {
++    let val = |op: &str| {
++        let query = format!(
++            r#"{{ Number(min: 7, max: 7) {{ value @output multiple(max: 1) @fold @transform(op: "{op}", target: "value") @output(name: "o") }} }}"#
++        );
++        only(run(&query)).get("o").cloned().unwrap()
++    };
++    assert_eq!(val("distinctCount").as_i64(), Some(0));
++    assert_eq!(val("countNonNull").as_i64(), Some(0));
++    assert_eq!(val("first"), FieldValue::Null);
++    assert_eq!(val("last"), FieldValue::Null);
++    assert_eq!(val("range"), FieldValue::Null);
++    assert_eq!(val("mode"), FieldValue::Null);
++    assert_eq!(val("variance"), FieldValue::Null);
++    assert_eq!(val("stddev"), FieldValue::Null);
++    assert_eq!(val("sampleVariance"), FieldValue::Null);
++    assert_eq!(val("midrange"), FieldValue::Null);
++}
++
++#[test]
++fn variance_and_stddev_skip_null_values() {
++    let row = only(run_bag(
++        r#"{ NullPair { item @fold @transform(op: "variance", target: "value") @output(name: "v") } }"#,
++    ));
++    assert_eq!(row.get("v").cloned().unwrap(), FieldValue::Float64(4.0));
++    let row = only(run_bag(
++        r#"{ NullPair { item @fold @transform(op: "stddev", target: "value") @output(name: "s") } }"#,
++    ));
++    assert_eq!(row.get("s").cloned().unwrap(), FieldValue::Float64(2.0));
++    let row = only(run_bag(
++        r#"{ NullPair { item @fold @transform(op: "countNonNull", target: "value") @output(name: "c") } }"#,
++    ));
++    assert_eq!(row.get("c").unwrap().as_i64(), Some(2));
++}

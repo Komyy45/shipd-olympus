@@ -1,0 +1,5804 @@
+diff --git a/crates/parry2d-f64/tests/containment_0261bd.rs b/crates/parry2d-f64/tests/containment_0261bd.rs
+new file mode 100644
+index 0000000..41fbf10
+--- /dev/null
++++ b/crates/parry2d-f64/tests/containment_0261bd.rs
+@@ -0,0 +1,283 @@
++use parry2d_f64::math::{Pose, Real, Rot2, Vector};
++use parry2d_f64::query::{
++    containment, containment_clearance, contains_shape, fits_inside, fitting_translation,
++    Containment, DefaultQueryDispatcher, QueryDispatcher,
++};
++use parry2d_f64::shape::{
++    Ball, Compound, ConvexPolygon, Cuboid, HalfSpace, Polyline, PolylineFlags, SharedShape,
++};
++
++fn container() -> Cuboid {
++    Cuboid::new(Vector::new(3.0, 2.0))
++}
++
++fn square_ring(half: Real) -> Polyline {
++    let corners = Cuboid::new(Vector::new(half, half)).to_polyline();
++    let n = corners.len() as u32;
++    let mut ring = Polyline::new(corners, Some((0..n).map(|i| [i, (i + 1) % n]).collect()));
++    ring.set_flags(PolylineFlags::ORIENTED);
++    ring
++}
++
++fn at(translation: Vector) -> Pose {
++    Pose::from_translation(translation)
++}
++
++fn verdict(pose: &Pose) -> Containment {
++    containment(&Pose::IDENTITY, &container(), pose, &Ball::new(0.5)).unwrap()
++}
++
++fn assert_close(actual: Vector, expected: Vector) {
++    assert!(
++        (actual - expected).length() < 1.0e-3,
++        "expected {expected:?}, got {actual:?}"
++    );
++}
++
++fn assert_scalar(actual: Real, expected: Real) {
++    assert!(
++        (actual - expected).abs() < 1.0e-4,
++        "expected {expected}, got {actual}"
++    );
++}
++
++#[test]
++fn a_shape_well_within_the_container_is_inside() {
++    assert_eq!(verdict(&at(Vector::new(0.0, 0.0))), Containment::Inside);
++}
++
++#[test]
++fn a_shape_reaching_past_a_face_is_crossing() {
++    assert_eq!(verdict(&at(Vector::new(2.8, 0.0))), Containment::Crossing);
++}
++
++#[test]
++fn a_distant_shape_is_outside() {
++    assert_eq!(verdict(&at(Vector::new(9.0, 0.0))), Containment::Outside);
++}
++
++#[test]
++fn contains_shape_is_true_exactly_when_the_verdict_is_inside() {
++    for translation in [
++        Vector::new(0.0, 0.0),
++        Vector::new(2.8, 0.0),
++        Vector::new(9.0, 0.0),
++    ] {
++        let pose = at(translation);
++        let expected = verdict(&pose) == Containment::Inside;
++        assert_eq!(
++            contains_shape(&Pose::IDENTITY, &container(), &pose, &Ball::new(0.5)).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn clearance_is_the_distance_to_the_nearest_wall() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container(),
++            &at(Vector::new(0.0, 0.0)),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        1.5,
++    );
++}
++
++#[test]
++fn the_shortest_fitting_translation_is_exact_at_this_precision() {
++    let moved = fitting_translation(
++        &Pose::IDENTITY,
++        &container(),
++        &at(Vector::new(9.0, 0.0)),
++        &Ball::new(0.5),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(moved, Vector::new(-6.5, 0.0));
++}
++
++#[test]
++fn an_unsupported_container_is_still_rejected() {
++    assert!(containment(
++        &Pose::IDENTITY,
++        &Ball::new(5.0),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++#[test]
++fn the_dispatcher_and_a_chain_agree_with_the_free_function() {
++    let ball = Ball::new(0.5);
++    let chained = DefaultQueryDispatcher.chain(DefaultQueryDispatcher);
++
++    for translation in [
++        Vector::new(0.0, 0.0),
++        Vector::new(2.8, 0.0),
++        Vector::new(9.0, 0.0),
++    ] {
++        let pose = at(translation);
++        let expected = containment(&Pose::IDENTITY, &container(), &pose, &ball).unwrap();
++
++        assert_eq!(
++            DefaultQueryDispatcher
++                .containment(&pose, &container(), &ball)
++                .unwrap(),
++            expected
++        );
++        assert_eq!(
++            chained.containment(&pose, &container(), &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn a_compound_and_a_slanted_container_hold_up_at_this_precision() {
++    let compound = Compound::new(vec![
++        (at(Vector::new(-1.0, 0.0)), SharedShape::ball(0.3)),
++        (at(Vector::new(1.0, 0.0)), SharedShape::ball(0.3)),
++    ]);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &compound).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &compound).unwrap(),
++        1.7,
++    );
++
++    let slanted = HalfSpace::new(Vector::new(1.0, 1.0).normalize());
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &slanted,
++            &at(Vector::new(-1.0, -1.0)),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        (2.0 as Real).sqrt() - 0.5,
++    );
++}
++
++#[test]
++fn fitting_answers_hold_at_this_precision() {
++    let small = Ball::new(0.5);
++    let oversized = Ball::new(9.0);
++
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container(),
++        &at(Vector::new(9.0, 0.0)),
++        &small
++    )
++    .unwrap());
++    assert!(!fits_inside(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &oversized).unwrap());
++    assert!(
++        fitting_translation(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &oversized)
++            .unwrap()
++            .is_none()
++    );
++}
++
++#[test]
++fn fitting_outputs_follow_a_moved_and_turned_container() {
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0),
++        Rot2::from_angle(core::f64::consts::FRAC_PI_2),
++    );
++    let narrow = Cuboid::new(Vector::new(3.0, 1.0));
++    let ball = Ball::new(0.5);
++    let pose = at(Vector::new(5.0, 0.0));
++
++    assert_scalar(
++        containment_clearance(&placed, &narrow, &pose, &ball).unwrap(),
++        0.5,
++    );
++    assert!(fits_inside(&placed, &narrow, &pose, &ball).unwrap());
++}
++
++#[test]
++fn a_boundary_container_answers_containment_but_not_fitting() {
++    let ring = square_ring(3.0);
++    let ball = Ball::new(0.2);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &ring, &Pose::IDENTITY, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert!(fits_inside(&Pose::IDENTITY, &ring, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &ring, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &ring, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn a_boundary_container_holds_its_edges_and_pose_at_this_precision() {
++    let ring = square_ring(3.0);
++    let ball = Ball::new(0.5);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &ring, &at(Vector::new(2.5, 0.0)), &ball).unwrap(),
++        Containment::Inside
++    );
++    assert_eq!(
++        containment(&Pose::IDENTITY, &ring, &at(Vector::new(3.5, 0.0)), &ball).unwrap(),
++        Containment::Crossing
++    );
++
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0),
++        Rot2::from_angle(core::f64::consts::FRAC_PI_2),
++    );
++
++    assert_eq!(
++        containment(&placed, &ring, &at(Vector::new(6.0, -2.0)), &ball).unwrap(),
++        Containment::Inside
++    );
++    assert_eq!(
++        containment(&placed, &ring, &at(Vector::new(8.0, -2.0)), &ball).unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        containment(&placed, &ring, &at(Vector::new(12.0, -2.0)), &ball).unwrap(),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_convex_polygon_container_and_a_mixed_union_hold_up_at_this_precision() {
++    let poly = ConvexPolygon::from_convex_hull(&[
++        Vector::new(-2.0, -2.0),
++        Vector::new(2.0, -2.0),
++        Vector::new(2.0, 2.0),
++        Vector::new(-2.0, 2.0),
++    ])
++    .unwrap();
++    let ball = Ball::new(0.5);
++
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &poly, &at(Vector::new(9.0, 0.0)), &ball)
++            .unwrap()
++            .unwrap(),
++        Vector::new(-7.5, 0.0),
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &poly, &Pose::IDENTITY, &ball).unwrap(),
++        1.5,
++    );
++
++    let mixed = Compound::new(vec![
++        (Pose::IDENTITY, SharedShape::ball(0.3)),
++        (Pose::IDENTITY, SharedShape::new(HalfSpace::new(Vector::X))),
++    ]);
++
++    assert!(containment(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++}
+diff --git a/crates/parry2d/tests/containment_0261bd.rs b/crates/parry2d/tests/containment_0261bd.rs
+new file mode 100644
+index 0000000..36775b6
+--- /dev/null
++++ b/crates/parry2d/tests/containment_0261bd.rs
+@@ -0,0 +1,2353 @@
++use parry2d::bounding_volume::{Aabb, BoundingSphere};
++use parry2d::mass_properties::MassProperties;
++use parry2d::math::{IVector, Pose, Real, Rot2, Vector};
++use parry2d::query::details::ShapeCastOptions;
++use parry2d::query::{
++    containment, containment_clearance, contains_shape, fits_inside, fitting_translation,
++    Containment, DefaultQueryDispatcher,
++};
++use parry2d::query::{
++    ClosestPoints, Contact, NonlinearRigidMotion, QueryDispatcher, ShapeCastHit, Unsupported,
++};
++use parry2d::query::{PointProjection, PointQuery, Ray, RayCast, RayIntersection};
++use parry2d::shape::{
++    Ball, Capsule, Compound, ConvexPolygon, Cuboid, HalfSpace, HeightField, Polyline,
++    PolylineFlags, RoundConvexPolygon, RoundCuboid, RoundTriangle, Segment, Shape, SharedShape,
++    Triangle, Voxels,
++};
++use parry2d::shape::{FeatureId, ShapeType, SupportMap, TypedShape};
++
++fn at(x: Real, y: Real) -> Pose {
++    Pose::from_translation(Vector::new(x, y))
++}
++
++fn at_rot(x: Real, y: Real, angle: Real) -> Pose {
++    Pose::from_parts(Vector::new(x, y), Rot2::from_angle(angle))
++}
++
++fn cuboid(hx: Real, hy: Real) -> Cuboid {
++    Cuboid::new(Vector::new(hx, hy))
++}
++
++fn square_polygon(half: Real) -> ConvexPolygon {
++    ConvexPolygon::from_convex_hull(&[
++        Vector::new(-half, -half),
++        Vector::new(half, -half),
++        Vector::new(half, half),
++        Vector::new(-half, half),
++    ])
++    .unwrap()
++}
++
++fn ring(points: Vec<Vector>) -> Polyline {
++    let n = points.len() as u32;
++    let indices: Vec<[u32; 2]> = (0..n).map(|i| [i, (i + 1) % n]).collect();
++    Polyline::new(points, Some(indices))
++}
++
++fn oriented_ring(points: Vec<Vector>) -> Polyline {
++    let mut polyline = ring(points);
++    polyline.set_flags(PolylineFlags::ORIENTED);
++    polyline
++}
++
++fn square_ring(half: Real) -> Polyline {
++    oriented_ring(vec![
++        Vector::new(-half, -half),
++        Vector::new(half, -half),
++        Vector::new(half, half),
++        Vector::new(-half, half),
++    ])
++}
++
++fn two_ball_compound(left: Real, right: Real) -> Compound {
++    Compound::new(vec![
++        (at(left, 0.0), SharedShape::ball(0.3)),
++        (at(right, 0.0), SharedShape::ball(0.3)),
++    ])
++}
++
++fn verdict(container: &dyn Shape, pos1: &Pose, contained: &dyn Shape, pos2: &Pose) -> Containment {
++    containment(pos1, container, pos2, contained).unwrap()
++}
++
++fn at_origin(container: &dyn Shape, contained: &dyn Shape, pos2: &Pose) -> Containment {
++    verdict(container, &Pose::IDENTITY, contained, pos2)
++}
++
++fn error(container: &dyn Shape, contained: &dyn Shape) -> Result<Containment, Unsupported> {
++    containment(&Pose::IDENTITY, container, &Pose::IDENTITY, contained)
++}
++
++#[test]
++fn ball_well_inside_cuboid_is_inside() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 1.0), &Ball::new(0.4), &at(0.5, 0.2)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn ball_far_from_cuboid_is_outside() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 1.0), &Ball::new(0.4), &at(9.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn ball_poking_through_cuboid_face_is_crossing() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 1.0), &Ball::new(0.5), &at(1.8, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn ball_centre_inside_cuboid_does_not_make_it_contained() {
++    let container = cuboid(2.0, 1.0);
++    let pose = at(0.0, 0.9);
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.6), &pose),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn cuboid_equal_to_container_is_inside() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 1.0), &cuboid(2.0, 1.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn cuboid_flush_against_inner_face_is_inside() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 1.0), &cuboid(0.5, 0.5), &at(1.5, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn cuboid_flush_against_outer_face_is_crossing() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 1.0), &cuboid(0.5, 0.5), &at(2.5, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn cuboid_touching_container_corner_from_outside_is_crossing() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 1.0), &cuboid(0.5, 0.5), &at(2.5, 1.5)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn axis_aligned_cuboid_fits_but_rotated_one_does_not() {
++    let container = cuboid(1.0, 1.0);
++    let inner = cuboid(0.9, 0.9);
++
++    assert_eq!(
++        at_origin(&container, &inner, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(
++            &container,
++            &inner,
++            &at_rot(0.0, 0.0, core::f32::consts::FRAC_PI_4)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn capsule_between_two_interior_endpoints_still_pokes_out() {
++    let container = square_polygon(2.0);
++    let capsule = Capsule::new(Vector::new(-1.9, 0.0), Vector::new(1.9, 0.0), 0.5);
++    assert_eq!(
++        at_origin(&container, &capsule, &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn capsule_inside_convex_polygon_is_inside() {
++    let container = square_polygon(2.0);
++    let capsule = Capsule::new(Vector::new(-1.0, 0.0), Vector::new(1.0, 0.0), 0.5);
++    assert_eq!(
++        at_origin(&container, &capsule, &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn segment_inside_convex_polygon_is_inside() {
++    let container = square_polygon(2.0);
++    let segment = Segment::new(Vector::new(-1.5, -1.0), Vector::new(1.5, 1.0));
++    assert_eq!(
++        at_origin(&container, &segment, &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn triangle_straddling_polygon_edge_is_crossing() {
++    let container = square_polygon(2.0);
++    let triangle = Triangle::new(
++        Vector::new(0.0, 0.0),
++        Vector::new(1.0, 0.0),
++        Vector::new(3.0, 1.0),
++    );
++    assert_eq!(
++        at_origin(&container, &triangle, &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn convex_polygon_reports_distant_shape_outside() {
++    assert_eq!(
++        at_origin(&square_polygon(2.0), &Ball::new(0.3), &at(-8.0, 4.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn halfspace_contains_shape_behind_its_plane() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0));
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.5), &at(0.0, -2.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn halfspace_reports_shape_in_front_of_plane_outside() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0));
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.5), &at(0.0, 2.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn halfspace_reports_shape_spanning_plane_crossing() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0));
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.5), &at(0.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn shape_resting_on_halfspace_boundary_from_inside_is_inside() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0));
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.5), &at(0.0, -0.5)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn oriented_ring_contains_shape_that_never_reaches_its_boundary() {
++    assert_eq!(
++        at_origin(&square_ring(2.0), &Ball::new(0.3), &at(0.4, -0.2)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn oriented_ring_reports_distant_shape_outside() {
++    assert_eq!(
++        at_origin(&square_ring(2.0), &Ball::new(0.3), &at(7.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn oriented_ring_reports_straddling_shape_crossing() {
++    assert_eq!(
++        at_origin(&square_ring(2.0), &Ball::new(0.6), &at(2.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn oriented_ring_contains_cuboid_that_never_reaches_its_boundary() {
++    assert_eq!(
++        at_origin(&square_ring(3.0), &cuboid(1.0, 2.0), &at(0.5, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn non_oriented_polyline_container_is_unsupported() {
++    let container = ring(vec![
++        Vector::new(-2.0, -2.0),
++        Vector::new(2.0, -2.0),
++        Vector::new(2.0, 2.0),
++        Vector::new(-2.0, 2.0),
++    ]);
++    assert!(error(&container, &Ball::new(0.2)).is_err());
++}
++
++#[test]
++fn ball_container_is_unsupported() {
++    assert!(error(&Ball::new(5.0), &Ball::new(0.2)).is_err());
++}
++
++#[test]
++fn capsule_container_is_unsupported() {
++    let container = Capsule::new(Vector::new(-2.0, 0.0), Vector::new(2.0, 0.0), 1.0);
++    assert!(error(&container, &Ball::new(0.2)).is_err());
++}
++
++#[test]
++fn halfspace_as_the_contained_shape_is_unsupported() {
++    let contained = HalfSpace::new(Vector::new(0.0, 1.0));
++    assert!(error(&cuboid(2.0, 2.0), &contained).is_err());
++}
++
++#[test]
++fn supported_container_and_contained_pair_is_not_an_error() {
++    assert!(error(&cuboid(2.0, 2.0), &Ball::new(0.2)).is_ok());
++}
++
++#[test]
++fn compound_with_every_part_inside_is_inside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0),
++            &two_ball_compound(-1.0, 1.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn compound_with_one_part_outside_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0),
++            &two_ball_compound(-1.0, 6.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn compound_with_every_part_outside_is_outside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0),
++            &two_ball_compound(-9.0, 9.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn compound_with_one_part_straddling_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0),
++            &two_ball_compound(0.0, 3.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn compound_inside_an_oriented_ring_is_inside() {
++    assert_eq!(
++        at_origin(
++            &square_ring(3.0),
++            &two_ball_compound(-1.0, 1.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn polyline_contained_shape_is_inside_when_its_segments_are() {
++    assert_eq!(
++        at_origin(&cuboid(3.0, 3.0), &square_ring(1.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn polyline_drawn_around_the_container_is_outside() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0), &square_ring(6.0), &Pose::IDENTITY),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn polyline_with_one_segment_crossing_the_container_is_crossing() {
++    let contained = ring(vec![
++        Vector::new(-1.0, 0.0),
++        Vector::new(1.0, 0.0),
++        Vector::new(0.0, 6.0),
++    ]);
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0), &contained, &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn contains_shape_is_true_exactly_when_containment_is_inside() {
++    let container = cuboid(2.0, 1.0);
++    let ball = Ball::new(0.4);
++
++    for pose in [at(0.0, 0.0), at(1.8, 0.0), at(9.0, 0.0)] {
++        let expected =
++            containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap() == Containment::Inside;
++        assert_eq!(
++            contains_shape(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn contains_shape_propagates_unsupported() {
++    assert!(contains_shape(
++        &Pose::IDENTITY,
++        &Ball::new(3.0),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++#[test]
++fn container_pose_is_taken_into_account() {
++    let container = cuboid(2.0, 1.0);
++    let ball = Ball::new(0.3);
++
++    assert_eq!(
++        verdict(&container, &at(5.0, 0.0), &ball, &at(5.0, 0.0)),
++        Containment::Inside
++    );
++    assert_eq!(
++        verdict(&container, &at(5.0, 0.0), &ball, &Pose::IDENTITY),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn rotating_the_container_changes_the_verdict() {
++    let container = cuboid(2.0, 0.5);
++    let inner = cuboid(1.8, 0.3);
++
++    assert_eq!(
++        verdict(&container, &Pose::IDENTITY, &inner, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        verdict(
++            &container,
++            &at_rot(0.0, 0.0, core::f32::consts::FRAC_PI_2),
++            &inner,
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn dispatcher_agrees_with_the_free_function() {
++    let container = cuboid(2.0, 1.0);
++    let ball = Ball::new(0.4);
++
++    for pose in [at(0.0, 0.0), at(1.9, 0.0), at(9.0, 0.0)] {
++        let expected = containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap();
++        let dispatched = DefaultQueryDispatcher
++            .containment(&pose, &container, &ball)
++            .unwrap();
++        assert_eq!(dispatched, expected);
++    }
++}
++
++#[test]
++fn shape_currently_outside_still_fits_when_it_is_small_enough() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(40.0, -30.0),
++        &Ball::new(1.0)
++    )
++    .unwrap());
++}
++
++#[test]
++fn shape_larger_than_the_container_never_fits() {
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(40.0, -30.0),
++        &Ball::new(2.5)
++    )
++    .unwrap());
++}
++
++#[test]
++fn shape_exactly_the_size_of_the_container_fits() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(9.0, 9.0),
++        &Ball::new(2.0)
++    )
++    .unwrap());
++}
++
++#[test]
++fn rotation_decides_whether_a_cuboid_can_be_fitted() {
++    let container = cuboid(1.0, 1.0);
++    let inner = cuboid(0.9, 0.9);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &at(20.0, 0.0), &inner).unwrap());
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at_rot(20.0, 0.0, core::f32::consts::FRAC_PI_4),
++        &inner
++    )
++    .unwrap());
++}
++
++#[test]
++fn compound_parts_that_fit_separately_need_not_fit_together() {
++    let spread = two_ball_compound(-5.0, 5.0);
++    let container = cuboid(2.0, 2.0);
++
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &Pose::IDENTITY,
++        &Ball::new(0.3)
++    )
++    .unwrap());
++    assert!(!fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &spread).unwrap());
++}
++
++#[test]
++fn compact_compound_fits_as_a_whole() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(15.0, 0.0),
++        &two_ball_compound(-0.5, 0.5)
++    )
++    .unwrap());
++}
++
++#[test]
++fn everything_fits_inside_a_halfspace() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0));
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at(0.0, 900.0),
++        &Ball::new(50.0)
++    )
++    .unwrap());
++}
++
++#[test]
++fn convex_polygon_container_accepts_a_shape_that_fits_in_its_widest_part() {
++    let container = square_polygon(2.0);
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at(30.0, 0.0),
++        &cuboid(1.9, 0.2)
++    )
++    .unwrap());
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at(30.0, 0.0),
++        &cuboid(2.4, 0.2)
++    )
++    .unwrap());
++}
++
++#[test]
++fn oriented_ring_container_cannot_answer_the_fitting_question() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &square_ring(3.0),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++#[test]
++fn anything_already_inside_also_fits() {
++    let container = cuboid(2.0, 2.0);
++    let ball = Ball::new(0.4);
++    let pose = at(0.5, 0.5);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert!(fits_inside(&Pose::IDENTITY, &container, &pose, &ball).unwrap());
++}
++
++#[test]
++fn polyline_contained_shape_can_be_fitted() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(3.0, 3.0),
++        &at(20.0, 20.0),
++        &square_ring(1.0)
++    )
++    .unwrap());
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(3.0, 3.0),
++        &at(20.0, 20.0),
++        &square_ring(4.0)
++    )
++    .unwrap());
++}
++
++fn assert_close(actual: Vector, expected: Vector) {
++    assert!(
++        (actual - expected).length() < 1.0e-3,
++        "expected {expected:?}, got {actual:?}"
++    );
++}
++
++#[test]
++fn fitting_translation_of_a_contained_shape_is_zero() {
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(0.5, 0.5),
++        &Ball::new(0.4),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::ZERO);
++}
++
++#[test]
++fn fitting_translation_moves_a_shape_just_far_enough() {
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(5.0, 0.0),
++        &Ball::new(1.0),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(-4.0, 0.0));
++}
++
++#[test]
++fn fitting_translation_moves_diagonally_when_two_faces_are_overshot() {
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(5.0, 6.0),
++        &Ball::new(1.0),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(-4.0, -5.0));
++}
++
++#[test]
++fn fitting_translation_is_none_when_the_shape_is_too_large() {
++    assert!(fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0),
++        &at(5.0, 0.0),
++        &Ball::new(2.5)
++    )
++    .unwrap()
++    .is_none());
++}
++
++#[test]
++fn fitting_translation_into_a_halfspace_only_moves_along_its_normal() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0));
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &at(3.0, 5.0), &Ball::new(1.0))
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(0.0, -6.0));
++}
++
++#[test]
++fn fitting_translation_follows_the_container_pose() {
++    let container = cuboid(2.0, 1.0);
++    let shift = fitting_translation(
++        &at_rot(0.0, 0.0, core::f32::consts::FRAC_PI_2),
++        &container,
++        &at(0.0, 5.0),
++        &Ball::new(1.0),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(0.0, -4.0));
++}
++
++#[test]
++fn a_shape_that_can_be_fitted_reports_a_translation_and_the_reverse() {
++    let container = cuboid(2.0, 2.0);
++    let small = Ball::new(1.0);
++    let large = Ball::new(3.0);
++    let pose = at(20.0, 0.0);
++
++    assert_eq!(
++        fits_inside(&Pose::IDENTITY, &container, &pose, &small).unwrap(),
++        fitting_translation(&Pose::IDENTITY, &container, &pose, &small)
++            .unwrap()
++            .is_some()
++    );
++    assert_eq!(
++        fits_inside(&Pose::IDENTITY, &container, &pose, &large).unwrap(),
++        fitting_translation(&Pose::IDENTITY, &container, &pose, &large)
++            .unwrap()
++            .is_some()
++    );
++}
++
++#[test]
++fn applying_the_fitting_translation_places_the_shape_against_the_container() {
++    let container = square_polygon(2.0);
++    let ball = Ball::new(0.5);
++    let pose = at(6.0, -4.0);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        Containment::Outside
++    );
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &pose, &ball)
++        .unwrap()
++        .unwrap();
++    let moved = at(6.0 + shift.x, -4.0 + shift.y);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &moved, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &moved, &ball).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn fitting_translation_rejects_a_container_that_is_only_a_boundary() {
++    assert!(fitting_translation(
++        &Pose::IDENTITY,
++        &square_ring(3.0),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++fn assert_scalar(actual: Real, expected: Real) {
++    assert!(
++        (actual - expected).abs() < 1.0e-4,
++        "expected {expected}, got {actual}"
++    );
++}
++
++#[test]
++fn clearance_is_the_distance_to_the_nearest_wall() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(3.0, 2.0),
++            &at(0.0, 0.0),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        1.5,
++    );
++}
++
++#[test]
++fn clearance_is_zero_for_a_shape_touching_from_inside() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(3.0, 2.0),
++            &at(2.5, 0.0),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn clearance_is_negative_for_a_shape_reaching_past_a_wall() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(3.0, 2.0),
++            &at(4.0, 0.0),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        -1.5,
++    );
++}
++
++#[test]
++fn clearance_reports_the_deepest_overshoot_of_a_compound() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(2.0, 2.0),
++            &Pose::IDENTITY,
++            &two_ball_compound(-1.0, 4.0),
++        )
++        .unwrap(),
++        -2.3,
++    );
++}
++
++#[test]
++fn clearance_agrees_with_the_containment_verdict() {
++    let container = cuboid(2.0, 1.0);
++    let ball = Ball::new(0.4);
++
++    for pose in [at(0.0, 0.0), at(1.7, 0.0), at(9.0, 0.0)] {
++        let inside =
++            containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap() == Containment::Inside;
++        let clearance = containment_clearance(&Pose::IDENTITY, &container, &pose, &ball).unwrap();
++        assert_eq!(inside, clearance >= 0.0);
++    }
++}
++
++#[test]
++fn clearance_rejects_a_container_that_is_only_a_boundary() {
++    assert!(containment_clearance(
++        &Pose::IDENTITY,
++        &square_ring(3.0),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++fn requires_copy_and_comparison<T: Copy + PartialEq + core::fmt::Debug>(_: T) {}
++
++#[test]
++fn containment_verdict_is_copyable_comparable_and_printable() {
++    requires_copy_and_comparison(Containment::Inside);
++
++    let verdict = Containment::Crossing;
++    let duplicate = verdict;
++
++    assert_eq!(verdict, duplicate);
++    assert_ne!(verdict, Containment::Outside);
++}
++
++#[test]
++fn dispatcher_reports_unsupported_pairs() {
++    assert!(DefaultQueryDispatcher
++        .containment(&Pose::IDENTITY, &Ball::new(5.0), &Ball::new(0.2))
++        .is_err());
++}
++
++#[test]
++fn clearance_follows_the_container_pose() {
++    let container = cuboid(3.0, 1.0);
++    let turned = at_rot(0.0, 0.0, core::f32::consts::FRAC_PI_2);
++
++    assert_scalar(
++        containment_clearance(&turned, &container, &at(0.0, 2.0), &Ball::new(0.5)).unwrap(),
++        0.5,
++    );
++}
++
++fn diamond_polygon(reach: Real) -> ConvexPolygon {
++    ConvexPolygon::from_convex_hull(&[
++        Vector::new(reach, 0.0),
++        Vector::new(0.0, reach),
++        Vector::new(-reach, 0.0),
++        Vector::new(0.0, -reach),
++    ])
++    .unwrap()
++}
++
++#[test]
++fn clearance_against_a_halfspace_measures_the_gap_to_its_plane() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0));
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &at(0.0, -2.0), &Ball::new(0.5))
++            .unwrap(),
++        1.5,
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &at(0.0, 1.0), &Ball::new(0.5)).unwrap(),
++        -1.5,
++    );
++}
++
++#[test]
++fn clearance_against_a_slanted_polygon_follows_its_walls() {
++    let container = diamond_polygon(2.0);
++    let expected = core::f32::consts::SQRT_2 - 0.5;
++
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container,
++            &Pose::IDENTITY,
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        expected,
++    );
++}
++
++#[test]
++fn shortest_translation_into_a_diamond_follows_its_slanted_walls() {
++    let container = diamond_polygon(2.0);
++    let reach = 2.0 - 0.5 * core::f32::consts::SQRT_2;
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &at(3.0, 0.0), &Ball::new(0.5))
++        .unwrap()
++        .unwrap();
++
++    assert_close(shift, Vector::new(reach - 3.0, 0.0));
++}
++
++#[test]
++fn a_ball_container_is_unsupported_for_every_fitting_query() {
++    let container = Ball::new(5.0);
++    let ball = Ball::new(0.2);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn shape_resting_against_the_inside_of_an_oriented_ring_is_inside() {
++    assert_eq!(
++        at_origin(&square_ring(2.0), &Ball::new(1.0), &at(1.0, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn shape_resting_against_the_outside_of_an_oriented_ring_is_crossing() {
++    assert_eq!(
++        at_origin(&square_ring(2.0), &Ball::new(1.0), &at(3.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn clearance_is_negative_for_a_shape_resting_against_the_outside() {
++    let container = cuboid(3.0, 2.0);
++    let ball = Ball::new(0.5);
++    let pose = at(3.5, 0.0);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        Containment::Crossing
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        -1.0,
++    );
++}
++
++#[test]
++fn fitting_outputs_follow_the_contained_shape_rotation() {
++    let container = cuboid(3.0, 2.0);
++    let inner = cuboid(1.0, 0.25);
++    let quarter = core::f32::consts::FRAC_PI_2;
++
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container,
++            &at_rot(0.0, 0.0, quarter),
++            &inner,
++        )
++        .unwrap(),
++        1.0,
++    );
++
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &container,
++        &at_rot(5.0, 0.0, quarter),
++        &inner,
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(-2.25, 0.0));
++}
++
++#[test]
++fn fitting_outputs_follow_a_container_that_is_both_moved_and_turned() {
++    let container = cuboid(3.0, 1.0);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0),
++        Rot2::from_angle(core::f32::consts::FRAC_PI_2),
++    );
++    let ball = Ball::new(0.5);
++
++    assert_scalar(
++        containment_clearance(&placed, &container, &at(5.0, 0.0), &ball).unwrap(),
++        0.5,
++    );
++}
++
++#[test]
++fn a_halfspace_contained_shape_is_unsupported_for_every_fitting_query() {
++    let container = cuboid(3.0, 2.0);
++    let contained = HalfSpace::new(Vector::new(0.0, 1.0));
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &contained).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &contained).is_err());
++    assert!(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &contained).is_err()
++    );
++}
++
++#[test]
++fn fitting_translation_and_clearance_account_for_every_part_of_a_compound() {
++    let container = cuboid(2.0, 2.0);
++    let compound = two_ball_compound(-1.0, 1.0);
++    let pose = at(3.0, 0.0);
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &pose, &compound)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(-2.3, 0.0));
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &pose, &compound).unwrap(),
++        -2.3,
++    );
++}
++
++#[test]
++fn fitting_translation_and_clearance_account_for_every_segment_of_a_polyline() {
++    let container = cuboid(2.0, 2.0);
++    let contained = square_ring(1.0);
++    let pose = at(3.0, 0.0);
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &pose, &contained)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(-2.0, 0.0));
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &pose, &contained).unwrap(),
++        -2.0,
++    );
++}
++
++#[test]
++fn dispatcher_agrees_with_the_free_function_for_a_turned_pose() {
++    let container = cuboid(2.0, 0.5);
++    let inner = cuboid(1.8, 0.3);
++    let quarter = core::f32::consts::FRAC_PI_2;
++
++    let poses = [
++        Pose::IDENTITY,
++        at_rot(0.0, 0.0, quarter),
++        at_rot(0.6, -0.2, 0.7),
++        at_rot(4.0, 1.0, 2.3),
++    ];
++
++    let mut verdicts = Vec::new();
++
++    for pose in poses {
++        let expected = containment(&Pose::IDENTITY, &container, &pose, &inner).unwrap();
++        let dispatched = DefaultQueryDispatcher
++            .containment(&pose, &container, &inner)
++            .unwrap();
++
++        assert_eq!(dispatched, expected);
++        verdicts.push(expected);
++    }
++
++    assert!(verdicts.contains(&Containment::Inside));
++    assert!(verdicts.contains(&Containment::Crossing));
++    assert!(verdicts.contains(&Containment::Outside));
++}
++
++#[test]
++fn a_moved_and_turned_oriented_ring_still_encloses_its_solid() {
++    let container = square_ring(2.0);
++    let placed = at_rot(5.0, -3.0, core::f32::consts::FRAC_PI_2);
++
++    assert_eq!(
++        verdict(&container, &placed, &Ball::new(0.3), &at(5.0, -3.0)),
++        Containment::Inside
++    );
++    assert_eq!(
++        verdict(&container, &placed, &Ball::new(0.3), &at(12.0, -3.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        verdict(&container, &placed, &Ball::new(0.6), &at(5.0, -1.0)),
++        Containment::Crossing
++    );
++}
++
++struct RefusingDispatcher;
++
++impl QueryDispatcher for RefusingDispatcher {
++    fn intersection_test(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++    ) -> Result<bool, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn distance(&self, _: &Pose, _: &dyn Shape, _: &dyn Shape) -> Result<Real, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn contact(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<Option<Contact>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn closest_points(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<ClosestPoints, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes(
++        &self,
++        _: &Pose,
++        _: Vector,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: ShapeCastOptions,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes_nonlinear(
++        &self,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: Real,
++        _: Real,
++        _: bool,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++}
++
++#[test]
++fn a_chained_dispatcher_falls_through_to_the_default_one() {
++    let container = cuboid(2.0, 1.0);
++    let ball = Ball::new(0.4);
++    let chained = RefusingDispatcher.chain(DefaultQueryDispatcher);
++
++    for pose in [at(0.0, 0.0), at(1.9, 0.0), at(9.0, 0.0)] {
++        assert!(RefusingDispatcher
++            .containment(&pose, &container, &ball)
++            .is_err());
++
++        let expected = containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap();
++        assert_eq!(
++            chained.containment(&pose, &container, &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++fn turned_child_compound() -> Compound {
++    Compound::new(vec![
++        (
++            at_rot(1.0, 0.0, core::f32::consts::FRAC_PI_2),
++            SharedShape::cuboid(0.8, 0.2),
++        ),
++        (at(-1.0, 0.0), SharedShape::cuboid(0.5, 0.3)),
++    ])
++}
++
++#[test]
++fn every_child_pose_of_a_compound_is_composed() {
++    let container = cuboid(3.0, 2.0);
++    let compound = turned_child_compound();
++
++    assert_eq!(
++        at_origin(&container, &compound, &Pose::IDENTITY),
++        Containment::Inside
++    );
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &compound).unwrap(),
++        1.2,
++    );
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &at(5.0, 0.0), &compound)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(-3.2, 0.0));
++}
++
++#[test]
++fn fitting_translation_follows_a_container_that_is_both_moved_and_turned() {
++    let container = cuboid(3.0, 1.0);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0),
++        Rot2::from_angle(core::f32::consts::FRAC_PI_2),
++    );
++    let ball = Ball::new(0.5);
++    let start = at(5.0, 6.0);
++
++    assert_eq!(
++        verdict(&container, &placed, &ball, &start),
++        Containment::Outside
++    );
++
++    let shift = fitting_translation(&placed, &container, &start, &ball)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(0.0, -5.5));
++
++    let moved = at(5.0 + shift.x, 6.0 + shift.y);
++    assert_scalar(
++        containment_clearance(&placed, &container, &moved, &ball).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn shortest_translation_into_a_diamond_can_be_diagonal() {
++    let container = diamond_polygon(2.0);
++    let ball = Ball::new(0.5);
++    let start = at(3.0, 3.0);
++    let half = 1.0 - 0.25 * core::f32::consts::SQRT_2;
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &start, &ball)
++        .unwrap()
++        .unwrap();
++
++    assert_close(shift, Vector::new(half - 3.0, half - 3.0));
++
++    let moved = at(3.0 + shift.x, 3.0 + shift.y);
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &moved, &ball).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn a_chain_of_refusing_dispatchers_still_reports_unsupported() {
++    let chained = RefusingDispatcher.chain(RefusingDispatcher);
++
++    assert!(chained
++        .containment(&Pose::IDENTITY, &cuboid(2.0, 1.0), &Ball::new(0.4))
++        .is_err());
++}
++
++#[test]
++fn a_polyline_needs_no_orientation_to_be_the_contained_shape() {
++    let container = cuboid(3.0, 3.0);
++    let contained = ring(vec![
++        Vector::new(-1.0, -1.0),
++        Vector::new(1.0, -1.0),
++        Vector::new(1.0, 1.0),
++        Vector::new(-1.0, 1.0),
++    ]);
++
++    assert_eq!(
++        at_origin(&container, &contained, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &contained, &at(9.0, 0.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &contained, &at(3.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[derive(Clone)]
++struct MysteryShape;
++
++impl RayCast for MysteryShape {
++    fn cast_local_ray_and_get_normal(&self, _: &Ray, _: Real, _: bool) -> Option<RayIntersection> {
++        None
++    }
++}
++
++impl PointQuery for MysteryShape {
++    fn project_local_point(&self, pt: Vector, _: bool) -> PointProjection {
++        PointProjection::new(false, pt)
++    }
++
++    fn project_local_point_and_get_feature(&self, pt: Vector) -> (PointProjection, FeatureId) {
++        (PointProjection::new(false, pt), FeatureId::Unknown)
++    }
++}
++
++impl Shape for MysteryShape {
++    fn compute_local_aabb(&self) -> Aabb {
++        Aabb::new(Vector::splat(-1.0), Vector::splat(1.0))
++    }
++
++    fn compute_local_bounding_sphere(&self) -> BoundingSphere {
++        BoundingSphere::new(Vector::ZERO, 1.0)
++    }
++
++    fn clone_dyn(&self) -> Box<dyn Shape> {
++        Box::new(self.clone())
++    }
++
++    fn scale_dyn(&self, _: Vector, _: u32) -> Option<Box<dyn Shape>> {
++        Some(Box::new(self.clone()))
++    }
++
++    fn mass_properties(&self, _: Real) -> MassProperties {
++        MassProperties::default()
++    }
++
++    fn shape_type(&self) -> ShapeType {
++        ShapeType::Custom
++    }
++
++    fn as_typed_shape(&self) -> TypedShape<'_> {
++        TypedShape::Custom(self)
++    }
++
++    fn ccd_thickness(&self) -> Real {
++        0.0
++    }
++
++    fn ccd_angular_thickness(&self) -> Real {
++        0.0
++    }
++}
++
++#[test]
++fn a_shape_with_no_parts_is_inside_anything() {
++    let container = cuboid(3.0, 2.0);
++    let empty = Polyline::new(Vec::new(), Some(Vec::new()));
++
++    assert_eq!(
++        at_origin(&container, &empty, &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn a_non_oriented_boundary_container_is_unsupported_for_every_fitting_query() {
++    let container = ring(vec![
++        Vector::new(-2.0, -2.0),
++        Vector::new(2.0, -2.0),
++        Vector::new(2.0, 2.0),
++        Vector::new(-2.0, 2.0),
++    ]);
++    let ball = Ball::new(0.2);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn a_shape_outside_every_supported_category_is_unsupported() {
++    let container = cuboid(3.0, 2.0);
++    let mystery = MysteryShape;
++    let ball = Ball::new(0.2);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(containment(&Pose::IDENTITY, &mystery, &Pose::IDENTITY, &ball).is_err());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++}
++
++#[test]
++fn a_capsule_container_is_unsupported_for_every_fitting_query() {
++    let container = Capsule::new(Vector::new(-2.0, 0.0), Vector::new(2.0, 0.0), 1.0);
++    let ball = Ball::new(0.2);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn a_segment_separated_diagonally_past_a_corner_is_outside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 1.0),
++            &Segment::new(Vector::new(2.5, 0.9), Vector::new(1.9, 1.5)),
++            &Pose::IDENTITY
++        ),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_rotated_cuboid_wedged_past_a_corner_is_outside() {
++    let container = cuboid(2.0, 1.0);
++    let inner = cuboid(0.5, 0.5);
++    let quarter = core::f32::consts::FRAC_PI_4;
++
++    assert_eq!(
++        at_origin(&container, &inner, &at_rot(2.3, 1.5, quarter)),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &inner, &at_rot(2.0, 1.0, quarter)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_ball_tangent_to_a_boundary_container_corner_from_outside_is_crossing() {
++    assert_eq!(
++        at_origin(&square_ring(2.0), &Ball::new(0.25), &at(-2.25, -2.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_contained_shape_is_judged_by_its_geometry_not_its_pose_origin() {
++    let container = square_ring(2.0);
++
++    let far_away = Triangle::new(
++        Vector::new(10.0, 10.0),
++        Vector::new(11.0, 10.0),
++        Vector::new(10.0, 11.0),
++    );
++    assert_eq!(
++        at_origin(&container, &far_away, &Pose::IDENTITY),
++        Containment::Outside
++    );
++
++    let tucked_in = Triangle::new(
++        Vector::new(5.2, 0.2),
++        Vector::new(5.6, 0.2),
++        Vector::new(5.2, 0.6),
++    );
++    assert_eq!(
++        at_origin(&container, &tucked_in, &at(-5.0, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn contains_shape_answers_for_composites_too() {
++    let container = cuboid(4.0, 4.0);
++    let compound = two_ball_compound(-1.0, 1.0);
++    let ring = square_ring(1.0);
++
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &compound).unwrap());
++    assert!(!contains_shape(&Pose::IDENTITY, &container, &at(3.5, 0.0), &compound).unwrap());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ring).unwrap());
++    assert!(!contains_shape(&Pose::IDENTITY, &container, &at(9.0, 0.0), &ring).unwrap());
++}
++
++#[test]
++fn an_unsupported_part_of_a_composite_is_reported_not_skipped() {
++    let container = cuboid(4.0, 4.0);
++    let mixed = Compound::new(vec![
++        (at(1.0, 0.0), SharedShape::ball(0.3)),
++        (
++            Pose::IDENTITY,
++            SharedShape::halfspace(Vector::new(0.0, 1.0)),
++        ),
++    ]);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++}
++
++#[test]
++fn an_unsupported_part_of_a_composite_is_reported_by_every_fitting_query() {
++    let container = cuboid(4.0, 4.0);
++    let mixed = Compound::new(vec![
++        (at(1.0, 0.0), SharedShape::ball(0.3)),
++        (
++            Pose::IDENTITY,
++            SharedShape::halfspace(Vector::new(0.0, 1.0)),
++        ),
++    ]);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++}
++
++#[test]
++fn a_shape_with_no_parts_needs_no_room_to_fit() {
++    let container = cuboid(3.0, 2.0);
++    let empty = Polyline::new(Vec::new(), Some(Vec::new()));
++
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &empty).unwrap());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &empty).unwrap());
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &empty)
++            .unwrap()
++            .unwrap(),
++        Vector::ZERO,
++    );
++}
++
++#[test]
++fn a_union_whose_only_contact_is_one_tangent_part_is_crossing() {
++    let container = cuboid(2.0, 2.0);
++
++    assert_eq!(
++        at_origin(&container, &two_ball_compound(2.5, 3.0), &Pose::IDENTITY),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &two_ball_compound(2.3, 3.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &square_ring(0.3), &at(2.5, 0.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &square_ring(0.3), &at(2.3, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn contains_shape_follows_the_closed_boundary_on_both_sides() {
++    let container = cuboid(3.0, 2.0);
++    let ball = Ball::new(1.0);
++
++    assert!(contains_shape(&Pose::IDENTITY, &container, &at(2.0, 0.0), &ball).unwrap());
++    assert!(!contains_shape(&Pose::IDENTITY, &container, &at(4.0, 0.0), &ball).unwrap());
++}
++
++#[test]
++fn a_shape_equal_to_the_region_a_boundary_encloses_is_inside() {
++    let container = square_ring(2.0);
++
++    assert_eq!(
++        at_origin(&container, &cuboid(2.0, 2.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &cuboid(1.95, 2.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &cuboid(2.05, 2.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++fn ball_pair(first: Pose, second: Pose) -> Compound {
++    Compound::new(vec![
++        (first, SharedShape::ball(0.3)),
++        (second, SharedShape::ball(0.3)),
++    ])
++}
++
++fn segment_pair(first: [Vector; 2], second: [Vector; 2]) -> Polyline {
++    Polyline::new(
++        vec![first[0], first[1], second[0], second[1]],
++        Some(vec![[0, 1], [2, 3]]),
++    )
++}
++
++#[test]
++fn a_union_verdict_does_not_depend_on_the_order_of_its_parts() {
++    let container = cuboid(2.0, 2.0);
++    let inside = at(0.0, 0.0);
++    let outside = at(5.0, 0.0);
++    let crossing = at(2.0, 0.0);
++
++    let expectations = [
++        (inside, inside, Containment::Inside),
++        (outside, outside, Containment::Outside),
++        (crossing, crossing, Containment::Crossing),
++        (inside, outside, Containment::Crossing),
++        (inside, crossing, Containment::Crossing),
++        (outside, crossing, Containment::Crossing),
++    ];
++
++    for (first, second, expected) in expectations {
++        assert_eq!(
++            at_origin(&container, &ball_pair(first, second), &Pose::IDENTITY),
++            expected
++        );
++        assert_eq!(
++            at_origin(&container, &ball_pair(second, first), &Pose::IDENTITY),
++            expected
++        );
++    }
++}
++
++#[test]
++fn a_contained_polyline_is_a_union_whatever_the_segment_order() {
++    let container = cuboid(2.0, 2.0);
++    let inside = [Vector::new(-1.0, -1.0), Vector::new(1.0, -1.0)];
++    let outside = [Vector::new(5.0, -1.0), Vector::new(7.0, -1.0)];
++
++    assert_eq!(
++        at_origin(&container, &segment_pair(inside, outside), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &segment_pair(outside, inside), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_moved_halfspace_container_is_read_in_its_own_frame() {
++    let wall = HalfSpace::new(Vector::X);
++    let placed = at(4.0, 0.0);
++    let ball = Ball::new(0.5);
++
++    assert_eq!(
++        containment(&placed, &wall, &Pose::IDENTITY, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&placed, &wall, &Pose::IDENTITY, &ball).unwrap(),
++        3.5,
++    );
++    assert!(fits_inside(&placed, &wall, &Pose::IDENTITY, &ball).unwrap());
++}
++
++#[test]
++fn a_turned_halfspace_container_moves_its_region_with_it() {
++    let wall = HalfSpace::new(Vector::X);
++    let turned = Pose::from_parts(
++        Vector::new(4.0, 1.0),
++        Rot2::from_angle(core::f32::consts::FRAC_PI_2),
++    );
++    let ball = Ball::new(0.5);
++    let far = at(0.0, 9.0);
++
++    assert_eq!(
++        containment(&turned, &wall, &far, &ball).unwrap(),
++        Containment::Outside
++    );
++    assert_close(
++        fitting_translation(&turned, &wall, &far, &ball)
++            .unwrap()
++            .unwrap(),
++        Vector::new(0.0, -8.5),
++    );
++}
++
++#[test]
++fn a_rounded_convex_shape_is_accepted_as_the_contained_shape() {
++    let container = cuboid(3.0, 2.0);
++    let round = RoundCuboid {
++        inner_shape: Cuboid::new(Vector::new(1.0, 1.0)),
++        border_radius: 0.25,
++    };
++
++    assert_eq!(
++        at_origin(&container, &round, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &round, &at(9.0, 0.0)),
++        Containment::Outside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &round).unwrap(),
++        0.75,
++    );
++    assert!(fits_inside(&Pose::IDENTITY, &container, &at(9.0, 0.0), &round).unwrap());
++}
++
++#[test]
++fn a_rounded_convex_shape_is_not_a_container() {
++    let round = RoundCuboid {
++        inner_shape: Cuboid::new(Vector::new(2.0, 2.0)),
++        border_radius: 0.25,
++    };
++
++    assert!(containment(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err());
++    assert!(
++        fitting_translation(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err()
++    );
++    assert!(
++        containment_clearance(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err()
++    );
++}
++
++#[test]
++fn a_voxel_shape_is_outside_every_supported_category() {
++    let container = cuboid(3.0, 2.0);
++    let voxels = Voxels::new(
++        Vector::new(1.0, 1.0),
++        &[IVector::new(0, 0), IVector::new(1, 0)],
++    );
++    let ball = Ball::new(0.1);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++    assert!(containment(&Pose::IDENTITY, &voxels, &Pose::IDENTITY, &ball).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++}
++
++#[test]
++fn a_heightfield_is_outside_every_supported_category() {
++    let container = cuboid(3.0, 2.0);
++    let field = HeightField::new(vec![0.0, 0.0], Vector::new(1.0, 1.0));
++    let ball = Ball::new(0.1);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++    assert!(containment(&Pose::IDENTITY, &field, &Pose::IDENTITY, &ball).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++}
++
++#[test]
++fn another_rounded_family_is_accepted_as_the_contained_shape() {
++    let container = cuboid(3.0, 2.0);
++    let round = RoundTriangle {
++        inner_shape: Triangle::new(
++            Vector::new(-1.0, -1.0),
++            Vector::new(1.0, -1.0),
++            Vector::new(0.0, 1.0),
++        ),
++        border_radius: 0.25,
++    };
++
++    assert_eq!(
++        at_origin(&container, &round, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &round, &at(9.0, 0.0)),
++        Containment::Outside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &round).unwrap(),
++        0.75,
++    );
++    let polygon = RoundConvexPolygon {
++        inner_shape: square_polygon(1.0),
++        border_radius: 0.25,
++    };
++
++    assert_eq!(
++        at_origin(&container, &polygon, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &polygon).unwrap(),
++        0.75,
++    );
++}
++
++struct AnsweringDispatcher;
++
++impl QueryDispatcher for AnsweringDispatcher {
++    fn containment(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++    ) -> Result<Containment, Unsupported> {
++        Ok(Containment::Crossing)
++    }
++
++    fn intersection_test(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++    ) -> Result<bool, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn distance(&self, _: &Pose, _: &dyn Shape, _: &dyn Shape) -> Result<Real, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn contact(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<Option<Contact>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn closest_points(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<ClosestPoints, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes(
++        &self,
++        _: &Pose,
++        _: Vector,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: ShapeCastOptions,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes_nonlinear(
++        &self,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: Real,
++        _: Real,
++        _: bool,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++}
++
++#[test]
++fn a_dispatcher_that_answers_containment_is_used_ahead_of_the_default() {
++    let container = cuboid(3.0, 2.0);
++    let ball = Ball::new(0.5);
++
++    assert_eq!(
++        DefaultQueryDispatcher
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Inside
++    );
++    assert_eq!(
++        AnsweringDispatcher
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        AnsweringDispatcher
++            .chain(DefaultQueryDispatcher)
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        RefusingDispatcher
++            .chain(AnsweringDispatcher)
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_shape_equal_to_a_convex_polygon_container_is_inside() {
++    let container = diamond_polygon(2.0);
++
++    assert_eq!(
++        at_origin(&container, &diamond_polygon(2.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container,
++            &Pose::IDENTITY,
++            &diamond_polygon(2.0),
++        )
++        .unwrap(),
++        0.0,
++    );
++    assert_eq!(
++        at_origin(&container, &diamond_polygon(2.05), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&square_polygon(2.0), &square_polygon(2.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn a_contained_polyline_is_fitted_the_same_whether_or_not_it_is_oriented() {
++    let container = cuboid(3.0, 3.0);
++    let pose = at(9.0, 0.0);
++    let corners = vec![
++        Vector::new(-1.0, -1.0),
++        Vector::new(1.0, -1.0),
++        Vector::new(1.0, 1.0),
++        Vector::new(-1.0, 1.0),
++    ];
++
++    for contained in [oriented_ring(corners.clone()), ring(corners.clone())] {
++        assert!(fits_inside(&Pose::IDENTITY, &container, &pose, &contained).unwrap());
++        assert_close(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &contained)
++                .unwrap()
++                .unwrap(),
++            Vector::new(-7.0, 0.0),
++        );
++        assert_scalar(
++            containment_clearance(&Pose::IDENTITY, &container, &pose, &contained).unwrap(),
++            -7.0,
++        );
++    }
++}
++
++#[test]
++fn the_dispatcher_reads_the_pose_relative_to_a_placed_container() {
++    let container = cuboid(3.0, 2.0);
++    let ball = Ball::new(0.5);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0),
++        Rot2::from_angle(core::f32::consts::FRAC_PI_2),
++    );
++    let chained = DefaultQueryDispatcher.chain(DefaultQueryDispatcher);
++
++    for (pose, expected) in [
++        (at(5.0, -2.0), Containment::Inside),
++        (at(5.0, 0.7), Containment::Crossing),
++        (at(20.0, 0.0), Containment::Outside),
++    ] {
++        assert_eq!(
++            containment(&placed, &container, &pose, &ball).unwrap(),
++            expected
++        );
++
++        let pos12 = placed.inv_mul(&pose);
++
++        assert_eq!(
++            DefaultQueryDispatcher
++                .containment(&pos12, &container, &ball)
++                .unwrap(),
++            expected
++        );
++        assert_eq!(
++            chained.containment(&pos12, &container, &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn degenerate_bounded_convex_shapes_are_still_read_as_shapes() {
++    let container = cuboid(3.0, 2.0);
++    let point = Vector::new(1.0, 0.5);
++
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &Segment::new(point, point), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.0), &at(9.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn applying_the_fitting_translation_seats_a_turned_shape_against_the_container() {
++    let container = cuboid(3.0, 2.0);
++    let inner = cuboid(1.0, 0.25);
++    let eighth = core::f32::consts::FRAC_PI_4;
++    let start = at_rot(9.0, -4.0, eighth);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &start, &inner).unwrap(),
++        Containment::Outside
++    );
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &start, &inner)
++        .unwrap()
++        .unwrap();
++    let moved = at_rot(9.0 + shift.x, -4.0 + shift.y, eighth);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &moved, &inner).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &moved, &inner).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn a_segment_lying_along_a_boundary_and_running_past_it_is_crossing() {
++    let container = square_ring(2.0);
++
++    assert_eq!(
++        at_origin(
++            &container,
++            &Segment::new(Vector::new(-3.0, 2.0), Vector::new(1.9, 2.0)),
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(
++            &container,
++            &Segment::new(Vector::new(-1.9, 2.0), Vector::new(1.9, 2.0)),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn contains_shape_agrees_with_the_verdict_the_dispatcher_gives() {
++    let container = cuboid(3.0, 2.0);
++    let ball = Ball::new(0.5);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0),
++        Rot2::from_angle(core::f32::consts::FRAC_PI_2),
++    );
++
++    for pose in [at(5.0, -2.0), at(5.0, 0.7), at(20.0, 0.0)] {
++        let verdict = DefaultQueryDispatcher
++            .containment(&placed.inv_mul(&pose), &container, &ball)
++            .unwrap();
++
++        assert_eq!(
++            contains_shape(&placed, &container, &pose, &ball).unwrap(),
++            verdict == Containment::Inside
++        );
++    }
++}
++
++#[test]
++fn a_slanted_boundary_container_is_read_from_its_own_faces() {
++    let container = oriented_ring(vec![
++        Vector::new(-2.0, -2.0),
++        Vector::new(2.0, -2.0),
++        Vector::new(0.0, 2.0),
++    ]);
++    let ball = Ball::new(0.4);
++
++    assert_eq!(
++        at_origin(&container, &ball, &at(0.0, -1.0)),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &ball, &at(1.3, -1.0)),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &ball, &at(1.7, 0.5)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_chain_reaches_a_custom_answer_for_a_pair_the_default_cannot_handle() {
++    let unsupported = Ball::new(5.0);
++    let ball = Ball::new(0.5);
++
++    assert!(DefaultQueryDispatcher
++        .containment(&Pose::IDENTITY, &unsupported, &ball)
++        .is_err());
++
++    assert_eq!(
++        DefaultQueryDispatcher
++            .chain(AnsweringDispatcher)
++            .containment(&Pose::IDENTITY, &unsupported, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        RefusingDispatcher
++            .chain(AnsweringDispatcher)
++            .containment(&Pose::IDENTITY, &unsupported, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_solid_wrapped_around_the_container_is_crossing_but_a_boundary_is_outside() {
++    let container = cuboid(2.0, 2.0);
++
++    assert_eq!(
++        at_origin(&container, &Ball::new(5.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &cuboid(5.0, 5.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &square_ring(6.0), &Pose::IDENTITY),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_boundary_container_ignores_corners_no_segment_uses() {
++    let mut ring = Polyline::new(
++        vec![
++            Vector::new(-2.0, -2.0),
++            Vector::new(2.0, -2.0),
++            Vector::new(2.0, 2.0),
++            Vector::new(-2.0, 2.0),
++            Vector::new(100.0, 0.0),
++        ],
++        Some(vec![[0, 1], [1, 2], [2, 3], [3, 0]]),
++    );
++    ring.set_flags(PolylineFlags::ORIENTED);
++
++    assert_eq!(
++        at_origin(&ring, &Ball::new(0.25), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&ring, &Ball::new(0.25), &at(9.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[derive(Clone)]
++struct CustomConvex;
++
++const CUSTOM_RADIUS: Real = 0.5;
++
++impl SupportMap for CustomConvex {
++    fn local_support_point(&self, dir: Vector) -> Vector {
++        dir.try_normalize().unwrap_or(Vector::ZERO) * CUSTOM_RADIUS
++    }
++}
++
++impl RayCast for CustomConvex {
++    fn cast_local_ray_and_get_normal(&self, _: &Ray, _: Real, _: bool) -> Option<RayIntersection> {
++        None
++    }
++}
++
++impl PointQuery for CustomConvex {
++    fn project_local_point(&self, point: Vector, _: bool) -> PointProjection {
++        PointProjection::new(
++            point.length() <= CUSTOM_RADIUS,
++            point.try_normalize().unwrap_or(Vector::ZERO) * CUSTOM_RADIUS,
++        )
++    }
++
++    fn project_local_point_and_get_feature(&self, point: Vector) -> (PointProjection, FeatureId) {
++        (self.project_local_point(point, false), FeatureId::Unknown)
++    }
++}
++
++impl Shape for CustomConvex {
++    fn clone_dyn(&self) -> Box<dyn Shape> {
++        Box::new(self.clone())
++    }
++
++    fn scale_dyn(&self, _: Vector, _: u32) -> Option<Box<dyn Shape>> {
++        None
++    }
++
++    fn compute_local_aabb(&self) -> Aabb {
++        Aabb::new(Vector::splat(-CUSTOM_RADIUS), Vector::splat(CUSTOM_RADIUS))
++    }
++
++    fn compute_local_bounding_sphere(&self) -> BoundingSphere {
++        BoundingSphere::new(Vector::ZERO, CUSTOM_RADIUS)
++    }
++
++    fn mass_properties(&self, _: Real) -> MassProperties {
++        MassProperties::default()
++    }
++
++    fn shape_type(&self) -> ShapeType {
++        ShapeType::Custom
++    }
++
++    fn as_typed_shape(&self) -> TypedShape<'_> {
++        TypedShape::Custom(self)
++    }
++
++    fn ccd_thickness(&self) -> Real {
++        CUSTOM_RADIUS
++    }
++
++    fn ccd_angular_thickness(&self) -> Real {
++        0.0
++    }
++
++    fn as_support_map(&self) -> Option<&dyn SupportMap> {
++        Some(self)
++    }
++}
++
++#[test]
++fn a_custom_shape_is_unsupported_even_when_it_exposes_a_support_map() {
++    let container = cuboid(3.0, 2.0);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err());
++    assert!(
++        fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err()
++    );
++    assert!(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err()
++    );
++}
++
++#[test]
++fn a_shape_far_from_the_origin_is_still_judged_by_the_wall_it_is_behind() {
++    let container = cuboid(1_000_000.0, 1.0);
++    let point = Ball::new(0.0);
++
++    assert_eq!(
++        at_origin(&container, &point, &at(1_000_000.5, 0.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &point, &at(999_999.5, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn a_shape_oversized_by_a_hair_still_does_not_fit_anywhere() {
++    let container = cuboid(1.0, 1.0);
++    let oversized = Ball::new(1.000005);
++
++    for pose in [Pose::IDENTITY, at(0.5, 0.0), at(0.9, 0.0)] {
++        assert!(!fits_inside(&Pose::IDENTITY, &container, &pose, &oversized).unwrap());
++        assert!(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &oversized)
++                .unwrap()
++                .is_none()
++        );
++    }
++
++    let exact = Ball::new(1.0);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &at(0.5, 0.0), &exact).unwrap());
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &container, &at(0.5, 0.0), &exact)
++            .unwrap()
++            .unwrap(),
++        Vector::new(-0.5, 0.0),
++    );
++}
++
++#[test]
++fn a_union_reads_the_same_however_its_parts_are_carried() {
++    let container = cuboid(3.0, 2.0);
++    let first = (Vector::new(-1.0, -0.5), Vector::new(-0.5, 0.5));
++    let second = (Vector::new(0.5, -0.5), Vector::new(1.0, 0.5));
++
++    let compound = Compound::new(vec![
++        (Pose::IDENTITY, SharedShape::segment(first.0, first.1)),
++        (Pose::IDENTITY, SharedShape::segment(second.0, second.1)),
++    ]);
++    let polyline = Polyline::new(
++        vec![first.0, first.1, second.0, second.1],
++        Some(vec![[0, 1], [2, 3]]),
++    );
++
++    for (pose, expected) in [
++        (Pose::IDENTITY, Containment::Inside),
++        (at(2.6, 0.0), Containment::Crossing),
++        (at(9.0, 0.0), Containment::Outside),
++    ] {
++        assert_eq!(at_origin(&container, &compound, &pose), expected);
++        assert_eq!(at_origin(&container, &polyline, &pose), expected);
++    }
++
++    assert_eq!(
++        fits_inside(&Pose::IDENTITY, &container, &at(9.0, 0.0), &compound).unwrap(),
++        fits_inside(&Pose::IDENTITY, &container, &at(9.0, 0.0), &polyline).unwrap()
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &compound).unwrap(),
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &polyline).unwrap(),
++    );
++}
++
++#[test]
++fn whether_a_shape_fits_does_not_depend_on_where_it_starts() {
++    let container = ConvexPolygon::from_convex_hull(&[
++        Vector::new(-4.0, 0.0),
++        Vector::new(0.0, -3.0),
++        Vector::new(4.0, 0.0),
++        Vector::new(0.0, 3.0),
++    ])
++    .unwrap();
++    let roomy = Ball::new(1.0);
++    let oversized = Ball::new(3.0);
++
++    for step in 0..9 {
++        let pose = at(-12.0 + 3.0 * step as Real, 0.0);
++
++        assert!(fits_inside(&Pose::IDENTITY, &container, &pose, &roomy).unwrap());
++        assert!(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &roomy)
++                .unwrap()
++                .is_some()
++        );
++        assert!(!fits_inside(&Pose::IDENTITY, &container, &pose, &oversized).unwrap());
++        assert!(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &oversized)
++                .unwrap()
++                .is_none()
++        );
++    }
++}
+diff --git a/crates/parry3d-f64/tests/containment_0261bd.rs b/crates/parry3d-f64/tests/containment_0261bd.rs
+new file mode 100644
+index 0000000..7748210
+--- /dev/null
++++ b/crates/parry3d-f64/tests/containment_0261bd.rs
+@@ -0,0 +1,307 @@
++use parry3d_f64::math::{Pose, Real, Rot3, Vector};
++use parry3d_f64::query::{
++    containment, containment_clearance, contains_shape, fits_inside, fitting_translation,
++    Containment, DefaultQueryDispatcher, QueryDispatcher,
++};
++use parry3d_f64::shape::{
++    Ball, Compound, ConvexPolyhedron, Cuboid, HalfSpace, SharedShape, TriMesh, TriMeshFlags,
++};
++
++fn container() -> Cuboid {
++    Cuboid::new(Vector::new(3.0, 2.0, 4.0))
++}
++
++fn at(translation: Vector) -> Pose {
++    Pose::from_translation(translation)
++}
++
++fn verdict(pose: &Pose) -> Containment {
++    containment(&Pose::IDENTITY, &container(), pose, &Ball::new(0.5)).unwrap()
++}
++
++fn assert_close(actual: Vector, expected: Vector) {
++    assert!(
++        (actual - expected).length() < 1.0e-3,
++        "expected {expected:?}, got {actual:?}"
++    );
++}
++
++fn assert_scalar(actual: Real, expected: Real) {
++    assert!(
++        (actual - expected).abs() < 1.0e-4,
++        "expected {expected}, got {actual}"
++    );
++}
++
++#[test]
++fn a_shape_well_within_the_container_is_inside() {
++    assert_eq!(
++        verdict(&at(Vector::new(0.0, 0.0, 0.0))),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn a_shape_reaching_past_a_face_is_crossing() {
++    assert_eq!(
++        verdict(&at(Vector::new(2.8, 0.0, 0.0))),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_distant_shape_is_outside() {
++    assert_eq!(
++        verdict(&at(Vector::new(9.0, 0.0, 0.0))),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn contains_shape_is_true_exactly_when_the_verdict_is_inside() {
++    for translation in [
++        Vector::new(0.0, 0.0, 0.0),
++        Vector::new(2.8, 0.0, 0.0),
++        Vector::new(9.0, 0.0, 0.0),
++    ] {
++        let pose = at(translation);
++        let expected = verdict(&pose) == Containment::Inside;
++        assert_eq!(
++            contains_shape(&Pose::IDENTITY, &container(), &pose, &Ball::new(0.5)).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn clearance_is_the_distance_to_the_nearest_wall() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container(),
++            &at(Vector::new(0.0, 0.0, 0.0)),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        1.5,
++    );
++}
++
++#[test]
++fn the_shortest_fitting_translation_is_exact_at_this_precision() {
++    let moved = fitting_translation(
++        &Pose::IDENTITY,
++        &container(),
++        &at(Vector::new(9.0, 0.0, 0.0)),
++        &Ball::new(0.5),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(moved, Vector::new(-6.5, 0.0, 0.0));
++}
++
++#[test]
++fn an_unsupported_container_is_still_rejected() {
++    assert!(containment(
++        &Pose::IDENTITY,
++        &Ball::new(5.0),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++#[test]
++fn the_dispatcher_and_a_chain_agree_with_the_free_function() {
++    let ball = Ball::new(0.5);
++    let chained = DefaultQueryDispatcher.chain(DefaultQueryDispatcher);
++
++    for translation in [
++        Vector::new(0.0, 0.0, 0.0),
++        Vector::new(2.8, 0.0, 0.0),
++        Vector::new(9.0, 0.0, 0.0),
++    ] {
++        let pose = at(translation);
++        let expected = containment(&Pose::IDENTITY, &container(), &pose, &ball).unwrap();
++
++        assert_eq!(
++            DefaultQueryDispatcher
++                .containment(&pose, &container(), &ball)
++                .unwrap(),
++            expected
++        );
++        assert_eq!(
++            chained.containment(&pose, &container(), &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn a_compound_and_a_slanted_container_hold_up_at_this_precision() {
++    let compound = Compound::new(vec![
++        (at(Vector::new(-1.0, 0.0, 0.0)), SharedShape::ball(0.3)),
++        (at(Vector::new(1.0, 0.0, 0.0)), SharedShape::ball(0.3)),
++    ]);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &compound).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &compound).unwrap(),
++        1.7,
++    );
++
++    let slanted = HalfSpace::new(Vector::new(1.0, 1.0, 1.0).normalize());
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &slanted,
++            &at(Vector::new(-1.0, -1.0, -1.0)),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        (3.0 as Real).sqrt() - 0.5,
++    );
++}
++
++#[test]
++fn fitting_answers_hold_at_this_precision() {
++    let small = Ball::new(0.5);
++    let oversized = Ball::new(9.0);
++
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container(),
++        &at(Vector::new(9.0, 0.0, 0.0)),
++        &small
++    )
++    .unwrap());
++    assert!(!fits_inside(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &oversized).unwrap());
++    assert!(
++        fitting_translation(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &oversized)
++            .unwrap()
++            .is_none()
++    );
++}
++
++#[test]
++fn fitting_outputs_follow_a_moved_and_turned_container() {
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0, 0.0),
++        Rot3::from_axis_angle(Vector::Z, core::f64::consts::FRAC_PI_2),
++    );
++    let narrow = Cuboid::new(Vector::new(3.0, 1.0, 2.0));
++    let ball = Ball::new(0.5);
++    let pose = at(Vector::new(5.0, 0.0, 0.0));
++
++    assert_scalar(
++        containment_clearance(&placed, &narrow, &pose, &ball).unwrap(),
++        0.5,
++    );
++    assert!(fits_inside(&placed, &narrow, &pose, &ball).unwrap());
++}
++
++#[test]
++fn a_boundary_container_answers_containment_but_not_fitting() {
++    let (vertices, indices) = Cuboid::new(Vector::new(3.0, 3.0, 3.0)).to_trimesh();
++    let mesh = TriMesh::with_flags(vertices, indices, TriMeshFlags::ORIENTED).unwrap();
++    let ball = Ball::new(0.2);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &mesh, &Pose::IDENTITY, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert!(fits_inside(&Pose::IDENTITY, &mesh, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &mesh, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &mesh, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn a_boundary_container_holds_its_edges_and_pose_at_this_precision() {
++    let (vertices, indices) = Cuboid::new(Vector::new(3.0, 3.0, 3.0)).to_trimesh();
++    let mesh = TriMesh::with_flags(vertices, indices, TriMeshFlags::ORIENTED).unwrap();
++    let ball = Ball::new(0.5);
++
++    assert_eq!(
++        containment(
++            &Pose::IDENTITY,
++            &mesh,
++            &at(Vector::new(2.5, 0.0, 0.0)),
++            &ball
++        )
++        .unwrap(),
++        Containment::Inside
++    );
++    assert_eq!(
++        containment(
++            &Pose::IDENTITY,
++            &mesh,
++            &at(Vector::new(3.5, 0.0, 0.0)),
++            &ball
++        )
++        .unwrap(),
++        Containment::Crossing
++    );
++
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0, 0.0),
++        Rot3::from_axis_angle(Vector::Z, core::f64::consts::FRAC_PI_2),
++    );
++
++    assert_eq!(
++        containment(&placed, &mesh, &at(Vector::new(6.0, -2.0, 0.0)), &ball).unwrap(),
++        Containment::Inside
++    );
++    assert_eq!(
++        containment(&placed, &mesh, &at(Vector::new(8.0, -2.0, 0.0)), &ball).unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        containment(&placed, &mesh, &at(Vector::new(12.0, -2.0, 0.0)), &ball).unwrap(),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_convex_polyhedron_container_and_a_mixed_union_hold_up_at_this_precision() {
++    let hull = ConvexPolyhedron::from_convex_hull(&[
++        Vector::new(-2.0, -2.0, -2.0),
++        Vector::new(2.0, -2.0, -2.0),
++        Vector::new(2.0, 2.0, -2.0),
++        Vector::new(-2.0, 2.0, -2.0),
++        Vector::new(-2.0, -2.0, 2.0),
++        Vector::new(2.0, -2.0, 2.0),
++        Vector::new(2.0, 2.0, 2.0),
++        Vector::new(-2.0, 2.0, 2.0),
++    ])
++    .unwrap();
++    let ball = Ball::new(0.5);
++
++    assert_close(
++        fitting_translation(
++            &Pose::IDENTITY,
++            &hull,
++            &at(Vector::new(9.0, 0.0, 0.0)),
++            &ball,
++        )
++        .unwrap()
++        .unwrap(),
++        Vector::new(-7.5, 0.0, 0.0),
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &hull, &Pose::IDENTITY, &ball).unwrap(),
++        1.5,
++    );
++
++    let mixed = Compound::new(vec![
++        (Pose::IDENTITY, SharedShape::ball(0.3)),
++        (Pose::IDENTITY, SharedShape::new(HalfSpace::new(Vector::X))),
++    ]);
++
++    assert!(containment(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container(), &Pose::IDENTITY, &mixed).is_err());
++}
+diff --git a/crates/parry3d/tests/containment_0261bd.rs b/crates/parry3d/tests/containment_0261bd.rs
+new file mode 100644
+index 0000000..83f815b
+--- /dev/null
++++ b/crates/parry3d/tests/containment_0261bd.rs
+@@ -0,0 +1,2571 @@
++use parry3d::bounding_volume::{Aabb, BoundingSphere};
++use parry3d::mass_properties::MassProperties;
++use parry3d::math::{IVector, Pose, Real, Rot3, Vector};
++use parry3d::query::details::ShapeCastOptions;
++use parry3d::query::{
++    containment, containment_clearance, contains_shape, fits_inside, fitting_translation,
++    Containment, DefaultQueryDispatcher,
++};
++use parry3d::query::{
++    ClosestPoints, Contact, NonlinearRigidMotion, QueryDispatcher, ShapeCastHit, Unsupported,
++};
++use parry3d::query::{PointProjection, PointQuery, Ray, RayCast, RayIntersection};
++use parry3d::shape::{
++    Ball, Capsule, Compound, Cone, ConvexPolyhedron, Cuboid, Cylinder, HalfSpace, HeightField,
++    Polyline, RoundCone, RoundConvexPolyhedron, RoundCuboid, RoundCylinder, Segment, Shape,
++    SharedShape, TriMesh, TriMeshFlags, Triangle, Voxels,
++};
++use parry3d::shape::{FeatureId, ShapeType, SupportMap, TypedShape};
++use parry3d::utils::Array2;
++
++fn at(x: Real, y: Real, z: Real) -> Pose {
++    Pose::from_translation(Vector::new(x, y, z))
++}
++
++fn at_rot(x: Real, y: Real, z: Real, axis: Vector, angle: Real) -> Pose {
++    Pose::from_parts(Vector::new(x, y, z), Rot3::from_axis_angle(axis, angle))
++}
++
++fn cuboid(hx: Real, hy: Real, hz: Real) -> Cuboid {
++    Cuboid::new(Vector::new(hx, hy, hz))
++}
++
++fn extruded(
++    outline: &[[Real; 2]],
++    caps: &[[usize; 3]],
++    half_depth: Real,
++    oriented: bool,
++) -> TriMesh {
++    let n = outline.len();
++    let mut vertices = Vec::new();
++
++    for p in outline {
++        vertices.push(Vector::new(p[0], p[1], -half_depth));
++    }
++    for p in outline {
++        vertices.push(Vector::new(p[0], p[1], half_depth));
++    }
++
++    let mut indices = Vec::new();
++
++    for i in 0..n {
++        let j = (i + 1) % n;
++        indices.push([i as u32, j as u32, (i + n) as u32]);
++        indices.push([j as u32, (j + n) as u32, (i + n) as u32]);
++    }
++
++    for [a, b, c] in caps {
++        indices.push([(a + n) as u32, (b + n) as u32, (c + n) as u32]);
++        indices.push([*a as u32, *c as u32, *b as u32]);
++    }
++
++    let flags = if oriented {
++        TriMeshFlags::ORIENTED
++    } else {
++        TriMeshFlags::empty()
++    };
++    TriMesh::with_flags(vertices, indices, flags).unwrap()
++}
++
++fn box_mesh(half: Real, oriented: bool) -> TriMesh {
++    let outline = [[-half, -half], [half, -half], [half, half], [-half, half]];
++    extruded(&outline, &[[0, 1, 2], [0, 2, 3]], half, oriented)
++}
++
++fn tetrahedron() -> ConvexPolyhedron {
++    ConvexPolyhedron::from_convex_hull(&[
++        Vector::new(-2.0, -2.0, -2.0),
++        Vector::new(2.0, -2.0, -2.0),
++        Vector::new(0.0, 2.0, -2.0),
++        Vector::new(0.0, 0.0, 2.0),
++    ])
++    .unwrap()
++}
++
++fn two_ball_compound(left: Real, right: Real) -> Compound {
++    Compound::new(vec![
++        (at(left, 0.0, 0.0), SharedShape::ball(0.3)),
++        (at(right, 0.0, 0.0), SharedShape::ball(0.3)),
++    ])
++}
++
++fn verdict(container: &dyn Shape, pos1: &Pose, contained: &dyn Shape, pos2: &Pose) -> Containment {
++    containment(pos1, container, pos2, contained).unwrap()
++}
++
++fn at_origin(container: &dyn Shape, contained: &dyn Shape, pos2: &Pose) -> Containment {
++    verdict(container, &Pose::IDENTITY, contained, pos2)
++}
++
++fn error(container: &dyn Shape, contained: &dyn Shape) -> Result<Containment, Unsupported> {
++    containment(&Pose::IDENTITY, container, &Pose::IDENTITY, contained)
++}
++
++#[test]
++fn ball_well_inside_cuboid_is_inside() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0, 2.0), &Ball::new(0.5), &at(0.4, -0.3, 0.2)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn ball_far_from_cuboid_is_outside() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0, 2.0), &Ball::new(0.5), &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn ball_poking_through_cuboid_face_is_crossing() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0, 2.0), &Ball::new(0.5), &at(1.8, 0.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn ball_centre_inside_cuboid_does_not_make_it_contained() {
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0, 2.0), &Ball::new(0.9), &at(0.0, 0.0, 1.8)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn cuboid_equal_to_container_is_inside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 1.5, 1.0),
++            &cuboid(2.0, 1.5, 1.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn cuboid_flush_against_inner_face_is_inside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 2.0, 2.0),
++            &cuboid(0.5, 0.5, 0.5),
++            &at(1.5, 0.0, 0.0)
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn cuboid_flush_against_outer_face_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 2.0, 2.0),
++            &cuboid(0.5, 0.5, 0.5),
++            &at(2.5, 0.0, 0.0)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn axis_aligned_cuboid_fits_but_rotated_one_does_not() {
++    let container = cuboid(1.0, 1.0, 1.0);
++    let inner = cuboid(0.9, 0.9, 0.9);
++
++    assert_eq!(
++        at_origin(&container, &inner, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(
++            &container,
++            &inner,
++            &at_rot(0.0, 0.0, 0.0, Vector::Z, core::f32::consts::FRAC_PI_4)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn cylinder_inside_cuboid_is_inside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 2.0, 2.0),
++            &Cylinder::new(1.0, 1.5),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn cylinder_rim_reaching_past_a_face_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 2.0, 2.0),
++            &Cylinder::new(1.0, 1.5),
++            &at(0.8, 0.0, 0.0)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn tilted_cone_reaching_past_a_face_is_crossing() {
++    let container = cuboid(1.0, 1.0, 1.0);
++    let cone = Cone::new(0.9, 0.9);
++
++    assert_eq!(
++        at_origin(&container, &cone, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(
++            &container,
++            &cone,
++            &at_rot(0.0, 0.0, 0.0, Vector::X, core::f32::consts::FRAC_PI_4)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn capsule_between_two_interior_endpoints_still_pokes_out() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let capsule = Capsule::new(Vector::new(-1.9, 0.0, 0.0), Vector::new(1.9, 0.0, 0.0), 0.5);
++    assert_eq!(
++        at_origin(&container, &capsule, &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn capsule_inside_convex_polyhedron_is_inside() {
++    let capsule = Capsule::new(
++        Vector::new(-0.2, -1.0, -1.5),
++        Vector::new(0.2, -1.0, -1.0),
++        0.15,
++    );
++    assert_eq!(
++        at_origin(&tetrahedron(), &capsule, &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn ball_reaching_past_a_slanted_polyhedron_face_is_crossing() {
++    assert_eq!(
++        at_origin(&tetrahedron(), &Ball::new(0.9), &at(0.0, 0.0, 1.6)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn polyhedron_reports_distant_shape_outside() {
++    assert_eq!(
++        at_origin(&tetrahedron(), &Ball::new(0.3), &at(0.0, 0.0, 9.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn segment_inside_cuboid_is_inside() {
++    let segment = Segment::new(Vector::new(-1.5, -1.0, 0.0), Vector::new(1.5, 1.0, 0.5));
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0, 2.0), &segment, &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn triangle_straddling_a_cuboid_face_is_crossing() {
++    let triangle = Triangle::new(
++        Vector::new(0.0, 0.0, 0.0),
++        Vector::new(1.0, 0.0, 0.0),
++        Vector::new(4.0, 1.0, 0.0),
++    );
++    assert_eq!(
++        at_origin(&cuboid(2.0, 2.0, 2.0), &triangle, &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn halfspace_contains_shape_behind_its_plane() {
++    assert_eq!(
++        at_origin(
++            &HalfSpace::new(Vector::new(0.0, 1.0, 0.0)),
++            &Ball::new(0.5),
++            &at(0.0, -2.0, 0.0)
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn halfspace_reports_shape_in_front_of_plane_outside() {
++    assert_eq!(
++        at_origin(
++            &HalfSpace::new(Vector::new(0.0, 1.0, 0.0)),
++            &Ball::new(0.5),
++            &at(0.0, 2.0, 0.0)
++        ),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn halfspace_reports_shape_spanning_plane_crossing() {
++    assert_eq!(
++        at_origin(
++            &HalfSpace::new(Vector::new(0.0, 1.0, 0.0)),
++            &Ball::new(0.5),
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn shape_resting_on_halfspace_boundary_from_inside_is_inside() {
++    assert_eq!(
++        at_origin(
++            &HalfSpace::new(Vector::new(0.0, 1.0, 0.0)),
++            &Ball::new(0.5),
++            &at(0.0, -0.5, 0.0)
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn oriented_mesh_contains_shape_that_never_reaches_its_boundary() {
++    assert_eq!(
++        at_origin(&box_mesh(2.0, true), &Ball::new(0.4), &at(0.3, -0.2, 0.5)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn oriented_mesh_reports_distant_shape_outside() {
++    assert_eq!(
++        at_origin(&box_mesh(2.0, true), &Ball::new(0.4), &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn oriented_mesh_reports_straddling_shape_crossing() {
++    assert_eq!(
++        at_origin(&box_mesh(2.0, true), &Ball::new(0.7), &at(2.0, 0.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn oriented_mesh_contains_cuboid_that_never_reaches_its_boundary() {
++    assert_eq!(
++        at_origin(
++            &box_mesh(3.0, true),
++            &cuboid(1.0, 2.0, 1.5),
++            &at(0.5, 0.0, 0.0)
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn non_oriented_mesh_container_is_unsupported() {
++    assert!(error(&box_mesh(2.0, false), &Ball::new(0.2)).is_err());
++}
++
++#[test]
++fn ball_container_is_unsupported() {
++    assert!(error(&Ball::new(5.0), &Ball::new(0.2)).is_err());
++}
++
++#[test]
++fn cylinder_container_is_unsupported() {
++    assert!(error(&Cylinder::new(2.0, 2.0), &Ball::new(0.2)).is_err());
++}
++
++#[test]
++fn halfspace_as_the_contained_shape_is_unsupported() {
++    let contained = HalfSpace::new(Vector::new(0.0, 1.0, 0.0));
++    assert!(error(&cuboid(2.0, 2.0, 2.0), &contained).is_err());
++}
++
++#[test]
++fn supported_container_and_contained_pair_is_not_an_error() {
++    assert!(error(&cuboid(2.0, 2.0, 2.0), &Ball::new(0.2)).is_ok());
++}
++
++#[test]
++fn compound_with_every_part_inside_is_inside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0, 3.0),
++            &two_ball_compound(-1.0, 1.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn compound_with_one_part_outside_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0, 3.0),
++            &two_ball_compound(-1.0, 7.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn compound_with_every_part_outside_is_outside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0, 3.0),
++            &two_ball_compound(-9.0, 9.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn compound_with_one_part_straddling_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0, 3.0),
++            &two_ball_compound(0.0, 3.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn compound_inside_an_oriented_mesh_is_inside() {
++    assert_eq!(
++        at_origin(
++            &box_mesh(3.0, true),
++            &two_ball_compound(-1.0, 1.0),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn mesh_contained_shape_is_inside_when_its_triangles_are() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0, 3.0),
++            &box_mesh(1.0, true),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn mesh_drawn_around_the_container_is_outside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 2.0, 2.0),
++            &box_mesh(6.0, true),
++            &Pose::IDENTITY
++        ),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn mesh_with_triangles_on_both_sides_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(3.0, 3.0, 3.0),
++            &box_mesh(3.0, true),
++            &at(2.0, 0.0, 0.0)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn contains_shape_is_true_exactly_when_containment_is_inside() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let ball = Ball::new(0.4);
++
++    for pose in [at(0.0, 0.0, 0.0), at(1.8, 0.0, 0.0), at(9.0, 0.0, 0.0)] {
++        let expected =
++            containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap() == Containment::Inside;
++        assert_eq!(
++            contains_shape(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn contains_shape_propagates_unsupported() {
++    assert!(contains_shape(
++        &Pose::IDENTITY,
++        &Ball::new(3.0),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++#[test]
++fn container_pose_is_taken_into_account() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let ball = Ball::new(0.3);
++
++    assert_eq!(
++        verdict(&container, &at(5.0, 0.0, 0.0), &ball, &at(5.0, 0.0, 0.0)),
++        Containment::Inside
++    );
++    assert_eq!(
++        verdict(&container, &at(5.0, 0.0, 0.0), &ball, &Pose::IDENTITY),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn rotating_the_container_changes_the_verdict() {
++    let container = cuboid(2.0, 0.5, 2.0);
++    let inner = cuboid(1.8, 0.3, 0.3);
++
++    assert_eq!(
++        verdict(&container, &Pose::IDENTITY, &inner, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        verdict(
++            &container,
++            &at_rot(0.0, 0.0, 0.0, Vector::Z, core::f32::consts::FRAC_PI_2),
++            &inner,
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn dispatcher_agrees_with_the_free_function() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let ball = Ball::new(0.4);
++
++    for pose in [at(0.0, 0.0, 0.0), at(1.9, 0.0, 0.0), at(9.0, 0.0, 0.0)] {
++        let expected = containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap();
++        let dispatched = DefaultQueryDispatcher
++            .containment(&pose, &container, &ball)
++            .unwrap();
++        assert_eq!(dispatched, expected);
++    }
++}
++
++#[test]
++fn shape_currently_outside_still_fits_when_it_is_small_enough() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(40.0, -30.0, 12.0),
++        &Ball::new(1.0)
++    )
++    .unwrap());
++}
++
++#[test]
++fn shape_larger_than_the_container_never_fits() {
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(40.0, -30.0, 12.0),
++        &Ball::new(2.5)
++    )
++    .unwrap());
++}
++
++#[test]
++fn shape_exactly_the_size_of_the_container_fits() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(9.0, 9.0, 9.0),
++        &Ball::new(2.0)
++    )
++    .unwrap());
++}
++
++#[test]
++fn rotation_decides_whether_a_cuboid_can_be_fitted() {
++    let container = cuboid(1.0, 1.0, 1.0);
++    let inner = cuboid(0.9, 0.9, 0.9);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &at(20.0, 0.0, 0.0), &inner).unwrap());
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at_rot(20.0, 0.0, 0.0, Vector::Z, core::f32::consts::FRAC_PI_4),
++        &inner
++    )
++    .unwrap());
++}
++
++#[test]
++fn compound_parts_that_fit_separately_need_not_fit_together() {
++    let spread = two_ball_compound(-5.0, 5.0);
++    let container = cuboid(2.0, 2.0, 2.0);
++
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &Pose::IDENTITY,
++        &Ball::new(0.3)
++    )
++    .unwrap());
++    assert!(!fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &spread).unwrap());
++}
++
++#[test]
++fn compact_compound_fits_as_a_whole() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(15.0, 0.0, 0.0),
++        &two_ball_compound(-0.5, 0.5)
++    )
++    .unwrap());
++}
++
++#[test]
++fn everything_fits_inside_a_halfspace() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0, 0.0));
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at(0.0, 900.0, 0.0),
++        &Ball::new(50.0)
++    )
++    .unwrap());
++}
++
++#[test]
++fn convex_polyhedron_container_rejects_a_shape_that_is_too_wide() {
++    let container = tetrahedron();
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at(30.0, 0.0, 0.0),
++        &Ball::new(0.4)
++    )
++    .unwrap());
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &container,
++        &at(30.0, 0.0, 0.0),
++        &Ball::new(3.0)
++    )
++    .unwrap());
++}
++
++#[test]
++fn oriented_mesh_container_cannot_answer_the_fitting_question() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &box_mesh(3.0, true),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++#[test]
++fn anything_already_inside_also_fits() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let ball = Ball::new(0.4);
++    let pose = at(0.5, 0.5, 0.5);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert!(fits_inside(&Pose::IDENTITY, &container, &pose, &ball).unwrap());
++}
++
++#[test]
++fn mesh_contained_shape_can_be_fitted() {
++    assert!(fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(3.0, 3.0, 3.0),
++        &at(20.0, 20.0, 20.0),
++        &box_mesh(1.0, true)
++    )
++    .unwrap());
++    assert!(!fits_inside(
++        &Pose::IDENTITY,
++        &cuboid(3.0, 3.0, 3.0),
++        &at(20.0, 20.0, 20.0),
++        &box_mesh(4.0, true)
++    )
++    .unwrap());
++}
++
++fn assert_close(actual: Vector, expected: Vector) {
++    assert!(
++        (actual - expected).length() < 1.0e-3,
++        "expected {expected:?}, got {actual:?}"
++    );
++}
++
++#[test]
++fn fitting_translation_of_a_contained_shape_is_zero() {
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(0.5, 0.5, 0.5),
++        &Ball::new(0.4),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::ZERO);
++}
++
++#[test]
++fn fitting_translation_moves_a_shape_just_far_enough() {
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(5.0, 0.0, 0.0),
++        &Ball::new(1.0),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(-4.0, 0.0, 0.0));
++}
++
++#[test]
++fn fitting_translation_moves_along_three_axes_when_needed() {
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(5.0, 6.0, -7.0),
++        &Ball::new(1.0),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(-4.0, -5.0, 6.0));
++}
++
++#[test]
++fn fitting_translation_is_none_when_the_shape_is_too_large() {
++    assert!(fitting_translation(
++        &Pose::IDENTITY,
++        &cuboid(2.0, 2.0, 2.0),
++        &at(5.0, 0.0, 0.0),
++        &Ball::new(2.5)
++    )
++    .unwrap()
++    .is_none());
++}
++
++#[test]
++fn fitting_translation_into_a_halfspace_only_moves_along_its_normal() {
++    let container = HalfSpace::new(Vector::new(0.0, 1.0, 0.0));
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &container,
++        &at(3.0, 5.0, -2.0),
++        &Ball::new(1.0),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(0.0, -6.0, 0.0));
++}
++
++#[test]
++fn fitting_translation_follows_the_container_pose() {
++    let container = cuboid(2.0, 1.0, 1.0);
++    let shift = fitting_translation(
++        &at_rot(0.0, 0.0, 0.0, Vector::Z, core::f32::consts::FRAC_PI_2),
++        &container,
++        &at(0.0, 5.0, 0.0),
++        &Ball::new(1.0),
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(0.0, -4.0, 0.0));
++}
++
++#[test]
++fn a_shape_that_can_be_fitted_reports_a_translation_and_the_reverse() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let small = Ball::new(1.0);
++    let large = Ball::new(3.0);
++    let pose = at(20.0, 0.0, 0.0);
++
++    assert_eq!(
++        fits_inside(&Pose::IDENTITY, &container, &pose, &small).unwrap(),
++        fitting_translation(&Pose::IDENTITY, &container, &pose, &small)
++            .unwrap()
++            .is_some()
++    );
++    assert_eq!(
++        fits_inside(&Pose::IDENTITY, &container, &pose, &large).unwrap(),
++        fitting_translation(&Pose::IDENTITY, &container, &pose, &large)
++            .unwrap()
++            .is_some()
++    );
++}
++
++#[test]
++fn applying_the_fitting_translation_places_the_shape_against_the_container() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let ball = Ball::new(0.5);
++    let pose = at(6.0, -4.0, 3.0);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        Containment::Outside
++    );
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &pose, &ball)
++        .unwrap()
++        .unwrap();
++    let moved = at(6.0 + shift.x, -4.0 + shift.y, 3.0 + shift.z);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &moved, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &moved, &ball).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn fitting_translation_rejects_a_container_that_is_only_a_boundary() {
++    assert!(fitting_translation(
++        &Pose::IDENTITY,
++        &box_mesh(3.0, true),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++fn assert_scalar(actual: Real, expected: Real) {
++    assert!(
++        (actual - expected).abs() < 1.0e-4,
++        "expected {expected}, got {actual}"
++    );
++}
++
++#[test]
++fn clearance_is_the_distance_to_the_nearest_wall() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(3.0, 2.0, 4.0),
++            &at(0.0, 0.0, 0.0),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        1.5,
++    );
++}
++
++#[test]
++fn clearance_is_zero_for_a_shape_touching_from_inside() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(3.0, 2.0, 4.0),
++            &at(0.0, 1.5, 0.0),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn clearance_is_negative_for_a_shape_reaching_past_a_wall() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(3.0, 2.0, 4.0),
++            &at(0.0, 3.0, 0.0),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        -1.5,
++    );
++}
++
++#[test]
++fn clearance_reports_the_deepest_overshoot_of_a_compound() {
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &cuboid(2.0, 2.0, 2.0),
++            &Pose::IDENTITY,
++            &two_ball_compound(-1.0, 4.0),
++        )
++        .unwrap(),
++        -2.3,
++    );
++}
++
++#[test]
++fn clearance_agrees_with_the_containment_verdict() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let ball = Ball::new(0.4);
++
++    for pose in [at(0.0, 0.0, 0.0), at(1.7, 0.0, 0.0), at(9.0, 0.0, 0.0)] {
++        let inside =
++            containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap() == Containment::Inside;
++        let clearance = containment_clearance(&Pose::IDENTITY, &container, &pose, &ball).unwrap();
++        assert_eq!(inside, clearance >= 0.0);
++    }
++}
++
++#[test]
++fn clearance_rejects_a_container_that_is_only_a_boundary() {
++    assert!(containment_clearance(
++        &Pose::IDENTITY,
++        &box_mesh(3.0, true),
++        &Pose::IDENTITY,
++        &Ball::new(0.2)
++    )
++    .is_err());
++}
++
++fn requires_copy_and_comparison<T: Copy + PartialEq + core::fmt::Debug>(_: T) {}
++
++#[test]
++fn containment_verdict_is_copyable_comparable_and_printable() {
++    requires_copy_and_comparison(Containment::Inside);
++
++    let verdict = Containment::Crossing;
++    let duplicate = verdict;
++
++    assert_eq!(verdict, duplicate);
++    assert_ne!(verdict, Containment::Outside);
++}
++
++#[test]
++fn dispatcher_reports_unsupported_pairs() {
++    assert!(DefaultQueryDispatcher
++        .containment(&Pose::IDENTITY, &Ball::new(5.0), &Ball::new(0.2))
++        .is_err());
++}
++
++#[test]
++fn clearance_follows_the_container_pose() {
++    let container = cuboid(3.0, 1.0, 2.0);
++    let turned = at_rot(0.0, 0.0, 0.0, Vector::Z, core::f32::consts::FRAC_PI_2);
++
++    assert_scalar(
++        containment_clearance(&turned, &container, &at(0.0, 2.0, 0.0), &Ball::new(0.5)).unwrap(),
++        0.5,
++    );
++}
++
++fn octahedron(reach: Real) -> ConvexPolyhedron {
++    ConvexPolyhedron::from_convex_hull(&[
++        Vector::new(reach, 0.0, 0.0),
++        Vector::new(-reach, 0.0, 0.0),
++        Vector::new(0.0, reach, 0.0),
++        Vector::new(0.0, -reach, 0.0),
++        Vector::new(0.0, 0.0, reach),
++        Vector::new(0.0, 0.0, -reach),
++    ])
++    .unwrap()
++}
++
++#[test]
++fn clearance_against_a_slanted_halfspace_measures_the_gap_to_its_plane() {
++    let container = HalfSpace::new(Vector::new(1.0, 1.0, 1.0).normalize());
++    let expected = (3.0 as Real).sqrt() - 0.5;
++
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container,
++            &at(-1.0, -1.0, -1.0),
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        expected,
++    );
++}
++
++#[test]
++fn clearance_against_a_slanted_polyhedron_follows_its_walls() {
++    let container = octahedron(2.0);
++    let expected = 2.0 / (3.0 as Real).sqrt() - 0.5;
++
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container,
++            &Pose::IDENTITY,
++            &Ball::new(0.5),
++        )
++        .unwrap(),
++        expected,
++    );
++}
++
++#[test]
++fn shortest_translation_into_an_octahedron_follows_its_slanted_walls() {
++    let container = octahedron(2.0);
++    let reach = 2.0 - 0.5 * (3.0 as Real).sqrt();
++
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &container,
++        &at(3.0, 0.0, 0.0),
++        &Ball::new(0.5),
++    )
++    .unwrap()
++    .unwrap();
++
++    assert_close(shift, Vector::new(reach - 3.0, 0.0, 0.0));
++}
++
++#[test]
++fn a_ball_container_is_unsupported_for_every_fitting_query() {
++    let container = Ball::new(5.0);
++    let ball = Ball::new(0.2);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn shape_resting_against_the_inside_of_an_oriented_mesh_is_inside() {
++    assert_eq!(
++        at_origin(&box_mesh(2.0, true), &Ball::new(1.0), &at(1.0, 0.0, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn shape_resting_against_the_outside_of_an_oriented_mesh_is_crossing() {
++    assert_eq!(
++        at_origin(&box_mesh(2.0, true), &Ball::new(1.0), &at(3.0, 0.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn clearance_is_negative_for_a_shape_resting_against_the_outside() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let ball = Ball::new(0.5);
++    let pose = at(3.5, 0.0, 0.0);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        Containment::Crossing
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &pose, &ball).unwrap(),
++        -1.0,
++    );
++}
++
++#[test]
++fn fitting_outputs_follow_the_contained_shape_rotation() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let inner = cuboid(1.0, 0.25, 0.5);
++    let quarter = core::f32::consts::FRAC_PI_2;
++    let turned = at_rot(0.0, 0.0, 0.0, Vector::Z, quarter);
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &turned, &inner).unwrap(),
++        1.0,
++    );
++
++    let shift = fitting_translation(
++        &Pose::IDENTITY,
++        &container,
++        &at_rot(5.0, 0.0, 0.0, Vector::Z, quarter),
++        &inner,
++    )
++    .unwrap()
++    .unwrap();
++    assert_close(shift, Vector::new(-2.25, 0.0, 0.0));
++}
++
++#[test]
++fn fitting_outputs_follow_a_container_that_is_both_moved_and_turned() {
++    let container = cuboid(3.0, 1.0, 2.0);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0, 1.0),
++        Rot3::from_axis_angle(Vector::Z, core::f32::consts::FRAC_PI_2),
++    );
++    let ball = Ball::new(0.5);
++
++    assert_scalar(
++        containment_clearance(&placed, &container, &at(5.0, 0.0, 1.0), &ball).unwrap(),
++        0.5,
++    );
++}
++
++#[test]
++fn a_halfspace_contained_shape_is_unsupported_for_every_fitting_query() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let contained = HalfSpace::new(Vector::new(0.0, 1.0, 0.0));
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &contained).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &contained).is_err());
++    assert!(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &contained).is_err()
++    );
++}
++
++#[test]
++fn fitting_translation_and_clearance_account_for_every_part_of_a_compound() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let compound = two_ball_compound(-1.0, 1.0);
++    let pose = at(3.0, 0.0, 0.0);
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &pose, &compound)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(-2.3, 0.0, 0.0));
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &pose, &compound).unwrap(),
++        -2.3,
++    );
++}
++
++#[test]
++fn fitting_translation_and_clearance_account_for_every_triangle_of_a_mesh() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let contained = box_mesh(1.0, true);
++    let pose = at(3.0, 0.0, 0.0);
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &pose, &contained)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(-2.0, 0.0, 0.0));
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &pose, &contained).unwrap(),
++        -2.0,
++    );
++}
++
++#[test]
++fn a_mesh_needs_no_orientation_to_be_the_contained_shape() {
++    let container = cuboid(3.0, 3.0, 3.0);
++    let contained = box_mesh(1.0, false);
++
++    assert_eq!(
++        at_origin(&container, &contained, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &contained, &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &contained, &at(3.0, 0.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn dispatcher_agrees_with_the_free_function_for_a_turned_pose() {
++    let container = cuboid(2.0, 0.5, 2.0);
++    let inner = cuboid(1.8, 0.3, 0.3);
++    let quarter = core::f32::consts::FRAC_PI_2;
++
++    let poses = [
++        Pose::IDENTITY,
++        at_rot(0.0, 0.0, 0.0, Vector::Z, quarter),
++        at_rot(0.6, -0.2, 0.1, Vector::new(1.0, 1.0, 0.0).normalize(), 0.7),
++        at_rot(4.0, 1.0, 0.0, Vector::Y, 2.3),
++    ];
++
++    let mut verdicts = Vec::new();
++
++    for pose in poses {
++        let expected = containment(&Pose::IDENTITY, &container, &pose, &inner).unwrap();
++        let dispatched = DefaultQueryDispatcher
++            .containment(&pose, &container, &inner)
++            .unwrap();
++
++        assert_eq!(dispatched, expected);
++        verdicts.push(expected);
++    }
++
++    assert!(verdicts.contains(&Containment::Inside));
++    assert!(verdicts.contains(&Containment::Crossing));
++    assert!(verdicts.contains(&Containment::Outside));
++}
++
++#[test]
++fn a_moved_and_turned_oriented_mesh_still_encloses_its_solid() {
++    let container = box_mesh(2.0, true);
++    let placed = at_rot(5.0, -3.0, 1.0, Vector::Z, core::f32::consts::FRAC_PI_2);
++
++    assert_eq!(
++        verdict(&container, &placed, &Ball::new(0.4), &at(5.0, -3.0, 1.0)),
++        Containment::Inside
++    );
++    assert_eq!(
++        verdict(&container, &placed, &Ball::new(0.4), &at(12.0, -3.0, 1.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        verdict(&container, &placed, &Ball::new(0.7), &at(5.0, -1.0, 1.0)),
++        Containment::Crossing
++    );
++}
++
++struct RefusingDispatcher;
++
++impl QueryDispatcher for RefusingDispatcher {
++    fn intersection_test(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++    ) -> Result<bool, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn distance(&self, _: &Pose, _: &dyn Shape, _: &dyn Shape) -> Result<Real, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn contact(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<Option<Contact>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn closest_points(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<ClosestPoints, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes(
++        &self,
++        _: &Pose,
++        _: Vector,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: ShapeCastOptions,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes_nonlinear(
++        &self,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: Real,
++        _: Real,
++        _: bool,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++}
++
++#[test]
++fn a_chained_dispatcher_falls_through_to_the_default_one() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let ball = Ball::new(0.4);
++    let chained = RefusingDispatcher.chain(DefaultQueryDispatcher);
++
++    for pose in [at(0.0, 0.0, 0.0), at(1.9, 0.0, 0.0), at(9.0, 0.0, 0.0)] {
++        assert!(RefusingDispatcher
++            .containment(&pose, &container, &ball)
++            .is_err());
++
++        let expected = containment(&Pose::IDENTITY, &container, &pose, &ball).unwrap();
++        assert_eq!(
++            chained.containment(&pose, &container, &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++fn turned_child_compound() -> Compound {
++    Compound::new(vec![
++        (
++            at_rot(1.0, 0.0, 0.0, Vector::Z, core::f32::consts::FRAC_PI_2),
++            SharedShape::cuboid(0.8, 0.2, 0.3),
++        ),
++        (at(-1.0, 0.0, 0.0), SharedShape::cuboid(0.5, 0.3, 0.4)),
++    ])
++}
++
++#[test]
++fn every_child_pose_of_a_compound_is_composed() {
++    let container = cuboid(3.0, 2.0, 2.0);
++    let compound = turned_child_compound();
++
++    assert_eq!(
++        at_origin(&container, &compound, &Pose::IDENTITY),
++        Containment::Inside
++    );
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &compound).unwrap(),
++        1.2,
++    );
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &at(5.0, 0.0, 0.0), &compound)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(-3.2, 0.0, 0.0));
++}
++
++#[test]
++fn fitting_translation_follows_a_container_that_is_both_moved_and_turned() {
++    let container = cuboid(3.0, 1.0, 2.0);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0, 1.0),
++        Rot3::from_axis_angle(Vector::Z, core::f32::consts::FRAC_PI_2),
++    );
++    let ball = Ball::new(0.5);
++    let start = at(5.0, 6.0, 1.0);
++
++    assert_eq!(
++        verdict(&container, &placed, &ball, &start),
++        Containment::Outside
++    );
++
++    let shift = fitting_translation(&placed, &container, &start, &ball)
++        .unwrap()
++        .unwrap();
++    assert_close(shift, Vector::new(0.0, -5.5, 0.0));
++
++    let moved = at(5.0 + shift.x, 6.0 + shift.y, 1.0 + shift.z);
++    assert_scalar(
++        containment_clearance(&placed, &container, &moved, &ball).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn shortest_translation_into_an_octahedron_can_be_diagonal() {
++    let container = octahedron(2.0);
++    let ball = Ball::new(0.5);
++    let start = at(3.0, 3.0, 3.0);
++    let third = (2.0 - 0.5 * (3.0 as Real).sqrt()) / 3.0;
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &start, &ball)
++        .unwrap()
++        .unwrap();
++
++    assert_close(shift, Vector::new(third - 3.0, third - 3.0, third - 3.0));
++
++    let moved = at(3.0 + shift.x, 3.0 + shift.y, 3.0 + shift.z);
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &moved, &ball).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn a_chain_of_refusing_dispatchers_still_reports_unsupported() {
++    let chained = RefusingDispatcher.chain(RefusingDispatcher);
++
++    assert!(chained
++        .containment(&Pose::IDENTITY, &cuboid(2.0, 2.0, 2.0), &Ball::new(0.4))
++        .is_err());
++}
++
++#[derive(Clone)]
++struct MysteryShape;
++
++impl RayCast for MysteryShape {
++    fn cast_local_ray_and_get_normal(&self, _: &Ray, _: Real, _: bool) -> Option<RayIntersection> {
++        None
++    }
++}
++
++impl PointQuery for MysteryShape {
++    fn project_local_point(&self, pt: Vector, _: bool) -> PointProjection {
++        PointProjection::new(false, pt)
++    }
++
++    fn project_local_point_and_get_feature(&self, pt: Vector) -> (PointProjection, FeatureId) {
++        (PointProjection::new(false, pt), FeatureId::Unknown)
++    }
++}
++
++impl Shape for MysteryShape {
++    fn compute_local_aabb(&self) -> Aabb {
++        Aabb::new(Vector::splat(-1.0), Vector::splat(1.0))
++    }
++
++    fn compute_local_bounding_sphere(&self) -> BoundingSphere {
++        BoundingSphere::new(Vector::ZERO, 1.0)
++    }
++
++    fn clone_dyn(&self) -> Box<dyn Shape> {
++        Box::new(self.clone())
++    }
++
++    fn scale_dyn(&self, _: Vector, _: u32) -> Option<Box<dyn Shape>> {
++        Some(Box::new(self.clone()))
++    }
++
++    fn mass_properties(&self, _: Real) -> MassProperties {
++        MassProperties::default()
++    }
++
++    fn shape_type(&self) -> ShapeType {
++        ShapeType::Custom
++    }
++
++    fn as_typed_shape(&self) -> TypedShape<'_> {
++        TypedShape::Custom(self)
++    }
++
++    fn ccd_thickness(&self) -> Real {
++        0.0
++    }
++
++    fn ccd_angular_thickness(&self) -> Real {
++        0.0
++    }
++}
++
++#[test]
++fn a_shape_with_no_parts_is_inside_anything() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let empty = Polyline::new(Vec::new(), Some(Vec::new()));
++
++    assert_eq!(
++        at_origin(&container, &empty, &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn a_non_oriented_boundary_container_is_unsupported_for_every_fitting_query() {
++    let container = box_mesh(2.0, false);
++    let ball = Ball::new(0.2);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn a_shape_outside_every_supported_category_is_unsupported() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let mystery = MysteryShape;
++    let ball = Ball::new(0.2);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(containment(&Pose::IDENTITY, &mystery, &Pose::IDENTITY, &ball).is_err());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mystery).is_err());
++}
++
++#[test]
++fn a_cylinder_container_is_unsupported_for_every_fitting_query() {
++    let container = Cylinder::new(2.0, 2.0);
++    let ball = Ball::new(0.2);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &ball).is_err());
++}
++
++#[test]
++fn cuboid_touching_container_corner_from_outside_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 2.0, 2.0),
++            &cuboid(1.0, 1.0, 1.0),
++            &at(3.0, 3.0, 3.0)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn cuboid_touching_container_edge_from_outside_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 2.0, 2.0),
++            &cuboid(1.0, 1.0, 1.0),
++            &at(3.0, 3.0, 0.0)
++        ),
++        Containment::Crossing
++    );
++}
++
++fn flat_ring(half: Real) -> Polyline {
++    let points = vec![
++        Vector::new(-half, -half, 0.0),
++        Vector::new(half, -half, 0.0),
++        Vector::new(half, half, 0.0),
++        Vector::new(-half, half, 0.0),
++    ];
++    let indices: Vec<[u32; 2]> = (0..4).map(|i| [i, (i + 1) % 4]).collect();
++
++    Polyline::new(points, Some(indices))
++}
++
++#[test]
++fn a_polyline_is_a_union_of_segments_when_contained_in_three_dimensions() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let contained = flat_ring(1.0);
++
++    assert_eq!(
++        at_origin(&container, &contained, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &contained, &at(3.0, 0.0, 0.0)),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &contained, &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &contained).unwrap(),
++        1.0,
++    );
++}
++
++#[test]
++fn a_segment_separated_diagonally_past_a_corner_is_outside() {
++    assert_eq!(
++        at_origin(
++            &cuboid(2.0, 1.0, 1.0),
++            &Segment::new(Vector::new(2.5, 0.9, 0.0), Vector::new(1.9, 1.5, 0.0)),
++            &Pose::IDENTITY
++        ),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_box_separated_only_by_an_edge_cross_axis_is_outside() {
++    let container = cuboid(1.0, 1.0, 1.0);
++    let inner = cuboid(0.7, 0.7, 0.7);
++    let tilt = Rot3::from_axis_angle(Vector::new(1.0, 1.0, 0.0).normalize(), 0.4);
++
++    let clear = Pose::from_parts(Vector::new(1.85, 1.85, 0.0), tilt);
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &clear, &inner).unwrap(),
++        Containment::Outside
++    );
++
++    let touching = Pose::from_parts(Vector::new(1.68, 1.68, 0.0), tilt);
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &touching, &inner).unwrap(),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_ball_tangent_to_a_boundary_container_corner_from_outside_is_crossing() {
++    assert_eq!(
++        at_origin(
++            &box_mesh(2.0, true),
++            &Ball::new(0.25),
++            &at(-2.25, -2.0, -2.0)
++        ),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_contained_shape_is_judged_by_its_geometry_not_its_pose_origin() {
++    let container = box_mesh(2.0, true);
++
++    let far_away = Triangle::new(
++        Vector::new(10.0, 10.0, 0.0),
++        Vector::new(11.0, 10.0, 0.0),
++        Vector::new(10.0, 11.0, 0.0),
++    );
++    assert_eq!(
++        at_origin(&container, &far_away, &Pose::IDENTITY),
++        Containment::Outside
++    );
++
++    let tucked_in = Triangle::new(
++        Vector::new(5.2, 0.2, 0.0),
++        Vector::new(5.6, 0.2, 0.0),
++        Vector::new(5.2, 0.6, 0.0),
++    );
++    assert_eq!(
++        at_origin(&container, &tucked_in, &at(-5.0, 0.0, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn contains_shape_answers_for_composites_too() {
++    let container = cuboid(4.0, 4.0, 4.0);
++    let compound = two_ball_compound(-1.0, 1.0);
++    let mesh = box_mesh(1.0, true);
++
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &compound).unwrap());
++    assert!(!contains_shape(&Pose::IDENTITY, &container, &at(3.5, 0.0, 0.0), &compound).unwrap());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mesh).unwrap());
++    assert!(!contains_shape(&Pose::IDENTITY, &container, &at(9.0, 0.0, 0.0), &mesh).unwrap());
++}
++
++#[test]
++fn an_unsupported_part_of_a_composite_is_reported_not_skipped() {
++    let container = cuboid(4.0, 4.0, 4.0);
++    let mixed = Compound::new(vec![
++        (at(1.0, 0.0, 0.0), SharedShape::ball(0.3)),
++        (
++            Pose::IDENTITY,
++            SharedShape::halfspace(Vector::new(0.0, 1.0, 0.0)),
++        ),
++    ]);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++}
++
++#[test]
++fn an_unsupported_part_of_a_composite_is_reported_by_every_fitting_query() {
++    let container = cuboid(4.0, 4.0, 4.0);
++    let mixed = Compound::new(vec![
++        (at(1.0, 0.0, 0.0), SharedShape::ball(0.3)),
++        (
++            Pose::IDENTITY,
++            SharedShape::halfspace(Vector::new(0.0, 1.0, 0.0)),
++        ),
++    ]);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &mixed).is_err());
++}
++
++#[test]
++fn a_shape_with_no_parts_needs_no_room_to_fit() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let empty = Polyline::new(Vec::new(), Some(Vec::new()));
++
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &empty).unwrap());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &empty).unwrap());
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &empty)
++            .unwrap()
++            .unwrap(),
++        Vector::ZERO,
++    );
++}
++
++#[test]
++fn a_union_whose_only_contact_is_one_tangent_part_is_crossing() {
++    let container = cuboid(2.0, 2.0, 2.0);
++
++    assert_eq!(
++        at_origin(&container, &two_ball_compound(2.5, 3.0), &Pose::IDENTITY),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &two_ball_compound(2.3, 3.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &box_mesh(0.3, true), &at(2.5, 0.0, 0.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &box_mesh(0.3, true), &at(2.3, 0.0, 0.0)),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn contains_shape_follows_the_closed_boundary_on_both_sides() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let ball = Ball::new(1.0);
++
++    assert!(contains_shape(&Pose::IDENTITY, &container, &at(2.0, 0.0, 0.0), &ball).unwrap());
++    assert!(!contains_shape(&Pose::IDENTITY, &container, &at(4.0, 0.0, 0.0), &ball).unwrap());
++}
++
++#[test]
++fn a_shape_equal_to_the_region_a_boundary_encloses_is_inside() {
++    let container = box_mesh(2.0, true);
++
++    assert_eq!(
++        at_origin(&container, &cuboid(2.0, 2.0, 2.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &cuboid(1.95, 2.0, 2.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &cuboid(2.05, 2.0, 2.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++fn ball_pair(first: Pose, second: Pose) -> Compound {
++    Compound::new(vec![
++        (first, SharedShape::ball(0.3)),
++        (second, SharedShape::ball(0.3)),
++    ])
++}
++
++fn triangle_pair(first: [Vector; 3], second: [Vector; 3]) -> TriMesh {
++    TriMesh::new(
++        vec![
++            first[0], first[1], first[2], second[0], second[1], second[2],
++        ],
++        vec![[0, 1, 2], [3, 4, 5]],
++    )
++    .unwrap()
++}
++
++#[test]
++fn a_union_verdict_does_not_depend_on_the_order_of_its_parts() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let inside = at(0.0, 0.0, 0.0);
++    let outside = at(5.0, 0.0, 0.0);
++    let crossing = at(2.0, 0.0, 0.0);
++
++    let expectations = [
++        (inside, inside, Containment::Inside),
++        (outside, outside, Containment::Outside),
++        (crossing, crossing, Containment::Crossing),
++        (inside, outside, Containment::Crossing),
++        (inside, crossing, Containment::Crossing),
++        (outside, crossing, Containment::Crossing),
++    ];
++
++    for (first, second, expected) in expectations {
++        assert_eq!(
++            at_origin(&container, &ball_pair(first, second), &Pose::IDENTITY),
++            expected
++        );
++        assert_eq!(
++            at_origin(&container, &ball_pair(second, first), &Pose::IDENTITY),
++            expected
++        );
++    }
++}
++
++#[test]
++fn a_contained_mesh_is_a_union_whatever_the_triangle_order() {
++    let container = cuboid(2.0, 2.0, 2.0);
++    let inside = [
++        Vector::new(-1.0, -1.0, 0.0),
++        Vector::new(1.0, -1.0, 0.0),
++        Vector::new(0.0, 1.0, 0.0),
++    ];
++    let outside = [
++        Vector::new(5.0, -1.0, 0.0),
++        Vector::new(7.0, -1.0, 0.0),
++        Vector::new(6.0, 1.0, 0.0),
++    ];
++
++    assert_eq!(
++        at_origin(&container, &triangle_pair(inside, outside), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &triangle_pair(outside, inside), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_moved_halfspace_container_is_read_in_its_own_frame() {
++    let wall = HalfSpace::new(Vector::X);
++    let placed = at(4.0, 0.0, 0.0);
++    let ball = Ball::new(0.5);
++
++    assert_eq!(
++        containment(&placed, &wall, &Pose::IDENTITY, &ball).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&placed, &wall, &Pose::IDENTITY, &ball).unwrap(),
++        3.5,
++    );
++    assert!(fits_inside(&placed, &wall, &Pose::IDENTITY, &ball).unwrap());
++}
++
++#[test]
++fn a_turned_halfspace_container_moves_its_region_with_it() {
++    let wall = HalfSpace::new(Vector::X);
++    let turned = Pose::from_parts(
++        Vector::new(4.0, 1.0, 0.0),
++        Rot3::from_axis_angle(Vector::Z, core::f32::consts::FRAC_PI_2),
++    );
++    let ball = Ball::new(0.5);
++    let far = at(0.0, 9.0, 0.0);
++
++    assert_eq!(
++        containment(&turned, &wall, &far, &ball).unwrap(),
++        Containment::Outside
++    );
++    assert_close(
++        fitting_translation(&turned, &wall, &far, &ball)
++            .unwrap()
++            .unwrap(),
++        Vector::new(0.0, -8.5, 0.0),
++    );
++}
++
++#[test]
++fn a_rounded_convex_shape_is_accepted_as_the_contained_shape() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let round = RoundCuboid {
++        inner_shape: Cuboid::new(Vector::new(1.0, 1.0, 1.0)),
++        border_radius: 0.25,
++    };
++
++    assert_eq!(
++        at_origin(&container, &round, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &round, &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &round).unwrap(),
++        0.75,
++    );
++    assert!(fits_inside(&Pose::IDENTITY, &container, &at(9.0, 0.0, 0.0), &round).unwrap());
++}
++
++#[test]
++fn a_rounded_convex_shape_is_not_a_container() {
++    let round = RoundCuboid {
++        inner_shape: Cuboid::new(Vector::new(2.0, 2.0, 2.0)),
++        border_radius: 0.25,
++    };
++
++    assert!(containment(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err());
++    assert!(
++        fitting_translation(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err()
++    );
++    assert!(
++        containment_clearance(&Pose::IDENTITY, &round, &Pose::IDENTITY, &Ball::new(0.1)).is_err()
++    );
++}
++
++#[test]
++fn a_voxel_shape_is_outside_every_supported_category() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let voxels = Voxels::new(
++        Vector::new(1.0, 1.0, 1.0),
++        &[IVector::new(0, 0, 0), IVector::new(1, 0, 0)],
++    );
++    let ball = Ball::new(0.1);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++    assert!(containment(&Pose::IDENTITY, &voxels, &Pose::IDENTITY, &ball).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &voxels).is_err());
++}
++
++#[test]
++fn a_contained_polyline_can_be_fitted_in_three_dimensions() {
++    let container = cuboid(3.0, 3.0, 3.0);
++    let line = Polyline::new(
++        vec![
++            Vector::new(-1.0, 0.0, 0.0),
++            Vector::new(1.0, 0.0, 0.0),
++            Vector::new(1.0, 1.0, 0.0),
++        ],
++        None,
++    );
++    let far = at(9.0, 0.0, 0.0);
++
++    assert_eq!(at_origin(&container, &line, &far), Containment::Outside);
++    assert!(fits_inside(&Pose::IDENTITY, &container, &far, &line).unwrap());
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &container, &far, &line)
++            .unwrap()
++            .unwrap(),
++        Vector::new(-7.0, 0.0, 0.0),
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &line).unwrap(),
++        2.0,
++    );
++}
++
++#[test]
++fn a_heightfield_is_outside_every_supported_category() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let field = HeightField::new(
++        Array2::from_fn(2, 2, |_, _| 0.0),
++        Vector::new(1.0, 1.0, 1.0),
++    );
++    let ball = Ball::new(0.1);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++    assert!(containment(&Pose::IDENTITY, &field, &Pose::IDENTITY, &ball).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++    assert!(fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++    assert!(containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &field).is_err());
++}
++
++#[test]
++fn another_rounded_family_is_accepted_as_the_contained_shape() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let round = RoundCylinder {
++        inner_shape: Cylinder::new(1.0, 0.5),
++        border_radius: 0.25,
++    };
++
++    assert_eq!(
++        at_origin(&container, &round, &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &round, &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &round).unwrap(),
++        0.75,
++    );
++    let cone = RoundCone {
++        inner_shape: Cone::new(1.0, 0.5),
++        border_radius: 0.25,
++    };
++    let polyhedron = RoundConvexPolyhedron {
++        inner_shape: octahedron(1.0),
++        border_radius: 0.25,
++    };
++
++    for shape in [&cone as &dyn Shape, &polyhedron as &dyn Shape] {
++        assert_eq!(
++            at_origin(&container, shape, &Pose::IDENTITY),
++            Containment::Inside
++        );
++        assert_scalar(
++            containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, shape).unwrap(),
++            0.75,
++        );
++    }
++}
++
++struct AnsweringDispatcher;
++
++impl QueryDispatcher for AnsweringDispatcher {
++    fn containment(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++    ) -> Result<Containment, Unsupported> {
++        Ok(Containment::Crossing)
++    }
++
++    fn intersection_test(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++    ) -> Result<bool, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn distance(&self, _: &Pose, _: &dyn Shape, _: &dyn Shape) -> Result<Real, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn contact(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<Option<Contact>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn closest_points(
++        &self,
++        _: &Pose,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: Real,
++    ) -> Result<ClosestPoints, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes(
++        &self,
++        _: &Pose,
++        _: Vector,
++        _: &dyn Shape,
++        _: &dyn Shape,
++        _: ShapeCastOptions,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++
++    fn cast_shapes_nonlinear(
++        &self,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: &NonlinearRigidMotion,
++        _: &dyn Shape,
++        _: Real,
++        _: Real,
++        _: bool,
++    ) -> Result<Option<ShapeCastHit>, Unsupported> {
++        Err(Unsupported)
++    }
++}
++
++#[test]
++fn a_dispatcher_that_answers_containment_is_used_ahead_of_the_default() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let ball = Ball::new(0.5);
++
++    assert_eq!(
++        DefaultQueryDispatcher
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Inside
++    );
++    assert_eq!(
++        AnsweringDispatcher
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        AnsweringDispatcher
++            .chain(DefaultQueryDispatcher)
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        RefusingDispatcher
++            .chain(AnsweringDispatcher)
++            .containment(&Pose::IDENTITY, &container, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_shape_equal_to_a_convex_polyhedron_container_is_inside() {
++    let container = octahedron(2.0);
++
++    assert_eq!(
++        at_origin(&container, &octahedron(2.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(
++            &Pose::IDENTITY,
++            &container,
++            &Pose::IDENTITY,
++            &octahedron(2.0),
++        )
++        .unwrap(),
++        0.0,
++    );
++    assert_eq!(
++        at_origin(&container, &octahedron(2.05), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&tetrahedron(), &tetrahedron(), &Pose::IDENTITY),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn a_contained_mesh_is_fitted_the_same_whether_or_not_it_is_oriented() {
++    let container = cuboid(3.0, 3.0, 3.0);
++    let pose = at(9.0, 0.0, 0.0);
++
++    for contained in [box_mesh(1.0, true), box_mesh(1.0, false)] {
++        assert!(fits_inside(&Pose::IDENTITY, &container, &pose, &contained).unwrap());
++        assert_close(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &contained)
++                .unwrap()
++                .unwrap(),
++            Vector::new(-7.0, 0.0, 0.0),
++        );
++        assert_scalar(
++            containment_clearance(&Pose::IDENTITY, &container, &pose, &contained).unwrap(),
++            -7.0,
++        );
++    }
++}
++
++#[test]
++fn the_dispatcher_reads_the_pose_relative_to_a_placed_container() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let ball = Ball::new(0.5);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0, 0.0),
++        Rot3::from_axis_angle(Vector::Z, core::f32::consts::FRAC_PI_2),
++    );
++    let chained = DefaultQueryDispatcher.chain(DefaultQueryDispatcher);
++
++    for (pose, expected) in [
++        (at(5.0, -2.0, 0.0), Containment::Inside),
++        (at(5.0, 0.7, 0.0), Containment::Crossing),
++        (at(20.0, 0.0, 0.0), Containment::Outside),
++    ] {
++        assert_eq!(
++            containment(&placed, &container, &pose, &ball).unwrap(),
++            expected
++        );
++
++        let pos12 = placed.inv_mul(&pose);
++
++        assert_eq!(
++            DefaultQueryDispatcher
++                .containment(&pos12, &container, &ball)
++                .unwrap(),
++            expected
++        );
++        assert_eq!(
++            chained.containment(&pos12, &container, &ball).unwrap(),
++            expected
++        );
++    }
++}
++
++#[test]
++fn degenerate_bounded_convex_shapes_are_still_read_as_shapes() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let point = Vector::new(1.0, 0.5, 0.0);
++
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.0), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &Segment::new(point, point), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &Ball::new(0.0), &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn applying_the_fitting_translation_seats_a_turned_shape_against_the_container() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let inner = cuboid(1.0, 0.25, 0.5);
++    let eighth = core::f32::consts::FRAC_PI_4;
++    let start = at_rot(9.0, -4.0, 0.0, Vector::Z, eighth);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &start, &inner).unwrap(),
++        Containment::Outside
++    );
++
++    let shift = fitting_translation(&Pose::IDENTITY, &container, &start, &inner)
++        .unwrap()
++        .unwrap();
++    let moved = at_rot(9.0 + shift.x, -4.0 + shift.y, shift.z, Vector::Z, eighth);
++
++    assert_eq!(
++        containment(&Pose::IDENTITY, &container, &moved, &inner).unwrap(),
++        Containment::Inside
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &moved, &inner).unwrap(),
++        0.0,
++    );
++}
++
++#[test]
++fn a_triangle_lying_along_a_boundary_and_running_past_it_is_crossing() {
++    let container = box_mesh(2.0, true);
++
++    assert_eq!(
++        at_origin(
++            &container,
++            &Triangle::new(
++                Vector::new(-3.0, 0.0, 2.0),
++                Vector::new(1.0, -1.0, 2.0),
++                Vector::new(1.0, 1.0, 2.0)
++            ),
++            &Pose::IDENTITY
++        ),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(
++            &container,
++            &Triangle::new(
++                Vector::new(-1.0, 0.0, 2.0),
++                Vector::new(1.0, -1.0, 2.0),
++                Vector::new(1.0, 1.0, 2.0)
++            ),
++            &Pose::IDENTITY
++        ),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn contains_shape_agrees_with_the_verdict_the_dispatcher_gives() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let ball = Ball::new(0.5);
++    let placed = Pose::from_parts(
++        Vector::new(5.0, -2.0, 0.0),
++        Rot3::from_axis_angle(Vector::Z, core::f32::consts::FRAC_PI_2),
++    );
++
++    for pose in [at(5.0, -2.0, 0.0), at(5.0, 0.7, 0.0), at(20.0, 0.0, 0.0)] {
++        let verdict = DefaultQueryDispatcher
++            .containment(&placed.inv_mul(&pose), &container, &ball)
++            .unwrap();
++
++        assert_eq!(
++            contains_shape(&placed, &container, &pose, &ball).unwrap(),
++            verdict == Containment::Inside
++        );
++    }
++}
++
++fn tetra_mesh() -> TriMesh {
++    TriMesh::with_flags(
++        vec![
++            Vector::new(-2.0, -2.0, -2.0),
++            Vector::new(2.0, -2.0, -2.0),
++            Vector::new(0.0, 2.0, -2.0),
++            Vector::new(0.0, 0.0, 2.0),
++        ],
++        vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
++        TriMeshFlags::ORIENTED,
++    )
++    .unwrap()
++}
++
++#[test]
++fn a_slanted_boundary_container_is_read_from_its_own_faces() {
++    let container = tetra_mesh();
++    let ball = Ball::new(0.3);
++
++    assert_eq!(
++        at_origin(&container, &ball, &at(0.0, -1.0, -1.5)),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&container, &ball, &at(1.2, -1.5, -1.5)),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &ball, &at(1.8, 1.5, 1.5)),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_chain_reaches_a_custom_answer_for_a_pair_the_default_cannot_handle() {
++    let unsupported = Ball::new(5.0);
++    let ball = Ball::new(0.5);
++
++    assert!(DefaultQueryDispatcher
++        .containment(&Pose::IDENTITY, &unsupported, &ball)
++        .is_err());
++
++    assert_eq!(
++        DefaultQueryDispatcher
++            .chain(AnsweringDispatcher)
++            .containment(&Pose::IDENTITY, &unsupported, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++    assert_eq!(
++        RefusingDispatcher
++            .chain(AnsweringDispatcher)
++            .containment(&Pose::IDENTITY, &unsupported, &ball)
++            .unwrap(),
++        Containment::Crossing
++    );
++}
++
++#[test]
++fn a_solid_wrapped_around_the_container_is_crossing_but_a_boundary_is_outside() {
++    let container = cuboid(2.0, 2.0, 2.0);
++
++    assert_eq!(
++        at_origin(&container, &Ball::new(5.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &cuboid(5.0, 5.0, 5.0), &Pose::IDENTITY),
++        Containment::Crossing
++    );
++    assert_eq!(
++        at_origin(&container, &box_mesh(6.0, false), &Pose::IDENTITY),
++        Containment::Outside
++    );
++}
++
++#[test]
++fn a_boundary_container_ignores_corners_no_triangle_uses() {
++    let (mut vertices, indices) = Cuboid::new(Vector::new(2.0, 2.0, 2.0)).to_trimesh();
++    vertices.push(Vector::new(100.0, 0.0, 0.0));
++    let mesh = TriMesh::with_flags(vertices, indices, TriMeshFlags::ORIENTED).unwrap();
++
++    assert_eq!(
++        at_origin(&mesh, &Ball::new(0.25), &Pose::IDENTITY),
++        Containment::Inside
++    );
++    assert_eq!(
++        at_origin(&mesh, &Ball::new(0.25), &at(9.0, 0.0, 0.0)),
++        Containment::Outside
++    );
++}
++
++#[derive(Clone)]
++struct CustomConvex;
++
++const CUSTOM_RADIUS: Real = 0.5;
++
++impl SupportMap for CustomConvex {
++    fn local_support_point(&self, dir: Vector) -> Vector {
++        dir.try_normalize().unwrap_or(Vector::ZERO) * CUSTOM_RADIUS
++    }
++}
++
++impl RayCast for CustomConvex {
++    fn cast_local_ray_and_get_normal(&self, _: &Ray, _: Real, _: bool) -> Option<RayIntersection> {
++        None
++    }
++}
++
++impl PointQuery for CustomConvex {
++    fn project_local_point(&self, point: Vector, _: bool) -> PointProjection {
++        PointProjection::new(
++            point.length() <= CUSTOM_RADIUS,
++            point.try_normalize().unwrap_or(Vector::ZERO) * CUSTOM_RADIUS,
++        )
++    }
++
++    fn project_local_point_and_get_feature(&self, point: Vector) -> (PointProjection, FeatureId) {
++        (self.project_local_point(point, false), FeatureId::Unknown)
++    }
++}
++
++impl Shape for CustomConvex {
++    fn clone_dyn(&self) -> Box<dyn Shape> {
++        Box::new(self.clone())
++    }
++
++    fn scale_dyn(&self, _: Vector, _: u32) -> Option<Box<dyn Shape>> {
++        None
++    }
++
++    fn compute_local_aabb(&self) -> Aabb {
++        Aabb::new(Vector::splat(-CUSTOM_RADIUS), Vector::splat(CUSTOM_RADIUS))
++    }
++
++    fn compute_local_bounding_sphere(&self) -> BoundingSphere {
++        BoundingSphere::new(Vector::ZERO, CUSTOM_RADIUS)
++    }
++
++    fn mass_properties(&self, _: Real) -> MassProperties {
++        MassProperties::default()
++    }
++
++    fn shape_type(&self) -> ShapeType {
++        ShapeType::Custom
++    }
++
++    fn as_typed_shape(&self) -> TypedShape<'_> {
++        TypedShape::Custom(self)
++    }
++
++    fn ccd_thickness(&self) -> Real {
++        CUSTOM_RADIUS
++    }
++
++    fn ccd_angular_thickness(&self) -> Real {
++        0.0
++    }
++
++    fn as_support_map(&self) -> Option<&dyn SupportMap> {
++        Some(self)
++    }
++}
++
++#[test]
++fn a_custom_shape_is_unsupported_even_when_it_exposes_a_support_map() {
++    let container = cuboid(3.0, 2.0, 3.0);
++
++    assert!(containment(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err());
++    assert!(contains_shape(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err());
++    assert!(fits_inside(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err());
++    assert!(
++        fitting_translation(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err()
++    );
++    assert!(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &CustomConvex).is_err()
++    );
++}
++
++#[test]
++fn a_shape_far_from_the_origin_is_still_judged_by_the_wall_it_is_behind() {
++    let container = cuboid(1_000_000.0, 1.0, 1.0);
++    let point = Ball::new(0.0);
++
++    assert_eq!(
++        at_origin(&container, &point, &at(1_000_000.5, 0.0, 0.0)),
++        Containment::Outside
++    );
++    assert_eq!(
++        at_origin(&container, &point, &at(999_999.5, 0.0, 0.0)),
++        Containment::Inside
++    );
++}
++
++#[test]
++fn the_shortest_translation_can_need_exactly_two_of_three_axes() {
++    let container = cuboid(3.0, 2.0, 4.0);
++    let ball = Ball::new(1.0);
++
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &container, &at(8.0, 8.0, 0.0), &ball)
++            .unwrap()
++            .unwrap(),
++        Vector::new(-6.0, -7.0, 0.0),
++    );
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &container, &at(0.0, 8.0, 9.0), &ball)
++            .unwrap()
++            .unwrap(),
++        Vector::new(0.0, -7.0, -6.0),
++    );
++}
++
++#[test]
++fn a_shape_oversized_by_a_hair_still_does_not_fit_anywhere() {
++    let container = cuboid(1.0, 1.0, 1.0);
++    let oversized = Ball::new(1.000005);
++
++    for pose in [Pose::IDENTITY, at(0.5, 0.0, 0.0), at(0.0, 0.9, 0.0)] {
++        assert!(!fits_inside(&Pose::IDENTITY, &container, &pose, &oversized).unwrap());
++        assert!(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &oversized)
++                .unwrap()
++                .is_none()
++        );
++    }
++
++    let exact = Ball::new(1.0);
++
++    assert!(fits_inside(&Pose::IDENTITY, &container, &at(0.5, 0.0, 0.0), &exact).unwrap());
++    assert_close(
++        fitting_translation(&Pose::IDENTITY, &container, &at(0.5, 0.0, 0.0), &exact)
++            .unwrap()
++            .unwrap(),
++        Vector::new(-0.5, 0.0, 0.0),
++    );
++}
++
++#[test]
++fn a_union_reads_the_same_however_its_parts_are_carried() {
++    let container = cuboid(3.0, 2.0, 3.0);
++    let first = (Vector::new(-1.0, -0.5, 0.0), Vector::new(-0.5, 0.5, 0.0));
++    let second = (Vector::new(0.5, -0.5, 0.0), Vector::new(1.0, 0.5, 0.0));
++
++    let compound = Compound::new(vec![
++        (Pose::IDENTITY, SharedShape::segment(first.0, first.1)),
++        (Pose::IDENTITY, SharedShape::segment(second.0, second.1)),
++    ]);
++    let polyline = Polyline::new(
++        vec![first.0, first.1, second.0, second.1],
++        Some(vec![[0, 1], [2, 3]]),
++    );
++
++    for (pose, expected) in [
++        (Pose::IDENTITY, Containment::Inside),
++        (at(2.6, 0.0, 0.0), Containment::Crossing),
++        (at(9.0, 0.0, 0.0), Containment::Outside),
++    ] {
++        assert_eq!(at_origin(&container, &compound, &pose), expected);
++        assert_eq!(at_origin(&container, &polyline, &pose), expected);
++    }
++
++    assert_eq!(
++        fits_inside(&Pose::IDENTITY, &container, &at(9.0, 0.0, 0.0), &compound).unwrap(),
++        fits_inside(&Pose::IDENTITY, &container, &at(9.0, 0.0, 0.0), &polyline).unwrap()
++    );
++    assert_scalar(
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &compound).unwrap(),
++        containment_clearance(&Pose::IDENTITY, &container, &Pose::IDENTITY, &polyline).unwrap(),
++    );
++}
++
++#[test]
++fn whether_a_shape_fits_does_not_depend_on_where_it_starts() {
++    let container = octahedron(4.0);
++    let roomy = Ball::new(1.5);
++    let oversized = Ball::new(3.0);
++
++    for step in 0..7 {
++        let pose = at(-9.0 + 3.0 * step as Real, 2.0, 1.0);
++
++        assert!(fits_inside(&Pose::IDENTITY, &container, &pose, &roomy).unwrap());
++        assert!(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &roomy)
++                .unwrap()
++                .is_some()
++        );
++        assert!(!fits_inside(&Pose::IDENTITY, &container, &pose, &oversized).unwrap());
++        assert!(
++            fitting_translation(&Pose::IDENTITY, &container, &pose, &oversized)
++                .unwrap()
++                .is_none()
++        );
++    }
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..b4a65e5
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,260 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*)
++      OUTPUT_PATH="${1#--output_path=}"
++      shift
++      ;;
++    --output_path)
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    base|new)
++      MODE="$1"
++      shift
++      ;;
++    *)
++      shift
++      ;;
++  esac
++done
++
++MODE="${MODE:-base}"
++if [ -z "$OUTPUT_PATH" ]; then
++  echo "usage: test.sh --output_path <path> base|new" >&2
++  exit 2
++fi
++
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++cd "$(dirname "$0")"
++
++export CARGO_HOME="${CARGO_HOME:-/opt/cargo}"
++export PATH="${CARGO_HOME}/bin:${PATH}"
++export CARGO_NET_OFFLINE=true
++export CARGO_TERM_COLOR=never
++# A one-shot harness gains nothing from incremental compilation, and its cache is a
++# known source of nondeterministic rustc crashes, so it is switched off for good.
++export CARGO_INCREMENTAL=0
++
++SUITE="containment_0261bd"
++CASES="$(mktemp)"
++LOG="$(mktemp)"
++trap 'rm -f "$CASES" "$LOG"' EXIT
++
++TOTAL=0
++FAILURES=0
++
++pass_case() {
++  TOTAL=$((TOTAL + 1))
++  printf '    <testcase name="%s" classname="%s"></testcase>\n' "$1" "$2" >> "$CASES"
++}
++
++# Make a string safe to sit inside an XML attribute.
++xml_attr() {
++  printf '%s' "$1" | tr -d '\r' | tr '\n' ' ' \
++    | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++# The block libtest prints for one failing test: the thread that panicked, the file
++# and line it panicked at, the assertion that failed and the values it compared.
++test_diagnostics() {
++  awk -v want="---- $1 stdout ----" '
++    $0 == want { grab = 1; next }
++    grab && (/^---- / || /^failures:/) { exit }
++    grab { print }
++  ' "$LOG"
++}
++
++# One line naming why the test failed, preferring the assertion text over the panic
++# location, so the report is readable without opening the attachment.
++failure_summary() {
++  printf '%s\n' "$1" | awk '
++    /panicked at/ { seen = 1; loc = $0; next }
++    seen && NF { print; found = 1; exit }
++    END { if (!found) print loc }
++  ' | cut -c1-200
++}
++
++fail_case() {
++  TOTAL=$((TOTAL + 1))
++  FAILURES=$((FAILURES + 1))
++  printf '    <testcase name="%s" classname="%s"><failure message="%s"><![CDATA[' \
++    "$1" "$2" "$(xml_attr "$3")" >> "$CASES"
++  if [ -n "${4:-}" ]; then
++    printf '%s\n' "$4" | sed 's/]]>/]] >/g' >> "$CASES"
++  else
++    tail -c 3000 "$LOG" | sed 's/]]>/]] >/g' >> "$CASES"
++  fi
++  printf ']]></failure></testcase>\n' >> "$CASES"
++}
++
++# Record a failing test together with whatever libtest reported about it, falling back
++# to the tail of the crate log when the run died before reaching the test at all.
++fail_test_case() {
++  detail=$(test_diagnostics "$1")
++
++  if [ -n "$detail" ]; then
++    fail_case "$1" "$2" "$(failure_summary "$detail")" "$detail"
++  else
++    fail_case "$1" "$2" "$3"
++  fi
++}
++
++write_xml() {
++  {
++    printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n'
++    printf '  <testsuite name="parry" tests="%s" failures="%s">\n' "$TOTAL" "$FAILURES"
++    cat "$CASES"
++    printf '  </testsuite>\n</testsuites>\n'
++  } > "$OUTPUT_PATH"
++}
++
++# A run that produced no output at all did not fail the tests, it failed to run them.
++# Saying so is the difference between a broken environment and a real failure.
++harness_failure() {
++  {
++    printf '<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++'
++    printf '  <testsuite name="parry" tests="1" failures="1">
++'
++    printf '    <testcase name="harness_output" classname="parry"><failure message="harness error"><![CDATA['
++    printf '%s
++' "$1"
++    tail -c 3000 "$LOG" 2>/dev/null | sed 's/]]>/]] >/g'
++    printf ']]></failure></testcase>
++  </testsuite>
++</testsuites>
++'
++  } > "$OUTPUT_PATH"
++  exit 1
++}
++
++# Confirm the report on disk holds every case that was recorded, so a short write
++# surfaces as a failure instead of a smaller run that still looks green.
++verify_xml() {
++  written=$(grep -c '<testcase' "$OUTPUT_PATH" 2>/dev/null || true)
++  case "$written" in
++    '' | *[!0-9]*) written=0 ;;
++  esac
++
++  if [ "$written" -eq "$TOTAL" ]; then
++    return 0
++  fi
++
++  # The recorded cases did not reach the report. Rebuilding it from the same scratch
++  # file would repeat whatever went wrong, so write a self-contained report instead:
++  # one explicit failure, so the run is never mistaken for a pass and never arrives
++  # empty.
++  {
++    printf '<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++'
++    printf '  <testsuite name="parry" tests="1" failures="1">
++'
++    printf '    <testcase name="harness_output" classname="parry"><failure message="report incomplete"><![CDATA['
++    printf 'wrote %s of %s recorded cases
++' "$written" "$TOTAL"
++    tail -c 2000 "$LOG" 2>/dev/null | sed 's/]]>/]] >/g'
++    printf ']]></failure></testcase>
++  </testsuite>
++</testsuites>
++'
++  } > "$OUTPUT_PATH"
++
++  TOTAL=1
++  FAILURES=1
++}
++
++if [ "$MODE" = "new" ]; then
++  for crate in parry2d parry3d parry2d-f64 parry3d-f64; do
++    file="crates/${crate}/tests/${SUITE}.rs"
++    names=$(awk '/^#\[test\]/{getline; if ($0 ~ /fn /) {sub(/.*fn /,""); sub(/\(.*/,""); print}}' "$file")
++
++    cargo test -p "$crate" --test "$SUITE" > "$LOG" 2>&1
++
++    if ! grep -q '^test result:' "$LOG" && ! grep -qE '^error(\[|:)' "$LOG"; then
++      harness_failure "no test results and no compiler errors for ${crate}; the run did not finish"
++    fi
++
++    passed=$(grep -oE '^test [A-Za-z0-9_]+ \.\.\. ok' "$LOG" | awk '{print $2}' | sort)
++
++    for name in $names; do
++      if printf '%s\n' "$passed" | grep -qx "$name"; then
++        pass_case "$name" "$crate"
++      else
++        fail_test_case "$name" "$crate" "test did not pass"
++      fi
++    done
++  done
++
++  write_xml
++  verify_xml
++  [ "$FAILURES" -eq 0 ] && exit 0 || exit 1
++fi
++
++# base mode: the crates' unit tests and every pre-existing integration target, each
++# crate driven by a single cargo invocation so the run does not depend on dozens of
++# process spawns. The f64 crates are included because all four crates compile the same
++# shared source under different feature flags, so they catch anything that only builds
++# at f32; they ship no integration tests of their own, only unit tests. The containment
++# suite is not part of this mode, which covers the crates' own tests. Doc tests are
++# left out: the crates carry several hundred documentation examples, each compiled
++# and linked as its own binary, which costs far more than the rest of the suite
++# combined and exercises the prose rather than the library's behaviour.
++for crate in parry2d parry3d parry2d-f64 parry3d-f64; do
++  targets=""
++  for file in crates/"$crate"/tests/*.rs; do
++    [ -e "$file" ] || continue
++    target=$(basename "$file" .rs)
++    [ "$target" = "$SUITE" ] && continue
++    targets="$targets --test $target"
++  done
++
++  cargo test -p "$crate" --lib $targets > "$LOG" 2>&1
++
++  if ! grep -q '^test result:' "$LOG" && ! grep -qE '^error(\[|:)' "$LOG"; then
++    harness_failure "no test results and no compiler errors for ${crate}; the run did not finish"
++  fi
++
++  seen=0
++
++  while IFS= read -r line; do
++    case "$line" in
++      "test "*" ... ok")
++        name=${line#test }
++        name=${name% ... ok}
++        pass_case "$name" "$crate"
++        seen=1
++        ;;
++      "test "*" ... FAILED")
++        name=${line#test }
++        name=${name% ... FAILED}
++        fail_test_case "$name" "$crate" "test failed"
++        seen=1
++        ;;
++    esac
++  done < "$LOG"
++
++  if [ "$seen" -eq 0 ]; then
++    fail_case "${crate}_suite" "$crate" "no test results produced"
++    continue
++  fi
++
++  # Reconcile what was parsed against the totals cargo itself reports, so a run that
++  # loses part of its output is a loud failure rather than a quietly shorter report.
++  parsed=$(grep -cE '^test .+ \.\.\. (ok|FAILED)$' "$LOG")
++  reported=$(grep -oE '^test result: [a-zA-Z]+\. [0-9]+ passed; [0-9]+ failed' "$LOG"     | awk '{ total += $4 + $6 } END { print total + 0 }')
++
++  if [ "$parsed" -ne "$reported" ]; then
++    fail_case "${crate}_result_count" "$crate" "cargo reported ${reported} results, parsed ${parsed}"
++  fi
++done
++
++write_xml
++verify_xml
++[ "$FAILURES" -eq 0 ] && exit 0 || exit 1

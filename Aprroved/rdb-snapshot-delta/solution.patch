@@ -1,0 +1,553 @@
+diff --git a/cmd.go b/cmd.go
+index 795f131..d41102e 100644
+--- a/cmd.go
++++ b/cmd.go
+@@ -12,7 +12,7 @@ import (
+ const help = `
+ This is a tool to parse Redis' RDB files
+ Options:
+-  -c command, including: json/memory/aof/bigkey/hotkey/prefix/flamegraph
++  -c command, including: json/memory/aof/bigkey/hotkey/prefix/flamegraph/delta
+   -o output file path
+   -n number of result, using in command: bigkey/hotkey/prefix
+   -port listen port for flame graph web service
+@@ -54,6 +54,8 @@ parameters between '[' and ']' is optional
+   rdb -c flamegraph [-port 16379] [-sep :] dump.rdb
+ 7. get hottest keys by LFU frequency (requires maxmemory-policy allkeys-lfu/volatile-lfu)
+   rdb -c hotkey [-o hotkey.csv] [-n 50] dump.rdb
++8. write the commands that turn the data of old.rdb into the data of new.rdb
++  rdb -c delta -o delta.aof [-regex '^user:.*'] old.rdb new.rdb
+ `
+ 
+ type separators []string
+@@ -148,6 +150,8 @@ func main() {
+ 		err = helper.MemoryProfile(src, output, options...)
+ 	case "aof":
+ 		err = helper.ToAOF(src, output, options)
++	case "delta":
++		err = helper.DeltaToAOF(src, flagSet.Arg(1), output, options...)
+ 	case "bigkey":
+ 		err = helper.FindBiggestKeys(src, n, outputFile, options...)
+ 	case "hotkey":
+diff --git a/helper/delta.go b/helper/delta.go
+new file mode 100644
+index 0000000..2b170ca
+--- /dev/null
++++ b/helper/delta.go
+@@ -0,0 +1,216 @@
++package helper
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"sort"
++	"strconv"
++
++	"github.com/hdt3213/rdb/core"
++	"github.com/hdt3213/rdb/model"
++)
++
++type snapshot map[int]map[string]model.RedisObject
++
++var (
++	selectCmd  = []byte("SELECT")
++	delCmd     = []byte("DEL")
++	persistCmd = []byte("PERSIST")
++)
++
++// DeltaToAOF writes the commands that turn the data of the first rdb file into the data of the second
++func DeltaToAOF(oldRdbFilename string, newRdbFilename string, aofFilename string, options ...interface{}) error {
++	if oldRdbFilename == "" || newRdbFilename == "" {
++		return errors.New("src file path is required")
++	}
++	if aofFilename == "" {
++		return errors.New("output file path is required")
++	}
++	var regexOpts []interface{}
++	for _, opt := range options {
++		if o, ok := opt.(RegexOption); ok {
++			regexOpts = append(regexOpts, o)
++		}
++	}
++	oldSnapshot, err := loadSnapshot(oldRdbFilename, regexOpts...)
++	if err != nil {
++		return err
++	}
++	newSnapshot, err := loadSnapshot(newRdbFilename, regexOpts...)
++	if err != nil {
++		return err
++	}
++	cmdLines := deltaSnapshots(oldSnapshot, newSnapshot)
++	aofFile, err := os.Create(aofFilename)
++	if err != nil {
++		return fmt.Errorf("create aof %s failed, %v", aofFilename, err)
++	}
++	defer func() {
++		_ = aofFile.Close()
++	}()
++	_, err = aofFile.Write(CmdLinesToResp(cmdLines))
++	return err
++}
++
++func loadSnapshot(rdbFilename string, options ...interface{}) (snapshot, error) {
++	rdbFile, err := os.Open(rdbFilename)
++	if err != nil {
++		return nil, fmt.Errorf("open rdb %s failed, %v", rdbFilename, err)
++	}
++	defer func() {
++		_ = rdbFile.Close()
++	}()
++	var dec decoder = core.NewDecoder(rdbFile)
++	if dec, err = wrapDecoder(dec, options...); err != nil {
++		return nil, err
++	}
++	snap := make(snapshot)
++	err = dec.Parse(func(object model.RedisObject) bool {
++		db := snap[object.GetDBIndex()]
++		if db == nil {
++			db = make(map[string]model.RedisObject)
++			snap[object.GetDBIndex()] = db
++		}
++		db[object.GetKey()] = object
++		return true
++	})
++	if err != nil {
++		return nil, fmt.Errorf("parse rdb %s failed, %v", rdbFilename, err)
++	}
++	return snap, nil
++}
++
++func deltaSnapshots(oldSnapshot, newSnapshot snapshot) []CmdLine {
++	dbIndexes := make(map[int]struct{})
++	for db := range oldSnapshot {
++		dbIndexes[db] = struct{}{}
++	}
++	for db := range newSnapshot {
++		dbIndexes[db] = struct{}{}
++	}
++	sortedDBs := make([]int, 0, len(dbIndexes))
++	for db := range dbIndexes {
++		sortedDBs = append(sortedDBs, db)
++	}
++	sort.Ints(sortedDBs)
++
++	cmdLines := make([]CmdLine, 0)
++	currentDB := 0
++	for _, db := range sortedDBs {
++		oldKeys, newKeys := oldSnapshot[db], newSnapshot[db]
++		for _, key := range unionKeys(oldKeys, newKeys) {
++			keyCmds := deltaKey(key, oldKeys[key], newKeys[key])
++			if len(keyCmds) == 0 {
++				continue
++			}
++			if db != currentDB {
++				cmdLines = append(cmdLines, CmdLine{selectCmd, []byte(strconv.Itoa(db))})
++				currentDB = db
++			}
++			cmdLines = append(cmdLines, keyCmds...)
++		}
++	}
++	return cmdLines
++}
++
++func unionKeys(oldKeys, newKeys map[string]model.RedisObject) []string {
++	keys := make([]string, 0, len(oldKeys)+len(newKeys))
++	for key := range oldKeys {
++		keys = append(keys, key)
++	}
++	for key := range newKeys {
++		if _, ok := oldKeys[key]; !ok {
++			keys = append(keys, key)
++		}
++	}
++	sort.Strings(keys)
++	return keys
++}
++
++func deltaKey(key string, oldObj, newObj model.RedisObject) []CmdLine {
++	if isStream(oldObj) || isStream(newObj) {
++		return nil
++	}
++	if newObj == nil {
++		if oldObj == nil {
++			return nil
++		}
++		return []CmdLine{{delCmd, []byte(key)}}
++	}
++	if oldObj == nil {
++		return createCmds(newObj)
++	}
++	if oldObj.GetType() != newObj.GetType() {
++		return append([]CmdLine{{delCmd, []byte(key)}}, createCmds(newObj)...)
++	}
++	var cmdLines []CmdLine
++	recreated := false
++	switch newObj.GetType() {
++	case model.StringType:
++		cmdLines, recreated = deltaString(oldObj.(*model.StringObject), newObj.(*model.StringObject))
++	case model.ListType:
++		cmdLines, recreated = deltaList(oldObj.(*model.ListObject), newObj.(*model.ListObject))
++	case model.SetType:
++		cmdLines = deltaSet(oldObj.(*model.SetObject), newObj.(*model.SetObject))
++	case model.ZSetType:
++		cmdLines = deltaZSet(oldObj.(*model.ZSetObject), newObj.(*model.ZSetObject))
++	case model.HashType:
++		cmdLines = deltaHash(oldObj.(*model.HashObject), newObj.(*model.HashObject))
++	default:
++		return nil
++	}
++	return append(cmdLines, expirationDelta(oldObj, newObj, recreated)...)
++}
++
++func isStream(obj model.RedisObject) bool {
++	return obj != nil && obj.GetType() == model.StreamType
++}
++
++func expirationMs(obj model.RedisObject) int64 {
++	expireAt := obj.GetExpiration()
++	if expireAt == nil {
++		return 0
++	}
++	return expireAt.UnixNano() / 1e6
++}
++
++func expirationDelta(oldObj, newObj model.RedisObject, recreated bool) []CmdLine {
++	oldExpire, newExpire := expirationMs(oldObj), expirationMs(newObj)
++	if recreated {
++		oldExpire = 0
++	}
++	if oldExpire == newExpire {
++		return nil
++	}
++	if newExpire == 0 {
++		return []CmdLine{{persistCmd, []byte(newObj.GetKey())}}
++	}
++	return []CmdLine{expireAtCmd(newObj.GetKey(), newExpire)}
++}
++
++func createCmds(obj model.RedisObject) []CmdLine {
++	key := []byte(obj.GetKey())
++	var cmdLines []CmdLine
++	switch obj.GetType() {
++	case model.StringType:
++		cmdLines = []CmdLine{stringToCmd(obj.(*model.StringObject))}
++	case model.ListType:
++		cmdLines = batchedCmds(rPushAllCmd, key, singleUnits(obj.(*model.ListObject).Values))
++	case model.SetType:
++		cmdLines = batchedCmds(sAddCmd, key, singleUnits(sortedMembers(obj.(*model.SetObject).Members)))
++	case model.ZSetType:
++		cmdLines = batchedCmds(zAddCmd, key, zSetUnits(obj.(*model.ZSetObject).Entries))
++	case model.HashType:
++		hash := obj.(*model.HashObject)
++		fields := sortedFields(hash.Hash)
++		cmdLines = batchedCmds(hSetCmd, key, hashUnits(hash.Hash, fields))
++		cmdLines = append(cmdLines, fieldExpirationCmds(key, fields, nil, hash.FieldExpirations)...)
++	default:
++		return nil
++	}
++	if expireAt := expirationMs(obj); expireAt != 0 {
++		cmdLines = append(cmdLines, expireAtCmd(obj.GetKey(), expireAt))
++	}
++	return cmdLines
++}
+diff --git a/helper/delta_collections.go b/helper/delta_collections.go
+new file mode 100644
+index 0000000..16bd2f8
+--- /dev/null
++++ b/helper/delta_collections.go
+@@ -0,0 +1,243 @@
++package helper
++
++import (
++	"bytes"
++	"sort"
++	"strconv"
++
++	"github.com/hdt3213/rdb/model"
++)
++
++const deltaBatchSize = 100
++
++var (
++	lPushCmd = []byte("LPUSH")
++	sRemCmd  = []byte("SREM")
++	zRemCmd  = []byte("ZREM")
++	hSetCmd  = []byte("HSET")
++	hDelCmd  = []byte("HDEL")
++)
++
++func deltaString(oldObj, newObj *model.StringObject) ([]CmdLine, bool) {
++	if bytes.Equal(oldObj.Value, newObj.Value) {
++		return nil, false
++	}
++	return []CmdLine{stringToCmd(newObj)}, true
++}
++
++func deltaList(oldObj, newObj *model.ListObject) ([]CmdLine, bool) {
++	oldValues, newValues := oldObj.Values, newObj.Values
++	key := []byte(newObj.Key)
++	if len(oldValues) == len(newValues) && hasPrefix(newValues, oldValues) {
++		return nil, false
++	}
++	if len(newValues) > len(oldValues) {
++		if hasPrefix(newValues, oldValues) {
++			return batchedCmds(rPushAllCmd, key, singleUnits(newValues[len(oldValues):])), false
++		}
++		added := len(newValues) - len(oldValues)
++		if hasPrefix(newValues[added:], oldValues) {
++			head := make([][]byte, added)
++			for i := range head {
++				head[i] = newValues[added-1-i]
++			}
++			return batchedCmds(lPushCmd, key, singleUnits(head)), false
++		}
++	}
++	return append([]CmdLine{{delCmd, key}}, batchedCmds(rPushAllCmd, key, singleUnits(newValues))...), true
++}
++
++func hasPrefix(values, prefix [][]byte) bool {
++	if len(prefix) > len(values) {
++		return false
++	}
++	for i, value := range prefix {
++		if !bytes.Equal(values[i], value) {
++			return false
++		}
++	}
++	return true
++}
++
++func deltaSet(oldObj, newObj *model.SetObject) []CmdLine {
++	oldMembers := make(map[string]struct{}, len(oldObj.Members))
++	for _, member := range oldObj.Members {
++		oldMembers[string(member)] = struct{}{}
++	}
++	newMembers := make(map[string]struct{}, len(newObj.Members))
++	var added, removed [][]byte
++	for _, member := range newObj.Members {
++		newMembers[string(member)] = struct{}{}
++		if _, ok := oldMembers[string(member)]; !ok {
++			added = append(added, member)
++		}
++	}
++	for _, member := range oldObj.Members {
++		if _, ok := newMembers[string(member)]; !ok {
++			removed = append(removed, member)
++		}
++	}
++	key := []byte(newObj.Key)
++	cmdLines := batchedCmds(sAddCmd, key, singleUnits(sortedMembers(added)))
++	return append(cmdLines, batchedCmds(sRemCmd, key, singleUnits(sortedMembers(removed)))...)
++}
++
++func deltaZSet(oldObj, newObj *model.ZSetObject) []CmdLine {
++	oldScores := make(map[string]float64, len(oldObj.Entries))
++	for _, entry := range oldObj.Entries {
++		oldScores[entry.Member] = entry.Score
++	}
++	newMembers := make(map[string]struct{}, len(newObj.Entries))
++	var changed []*model.ZSetEntry
++	for _, entry := range newObj.Entries {
++		newMembers[entry.Member] = struct{}{}
++		if score, ok := oldScores[entry.Member]; !ok || score != entry.Score {
++			changed = append(changed, entry)
++		}
++	}
++	var removed [][]byte
++	for _, entry := range oldObj.Entries {
++		if _, ok := newMembers[entry.Member]; !ok {
++			removed = append(removed, []byte(entry.Member))
++		}
++	}
++	key := []byte(newObj.Key)
++	cmdLines := batchedCmds(zAddCmd, key, zSetUnits(changed))
++	return append(cmdLines, batchedCmds(zRemCmd, key, singleUnits(sortedMembers(removed)))...)
++}
++
++func deltaHash(oldObj, newObj *model.HashObject) []CmdLine {
++	key := []byte(newObj.Key)
++	fields := sortedFields(newObj.Hash)
++	var written []string
++	unchangedExpirations := make(map[string]int64)
++	for _, field := range fields {
++		oldValue, ok := oldObj.Hash[field]
++		if !ok || !bytes.Equal(oldValue, newObj.Hash[field]) {
++			written = append(written, field)
++			continue
++		}
++		unchangedExpirations[field] = oldObj.FieldExpirations[field]
++	}
++	var removed [][]byte
++	for _, field := range sortedFields(oldObj.Hash) {
++		if _, ok := newObj.Hash[field]; !ok {
++			removed = append(removed, []byte(field))
++		}
++	}
++	cmdLines := batchedCmds(hSetCmd, key, hashUnits(newObj.Hash, written))
++	cmdLines = append(cmdLines, fieldExpirationCmds(key, fields, unchangedExpirations, newObj.FieldExpirations)...)
++	return append(cmdLines, batchedCmds(hDelCmd, key, singleUnits(removed))...)
++}
++
++func fieldExpirationCmds(key []byte, fields []string, oldExpirations, newExpirations map[string]int64) []CmdLine {
++	byExpireAt := make(map[int64][][]byte)
++	var persisted [][]byte
++	for _, field := range fields {
++		oldExpire, newExpire := oldExpirations[field], newExpirations[field]
++		if oldExpire == newExpire {
++			continue
++		}
++		if newExpire == 0 {
++			persisted = append(persisted, []byte(field))
++		} else {
++			byExpireAt[newExpire] = append(byExpireAt[newExpire], []byte(field))
++		}
++	}
++	expireTimes := make([]int64, 0, len(byExpireAt))
++	for expireAt := range byExpireAt {
++		expireTimes = append(expireTimes, expireAt)
++	}
++	sort.Slice(expireTimes, func(i, j int) bool {
++		return expireTimes[i] < expireTimes[j]
++	})
++	var cmdLines []CmdLine
++	for _, expireAt := range expireTimes {
++		lead := []byte(strconv.FormatInt(expireAt, 10))
++		cmdLines = append(cmdLines, fieldsCmds(hPExpireAtCmd, key, lead, byExpireAt[expireAt])...)
++	}
++	return append(cmdLines, fieldsCmds(hPersistCmd, key, nil, persisted)...)
++}
++
++func fieldsCmds(cmd []byte, key []byte, lead []byte, fields [][]byte) []CmdLine {
++	var cmdLines []CmdLine
++	for start := 0; start < len(fields); start += deltaBatchSize {
++		batch := fields[start:batchEnd(start, len(fields))]
++		args := make([][]byte, 0, 3+len(batch))
++		if lead != nil {
++			args = append(args, lead)
++		}
++		args = append(args, []byte("FIELDS"), []byte(strconv.Itoa(len(batch))))
++		cmdLines = append(cmdLines, keyArgsCmd(cmd, key, append(args, batch...)))
++	}
++	return cmdLines
++}
++
++func batchedCmds(cmd []byte, key []byte, units [][][]byte) []CmdLine {
++	var cmdLines []CmdLine
++	for start := 0; start < len(units); start += deltaBatchSize {
++		var args [][]byte
++		for _, unit := range units[start:batchEnd(start, len(units))] {
++			args = append(args, unit...)
++		}
++		cmdLines = append(cmdLines, keyArgsCmd(cmd, key, args))
++	}
++	return cmdLines
++}
++
++func batchEnd(start, total int) int {
++	if start+deltaBatchSize < total {
++		return start + deltaBatchSize
++	}
++	return total
++}
++
++func singleUnits(values [][]byte) [][][]byte {
++	units := make([][][]byte, len(values))
++	for i, value := range values {
++		units[i] = [][]byte{value}
++	}
++	return units
++}
++
++func hashUnits(hash map[string][]byte, fields []string) [][][]byte {
++	units := make([][][]byte, len(fields))
++	for i, field := range fields {
++		units[i] = [][]byte{[]byte(field), hash[field]}
++	}
++	return units
++}
++
++func zSetUnits(entries []*model.ZSetEntry) [][][]byte {
++	sorted := sortedZSetEntries(entries)
++	units := make([][][]byte, len(sorted))
++	for i, entry := range sorted {
++		units[i] = zSetEntryArgs(entry)
++	}
++	return units
++}
++
++func sortedFields(hash map[string][]byte) []string {
++	fields := make([]string, 0, len(hash))
++	for field := range hash {
++		fields = append(fields, field)
++	}
++	sort.Strings(fields)
++	return fields
++}
++
++func sortedMembers(members [][]byte) [][]byte {
++	sorted := append([][]byte(nil), members...)
++	sort.Slice(sorted, func(i, j int) bool {
++		return bytes.Compare(sorted[i], sorted[j]) < 0
++	})
++	return sorted
++}
++
++func sortedZSetEntries(entries []*model.ZSetEntry) []*model.ZSetEntry {
++	sorted := append([]*model.ZSetEntry(nil), entries...)
++	sort.Slice(sorted, func(i, j int) bool {
++		return sorted[i].Member < sorted[j].Member
++	})
++	return sorted
++}
+diff --git a/helper/resp.go b/helper/resp.go
+index 3829017..5428a1c 100644
+--- a/helper/resp.go
++++ b/helper/resp.go
+@@ -130,15 +130,21 @@ func hashToCmd(obj *model.HashObject, useLexOrder bool) []CmdLine {
+ var zAddCmd = []byte("ZADD")
+ 
+ func zSetToCmd(obj *model.ZSetObject) CmdLine {
+-	cmdLine := make([][]byte, 2+obj.GetElemCount()*2)
+-	cmdLine[0] = zAddCmd
+-	cmdLine[1] = []byte(obj.GetKey())
+-	for i, e := range obj.Entries {
+-		value := strconv.FormatFloat(e.Score, 'f', -1, 64)
+-		cmdLine[2+i*2] = []byte(value)
+-		cmdLine[3+i*2] = []byte(e.Member)
++	args := make([][]byte, 0, 2*len(obj.Entries))
++	for _, e := range obj.Entries {
++		args = append(args, zSetEntryArgs(e)...)
+ 	}
+-	return cmdLine
++	return keyArgsCmd(zAddCmd, []byte(obj.GetKey()), args)
++}
++
++func zSetEntryArgs(e *model.ZSetEntry) [][]byte {
++	return [][]byte{[]byte(strconv.FormatFloat(e.Score, 'f', -1, 64)), []byte(e.Member)}
++}
++
++func keyArgsCmd(cmd []byte, key []byte, args [][]byte) CmdLine {
++	cmdLine := make(CmdLine, 0, 2+len(args))
++	cmdLine = append(cmdLine, cmd, key)
++	return append(cmdLine, args...)
+ }
+ 
+ var pExpireAtBytes = []byte("PEXPIREAT")
+@@ -149,11 +155,11 @@ func makeExpireCmd(obj model.RedisObject) CmdLine {
+ 	if expireAt == nil {
+ 		return nil
+ 	}
+-	args := make([][]byte, 3)
+-	args[0] = pExpireAtBytes
+-	args[1] = []byte(obj.GetKey())
+-	args[2] = []byte(strconv.FormatInt(expireAt.UnixNano()/1e6, 10))
+-	return args
++	return expireAtCmd(obj.GetKey(), expireAt.UnixNano()/1e6)
++}
++
++func expireAtCmd(key string, expireAtMs int64) CmdLine {
++	return CmdLine{pExpireAtBytes, []byte(key), []byte(strconv.FormatInt(expireAtMs, 10))}
+ }
+ 
+ var (

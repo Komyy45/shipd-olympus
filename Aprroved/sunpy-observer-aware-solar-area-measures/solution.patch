@@ -1,0 +1,634 @@
+diff --git a/changelog/8761.feature.rst b/changelog/8761.feature.rst
+new file mode 100644
+index 000000000..5da442a11
+--- /dev/null
++++ b/changelog/8761.feature.rst
+@@ -0,0 +1 @@
++Added observer-aware solar area measures to `sunpy.map`. :func:`~sunpy.map.pixel_solid_angles` and :func:`~sunpy.map.pixel_surface_areas` give the angular area each pixel subtends and the area of its footprint on the solar surface, :func:`~sunpy.map.pixel_visibility_fractions` gives the share of each pixel that reaches the Sun, and :func:`~sunpy.map.observed_area` and :func:`~sunpy.map.corrected_area` total those over a region. Supporting these, :func:`~sunpy.coordinates.utils.solar_disc_solid_angle` and :func:`~sunpy.coordinates.utils.solar_visible_surface_area` give the angular area of the disc and the area of the visible surface for an observer at a finite distance.
+diff --git a/sunpy/coordinates/utils.py b/sunpy/coordinates/utils.py
+index b4786fe4a..1cb28663d 100644
+--- a/sunpy/coordinates/utils.py
++++ b/sunpy/coordinates/utils.py
+@@ -11,7 +11,8 @@ from astropy.coordinates.representation import CartesianRepresentation
+ from sunpy.coordinates import Heliocentric, HeliographicStonyhurst, get_body_heliographic_stonyhurst
+ from sunpy.sun import constants
+ 
+-__all__ = ['GreatArc', 'get_rectangle_coordinates', 'solar_angle_equivalency', 'get_limb_coordinates', 'get_heliocentric_angle']
++__all__ = ['GreatArc', 'get_rectangle_coordinates', 'solar_angle_equivalency', 'get_limb_coordinates',
++           'get_heliocentric_angle', 'solar_disc_solid_angle', 'solar_visible_surface_area']
+ 
+ 
+ class GreatArc:
+@@ -530,3 +531,73 @@ def get_heliocentric_angle(coordinate_on_solar_disk):
+     to_observer = CartesianRepresentation(0, 0, 1) * hcc.observer.radius - normal
+     heliocentric_angle = np.arctan2(normal.cross(to_observer).norm(), normal.dot(to_observer))
+     return heliocentric_angle.to(u.deg)
++
++
++def _observer_distance(observer):
++    """
++    Returns the distance from the centre of the Sun to an observer.
++    """
++    if not isinstance(observer, SkyCoord | BaseCoordinateFrame):
++        raise TypeError("Invalid input, observer must be of type SkyCoord or BaseCoordinateFrame.")
++    if observer.obstime is None:
++        raise ValueError("Observer must have an observation time, `obstime`.")
++    return observer.transform_to(HeliographicStonyhurst(obstime=observer.obstime)).radius
++
++
++@u.quantity_input
++def solar_disc_solid_angle(observer, rsun: u.m = constants.radius):
++    r"""
++    Returns the angular area of the solar disc as seen by an observer.
++
++    The Sun is opaque, so an observer sees the spherical cap that its lines of
++    sight can reach rather than a full hemisphere. The disc has an apparent
++    radius :math:`\arcsin(R/d)`, and this function returns the solid angle that
++    it subtends.
++
++    Parameters
++    ----------
++    observer : `~astropy.coordinates.SkyCoord`
++        Observer location, which must have an observation time.
++    rsun : `~astropy.units.Quantity`
++        The radius of the Sun.
++
++    Returns
++    -------
++    `~astropy.units.Quantity`
++        The angular area of the disc, in steradians.
++    """
++    distance = _observer_distance(observer)
++    if distance <= rsun:
++        raise ValueError("The observer must be outside the Sun.")
++    ratio = (rsun / distance).decompose().value
++    return u.Quantity(2 * np.pi * (1 - np.sqrt(1 - ratio**2)), u.sr)
++
++
++@u.quantity_input
++def solar_visible_surface_area(observer, rsun: u.m = constants.radius):
++    r"""
++    Returns the area of the solar surface that is visible to an observer.
++
++    Because the observer is a finite distance away, the visible portion of the
++    surface is the spherical cap bounded by the points where the observer's
++    lines of sight graze the Sun, which is smaller than a hemisphere.
++
++    Parameters
++    ----------
++    observer : `~astropy.coordinates.SkyCoord`
++        Observer location, which must have an observation time.
++    rsun : `~astropy.units.Quantity`
++        The radius of the Sun.
++
++    Returns
++    -------
++    `~astropy.units.Quantity`
++        The visible surface area, in square metres.
++    """
++    distance = _observer_distance(observer)
++    if distance <= rsun:
++        raise ValueError("The observer must be outside the Sun.")
++    ratio = (rsun / distance).decompose().value
++    return (2 * np.pi * rsun**2 * (1 - ratio)).to(u.m**2)
++
++
+diff --git a/sunpy/map/__init__.py b/sunpy/map/__init__.py
+index 94e08fffe..41d33c89b 100644
+--- a/sunpy/map/__init__.py
++++ b/sunpy/map/__init__.py
+@@ -13,5 +13,6 @@ from sunpy.map import sources
+ from sunpy.map.header_helper import *
+ from sunpy.map.map_factory import Map
+ from sunpy.map.maputils import *
++from sunpy.map.area import *
+ from .compositemap import CompositeMap
+ from .mapsequence import MapSequence
+diff --git a/sunpy/map/area.py b/sunpy/map/area.py
+new file mode 100644
+index 000000000..aa0ab5f93
+--- /dev/null
++++ b/sunpy/map/area.py
+@@ -0,0 +1,522 @@
++"""
++This submodule provides area measures for `sunpy.map.GenericMap` instances.
++"""
++import numpy as np
++
++import astropy.units as u
++
++from sunpy.coordinates import HeliographicStonyhurst, Helioprojective
++
++__all__ = ['pixel_solid_angles', 'pixel_surface_areas', 'pixel_visibility_fractions',
++           'observed_area', 'corrected_area']
++
++_TINY = 1e-13
++_MERGE = 1e-9
++_ROUNDOFF = 8.0 * np.finfo(float).eps
++_SUB_OBSERVER = np.array([0.0, 0.0, -1.0])
++
++
++def _observer_geometry(smap):
++    """
++    Returns the observer distance and the solar radius, both in metres.
++    """
++    if not isinstance(smap.coordinate_frame, Helioprojective):
++        raise ValueError("Area measures need a map in a Helioprojective frame, but this map is "
++                         f"in {type(smap.coordinate_frame).__name__}.")
++    observer = smap.observer_coordinate.transform_to(
++        HeliographicStonyhurst(obstime=smap.reference_date))
++    distance = observer.radius.to_value(u.m)
++    radius = smap.rsun_meters.to_value(u.m)
++    if not np.isfinite(distance) or distance <= radius:
++        raise ValueError("The observer must be outside the Sun to measure areas.")
++    return distance, radius
++
++
++def _directions(smap, pixel_x, pixel_y):
++    """
++    Returns unit lines of sight for pixel positions, in the observer's
++    Heliocentric frame, in which the observer sits at ``(0, 0, distance)``.
++
++    The world axes are read by name rather than by position, because a
++    Helioprojective map may carry them in either order.
++    """
++    world = smap.wcs.pixel_to_world(pixel_x, pixel_y)
++    lon = np.asarray(world.Tx.to_value(u.rad), dtype=float)
++    lat = np.asarray(world.Ty.to_value(u.rad), dtype=float)
++    coslat = np.cos(lat)
++    return np.stack([coslat * np.sin(lon), np.sin(lat), -coslat * np.cos(lon)], axis=-1)
++
++
++def _corner_directions(smap):
++    """
++    Returns the lines of sight through every pixel corner of a map.
++    """
++    ny, nx = smap.data.shape
++    pixel_y, pixel_x = np.indices((ny + 1, nx + 1), dtype=float)
++    return _directions(smap, pixel_x - 0.5, pixel_y - 0.5)
++
++
++def _unit(vectors):
++    norm = np.linalg.norm(vectors, axis=-1, keepdims=True)
++    return vectors / np.where(norm == 0.0, 1.0, norm)
++
++
++def _backproject(directions, distance, radius, grazing=None):
++    """
++    Intersects lines of sight with the solar sphere and returns ``(hit, points)``.
++
++    The near-side intersection is returned in the Heliocentric frame. A line of
++    sight only reaches the Sun if it meets the sphere ahead of the observer, so
++    a negative step along the ray is a miss however the quadratic solves. Lines
++    of sight marked in ``grazing`` are placed on the tangent point exactly,
++    which keeps a clipped boundary on the limb it was clipped to. That flag is
++    the only route to a tangent point, because the clip is what knows a boundary
++    was put on the limb. The allowance on the discriminant is therefore only for
++    the cancellation in computing it, and not wide enough to let a line of sight
++    that genuinely clears the limb count as reaching the Sun.
++    """
++    along = 2.0 * distance * directions[..., 2]
++    offset = distance**2 - radius**2
++    discriminant = along**2 - 4.0 * offset
++    allowance = _ROUNDOFF * np.maximum(along**2, 4.0 * abs(offset))
++    hit = np.isfinite(discriminant) & (discriminant >= -allowance)
++    root = np.sqrt(np.maximum(discriminant, 0.0))
++    if grazing is not None:
++        grazing = np.asarray(grazing, dtype=bool)
++        root = np.where(grazing, 0.0, root)
++        hit = hit | grazing
++    step = np.where(hit, 0.5 * (-along - root), np.nan)
++    hit = hit & (step >= 0.0)
++    step = np.where(hit, step, np.nan)
++    points = step[..., np.newaxis] * directions
++    points[..., 2] += distance
++    return hit, points
++
++
++def _sweeps(poles, starts, ends):
++    """
++    Returns the signed angles swept about each pole, going from start to end.
++    """
++    first = _unit(starts - poles * np.einsum('...i,...i->...', starts, poles)[..., np.newaxis])
++    second = _unit(ends - poles * np.einsum('...i,...i->...', ends, poles)[..., np.newaxis])
++    return np.arctan2(np.einsum('...i,...i->...', np.cross(first, second), poles),
++                      np.einsum('...i,...i->...', first, second))
++
++
++def _triangle_excess(first, second, third):
++    """
++    Returns the signed area of the geodesic triangle through three unit vectors.
++    """
++    numerator = np.einsum('...i,...i->...', first, np.cross(second, third))
++    denominator = (1.0 + np.einsum('...i,...i->...', first, second)
++                   + np.einsum('...i,...i->...', second, third)
++                   + np.einsum('...i,...i->...', third, first))
++    return 2.0 * np.arctan2(numerator, denominator)
++
++
++def _region_area(vertices, poles):
++    """
++    Returns the area on the unit sphere of a region bounded by circular arcs.
++
++    The region is split into the geodesic polygon through its vertices plus,
++    for every edge, the sliver between that chord and the circular arc the edge
++    really follows. A sliver is the difference between the sector the arc sweeps
++    about its own pole and the geodesic triangle on the same two vertices, and
++    it vanishes for a great circle. Working with signed areas rather than with
++    the turning at each corner keeps the result stable where the boundary comes
++    to a cusp, which is exactly what happens where a pixel meets the limb.
++
++    The pole of an edge doubles as the cosine of its angular radius once it is
++    dotted with a vertex, so the same poles describe a sky polygon and the
++    footprint it back-projects to.
++    """
++    following = np.roll(vertices, -1, axis=-2)
++    reference = np.broadcast_to(vertices[..., :1, :], vertices.shape)
++    geodesic = _triangle_excess(reference, vertices, following).sum(axis=-1)
++    sweeps = _sweeps(poles, vertices, following)
++    turned = np.where(sweeps < 0.0, -1.0, 1.0)[..., np.newaxis] * poles
++    sector = (1.0 - np.einsum('...i,...i->...', turned, vertices)) * np.abs(sweeps)
++    slivers = sector - _triangle_excess(turned, vertices, following)
++    return geodesic + slivers.sum(axis=-1)
++
++
++def _great_circle_poles(polygon):
++    """
++    Returns the unit poles of the great circles joining consecutive corners.
++    """
++    return _unit(np.cross(polygon, np.roll(polygon, -1, axis=-2)))
++
++
++def _wind_sky_polygons(polygon):
++    """
++    Reverses sky polygons that are wound the wrong way round.
++
++    Which way a pixel comes out wound depends on the handedness of the world
++    coordinate system, so it has to be settled from the polygon itself: the
++    region a pixel encloses is the small one, so the signed area of a correctly
++    wound pixel is positive.
++    """
++    signed = _region_area(polygon, _great_circle_poles(polygon))
++    reversed_polygon = polygon[..., ::-1, :]
++    return np.where((signed < 0.0)[..., np.newaxis, np.newaxis], reversed_polygon, polygon)
++
++
++def _arc_inside_disc(start, end, cos_apparent):
++    """
++    Returns the part of a great-circle arc that lies inside the solar disc.
++
++    A direction is inside the disc when its angle to the sub-observer direction
++    is at most the apparent radius of the Sun. Along the arc that cosine is a
++    single sinusoid, so the inside part is one angular interval, returned as
++    ``(first, last, perpendicular)``, or `None` when the arc stays outside.
++    """
++    alignment = float(np.clip(np.dot(start, end), -1.0, 1.0))
++    omega = float(np.arccos(alignment))
++    residual = end - alignment * start
++    norm = float(np.linalg.norm(residual))
++    if omega < _TINY or norm < _TINY:
++        return None
++    perpendicular = residual / norm
++    amplitude = float(np.hypot(-start[2], -perpendicular[2]))
++    if amplitude <= cos_apparent:
++        return None
++    phase = float(np.arctan2(-perpendicular[2], -start[2]))
++    half_width = float(np.arccos(np.clip(cos_apparent / amplitude, -1.0, 1.0)))
++    for turn in (-1, 0, 1):
++        first = max(phase - half_width + turn * 2.0 * np.pi, 0.0)
++        last = min(phase + half_width + turn * 2.0 * np.pi, omega)
++        if last - first > _TINY:
++            return first, last, perpendicular
++    return None
++
++
++def _limb_angles(points):
++    """
++    Returns the angle of each point around the limb, seen from the observer.
++    """
++    first = _unit(np.cross(_SUB_OBSERVER, np.array([1.0, 0.0, 0.0])))
++    if np.linalg.norm(first) < _TINY:
++        first = _unit(np.cross(_SUB_OBSERVER, np.array([0.0, 1.0, 0.0])))
++    second = np.cross(_SUB_OBSERVER, first)
++    points = np.asarray(points, dtype=float)
++    return np.arctan2(points @ second, points @ first)
++
++
++def _clip_rings(polygon, cos_apparent):
++    """
++    Clips a sky polygon to the solar disc, keeping its parts apart.
++
++    Returns a list of ``(vertices, poles)`` rings, each bounding one connected
++    part of the clipped region, with the pole of the circle that every outgoing
++    edge follows. An edge running along the limb has the sub-observer direction
++    as its pole.
++
++    A concave outline can meet the disc in several parts that are joined only
++    outside the limb. Closing each gap with a limb arc to whichever piece the
++    outline visits next would hand back one loop covering the space between
++    them, so a piece is instead rejoined by following the limb from where the
++    outline leaves the disc round to where it next comes back, which closes each
++    part on itself.
++    """
++    count = len(polygon)
++    pieces = []
++    for index in range(count):
++        start, end = polygon[index], polygon[(index + 1) % count]
++        inside = _arc_inside_disc(start, end, cos_apparent)
++        if inside is None:
++            continue
++        first, last, perpendicular = inside
++        pieces.append((_unit(np.cos(first) * start + np.sin(first) * perpendicular),
++                       _unit(np.cos(last) * start + np.sin(last) * perpendicular),
++                       _unit(np.cross(start, end))))
++    if not pieces:
++        return []
++
++    strands = []
++    for piece in pieces:
++        if strands and np.linalg.norm(strands[-1][-1][1] - piece[0]) <= _MERGE:
++            strands[-1].append(piece)
++        else:
++            strands.append([piece])
++    if len(strands) > 1 and np.linalg.norm(strands[-1][-1][1] - strands[0][0][0]) <= _MERGE:
++        strands[0] = strands[-1] + strands[0]
++        strands.pop()
++
++    if len(strands) == 1 and np.linalg.norm(strands[0][-1][1] - strands[0][0][0]) <= _MERGE:
++        vertices = [piece[0] for piece in strands[0]]
++        poles = [piece[2] for piece in strands[0]]
++        if len(vertices) < 2:
++            return []
++        return [(np.array(vertices), np.array(poles))]
++
++    starts = _limb_angles([strand[0][0] for strand in strands])
++    ends = _limb_angles([strand[-1][1] for strand in strands])
++    outstanding = set(range(len(strands)))
++    rings = []
++    while outstanding:
++        began = min(outstanding)
++        current = began
++        vertices = []
++        poles = []
++        while True:
++            outstanding.discard(current)
++            for entry, _, pole in strands[current]:
++                vertices.append(entry)
++                poles.append(pole)
++            vertices.append(strands[current][-1][1])
++            poles.append(_SUB_OBSERVER)
++            gaps = (starts - ends[current]) % (2.0 * np.pi)
++            following = int(np.argmin(np.where(gaps > _MERGE, gaps, 2.0 * np.pi)))
++            if following == began or following not in outstanding:
++                break
++            current = following
++        if len(vertices) >= 2:
++            rings.append((np.array(vertices), np.array(poles)))
++    return rings
++
++
++def _encloses_sub_observer(polygon):
++    """
++    Returns whether a sky polygon winds all the way around the sub-observer direction.
++    """
++    winding = 0.0
++    count = len(polygon)
++    for index in range(count):
++        start = polygon[index] - _SUB_OBSERVER * np.dot(polygon[index], _SUB_OBSERVER)
++        end = polygon[(index + 1) % count] - _SUB_OBSERVER * np.dot(polygon[(index + 1) % count], _SUB_OBSERVER)
++        if np.linalg.norm(start) < _TINY or np.linalg.norm(end) < _TINY:
++            return False
++        start, end = _unit(start), _unit(end)
++        winding += float(np.arctan2(float(np.dot(np.cross(start, end), _SUB_OBSERVER)),
++                                    float(np.dot(start, end))))
++    return abs(winding) > np.pi
++
++
++def _footprint_boundary(polygon, distance, radius, cos_apparent):
++    """
++    Returns the boundary of one sky polygon's footprint on the solar surface.
++
++    The result is a list of ``(vertices, poles)`` rings in the Heliocentric
++    frame, one for each connected part, and is empty when the polygon has no
++    footprint. A vertex sits on the limb exactly when one of the boundary arcs
++    meeting there runs along it, which the clip already records. Deciding that
++    from the vertex itself would need a tolerance on a cosine that barely changes
++    near the limb, and a vertex nudged onto the limb by such a tolerance lands a
++    long way off on the surface, where the foreshortening is extreme.
++    """
++    rings = []
++    for vertices, poles in _clip_rings(polygon, cos_apparent):
++        follows_limb = np.array([bool(np.array_equal(pole, _SUB_OBSERVER)) for pole in poles])
++        grazing = follows_limb | np.roll(follows_limb, 1)
++        _, landed = _backproject(vertices, distance, radius, grazing)
++        if not np.isfinite(landed).all():
++            continue
++        rings.append((_unit(landed), poles))
++    return rings
++
++
++def _footprint_solid_angle(polygon, distance, radius, cos_apparent):
++    """
++    Returns the footprint of one sky polygon as a solid angle on the solar sphere.
++    """
++    rings = _footprint_boundary(polygon, distance, radius, cos_apparent)
++    if not rings:
++        return 2.0 * np.pi * (1.0 - radius / distance) if _encloses_sub_observer(polygon) else 0.0
++    return float(max(-sum(_region_area(*ring) for ring in rings), 0.0))
++
++
++def _visible_solid_angle(polygon, cos_apparent):
++    """
++    Returns the part of a sky polygon's angular area whose lines of sight reach the Sun.
++    """
++    rings = _clip_rings(polygon, cos_apparent)
++    if not rings:
++        return 2.0 * np.pi * (1.0 - cos_apparent) if _encloses_sub_observer(polygon) else 0.0
++    return float(max(sum(_region_area(*ring) for ring in rings), 0.0))
++
++
++def _pixel_corner_stack(corners):
++    """
++    Returns the four corner vectors of every pixel, wound around the pixel.
++    """
++    return np.stack([corners[:-1, :-1], corners[:-1, 1:], corners[1:, 1:], corners[1:, :-1]], axis=-2)
++
++
++def _may_reach(quads, cos_apparent):
++    """
++    Returns which pixels could possibly overlap the disc.
++
++    A pixel whose nearest corner sits further from disc centre than the pixel is
++    wide cannot reach it, which keeps the exact clip for the few pixels that the
++    limb really crosses.
++    """
++    span = np.arccos(np.clip(np.einsum('...ij,...ij->...i', quads, np.roll(quads, -1, axis=-2)), -1.0, 1.0))
++    closest = np.arccos(np.clip(-quads[..., 2].max(axis=-1), -1.0, 1.0))
++    return np.cos(np.maximum(closest - 2.0 * span.max(axis=-1), 0.0)) >= cos_apparent
++
++
++def pixel_solid_angles(smap):
++    """
++    Returns the angular area that each pixel of a map subtends at the observer.
++
++    A pixel is bounded by the great circles through its corners.
++
++    Parameters
++    ----------
++    smap : `~sunpy.map.GenericMap`
++        A map in a `~sunpy.coordinates.frames.Helioprojective` frame.
++
++    Returns
++    -------
++    `~astropy.units.Quantity`
++        An array shaped like the map data, in steradians.
++
++    See Also
++    --------
++    sunpy.map.observed_area
++    """
++    _observer_geometry(smap)
++    quads = _wind_sky_polygons(_pixel_corner_stack(_corner_directions(smap)))
++    solid_angles = _region_area(quads, _great_circle_poles(quads))
++    return u.Quantity(np.where(np.isfinite(solid_angles), solid_angles, 0.0), u.sr)
++
++
++def pixel_surface_areas(smap):
++    """
++    Returns the area of each pixel's footprint on the solar surface.
++
++    A pixel whose lines of sight all miss the Sun contributes exactly zero.
++
++    Parameters
++    ----------
++    smap : `~sunpy.map.GenericMap`
++        A map in a `~sunpy.coordinates.frames.Helioprojective` frame.
++
++    Returns
++    -------
++    `~astropy.units.Quantity`
++        An array shaped like the map data, in square metres.
++
++    See Also
++    --------
++    sunpy.map.corrected_area
++    """
++    distance, radius = _observer_geometry(smap)
++    corners = _corner_directions(smap)
++    hit, _ = _backproject(corners, distance, radius)
++    quads = _wind_sky_polygons(_pixel_corner_stack(corners))
++    quad_hit = _pixel_corner_stack(hit[..., np.newaxis])[..., 0]
++    finite = np.isfinite(quads).all(axis=(-1, -2))
++    cos_apparent = np.sqrt(max(1.0 - (radius / distance) ** 2, 0.0))
++
++    areas = np.zeros(smap.data.shape, dtype=float)
++    interior = quad_hit.all(axis=-1) & finite
++    if np.any(interior):
++        vertices = quads[interior]
++        _, landed = _backproject(vertices, distance, radius)
++        areas[interior] = -_region_area(_unit(landed), _great_circle_poles(vertices))
++
++    for row, column in zip(*np.nonzero((~interior) & _may_reach(quads, cos_apparent) & finite)):
++        areas[row, column] = _footprint_solid_angle(
++            list(quads[row, column]), distance, radius, cos_apparent)
++    return u.Quantity(areas * radius**2, u.m**2)
++
++
++def _selection(smap, region):
++    """
++    Returns the boolean selection of pixels that a measure acts on.
++    """
++    if region is None:
++        selected = np.ones(smap.data.shape, dtype=bool)
++    else:
++        if not isinstance(region, np.ndarray):
++            raise ValueError(f"The region must be a boolean array, but it is a "
++                             f"{type(region).__name__}.")
++        selected = np.asarray(region)
++        if selected.dtype != np.bool_:
++            raise ValueError(f"The region must be a boolean array, but its values are "
++                             f"of type {selected.dtype}.")
++        if selected.shape != smap.data.shape:
++            raise ValueError(f"The region has shape {selected.shape}, but the map data "
++                             f"has shape {smap.data.shape}.")
++    if smap.mask is not None:
++        selected = selected & ~np.asarray(smap.mask, dtype=bool)
++    return selected
++
++
++def observed_area(smap, region=None):
++    """
++    Returns the angular area that a region of a map subtends at the observer.
++
++    Parameters
++    ----------
++    smap : `~sunpy.map.GenericMap`
++        A map in a `~sunpy.coordinates.frames.Helioprojective` frame.
++    region : `~numpy.ndarray`, optional
++        A boolean array shaped like the map data, `True` for the pixels to
++        include. Defaults to every pixel.
++
++    Returns
++    -------
++    `~astropy.units.Quantity`
++        The summed angular area, in steradians.
++    """
++    return u.Quantity(pixel_solid_angles(smap)[_selection(smap, region)].sum(), u.sr)
++
++
++def corrected_area(smap, region=None):
++    """
++    Returns the area of the solar surface that a region of a map covers.
++
++    Parameters
++    ----------
++    smap : `~sunpy.map.GenericMap`
++        A map in a `~sunpy.coordinates.frames.Helioprojective` frame.
++    region : `~numpy.ndarray`, optional
++        A boolean array shaped like the map data, `True` for the pixels to
++        include. Defaults to every pixel.
++
++    Returns
++    -------
++    `~astropy.units.Quantity`
++        The summed surface area, in square metres.
++    """
++    return u.Quantity(pixel_surface_areas(smap)[_selection(smap, region)].sum(), u.m**2)
++
++
++def pixel_visibility_fractions(smap):
++    """
++    Returns the fraction of each pixel that sees the Sun.
++
++    The fraction is the share of a pixel's angular area whose lines of sight
++    reach the visible solar surface, so it is one for a pixel wholly on the
++    disc, zero for a pixel wholly off it, and in between for a pixel that the
++    limb crosses.
++
++    Parameters
++    ----------
++    smap : `~sunpy.map.GenericMap`
++        A map in a `~sunpy.coordinates.frames.Helioprojective` frame.
++
++    Returns
++    -------
++    `~astropy.units.Quantity`
++        A dimensionless array shaped like the map data.
++    """
++    distance, radius = _observer_geometry(smap)
++    corners = _corner_directions(smap)
++    hit, _ = _backproject(corners, distance, radius)
++    quads = _wind_sky_polygons(_pixel_corner_stack(corners))
++    quad_hit = _pixel_corner_stack(hit[..., np.newaxis])[..., 0]
++    finite = np.isfinite(quads).all(axis=(-1, -2))
++    cos_apparent = np.sqrt(max(1.0 - (radius / distance) ** 2, 0.0))
++    whole = _region_area(quads, _great_circle_poles(quads))
++    fractions = np.zeros(smap.data.shape, dtype=float)
++    interior = quad_hit.all(axis=-1) & finite
++    fractions[interior] = 1.0
++    for row, column in zip(*np.nonzero((~interior) & _may_reach(quads, cos_apparent) & finite)):
++        if whole[row, column] > 0.0:
++            visible = _visible_solid_angle(list(quads[row, column]), cos_apparent)
++            fractions[row, column] = min(visible / whole[row, column], 1.0)
++    return u.Quantity(fractions, u.dimensionless_unscaled)
++

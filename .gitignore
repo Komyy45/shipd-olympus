@@ -1,0 +1,21 @@
+# Personal work areas
+Task*/
+task*/
+worktrees/
+problems/
+rejected/
+_shelved/
+_dq-data/
+diamond-problems/
+
+# Raw agent runs and archives
+agent-runs*/
+pipeline-logs/
+*.zip
+
+# Local settings and caches
+.claude/settings.local.json
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

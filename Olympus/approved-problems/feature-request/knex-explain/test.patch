@@ -1,0 +1,1137 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..3f58b133
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,16 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++
++case "$1" in
++  base)
++    npx mocha test/unit/query/builder.js test/unit/query/formatter.js test/unit/query/string.js test/unit/dialects/cockroachdb.js test/unit/dialects/mssql.js test/unit/dialects/mysql.js test/unit/dialects/mysql-version.js test/unit/dialects/oracledb.js test/unit/dialects/postgres.js --exit
++    ;;
++  new)
++    npx mocha test/unit/query/explain.js --exit
++    ;;
++  *)
++    echo "Usage: ./test.sh {base|new}"
++    exit 1
++    ;;
++esac
+diff --git a/test/unit/query/explain.js b/test/unit/query/explain.js
+new file mode 100644
+index 00000000..490b793a
+--- /dev/null
++++ b/test/unit/query/explain.js
+@@ -0,0 +1,1109 @@
++'use strict';
++
++const { expect } = require('chai');
++const MySQL_Client = require('../../../lib/dialects/mysql');
++const PG_Client = require('../../../lib/dialects/postgres');
++const SQLite3_Client = require('../../../lib/dialects/sqlite3');
++const MSSQL_Client = require('../../../lib/dialects/mssql');
++const BetterSQLite3_Client = require('../../../lib/dialects/better-sqlite3');
++const Redshift_Client = require('../../../lib/dialects/redshift');
++const CockroachDB_Client = require('../../../lib/dialects/cockroachdb');
++const Oracledb_Client = require('../../../lib/dialects/oracledb');
++const Oracle_Client = require('../../../lib/dialects/oracle');
++const MySQL2_Client = require('../../../lib/dialects/mysql2');
++const PgNative_Client = require('../../../lib/dialects/pgnative');
++
++const clients = {
++  mysql: new MySQL_Client({ client: 'mysql' }),
++  pg: new PG_Client({ client: 'pg' }),
++  sqlite3: new SQLite3_Client({ client: 'sqlite3', useNullAsDefault: true }),
++  mssql: new MSSQL_Client({ client: 'mssql' }),
++  'better-sqlite3': new BetterSQLite3_Client({ client: 'better-sqlite3', useNullAsDefault: true }),
++  redshift: new Redshift_Client({ client: 'redshift' }),
++  cockroachdb: new CockroachDB_Client({ client: 'cockroachdb' }),
++  oracledb: new Oracledb_Client({ client: 'oracledb' }),
++  oracle: new Oracle_Client({ client: 'oracle' }),
++  mysql2: new MySQL2_Client({ client: 'mysql2' }),
++  pgnative: new PgNative_Client({ client: 'pgnative' }),
++};
++
++function qb(client) {
++  return clients[client || 'pg'].queryBuilder();
++}
++
++function verifySqlResult(dialect, expectedObj, sqlObj) {
++  Object.keys(expectedObj).forEach((key) => {
++    if (typeof expectedObj[key] === 'function') {
++      expectedObj[key](sqlObj[key]);
++    } else {
++      try {
++        expect(sqlObj[key]).to.deep.equal(expectedObj[key]);
++      } catch (e) {
++        e.stack = dialect + ': ' + e.stack;
++        throw e;
++      }
++    }
++  });
++}
++
++function testsql(chain, valuesToCheck) {
++  Object.keys(valuesToCheck).forEach((key) => {
++    const newChain = chain.clone();
++    newChain.client = clients[key];
++    const sqlAndBindings = newChain.toSQL();
++    const checkValue = valuesToCheck[key];
++    if (typeof checkValue === 'string') {
++      verifySqlResult(key, { sql: checkValue }, sqlAndBindings);
++    } else {
++      verifySqlResult(key, checkValue, sqlAndBindings);
++    }
++  });
++}
++
++describe('Query Builder - Explain', function () {
++  describe('explain() method existence', function () {
++    it('should have explain method on query builder', function () {
++      const builder = qb('pg');
++      expect(builder.explain).to.be.a('function');
++    });
++
++    it('should return the builder for chaining', function () {
++      const builder = qb('pg').table('users').select('*');
++      const result = builder.explain();
++      expect(result).to.equal(builder);
++    });
++  });
++
++  describe('basic explain across dialects', function () {
++    it('should generate basic explain for select', function () {
++      testsql(qb('pg').table('users').select('*').explain(), {
++        pg: 'explain select * from "users"',
++        pgnative: 'explain select * from "users"',
++        mysql: 'explain select * from `users`',
++        mysql2: 'explain select * from `users`',
++        sqlite3: 'explain query plan select * from `users`',
++        'better-sqlite3': 'explain query plan select * from `users`',
++        mssql: 'set showplan_text on; select * from [users]; set showplan_text off',
++        redshift: 'explain select * from "users"',
++        cockroachdb: 'explain select * from "users"',
++        oracledb: 'explain plan for select * from "users"',
++        oracle: 'explain plan for select * from "users"',
++      });
++    });
++
++    it('should generate explain for insert across dialects', function () {
++      testsql(qb('pg').table('users').insert({ name: 'John', age: 30 }).explain(), {
++        pg: 'explain insert into "users" ("age", "name") values (?, ?)',
++        pgnative: 'explain insert into "users" ("age", "name") values (?, ?)',
++        mysql: 'explain insert into `users` (`age`, `name`) values (?, ?)',
++        mysql2: 'explain insert into `users` (`age`, `name`) values (?, ?)',
++        sqlite3: {
++          sql: 'explain query plan insert into `users` (`age`, `name`) values (?, ?)',
++          bindings: [30, 'John'],
++        },
++        redshift: 'explain insert into "users" ("age", "name") values (?, ?)',
++        cockroachdb: 'explain insert into "users" ("age", "name") values (?, ?)',
++        oracledb: 'explain plan for insert into "users" ("age", "name") values (?, ?)',
++        oracle: 'explain plan for insert into "users" ("age", "name") values (?, ?)',
++      });
++    });
++
++    it('should generate explain for update across dialects', function () {
++      testsql(qb('pg').table('users').where('id', 1).update({ name: 'Jane' }).explain(), {
++        pg: 'explain update "users" set "name" = ? where "id" = ?',
++        pgnative: 'explain update "users" set "name" = ? where "id" = ?',
++        mysql: 'explain update `users` set `name` = ? where `id` = ?',
++        mysql2: 'explain update `users` set `name` = ? where `id` = ?',
++        sqlite3: 'explain query plan update `users` set `name` = ? where `id` = ?',
++        redshift: 'explain update "users" set "name" = ? where "id" = ?',
++        cockroachdb: 'explain update "users" set "name" = ? where "id" = ?',
++        oracledb: 'explain plan for update "users" set "name" = ? where "id" = ?',
++        oracle: 'explain plan for update "users" set "name" = ? where "id" = ?',
++      });
++    });
++
++    it('should generate explain for delete across dialects', function () {
++      testsql(qb('pg').table('users').where('id', 1).delete().explain(), {
++        pg: 'explain delete from "users" where "id" = ?',
++        pgnative: 'explain delete from "users" where "id" = ?',
++        mysql: 'explain delete from `users` where `id` = ?',
++        mysql2: 'explain delete from `users` where `id` = ?',
++        sqlite3: 'explain query plan delete from `users` where `id` = ?',
++        redshift: 'explain delete from "users" where "id" = ?',
++        cockroachdb: 'explain delete from "users" where "id" = ?',
++        oracledb: 'explain plan for delete from "users" where "id" = ?',
++        oracle: 'explain plan for delete from "users" where "id" = ?',
++      });
++    });
++
++    it('should generate explain for select with where clause and preserve bindings', function () {
++      testsql(qb('pg').table('users').select('*').where('age', '>', 21).explain(), {
++        pg: {
++          sql: 'explain select * from "users" where "age" > ?',
++          bindings: [21],
++        },
++        pgnative: {
++          sql: 'explain select * from "users" where "age" > ?',
++          bindings: [21],
++        },
++        mysql: {
++          sql: 'explain select * from `users` where `age` > ?',
++          bindings: [21],
++        },
++        mysql2: {
++          sql: 'explain select * from `users` where `age` > ?',
++          bindings: [21],
++        },
++        cockroachdb: {
++          sql: 'explain select * from "users" where "age" > ?',
++          bindings: [21],
++        },
++        redshift: {
++          sql: 'explain select * from "users" where "age" > ?',
++          bindings: [21],
++        },
++        oracledb: {
++          sql: 'explain plan for select * from "users" where "age" > ?',
++          bindings: [21],
++        },
++        oracle: {
++          sql: 'explain plan for select * from "users" where "age" > ?',
++          bindings: [21],
++        },
++      });
++    });
++
++    it('should generate explain for select with joins', function () {
++      testsql(
++        qb('pg').table('users').select('users.id', 'orders.total')
++          .join('orders', 'users.id', 'orders.user_id').explain(),
++        {
++          pg: 'explain select "users"."id", "orders"."total" from "users" inner join "orders" on "users"."id" = "orders"."user_id"',
++          pgnative: 'explain select "users"."id", "orders"."total" from "users" inner join "orders" on "users"."id" = "orders"."user_id"',
++          cockroachdb: 'explain select "users"."id", "orders"."total" from "users" inner join "orders" on "users"."id" = "orders"."user_id"',
++          redshift: 'explain select "users"."id", "orders"."total" from "users" inner join "orders" on "users"."id" = "orders"."user_id"',
++          oracledb: 'explain plan for select "users"."id", "orders"."total" from "users" inner join "orders" on "users"."id" = "orders"."user_id"',
++          oracle: 'explain plan for select "users"."id", "orders"."total" from "users" inner join "orders" on "users"."id" = "orders"."user_id"',
++        }
++      );
++    });
++
++    it('should ignore unknown options across dialects', function () {
++      testsql(qb('pg').table('users').select('*').explain({ unknownOption: true }), {
++        pg: 'explain select * from "users"',
++        pgnative: 'explain select * from "users"',
++        mysql: 'explain select * from `users`',
++        mysql2: 'explain select * from `users`',
++        sqlite3: 'explain query plan select * from `users`',
++        'better-sqlite3': 'explain query plan select * from `users`',
++        cockroachdb: 'explain select * from "users"',
++        redshift: 'explain select * from "users"',
++        oracledb: 'explain plan for select * from "users"',
++        oracle: 'explain plan for select * from "users"',
++      });
++    });
++  });
++
++  describe('PostgreSQL explain options', function () {
++    it('should generate short-form EXPLAIN ANALYZE', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true }).toSQL();
++      expect(sql.sql).to.equal('explain analyze select * from "users"');
++    });
++
++    it('should generate short-form EXPLAIN VERBOSE', function () {
++      const sql = qb('pg').table('users').select('*').explain({ verbose: true }).toSQL();
++      expect(sql.sql).to.equal('explain verbose select * from "users"');
++    });
++
++    it('should generate short-form EXPLAIN ANALYZE VERBOSE', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.sql).to.equal('explain analyze verbose select * from "users"');
++    });
++
++    it('should generate parenthesized form with costs', function () {
++      const sql = qb('pg').table('users').select('*').explain({ costs: true }).toSQL();
++      expect(sql.sql).to.equal('explain (costs true) select * from "users"');
++    });
++
++    it('should generate parenthesized form with buffers', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, buffers: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, buffers true) select * from "users"');
++    });
++
++    it('should generate parenthesized form with format json', function () {
++      const sql = qb('pg').table('users').select('*').explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain (format json) select * from "users"');
++    });
++
++    it('should generate parenthesized form with format text', function () {
++      const sql = qb('pg').table('users').select('*').explain({ format: 'text' }).toSQL();
++      expect(sql.sql).to.equal('explain (format text) select * from "users"');
++    });
++
++    it('should generate parenthesized form with format yaml', function () {
++      const sql = qb('pg').table('users').select('*').explain({ format: 'yaml' }).toSQL();
++      expect(sql.sql).to.equal('explain (format yaml) select * from "users"');
++    });
++
++    it('should generate parenthesized form with format xml', function () {
++      const sql = qb('pg').table('users').select('*').explain({ format: 'xml' }).toSQL();
++      expect(sql.sql).to.equal('explain (format xml) select * from "users"');
++    });
++
++    it('should generate parenthesized form with multiple options', function () {
++      const sql = qb('pg').table('users').select('*').explain({
++        analyze: true, verbose: true, costs: true, buffers: true, format: 'json'
++      }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, verbose true, costs true, buffers true, format json) select * from "users"');
++    });
++
++    it('should generate parenthesized form with timing', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, timing: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, timing true) select * from "users"');
++    });
++
++    it('should generate parenthesized form with summary', function () {
++      const sql = qb('pg').table('users').select('*').explain({ summary: true }).toSQL();
++      expect(sql.sql).to.equal('explain (summary true) select * from "users"');
++    });
++
++    it('should generate parenthesized form with wal', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, wal: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, wal true) select * from "users"');
++    });
++
++    it('should generate parenthesized form with settings', function () {
++      const sql = qb('pg').table('users').select('*').explain({ settings: true }).toSQL();
++      expect(sql.sql).to.equal('explain (settings true) select * from "users"');
++    });
++
++    it('should handle explain on select with group by', function () {
++      const sql = qb('pg').table('orders').select('user_id').count('* as order_count').groupBy('user_id').explain().toSQL();
++      expect(sql.sql).to.equal('explain select "user_id", count(*) as "order_count" from "orders" group by "user_id"');
++    });
++
++    it('should handle all options with correct ordering', function () {
++      const sql = qb('pg').table('users').select('*').explain({
++        analyze: true, verbose: true, costs: false, settings: true, buffers: true,
++        timing: false, summary: true, wal: true, format: 'yaml'
++      }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, verbose true, costs false, settings true, buffers true, timing false, summary true, wal true, format yaml) select * from "users"');
++    });
++
++    it('should replace previous explain options', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true }).explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain (format json) select * from "users"');
++    });
++  });
++
++  describe('PostgreSQL false option boundary cases', function () {
++    it('should treat buffers false as no-op when combined with analyze', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, buffers: false }).toSQL();
++      expect(sql.sql).to.equal('explain analyze select * from "users"');
++    });
++
++    it('should treat wal false as no-op when combined with format', function () {
++      const sql = qb('pg').table('users').select('*').explain({ wal: false, format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain (format json) select * from "users"');
++    });
++
++    it('should treat buffers false and wal false as no-ops with costs true', function () {
++      const sql = qb('pg').table('users').select('*').explain({ buffers: false, wal: false, costs: true }).toSQL();
++      expect(sql.sql).to.equal('explain (costs true) select * from "users"');
++    });
++
++    it('should treat buffers false as no-op mixed with explicit false options', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, buffers: false, timing: false }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, timing false) select * from "users"');
++    });
++
++    it('should treat all no-op false options as plain explain', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: false, verbose: false, buffers: false, wal: false }).toSQL();
++      expect(sql.sql).to.equal('explain select * from "users"');
++    });
++  });
++
++  describe('PostgreSQL short-form to parenthesized transitions', function () {
++    it('should switch to parenthesized when costs is added to analyze', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, costs: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, costs true) select * from "users"');
++    });
++
++    it('should switch to parenthesized when format is added to verbose', function () {
++      const sql = qb('pg').table('users').select('*').explain({ verbose: true, format: 'yaml' }).toSQL();
++      expect(sql.sql).to.equal('explain (verbose true, format yaml) select * from "users"');
++    });
++
++    it('should switch to parenthesized when settings false is combined with analyze', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, settings: false }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, settings false) select * from "users"');
++    });
++
++    it('should use short-form for analyze alone even with buffers false and wal false', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, buffers: false, wal: false }).toSQL();
++      expect(sql.sql).to.equal('explain analyze select * from "users"');
++    });
++  });
++
++  describe('PostgreSQL generic_plan option', function () {
++    it('should generate EXPLAIN with generic_plan', function () {
++      const sql = qb('pg').table('users').select('*').explain({ generic_plan: true }).toSQL();
++      expect(sql.sql).to.equal('explain (generic_plan true) select * from "users"');
++    });
++
++    it('should combine generic_plan with analyze', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, generic_plan: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, generic_plan true) select * from "users"');
++    });
++
++    it('should treat generic_plan false as no-op', function () {
++      const sql = qb('pg').table('users').select('*').explain({ generic_plan: false }).toSQL();
++      expect(sql.sql).to.equal('explain select * from "users"');
++    });
++
++    it('should use parenthesized form when generic_plan combined with analyze verbose', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, verbose: true, generic_plan: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, verbose true, generic_plan true) select * from "users"');
++    });
++
++    it('should combine generic_plan with format in parenthesized form', function () {
++      const sql = qb('pg').table('users').select('*').explain({ generic_plan: true, format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain (generic_plan true, format json) select * from "users"');
++    });
++
++    it('should combine generic_plan with analyze and format', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, generic_plan: true, format: 'yaml' }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze true, generic_plan true, format yaml) select * from "users"');
++    });
++  });
++
++  describe('MySQL explain options', function () {
++    it('should generate explain analyze format=json', function () {
++      const sql = qb('mysql').table('users').select('*').explain({ analyze: true, format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain analyze format=json select * from `users`');
++    });
++
++    it('should generate analyze with tree format', function () {
++      const sql = qb('mysql').table('users').select('*').explain({ analyze: true, format: 'tree' }).toSQL();
++      expect(sql.sql).to.equal('explain analyze format=tree select * from `users`');
++    });
++
++    it('should generate analyze with traditional format', function () {
++      const sql = qb('mysql').table('users').select('*').explain({ analyze: true, format: 'traditional' }).toSQL();
++      expect(sql.sql).to.equal('explain analyze format=traditional select * from `users`');
++    });
++
++    it('should clone properly with MySQL explain format', function () {
++      const builder = qb('mysql').table('users').select('*');
++      const withFormat = builder.clone().explain({ format: 'json' });
++      const withoutExplain = builder.clone();
++      expect(withFormat.toSQL().sql).to.equal('explain format=json select * from `users`');
++      expect(withoutExplain.toSQL().sql).to.equal('select * from `users`');
++    });
++  });
++
++  describe('MySQL and MySQL2 shared behavior', function () {
++    it('should generate identical explain output for MySQL and MySQL2', function () {
++      testsql(qb('mysql').table('users').select('*').explain({ analyze: true }), {
++        mysql: 'explain analyze select * from `users`',
++        mysql2: 'explain analyze select * from `users`',
++      });
++    });
++
++    it('should generate identical format output for MySQL and MySQL2', function () {
++      testsql(qb('mysql').table('users').select('*').explain({ format: 'json' }), {
++        mysql: 'explain format=json select * from `users`',
++        mysql2: 'explain format=json select * from `users`',
++      });
++    });
++
++    it('should generate identical format=tree output for MySQL and MySQL2', function () {
++      testsql(qb('mysql').table('users').select('*').explain({ format: 'tree' }), {
++        mysql: 'explain format=tree select * from `users`',
++        mysql2: 'explain format=tree select * from `users`',
++      });
++    });
++
++    it('should generate identical format=traditional output for MySQL and MySQL2', function () {
++      testsql(qb('mysql').table('users').select('*').explain({ format: 'traditional' }), {
++        mysql: 'explain format=traditional select * from `users`',
++        mysql2: 'explain format=traditional select * from `users`',
++      });
++    });
++
++    it('should replace previous explain options for MySQL and MySQL2', function () {
++      testsql(qb('mysql').table('users').select('*').explain({ analyze: true }).explain({ format: 'json' }), {
++        mysql: 'explain format=json select * from `users`',
++        mysql2: 'explain format=json select * from `users`',
++      });
++    });
++  });
++
++  describe('SQLite3 and BetterSQLite3 explain', function () {
++    it('should use explain query plan by default', function () {
++      testsql(qb('sqlite3').table('users').select('*').explain(), {
++        sqlite3: 'explain query plan select * from `users`',
++        'better-sqlite3': 'explain query plan select * from `users`',
++      });
++    });
++
++    it('should use full explain when analyze is true', function () {
++      testsql(qb('sqlite3').table('users').select('*').explain({ analyze: true }), {
++        sqlite3: 'explain select * from `users`',
++        'better-sqlite3': 'explain select * from `users`',
++      });
++    });
++
++    it('should handle explain with where clause', function () {
++      const sql = qb('sqlite3').table('users').select('*').where('id', 1).explain().toSQL();
++      expect(sql.sql).to.equal('explain query plan select * from `users` where `id` = ?');
++      expect(sql.bindings).to.deep.equal([1]);
++    });
++
++    it('should handle explain on insert', function () {
++      const sql = qb('sqlite3').table('users').insert({ name: 'test' }).explain().toSQL();
++      expect(sql.sql).to.equal('explain query plan insert into `users` (`name`) values (?)');
++    });
++
++    it('should handle explain on update', function () {
++      const sql = qb('sqlite3').table('users').update({ name: 'updated' }).where('id', 1).explain().toSQL();
++      expect(sql.sql).to.equal('explain query plan update `users` set `name` = ? where `id` = ?');
++    });
++
++    it('should handle explain on delete', function () {
++      const sql = qb('sqlite3').table('users').where('id', 1).del().explain().toSQL();
++      expect(sql.sql).to.equal('explain query plan delete from `users` where `id` = ?');
++    });
++
++    it('should clone properly with SQLite explain', function () {
++      const builder = qb('sqlite3').table('users').select('*');
++      const withExplain = builder.clone().explain({ analyze: true });
++      const withoutExplain = builder.clone();
++      expect(withExplain.toSQL().sql).to.equal('explain select * from `users`');
++      expect(withoutExplain.toSQL().sql).to.equal('select * from `users`');
++    });
++  });
++
++  describe('MSSQL explain', function () {
++    it('should generate showplan_text by default', function () {
++      const sql = qb('mssql').table('users').select('*').explain().toSQL();
++      expect(sql.sql).to.equal('set showplan_text on; select * from [users]; set showplan_text off');
++    });
++
++    it('should generate showplan_text when text format is explicitly passed', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ format: 'text' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_text on; select * from [users]; set showplan_text off');
++    });
++
++    it('should generate showplan_xml for xml format', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ format: 'xml' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_xml on; select * from [users]; set showplan_xml off');
++    });
++
++    it('should generate showplan_json for json format', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_json on; select * from [users]; set showplan_json off');
++    });
++
++    it('should generate showplan_all for verbose', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ verbose: true }).toSQL();
++      expect(sql.sql).to.equal('set showplan_all on; select * from [users]; set showplan_all off');
++    });
++
++    it('should generate statistics profile for analyze', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ analyze: true }).toSQL();
++      expect(sql.sql).to.equal('set statistics profile on; select * from [users]; set statistics profile off');
++    });
++
++    it('should handle explain with where clause', function () {
++      const sql = qb('mssql').table('users').select('*').where('id', 1).explain().toSQL();
++      expect(sql.sql).to.equal('set showplan_text on; select * from [users] where [id] = ?; set showplan_text off');
++      expect(sql.bindings).to.deep.equal([1]);
++    });
++
++    it('should handle explain with json format and where clause', function () {
++      const sql = qb('mssql').table('users').select('*').where('id', 1).explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_json on; select * from [users] where [id] = ?; set showplan_json off');
++    });
++
++    it('should clone properly with MSSQL explain', function () {
++      const builder = qb('mssql').table('users').select('*');
++      const withJson = builder.clone().explain({ format: 'json' });
++      const withXml = builder.clone().explain({ format: 'xml' });
++      const plain = builder.clone().explain();
++      expect(withJson.toSQL().sql).to.equal('set showplan_json on; select * from [users]; set showplan_json off');
++      expect(withXml.toSQL().sql).to.equal('set showplan_xml on; select * from [users]; set showplan_xml off');
++      expect(plain.toSQL().sql).to.equal('set showplan_text on; select * from [users]; set showplan_text off');
++    });
++  });
++
++  describe('MSSQL option precedence', function () {
++    it('should use statistics profile when both analyze and verbose are set', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.sql).to.equal('set statistics profile on; select * from [users]; set statistics profile off');
++    });
++
++    it('should use format over analyze when both set', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ analyze: true, format: 'xml' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_xml on; select * from [users]; set showplan_xml off');
++    });
++
++    it('should use format over verbose when both set', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ verbose: true, format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_json on; select * from [users]; set showplan_json off');
++    });
++
++    it('should use format over all other options', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ analyze: true, verbose: true, format: 'xml' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_xml on; select * from [users]; set showplan_xml off');
++    });
++
++    it('should use analyze over verbose with where clause', function () {
++      const sql = qb('mssql').table('users').select('*').where('active', true).explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.sql).to.equal('set statistics profile on; select * from [users] where [active] = ?; set statistics profile off');
++      expect(sql.bindings).to.deep.equal([true]);
++    });
++  });
++
++  describe('Redshift explain', function () {
++    it('should generate explain analyze verbose', function () {
++      const sql = qb('redshift').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.sql).to.equal('explain analyze verbose select * from "users"');
++    });
++
++    it('should generate explain analyze alone', function () {
++      const sql = qb('redshift').table('users').select('*').explain({ analyze: true }).toSQL();
++      expect(sql.sql).to.equal('explain analyze select * from "users"');
++    });
++
++    it('should generate explain verbose alone', function () {
++      const sql = qb('redshift').table('users').select('*').explain({ verbose: true }).toSQL();
++      expect(sql.sql).to.equal('explain verbose select * from "users"');
++    });
++
++    it('should clone properly with Redshift explain', function () {
++      const builder = qb('redshift').table('users').select('*');
++      const combined = builder.clone().explain({ analyze: true, verbose: true });
++      const analyzeOnly = builder.clone().explain({ analyze: true });
++      expect(combined.toSQL().sql).to.equal('explain analyze verbose select * from "users"');
++      expect(analyzeOnly.toSQL().sql).to.equal('explain analyze select * from "users"');
++    });
++  });
++
++  describe('CockroachDB explain', function () {
++    it('should generate basic explain with no arguments', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain().toSQL();
++      expect(sql.sql).to.equal('explain select * from "users"');
++    });
++
++    it('should generate explain with analyze option', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ analyze: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze) select * from "users"');
++    });
++
++    it('should generate explain with verbose option', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ verbose: true }).toSQL();
++      expect(sql.sql).to.equal('explain (verbose) select * from "users"');
++    });
++
++    it('should generate explain with types option', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ types: true }).toSQL();
++      expect(sql.sql).to.equal('explain (types) select * from "users"');
++    });
++
++    it('should generate explain with distsql option', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ distsql: true }).toSQL();
++      expect(sql.sql).to.equal('explain (distsql) select * from "users"');
++    });
++
++    it('should generate explain with vec option', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ vec: true }).toSQL();
++      expect(sql.sql).to.equal('explain (vec) select * from "users"');
++    });
++
++    it('should generate explain with opt option', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ opt: true }).toSQL();
++      expect(sql.sql).to.equal('explain (opt) select * from "users"');
++    });
++
++    it('should generate explain with env option', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ env: true }).toSQL();
++      expect(sql.sql).to.equal('explain (env) select * from "users"');
++    });
++
++    it('should generate explain with multiple options', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze, verbose) select * from "users"');
++    });
++
++    it('should generate explain with all options', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({
++        analyze: true, verbose: true, types: true, debug: true, distsql: true, vec: true, opt: true, env: true
++      }).toSQL();
++      expect(sql.sql).to.equal('explain (analyze, verbose, types, debug, distsql, vec, opt, env) select * from "users"');
++    });
++
++    it('should handle explain with where clause', function () {
++      const sql = qb('cockroachdb').table('users').select('*').where('age', '>', 21).explain().toSQL();
++      expect(sql.sql).to.equal('explain select * from "users" where "age" > ?');
++      expect(sql.bindings).to.deep.equal([21]);
++    });
++
++    it('should clone properly with explain', function () {
++      const builder = qb('cockroachdb').table('users').select('*');
++      const withExplain = builder.clone().explain({ analyze: true, types: true });
++      const withoutExplain = builder.clone();
++      expect(withExplain.toSQL().sql).to.equal('explain (analyze, types) select * from "users"');
++      expect(withoutExplain.toSQL().sql).to.equal('select * from "users"');
++    });
++  });
++
++  describe('OracleDB explain', function () {
++    it('should generate basic explain plan for select', function () {
++      const sql = qb('oracledb').table('users').select('*').explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for select * from "users"');
++    });
++
++    it('should generate explain plan with default statement id for analyze', function () {
++      const sql = qb('oracledb').table('users').select('*').explain({ analyze: true }).toSQL();
++      expect(sql.sql).to.equal("explain plan set statement_id = 'knex_explain' for select * from \"users\"");
++    });
++
++    it('should generate explain plan with custom statement id', function () {
++      const sql = qb('oracledb').table('users').select('*').explain({ analyze: true, statementId: 'my_plan' }).toSQL();
++      expect(sql.sql).to.equal("explain plan set statement_id = 'my_plan' for select * from \"users\"");
++    });
++
++    it('should ignore statementId without analyze', function () {
++      const sql = qb('oracledb').table('users').select('*').explain({ statementId: 'my_plan' }).toSQL();
++      expect(sql.sql).to.equal('explain plan for select * from "users"');
++    });
++
++    it('should handle explain plan with where clause', function () {
++      const sql = qb('oracledb').table('users').select('*').where('id', 1).explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for select * from "users" where "id" = ?');
++    });
++
++    it('should handle explain plan on insert', function () {
++      const sql = qb('oracledb').table('users').insert({ name: 'John', age: 30 }).explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for insert into "users" ("age", "name") values (?, ?)');
++    });
++
++    it('should handle explain plan on update', function () {
++      const sql = qb('oracledb').table('users').where('id', 1).update({ name: 'Jane' }).explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for update "users" set "name" = ? where "id" = ?');
++    });
++
++    it('should handle explain plan on delete', function () {
++      const sql = qb('oracledb').table('users').where('id', 1).delete().explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for delete from "users" where "id" = ?');
++    });
++
++    it('should handle joins with explain', function () {
++      const sql = qb('oracledb').table('users').select('users.id', 'orders.total')
++        .join('orders', 'users.id', 'orders.user_id').explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for select "users"."id", "orders"."total" from "users" inner join "orders" on "users"."id" = "orders"."user_id"');
++    });
++
++    it('should clone properly with explain', function () {
++      const builder = qb('oracledb').table('users').select('*');
++      const withExplain = builder.clone().explain({ analyze: true, statementId: 'custom' });
++      const withoutExplain = builder.clone();
++      expect(withExplain.toSQL().sql).to.equal("explain plan set statement_id = 'custom' for select * from \"users\"");
++      expect(withoutExplain.toSQL().sql).to.equal('select * from "users"');
++    });
++  });
++
++  describe('Oracle (non-oracledb) explain', function () {
++    it('should generate basic explain for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for select * from "users"');
++    });
++
++    it('should generate explain with analyze for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain({ analyze: true }).toSQL();
++      expect(sql.sql).to.equal("explain plan set statement_id = 'knex_explain' for select * from \"users\"");
++    });
++
++    it('should generate explain with custom statementId for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain({ analyze: true, statementId: 'my_plan' }).toSQL();
++      expect(sql.sql).to.equal("explain plan set statement_id = 'my_plan' for select * from \"users\"");
++    });
++
++    it('should ignore statementId without analyze for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain({ statementId: 'my_plan' }).toSQL();
++      expect(sql.sql).to.equal('explain plan for select * from "users"');
++    });
++
++    it('should generate explain for Oracle with where clause', function () {
++      const sql = qb('oracle').table('users').select('*').where('id', 1).explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for select * from "users" where "id" = ?');
++    });
++
++    it('should generate explain for Oracle insert', function () {
++      const sql = qb('oracle').table('users').insert({ name: 'test' }).explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for insert into "users" ("name") values (?)');
++    });
++
++    it('should generate explain for Oracle update', function () {
++      const sql = qb('oracle').table('users').update({ name: 'updated' }).where('id', 1).explain().toSQL();
++      expect(sql.sql).to.equal('explain plan for update "users" set "name" = ? where "id" = ?');
++    });
++
++    it('should clone properly with Oracle explain', function () {
++      const builder = qb('oracle').table('users').select('*');
++      const withExplain = builder.clone().explain({ analyze: true });
++      const withoutExplain = builder.clone();
++      expect(withExplain.toSQL().sql).to.equal("explain plan set statement_id = 'knex_explain' for select * from \"users\"");
++      expect(withoutExplain.toSQL().sql).to.equal('select * from "users"');
++    });
++  });
++
++  describe('PgNative mirrors PostgreSQL', function () {
++    it('should produce identical output to PostgreSQL for all explain forms', function () {
++      testsql(qb('pg').table('users').select('*').explain({ analyze: true, verbose: true, costs: true, format: 'json' }), {
++        pg: 'explain (analyze true, verbose true, costs true, format json) select * from "users"',
++        pgnative: 'explain (analyze true, verbose true, costs true, format json) select * from "users"',
++      });
++    });
++
++    it('should produce identical short-form output', function () {
++      testsql(qb('pg').table('users').select('*').explain({ analyze: true }), {
++        pg: 'explain analyze select * from "users"',
++        pgnative: 'explain analyze select * from "users"',
++      });
++    });
++
++    it('should handle buffers false identically', function () {
++      testsql(qb('pg').table('users').select('*').explain({ buffers: false }), {
++        pg: 'explain select * from "users"',
++        pgnative: 'explain select * from "users"',
++      });
++    });
++
++    it('should handle wal false identically', function () {
++      testsql(qb('pg').table('users').select('*').explain({ wal: false }), {
++        pg: 'explain select * from "users"',
++        pgnative: 'explain select * from "users"',
++      });
++    });
++  });
++
++  describe('cross-dialect clone isolation', function () {
++    it('should isolate explain options between clones for PostgreSQL', function () {
++      const builder = qb('pg').table('users').select('*').explain({ analyze: true });
++      const clone1 = builder.clone().explain({ costs: true, format: 'json' });
++      const clone2 = builder.clone();
++      expect(clone1.toSQL().sql).to.equal('explain (costs true, format json) select * from "users"');
++      expect(clone2.toSQL().sql).to.equal('explain analyze select * from "users"');
++    });
++
++    it('should isolate explain options between clones for MSSQL', function () {
++      const builder = qb('mssql').table('users').select('*');
++      const withXml = builder.clone().explain({ format: 'xml' });
++      const withText = builder.clone().explain();
++      expect(withXml.toSQL().sql).to.equal('set showplan_xml on; select * from [users]; set showplan_xml off');
++      expect(withText.toSQL().sql).to.equal('set showplan_text on; select * from [users]; set showplan_text off');
++    });
++  });
++
++  describe('toSQL explain property', function () {
++    it('should set explain property to true across all dialects', function () {
++      const dialects = ['pg', 'pgnative', 'mysql', 'mysql2', 'sqlite3', 'better-sqlite3',
++        'mssql', 'cockroachdb', 'redshift', 'oracledb', 'oracle'];
++      dialects.forEach(function (dialect) {
++        const sql = qb(dialect).table('users').select('*').explain().toSQL();
++        expect(sql.explain).to.equal(true);
++      });
++    });
++
++    it('should not have explain property when explain is disabled', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true }).explain(false).toSQL();
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should not have explain property on MySQL2 after disabling', function () {
++      const sql = qb('mysql2').table('users').select('*').explain({ format: 'json' }).explain(false).toSQL();
++      expect(sql.explain).to.be.undefined;
++    });
++  });
++
++  describe('explain(false) disables explain', function () {
++    it('should disable explain when called with false for PostgreSQL', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true }).explain(false).toSQL();
++      expect(sql.sql).to.equal('select * from "users"');
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should disable explain when called with false for MySQL', function () {
++      const sql = qb('mysql').table('users').select('*').explain({ format: 'json' }).explain(false).toSQL();
++      expect(sql.sql).to.equal('select * from `users`');
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should disable explain when called with false for MSSQL', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ format: 'xml' }).explain(false).toSQL();
++      expect(sql.sql).to.equal('select * from [users]');
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should disable explain when called with false for SQLite', function () {
++      const sql = qb('sqlite3').table('users').select('*').explain().explain(false).toSQL();
++      expect(sql.sql).to.equal('select * from `users`');
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should disable explain when called with false for CockroachDB', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ analyze: true }).explain(false).toSQL();
++      expect(sql.sql).to.equal('select * from "users"');
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should disable explain when called with false for OracleDB', function () {
++      const sql = qb('oracledb').table('users').select('*').explain().explain(false).toSQL();
++      expect(sql.sql).to.equal('select * from "users"');
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should disable explain when called with false for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain().explain(false).toSQL();
++      expect(sql.sql).to.equal('select * from "users"');
++      expect(sql.explain).to.be.undefined;
++    });
++
++    it('should re-enable explain after disabling', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true }).explain(false).explain({ verbose: true }).toSQL();
++      expect(sql.sql).to.equal('explain verbose select * from "users"');
++      expect(sql.explain).to.equal(true);
++    });
++
++    it('should handle explain(false) on clone independently', function () {
++      const builder = qb('pg').table('users').select('*').explain({ analyze: true });
++      const disabled = builder.clone().explain(false);
++      const original = builder.clone();
++      expect(disabled.toSQL().sql).to.equal('select * from "users"');
++      expect(disabled.toSQL().explain).to.be.undefined;
++      expect(original.toSQL().sql).to.equal('explain analyze select * from "users"');
++      expect(original.toSQL().explain).to.equal(true);
++    });
++  });
++
++  describe('explain property absence when disabled', function () {
++    it('should not have explain property after explain(false) for PostgreSQL', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true }).explain(false).toSQL();
++      expect(sql).to.not.have.property('explain');
++      expect(sql).to.not.have.property('explainOptions');
++    });
++
++    it('should not have explain property after explain(false) for MySQL', function () {
++      const sql = qb('mysql').table('users').select('*').explain({ format: 'json' }).explain(false).toSQL();
++      expect(sql).to.not.have.property('explain');
++      expect(sql).to.not.have.property('explainOptions');
++    });
++
++    it('should not have explain property after explain(false) for MSSQL', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ verbose: true }).explain(false).toSQL();
++      expect(sql).to.not.have.property('explain');
++      expect(sql).to.not.have.property('explainOptions');
++    });
++
++    it('should not have explain property after explain(false) for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain().explain(false).toSQL();
++      expect(sql).to.not.have.property('explain');
++      expect(sql).to.not.have.property('explainOptions');
++    });
++
++    it('should not have explain property after explain(false) for CockroachDB', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ analyze: true }).explain(false).toSQL();
++      expect(sql).to.not.have.property('explain');
++      expect(sql).to.not.have.property('explainOptions');
++    });
++
++    it('should not have explainOptions after enabling then disabling explain', function () {
++      const sql = qb('pg').table('users').select('*').where('id', 1).explain({ costs: true }).explain(false).toSQL();
++      expect(sql).to.not.have.property('explain');
++      expect(sql).to.not.have.property('explainOptions');
++    });
++  });
++
++  describe('toSQL explainOptions property', function () {
++    it('should include explainOptions for PostgreSQL', function () {
++      const sql = qb('pg').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true, verbose: true });
++    });
++
++    it('should normalize explainOptions for MySQL to strip unsupported options', function () {
++      const sql = qb('mysql').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true });
++    });
++
++    it('should normalize explainOptions for SQLite to strip unsupported options', function () {
++      const sql = qb('sqlite3').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true });
++    });
++
++    it('should normalize explainOptions for MSSQL', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ analyze: true, verbose: true, format: 'xml' }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true, verbose: true, format: 'xml' });
++    });
++
++    it('should normalize explainOptions for MSSQL stripping unsupported', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ analyze: true, costs: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true });
++    });
++
++    it('should normalize explainOptions for Redshift', function () {
++      const sql = qb('redshift').table('users').select('*').explain({ analyze: true, verbose: true, costs: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true, verbose: true });
++    });
++
++    it('should normalize explainOptions for CockroachDB', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ analyze: true, types: true, costs: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true, types: true });
++    });
++
++    it('should normalize explainOptions for OracleDB', function () {
++      const sql = qb('oracledb').table('users').select('*').explain({ analyze: true, statementId: 'test', verbose: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true, statementId: 'test' });
++    });
++
++    it('should normalize explainOptions for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain({ analyze: true, verbose: true }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({ analyze: true });
++    });
++
++    it('should not have explainOptions when explain is disabled', function () {
++      const sql = qb('pg').table('users').select('*').explain({ verbose: true }).explain(false).toSQL();
++      expect(sql.explainOptions).to.be.undefined;
++    });
++
++    it('should include all PG options in explainOptions', function () {
++      const sql = qb('pg').table('users').select('*').explain({
++        analyze: true, verbose: true, costs: true, buffers: true, timing: true,
++        summary: true, wal: true, settings: true, format: 'json', generic_plan: true
++      }).toSQL();
++      expect(sql.explainOptions).to.deep.equal({
++        analyze: true, verbose: true, costs: true, buffers: true, timing: true,
++        summary: true, wal: true, settings: true, format: 'json', generic_plan: true
++      });
++    });
++  });
++
++  describe('format validation', function () {
++    it('should throw TypeError for unsupported PostgreSQL format', function () {
++      expect(function () {
++        qb('pg').table('users').select('*').explain({ format: 'csv' }).toSQL();
++      }).to.throw(TypeError, /csv/);
++    });
++
++    it('should throw TypeError for unsupported PgNative format', function () {
++      expect(function () {
++        qb('pgnative').table('users').select('*').explain({ format: 'html' }).toSQL();
++      }).to.throw(TypeError, /html/);
++    });
++
++    it('should throw TypeError for unsupported MySQL format', function () {
++      expect(function () {
++        qb('mysql').table('users').select('*').explain({ format: 'xml' }).toSQL();
++      }).to.throw(TypeError, /xml/);
++    });
++
++    it('should throw TypeError for unsupported MySQL2 format', function () {
++      expect(function () {
++        qb('mysql2').table('users').select('*').explain({ format: 'yaml' }).toSQL();
++      }).to.throw(TypeError, /yaml/);
++    });
++
++    it('should throw TypeError for unsupported MSSQL format', function () {
++      expect(function () {
++        qb('mssql').table('users').select('*').explain({ format: 'yaml' }).toSQL();
++      }).to.throw(TypeError, /yaml/);
++    });
++
++    it('should throw TypeError for completely invalid PostgreSQL format', function () {
++      expect(function () {
++        qb('pg').table('users').select('*').explain({ format: 'binary' }).toSQL();
++      }).to.throw(TypeError, /binary/);
++    });
++
++    it('should throw TypeError for completely invalid MSSQL format', function () {
++      expect(function () {
++        qb('mssql').table('users').select('*').explain({ format: 'tree' }).toSQL();
++      }).to.throw(TypeError, /tree/);
++    });
++
++    it('should silently ignore format for SQLite', function () {
++      const sql = qb('sqlite3').table('users').select('*').explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain query plan select * from `users`');
++    });
++
++    it('should silently ignore format for CockroachDB', function () {
++      const sql = qb('cockroachdb').table('users').select('*').explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain select * from "users"');
++    });
++
++    it('should silently ignore format for Oracle', function () {
++      const sql = qb('oracle').table('users').select('*').explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain plan for select * from "users"');
++    });
++
++    it('should silently ignore format for Redshift', function () {
++      const sql = qb('redshift').table('users').select('*').explain({ format: 'json' }).toSQL();
++      expect(sql.sql).to.equal('explain select * from "users"');
++    });
++
++    it('should accept valid PostgreSQL format case-insensitively', function () {
++      const sql = qb('pg').table('users').select('*').explain({ format: 'YAML' }).toSQL();
++      expect(sql.sql).to.equal('explain (format yaml) select * from "users"');
++    });
++
++    it('should accept valid MySQL format case-insensitively', function () {
++      const sql = qb('mysql').table('users').select('*').explain({ format: 'JSON' }).toSQL();
++      expect(sql.sql).to.equal('explain format=json select * from `users`');
++    });
++
++    it('should accept valid MSSQL format case-insensitively', function () {
++      const sql = qb('mssql').table('users').select('*').explain({ format: 'XML' }).toSQL();
++      expect(sql.sql).to.equal('set showplan_xml on; select * from [users]; set showplan_xml off');
++    });
++  });
++
++  describe('type validation', function () {
++    it('should throw TypeError for non-boolean analyze option', function () {
++      expect(() => {
++        qb('pg').table('users').select('*').explain({ analyze: 'yes' }).toSQL();
++      }).to.throw(TypeError);
++    });
++
++    it('should throw TypeError for non-boolean verbose option', function () {
++      expect(() => {
++        qb('pg').table('users').select('*').explain({ verbose: 1 }).toSQL();
++      }).to.throw(TypeError);
++    });
++
++    it('should throw TypeError for non-string format option', function () {
++      expect(() => {
++        qb('pg').table('users').select('*').explain({ format: 123 }).toSQL();
++      }).to.throw(TypeError);
++    });
++
++    it('should throw TypeError for non-string statementId option', function () {
++      expect(() => {
++        qb('oracledb').table('users').select('*').explain({ analyze: true, statementId: 123 }).toSQL();
++      }).to.throw(TypeError);
++    });
++
++    it('should throw TypeError for statementId exceeding 128 characters', function () {
++      const longId = 'a'.repeat(129);
++      expect(() => {
++        qb('oracledb').table('users').select('*').explain({ analyze: true, statementId: longId }).toSQL();
++      }).to.throw(TypeError);
++    });
++
++    it('should throw TypeError for non-object explain options', function () {
++      expect(() => {
++        qb('pg').table('users').select('*').explain('analyze');
++      }).to.throw(TypeError);
++    });
++  });
++});

@@ -1,0 +1,1555 @@
+diff --git a/docs/src/grammar.md b/docs/src/grammar.md
+index f2b236e..4aa52da 100644
+--- a/docs/src/grammar.md
++++ b/docs/src/grammar.md
+@@ -717,11 +717,12 @@ inside one line only.
+ 
+ ## Rule types
+ 
+-There are three kinds of rules in textX:
++There are four kinds of rules in textX:
+ 
+ - Common rules (or just rules)
+ - Abstract rules
+ - Match rules
++- Fragment rules
+ 
+ **Common rules** are rules that contain at least one assignment, i.e., they
+ have attributes defined. For example:
+@@ -861,6 +862,41 @@ python types (`str`, `int`, `bool`, `float`).
+ 
+ All base type rules (e.g., `INT`, `STRING`, `BASETYPE`) are match rules.
+ 
++**Fragment rules** are rules written with the `fragment` keyword. They are never
++instantiated. Where another rule refers to a fragment its body counts as if it
++were written out in that place, so the assignments inside become attributes of
++the referring rule and objects parsed inside take the referring object as their
++parent:
++
++    Model:
++      'model' Named 'end'
++    ;
++
++    fragment Named:
++      'name' name=ID
++    ;
++
++Here `Model` gets the `name` attribute and no `Named` object is ever created.
++Chains of fragments are written out the same way, and whether a rule is common,
++abstract or match is decided from the body with its fragments written out.
++
++Each rule lists the fragments written into it in `_tx_fragments`, and each
++attribute names the rule declaring it in `defined_by`. Meta-model exports keep a
++fragment as a node of its own, linked from every rule it is written into.
++
++Since a fragment is never instantiated, nothing can link to one, and a fragment
++bringing attributes of its own can not be assigned either, as written out those
++attributes land on the rule around the assignment. A fragment whose body is one
++reference and which brings no attributes reads as that reference does, so it can
++be assigned and it can match a link's name, giving whatever that reference gives.
++A chain of such fragments comes down to the rule at its end the same way, and
++every fragment along it is listed in `_tx_fragments`. The grammar a model
++is parsed with can not begin with a fragment, and a fragment can not be written
++into itself, directly or through other fragments. Recursion
++that runs through an ordinary rule is left alone, since writing the body out
++leaves that same recursion in place. `fragment` is not a reserved word, so a rule
++may still be named `fragment`.
++
+ 
+ ## Rule modifiers
+ 
+@@ -1032,3 +1068,6 @@ assert len(grammar_model.rules) == 45
+ str_matches = get_children_of_type("SimpleMatch", grammar_model)
+ ...
+ ```
++
++Each rule in the grammar model carries a `fragment` boolean telling whether it
++was written with the `fragment` keyword.
+diff --git a/textx/const.py b/textx/const.py
+index fc4f7da..32ac817 100644
+--- a/textx/const.py
++++ b/textx/const.py
+@@ -25,6 +25,9 @@ RULE_COMMON = "common"
+ RULE_ABSTRACT = "abstract"
+ # If there is no direct or indirect assignments the rule is match rule.
+ RULE_MATCH = "match"
++# Fragment rules are written out into every rule referencing them and are
++# never instantiated.
++RULE_FRAGMENT = "fragment"
+ 
+ 
+ # TextXSemanticError types
+diff --git a/textx/export.py b/textx/export.py
+index fc5fcd0..d3196e5 100644
+--- a/textx/export.py
++++ b/textx/export.py
+@@ -160,6 +160,7 @@ class Cls:
+     inh_by: list[Cls]
+     inh_from: Cls | None
+     peg_rule: ParsingExpression
++    fragments: list[Cls] | None = None
+ 
+     def __hash__(self):
+         return hash(self.fqn)
+@@ -184,6 +185,9 @@ class Renderer:
+     def render_inherited_by(self, base: Any, special: Any) -> str:
+         raise NotImplementedError
+ 
++    def render_fragment_link(self, cls: Any, fragment: Any) -> str:
++        return ""
++
+ 
+ class DotRenderer(Renderer):
+     def get_header(self) -> str:
+@@ -249,6 +253,10 @@ class DotRenderer(Renderer):
+     def render_inherited_by(self, base, special):
+         return f"{id(base)} -> {id(special)} [dir=back]\n"
+ 
++    def render_fragment_link(self, cls, fragment):
++        style = '[style=dashed, headlabel="fragment"]'
++        return f"{id(cls)} -> {id(fragment)}{style}\n"
++
+ 
+ class PlantUmlRenderer(Renderer):
+     def __init__(self, linetype=None):
+@@ -314,6 +322,9 @@ set namespaceSeparator .
+     def render_inherited_by(self, base, special):
+         return f"{base.fqn} <|-- {special.fqn}\n"
+ 
++    def render_fragment_link(self, cls, fragment):
++        return f"{cls.fqn} ..> {fragment.fqn} : fragment\n"
++
+ 
+ def metamodel_export(
+     metamodel: Any, file_name: str, renderer: Renderer | None = None
+@@ -342,9 +353,32 @@ def metamodel_export_tofile(
+                 f.write(renderer.render_class(attr.cls))
+         for inherited_by in cls.inh_by:
+             f.write(renderer.render_inherited_by(cls, inherited_by))
++        for fragment in cls.fragments or []:
++            f.write(renderer.render_fragment_link(cls, fragment))
+     f.write(f"{renderer.get_trailer()}")
+ 
+ 
++def with_fragment_closure(classes: list[TextXMetaClass]) -> list[TextXMetaClass]:
++    """
++    These rules together with every fragment written into them.
++
++    A metamodel yields its own rules and the ones it imports directly, so a
++    fragment declared a further import away is written into a rule here while
++    not standing in the list itself, and both its node and the link to it
++    would be dropped.
++    """
++    seen = {id(cls) for cls in classes}
++    ordered = list(classes)
++    queue = list(classes)
++    while queue:
++        for fragment in getattr(queue.pop(), "_tx_fragments", ()) or ():
++            if id(fragment) not in seen:
++                seen.add(id(fragment))
++                ordered.append(fragment)
++                queue.append(fragment)
++    return ordered
++
++
+ def get_unified_classes(classes: list[TextXMetaClass]) -> Iterable[Cls]:
+     """
+     Create list of Cls which is used for attribute/links unification
+@@ -352,7 +386,7 @@ def get_unified_classes(classes: list[TextXMetaClass]) -> Iterable[Cls]:
+     See https://github.com/textX/textX/issues/423
+     """
+     new_classes: dict[str, Cls] = dict()
+-    for cls in classes:
++    for cls in with_fragment_closure(classes):
+         c = Cls(
+             cls.__name__,
+             cls._tx_fqn,
+@@ -361,6 +395,7 @@ def get_unified_classes(classes: list[TextXMetaClass]) -> Iterable[Cls]:
+             cls._tx_inh_by,
+             None,
+             cls._tx_peg_rule,
++            list(getattr(cls, "_tx_fragments", [])),
+         )
+         new_classes[cls._tx_fqn] = c
+ 
+@@ -383,6 +418,14 @@ def get_unified_classes(classes: list[TextXMetaClass]) -> Iterable[Cls]:
+             if hasattr(attr.cls, "_tx_fqn") and attr.cls._tx_fqn in new_classes  # type: ignore[union-attr]
+         ]
+ 
++    # resolve fragments written into each rule
++    for new_cls in new_classes.values():
++        new_cls.fragments = [
++            new_classes[fragment._tx_fqn]
++            for fragment in new_cls.fragments or []
++            if hasattr(fragment, "_tx_fqn") and fragment._tx_fqn in new_classes
++        ]
++
+     # resolve inheritance
+     for new_cls in new_classes.values():
+         new_cls.inh_by = [
+diff --git a/textx/fragments.py b/textx/fragments.py
+new file mode 100644
+index 0000000..daceec0
+--- /dev/null
++++ b/textx/fragments.py
+@@ -0,0 +1,717 @@
++"""
++Expansion of textX fragment rules.
++
++A fragment rule is never instantiated. Wherever another rule references it its
++body counts as if it were written out at that place, so the assignments inside
++the fragment become attributes of the referencing rule.
++"""
++
++from __future__ import annotations
++
++from collections import OrderedDict
++from typing import Any
++
++from arpeggio import (
++    Match,
++    OneOrMore,
++    OrderedChoice,
++    Repetition,
++    SyntaxPredicate,
++    Terminal,
++    ZeroOrMore,
++)
++
++from textx.const import (
++    MULT_ONE,
++    MULT_ONEORMORE,
++    MULT_OPTIONAL,
++    MULT_ZEROORMORE,
++    RULE_FRAGMENT,
++    mult_lt,
++)
++from textx.exceptions import TextXSemanticError
++
++MANY_MULTIPLICITIES = (MULT_ZEROORMORE, MULT_ONEORMORE)
++
++
++def is_fragment(cls: Any) -> bool:
++    """
++    Return True if the given meta-class comes from a fragment rule.
++    """
++    return getattr(cls, "_tx_type", None) == RULE_FRAGMENT
++
++
++def rule_class(rule: Any) -> Any:
++    """
++    Return the meta-class a PEG rule was built for, or None.
++    """
++    return getattr(rule, "_tx_class", None)
++
++
++def fragment_of(rule: Any) -> Any:
++    """
++    Return the fragment meta-class a PEG rule stands for, or None.
++    """
++    cls = rule_class(rule)
++    return cls if cls is not None and is_fragment(cls) else None
++
++
++def written_out_nodes(node: Any) -> Any:
++    """
++    The children of a parse tree node with every fragment written out in its
++    place, a fragment standing for no node of its own.
++    """
++    for child in node:
++        if type(child) is not Terminal and fragment_of(getattr(child, "rule", None)):
++            yield from written_out_nodes(child)
++        else:
++            yield child
++
++
++def is_assignment(rule: Any) -> bool:
++    """
++    Return True for the synthetic PEG rules textX builds for assignments.
++    """
++    name = getattr(rule, "rule_name", "")
++    return isinstance(name, str) and name.startswith("__asgn")
++
++
++def is_rule_root(rule: Any) -> bool:
++    """
++    Return True if the PEG rule is the root of some grammar rule.
++    """
++    return bool(getattr(rule, "root", False)) and not is_assignment(rule)
++
++
++ASSIGNMENT_MULTIPLICITIES = {
++    "__asgn_oneormore": MULT_ONEORMORE,
++    "__asgn_zeroormore": MULT_ZEROORMORE,
++    "__asgn_optional": MULT_OPTIONAL,
++}
++
++
++def assignment_multiplicity(rule: Any) -> str:
++    """
++    The multiplicity an assignment carries by its own operator, before
++    anything it stands inside is taken into account.
++
++    The attribute of the rule the assignment is written in already holds what
++    every assignment to it together came to, which is not what this one
++    assignment contributes once it is written out somewhere else.
++    """
++    return ASSIGNMENT_MULTIPLICITIES.get(rule.rule_name, MULT_ONE)
++
++
++def repetition_multiplicity(rule: Any, mult: str) -> str:
++    """
++    Widen the current multiplicity for a repetition expression.
++    """
++    if isinstance(rule, OneOrMore):
++        return MULT_ONEORMORE
++    if isinstance(rule, ZeroOrMore) and mult != MULT_ONEORMORE:
++        return MULT_ZEROORMORE
++    return mult
++
++
++def cycle_path(stack: list[Any], cls: Any) -> str:
++    """
++    Render the fragment cycle reached at `cls` as "A -> B -> A".
++    """
++    names = [entry.__name__ for entry in stack[stack.index(cls) :]]
++    names.append(cls.__name__)
++    return " -> ".join(names)
++
++
++class Contribution:
++    """
++    One assignment reaching a rule, with the multiplicity it gets there.
++
++    Attributes:
++        name(str): The attribute name.
++        attr(MetaAttr): The attribute as declared by the rule that owns the
++            assignment, which is the referencing rule itself or a fragment.
++        mult(str): The multiplicity the assignment has at this place.
++    """
++
++    __slots__ = ("attr", "mult", "name", "owner")
++
++    def __init__(self, name: str, attr: Any, mult: str, owner: Any) -> None:
++        self.name = name
++        self.attr = attr
++        self.mult = mult
++        self.owner = owner
++
++
++class Expansion:
++    """
++    The result of writing every fragment out inside one rule body.
++
++    Attributes:
++        contributions(list): Contributions in the order the assignments appear.
++        fragments(list): Fragment meta-classes reached, in expansion order,
++            each listed once.
++    """
++
++    __slots__ = ("contributions", "fragments")
++
++    def __init__(self) -> None:
++        self.contributions: list[Contribution] = []
++        self.fragments: list[Any] = []
++
++    def add_fragment(self, cls: Any) -> None:
++        if cls not in self.fragments:
++            self.fragments.append(cls)
++
++
++def type_ref(cls_ref: Any) -> Any:
++    """
++    An attribute target as a candidate for unification: its name while it is
++    still a cross reference, the class itself once it is resolved.
++
++    A resolved class is kept as it is because looking its name up again would
++    find the rule of that name in the grammar being built, which is not the
++    rule an imported fragment wrote.
++    """
++    if cls_ref is None:
++        return None
++    name = getattr(cls_ref, "cls_name", None)
++    return name if name is not None else cls_ref
++
++
++def clone_type_ref(cls_ref: Any, name: str | None = None) -> Any:
++    """
++    Copy an attribute target so that folding two contributions together can
++    never reach back into the fragment the attribute was declared in.
++    """
++    from textx.lang import ClassCrossRef
++
++    if name is not None:
++        return ClassCrossRef(name, getattr(cls_ref, "position", 0))
++    if isinstance(cls_ref, ClassCrossRef):
++        return ClassCrossRef(cls_ref.cls_name, cls_ref.position)
++    return cls_ref
++
++
++def copy_attr(source: Any, mult: str, owner: Any) -> Any:
++    """
++    Copy a meta-attribute, giving the copy the multiplicity it has at the
++    place the assignment was written out and a note of the rule declaring it.
++    """
++    from textx.metamodel import MetaAttr
++
++    attr = MetaAttr(
++        name=source.name,
++        cls=clone_type_ref(source.cls),
++        mult=mult,
++        cont=source.cont,
++        ref=source.ref,
++        bool_assignment=source.bool_assignment,
++        position=source.position,
++        defined_by=owner,
++        scope_provider=source.scope_provider,
++        match_rule_name=source.match_rule_name,
++        written_targets=source.written_targets,
++    )
++    return attr
++
++
++def add_type_refs(candidates: list, attr: Any) -> None:
++    """
++    Record the types an assignment contributes.
++
++    An attribute that was itself folded from several assignments carries the
++    types all of them were written with. Those are what a rule writing it out
++    again has to settle, not the one type they were folded to, which may have
++    been settled without a rule this grammar declares.
++    """
++    written = getattr(attr, "written_types", None)
++    for ref in written if written else [type_ref(attr.cls)]:
++        if ref is not None and ref not in candidates:
++            candidates.append(ref)
++
++
++def merge_attr(target: Any, contribution: Contribution) -> None:
++    """
++    Fold a further contribution to an attribute into the one already kept.
++
++    The wider multiplicity wins. A contribution that links rather than contains
++    makes the attribute a link and brings the reference metadata with it, which
++    is what a link assignment written directly does whichever of the two
++    assignments comes first.
++    """
++    source = contribution.attr
++    for written in source.written_targets:
++        if written not in target.written_targets:
++            target.written_targets.append(written)
++    if mult_lt(target.mult, contribution.mult):
++        target.mult = contribution.mult
++    if source.ref and not source.cont:
++        target.cont = False
++        target.ref = True
++        target.scope_provider = source.scope_provider
++        target.match_rule_name = source.match_rule_name
++    if target.bool_assignment or source.bool_assignment:
++        raise TextXSemanticError(
++            f'Attribute "{target.name}" is written by rule '
++            f'"{target.defined_by.__name__}" and by rule '
++            f'"{contribution.owner.__name__}", so neither of them can write '
++            f"it with the bool assignment operator.",
++            filename=grammar_file(contribution.owner),
++        )
++
++
++def grammar_file(cls: Any) -> Any:
++    """
++    The grammar file a rule was written in, used to place a diagnostic.
++    """
++    return getattr(cls, "_tx_filename", None)
++
++
++def _fail_bool_in_repetition(owner: Any, name: str) -> None:
++    raise TextXSemanticError(
++        "Can't use bool assignment inside repetition "
++        f'for attribute "{name}" of rule "{owner.__name__}".',
++        filename=grammar_file(owner),
++    )
++
++
++def _fragments_inside(node: Any) -> list:
++    """
++    The fragments named directly inside a body, in the order they are written.
++
++    A reference to an ordinary rule is not followed: the fragments written into
++    that rule belong to it, not to the body holding the reference.
++    """
++    found: list = []
++    for child in getattr(node, "nodes", None) or []:
++        if is_rule_root(child):
++            fragment = fragment_of(child)
++            if fragment is not None:
++                found.append(fragment)
++            continue
++        found.extend(_fragments_inside(child))
++    return found
++
++
++def assigned_fragments(rule: Any) -> list:
++    """
++    The fragments an assignment reads through, from the one it names down.
++
++    They are written into the rule around the assignment as much as any other
++    reference is, so the rule lists them, but what they carry belongs to the
++    assignment and not to that rule, so their bodies are not walked for
++    attributes here.
++    """
++    first = _fragment_under(rule)
++    if first is None:
++        return []
++    chain: list = []
++
++    def write_out(fragment: Any) -> None:
++        if fragment in chain:
++            return
++        chain.append(fragment)
++        for inner in _fragments_inside(getattr(fragment, "_tx_peg_rule", None)):
++            write_out(inner)
++
++    write_out(first)
++    return chain
++
++
++def _fragment_under(rule: Any) -> Any:
++    """
++    The fragment an assignment reads, looked for no deeper than the rule roots
++    standing directly under it.
++    """
++    for node in getattr(rule, "nodes", None) or []:
++        fragment = fragment_of(node)
++        if fragment is not None:
++            return fragment
++        if not is_rule_root(node):
++            found = _fragment_under(node)
++            if found is not None:
++                return found
++    return None
++
++
++def _walk(
++    rule: Any,
++    owner: Any,
++    mult: str,
++    branch: set,
++    stack: list[Any],
++    result: Expansion,
++    start: bool = False,
++) -> None:
++    """
++    Walk one PEG rule body in source order collecting contributions.
++
++    The walk stops at the root of another rule, except for a fragment, whose
++    own body is walked in its place. `branch` holds the attribute names already
++    assigned in the current ordered choice branch, `stack` the fragments
++    currently being written out.
++    """
++    if getattr(rule, "nodes", None) is None:
++        return
++
++    if not start and is_rule_root(rule):
++        fragment = fragment_of(rule)
++        if fragment is not None:
++            _enter_fragment(fragment, mult, branch, stack, result)
++        return
++
++    if isinstance(rule, OrderedChoice):
++        for node in rule.nodes:
++            _walk(node, owner, mult, set(), stack, result)
++        return
++
++    mult = repetition_multiplicity(rule, mult)
++
++    if is_assignment(rule):
++        name = rule._attr_name
++        source = owner._tx_attrs[name]
++        declared = assignment_multiplicity(rule)
++        if mult in MANY_MULTIPLICITIES:
++            if rule.rule_name == "__asgn_optional":
++                _fail_bool_in_repetition(owner, name)
++            if mult_lt(declared, mult):
++                declared = mult
++        elif name in branch:
++            declared = MULT_ONEORMORE
++        else:
++            branch.add(name)
++        result.contributions.append(Contribution(name, source, declared, owner))
++        for fragment in assigned_fragments(rule):
++            result.add_fragment(fragment)
++        return
++
++    for node in rule.nodes:
++        _walk(node, owner, mult, branch, stack, result)
++
++
++def _enter_fragment(
++    fragment: Any,
++    mult: str,
++    branch: set,
++    stack: list[Any],
++    result: Expansion,
++) -> None:
++    """
++    Write a fragment out at the place it is referenced.
++
++    Reachability is checked over the whole meta-model before any of this runs,
++    so the stack below can no longer fill up. It stays as the guard that stops
++    the walk rather than letting it recurse without end.
++    """
++    if fragment in stack:
++        raise TextXSemanticError(
++            f'Fragment rule "{fragment.__name__}" refers to itself: '
++            f"{cycle_path(stack, fragment)}.",
++            filename=grammar_file(fragment),
++        )
++    result.add_fragment(fragment)
++    stack.append(fragment)
++    _walk(fragment._tx_peg_rule, fragment, mult, branch, stack, result, start=True)
++    stack.pop()
++
++
++def expand_rule(cls: Any) -> Expansion:
++    """
++    Collect every assignment a rule ends up with, its own and the ones reached
++    through fragments, in the order they would appear written out in place.
++    """
++    result = Expansion()
++    peg_rule = getattr(cls, "_tx_peg_rule", None)
++    if peg_rule is not None and rule_class(peg_rule) is cls:
++        _walk(peg_rule, cls, MULT_ONE, set(), [], result, start=True)
++    return result
++
++
++def build_attrs(cls: Any, expansion: Expansion, pending: list) -> OrderedDict:
++    """
++    Turn contributions into the attribute dict of a rule, keeping the first
++    position of an attribute that is contributed more than once.
++
++    Attributes written by more than one rule with disagreeing target types are
++    appended to `pending` to be settled by `unify_attr_types`.
++    """
++    attrs: OrderedDict = OrderedDict()
++    candidates: dict[str, list] = {}
++    for contribution in expansion.contributions:
++        kept = attrs.get(contribution.name)
++        if kept is None:
++            attrs[contribution.name] = copy_attr(
++                contribution.attr, contribution.mult, contribution.owner
++            )
++            candidates[contribution.name] = []
++        else:
++            merge_attr(kept, contribution)
++        add_type_refs(candidates[contribution.name], contribution.attr)
++    for name, names in candidates.items():
++        attrs[name].written_types = list(names)
++        if len(names) > 1:
++            pending.append((attrs[name], names))
++    return attrs
++
++
++def match_body_class(cls: Any) -> Any:
++    """
++    The rule a chain of fragments finally comes down to, each of them nothing
++    but a reference to the next and none bringing attributes of its own.
++
++    An assignment reading such a fragment reads that rule once the body stands
++    written out in its place, so the attribute is typed by it and keeps the
++    value it makes. A fragment that brings attributes has nothing to give an
++    assignment, since written out those attributes land on the rule around it.
++    A body that wraps the reference in a repetition or a choice is not a
++    reference: written out it leaves an expression, and an assignment has no
++    single rule to read there.
++    """
++    seen: set = set()
++    while cls is not None and is_fragment(cls):
++        if id(cls) in seen or getattr(cls, "_tx_attrs", None):
++            return None
++        seen.add(id(cls))
++        root = getattr(cls, "_tx_peg_rule", None)
++        if root is None or not _is_single_reference(root):
++            return None
++        cls = rule_class(root.nodes[0])
++    return cls
++
++
++def _matches_only(node: Any, seen: set | None = None, top: bool = False) -> bool:
++    """
++    Whether a PEG subtree matches text and nothing else.
++
++    An assignment builds an attribute and a reference to an ordinary rule
++    builds that rule's object, so either one means the body is not a plain
++    match. A fragment names no rule of its own, so one written into the body
++    is read through to whatever its own body matches.
++    """
++    if seen is None:
++        seen = set()
++    if is_assignment(node):
++        return False
++    # The rule-root test comes FIRST. textX collapses a rule whose body is one
++    # regular expression into that Match, so a reference to such a rule still
++    # reads as a Match here; testing Match first accepted `'a' Word` while
++    # refusing `'a' Phrase`, which differ only in whether the collapse happened.
++    if not top and is_rule_root(node):
++        target = fragment_of(node)
++        if target is None or getattr(target, "_tx_attrs", None):
++            return False
++        body = getattr(target, "_tx_peg_rule", None)
++        if body is None or id(body) in seen:
++            return False
++        seen.add(id(body))
++        return _matches_only(body, seen, top=True)
++    if isinstance(node, Match):
++        return True
++    children = getattr(node, "nodes", None) or []
++    if not children:
++        return False
++    return all(_matches_only(child, seen) for child in children)
++
++
++def match_body_is_matches_only(cls: Any) -> bool:
++    """
++    Whether a chain of fragments comes down to a body of nothing but matches.
++
++    textX makes a rule that assigns nothing and names no other rule a match
++    rule, and reads its joined text wherever a value is wanted. A fragment
++    whose body is the same shape stands in an assignment the same way, so the
++    attribute reads the text the body matched rather than an object.
++    """
++    seen: set = set()
++    while cls is not None and is_fragment(cls):
++        if id(cls) in seen or getattr(cls, "_tx_attrs", None):
++            return False
++        seen.add(id(cls))
++        root = getattr(cls, "_tx_peg_rule", None)
++        if root is None:
++            return False
++        # textX collapses a body of one literal or one regular expression into
++        # the rule's own root, so the match stands here with no children.
++        if isinstance(root, Match):
++            return True
++        nodes = getattr(root, "nodes", None) or []
++        if (
++            len(nodes) == 1
++            and is_rule_root(nodes[0])
++            and fragment_of(nodes[0]) is not None
++        ):
++            cls = rule_class(nodes[0])
++            continue
++        return _matches_only(root, {id(root)}, top=True)
++    return False
++
++
++def own_fragment_root(cls: Any, root: Any) -> Any:
++    """
++    A root of its own for a rule whose body resolved to a fragment's root.
++    """
++    from arpeggio import Sequence
++
++    if rule_class(root) is cls or fragment_of(root) is None:
++        return root
++    wrapper = Sequence(nodes=[root], rule_name=cls.__name__, root=True)
++    wrapper._tx_class = cls
++    # Writing a body of one rule reference out leaves textX collapsing the rule
++    # into the one it names, which is then the only name a match carries. A body
++    # of anything more keeps the rule a name of its own.
++    #
++    # One reference is not enough on its own: the chain behind it has to come
++    # down to a rule. A chain ending in a terminal writes out as that terminal
++    # standing in this rule's body, which leaves the rule its own name, and its
++    # own processor with it.
++    wrapper._tx_fragment_root = (
++        _is_single_reference(root) and match_body_class(fragment_of(root)) is not None
++    )
++    return wrapper
++
++
++def _is_single_reference(root: Any) -> bool:
++    """
++    Whether a rule body is nothing but a reference to one other rule.
++
++    A repetition or a choice standing around the reference is not nothing.
++    Written out it leaves the rule an expression of its own, and an expression
++    keeps the name of the rule it was written in.
++    """
++    if isinstance(root, (Repetition, OrderedChoice, SyntaxPredicate)):
++        return False
++    nodes = getattr(root, "nodes", None) or []
++    return len(nodes) == 1 and is_rule_root(nodes[0])
++
++
++def own_fragment_referencing_roots(metamodel: Any) -> None:
++    """
++    Give a root of its own to a rule whose whole body is a fragment reference.
++
++    Resolving that reference hands the rule the root of the rule it names,
++    which would leave it unrecognisable to everything that asks which rule a
++    body belongs to. This matters where a fragment is on either end of the
++    reference; an ordinary rule written as a reference to another ordinary one
++    keeps the root textX gives it.
++    """
++    for cls in metamodel:
++        root = getattr(cls, "_tx_peg_rule", None)
++        if root is not None:
++            cls._tx_peg_rule = own_fragment_root(cls, root)
++
++
++def own_parser_root(model_parser: Any, root: Any) -> None:
++    """
++    Point the parser at the node of the rule this grammar is parsed from.
++
++    A root rule whose whole body is a fragment reference is given a node of
++    its own only once that reference is resolved, and by then the parser is
++    already holding the node the reference resolved to. Left as it is, parsing
++    would start inside the fragment and build no root object at all.
++
++    The rule is the one this grammar starts with, not the meta-model's root
++    class, which a grammar imported before it may already have claimed.
++    """
++    parser_model = getattr(model_parser, "parser_model", None)
++    nodes = getattr(parser_model, "nodes", None)
++    if root is None or not nodes or nodes[0] is root._tx_peg_rule:
++        return
++    if fragment_of(nodes[0]) is not None:
++        nodes[0] = root._tx_peg_rule
++
++
++def expand_metamodel(metamodel: Any) -> list:
++    """
++    Write every fragment out into the rules that reference it.
++
++    Attribute dicts are replaced only after all of them have been collected so
++    that a fragment is always read as it was declared. Returns the attributes
++    whose target type still has to be settled, which can only be done once the
++    rule types of the whole meta-model are known.
++    """
++    own_fragment_referencing_roots(metamodel)
++    expanded = OrderedDict()
++    for cls in metamodel:
++        expansion = expand_rule(cls)
++        if expansion.fragments:
++            expanded[cls] = expansion
++    pending: list = []
++    for cls, expansion in expanded.items():
++        cls._tx_attrs = build_attrs(cls, expansion, pending)
++        cls._tx_fragments = list(expansion.fragments)
++    return pending
++
++
++def resolve_type_refs(metamodel: Any, refs: list) -> list | None:
++    """
++    Turn unification candidates into classes, keeping the ones that already
++    are one. Returns None if a name is not a rule of this meta-model.
++    """
++    classes = []
++    for ref in refs:
++        if not isinstance(ref, str):
++            classes.append(ref)
++            continue
++        try:
++            classes.append(metamodel[ref])
++        except KeyError:
++            return None
++    return classes
++
++
++def refuse_link_matchers(metamodel: Any) -> None:
++    """
++    Refuse a fragment named as the rule that matches a link.
++
++    The rule naming a link is kept by name and its settings are read back under
++    that name later. A fragment builds no rule of its own, so the name it leaves
++    would find none of them.
++    """
++    for cls in metamodel:
++        for attr in cls._tx_attrs.values():
++            name = getattr(attr, "match_rule_name", None)
++            if not name or name not in metamodel:
++                continue
++            if is_fragment(metamodel[name]):
++                raise TextXSemanticError(
++                    f'Fragment rule "{name}" can not be the rule matching the link '
++                    f'of attribute "{attr.name}" of {cls.__name__}.'
++                )
++
++
++def resolve_written_types(metamodel: Any) -> None:
++    """
++    Replace the names kept for a folded attribute with the rules they mean in
++    the grammar that wrote them.
++
++    They are collected before class references are resolved, so they start out
++    as names. A grammar importing this one can declare another rule of the
++    same name, and the rule this attribute was written with is not that one.
++    """
++    for cls in metamodel:
++        for attr in cls._tx_attrs.values():
++            written = attr.written_types
++            if not written:
++                continue
++            attr.written_types = [
++                metamodel[ref] if isinstance(ref, str) and ref in metamodel else ref
++                for ref in written
++            ]
++
++
++def unify_attr_types(metamodel: Any, pending: list) -> None:
++    """
++    Settle the target type of every attribute written by more than one rule.
++
++    Writing one type throughout keeps it. Writing more than one leaves the
++    attribute typed by OBJECT, which is what the same writes give when they
++    stand in one rule.
++    """
++    if not pending:
++        return
++    for attr, refs in pending:
++        classes = resolve_type_refs(metamodel, refs)
++        if classes is None:
++            continue
++        if len({id(cls) for cls in classes}) > 1:
++            attr.cls = clone_type_ref(attr.cls, "OBJECT")
+diff --git a/textx/lang.py b/textx/lang.py
+index 8fa8a9c..e538438 100644
+--- a/textx/lang.py
++++ b/textx/lang.py
+@@ -43,10 +43,23 @@ from .const import (
+     MULT_ZEROORMORE,
+     RULE_ABSTRACT,
+     RULE_COMMON,
++    RULE_FRAGMENT,
+     RULE_MATCH,
+     mult_lt,
+ )
+ from .exceptions import TextXError, TextXSemanticError, TextXSyntaxError
++from .fragments import (
++    expand_metamodel,
++    fragment_of,
++    is_fragment,
++    match_body_class,
++    match_body_is_matches_only,
++    own_fragment_root,
++    own_parser_root,
++    refuse_link_matchers,
++    resolve_written_types,
++    unify_attr_types,
++)
+ 
+ # Interpreting backslash sequences.
+ # See https://stackoverflow.com/a/24519338/2024430
+@@ -101,7 +114,21 @@ def grammar_to_import():
+ 
+ # Rules
+ def textx_rule():
+-    return rule_name, Optional(rule_params), ":", textx_rule_body, ";"
++    return (
++        Optional(rule_fragment_marker),
++        rule_name,
++        Optional(rule_params),
++        ":",
++        textx_rule_body,
++        ";",
++    )
++
++
++def rule_fragment_marker():
++    # A lookahead rather than a longer pattern, so that whatever the parser
++    # skips between two tokens, comments included, is skipped here too before
++    # the delimiter that would make this the name of an ordinary rule.
++    return _(r"fragment\b"), Not(_(r"[:\[]"))
+ 
+ 
+ def rule_params():
+@@ -353,6 +380,10 @@ class TextXVisitor(RRELVisitor):
+             flags = re.IGNORECASE
+         self.keyword_regex = re.compile(r"[^\d\W]\w*", flags)
+ 
++        # The first rule of this grammar, used to reject a grammar that starts
++        # with a fragment rule.
++        self._first_cls = None
++
+         super().__init__()
+ 
+     def visit_textx_model(self, node, children):
+@@ -386,12 +417,29 @@ class TextXVisitor(RRELVisitor):
+         if self.grammar_parser.debug:
+             self.grammar_parser.dprint("RESOLVING MODEL PARSER: second_pass")
+ 
++        self._check_first_rule()
+         self._resolve_rule_refs(self.grammar_parser, model_parser)
++        pending_types = expand_metamodel(model_parser.metamodel)
++        own_parser_root(model_parser, self._first_cls)
+         self._determine_rule_types(model_parser.metamodel)
++        unify_attr_types(model_parser.metamodel, pending_types)
+         self._resolve_cls_refs(self.grammar_parser, model_parser)
++        resolve_written_types(model_parser.metamodel)
++        refuse_link_matchers(model_parser.metamodel)
+ 
+         return model_parser
+ 
++    def _check_first_rule(self):
++        """A grammar can not start with a fragment rule as a fragment is never
++        instantiated and would leave the grammar without a root object."""
++        if not self.metamodel._is_main_grammar():
++            return
++        if self._first_cls is not None and is_fragment(self._first_cls):
++            raise TextXSemanticError(
++                f'Grammar can not start with fragment rule "{self._first_cls.__name__}".',
++                filename=self.metamodel.file_name,
++            )
++
+     def _resolve_rule_refs(self, grammar_parser, model_parser):
+         """Resolves parser ParsingExpression crossrefs."""
+ 
+@@ -416,6 +464,7 @@ class TextXVisitor(RRELVisitor):
+                     rule = model_parser.metamodel[rule_name]._tx_peg_rule
+                     if isinstance(rule, RuleCrossRef):
+                         rule = _resolve_rule(rule)
++                        rule = own_fragment_root(model_parser.metamodel[rule_name], rule)
+                         model_parser.metamodel[rule_name]._tx_peg_rule = rule
+                     if suppress:
+                         # Special case. Suppression on rule reference.
+@@ -469,6 +518,11 @@ class TextXVisitor(RRELVisitor):
+                 return
+             resolved_classes.add(cls)
+ 
++            # A fragment is written out into the rules referencing it, so it
++            # keeps its own type whatever its body collects.
++            if is_fragment(cls):
++                return
++
+             # If there are attributes collected than this is a common
+             # rule
+             if len(cls._tx_attrs) > 0:
+@@ -494,7 +548,7 @@ class TextXVisitor(RRELVisitor):
+                 # going down the parser model and finding root rules.
+                 def _has_nonmatch_ref(rule):
+                     for r in rule.nodes:
+-                        if r.root:
++                        if r.root and fragment_of(r) is None:
+                             _determine_rule_type(r._tx_class)
+                             result = r._tx_class._tx_type != RULE_MATCH
+                         else:
+@@ -514,7 +568,7 @@ class TextXVisitor(RRELVisitor):
+                 else:
+                     # Recursively append all referenced classes.
+                     def _add_reffered_classes(rule, inh_by, start=False):
+-                        if rule.root and not start:
++                        if rule.root and not start and fragment_of(rule) is None:
+                             _determine_rule_type(rule._tx_class)
+                             if (
+                                 rule._tx_class._tx_type != RULE_MATCH
+@@ -583,6 +637,64 @@ class TextXVisitor(RRELVisitor):
+                 for attr in cls._tx_attrs.values():
+                     attr.cls = _resolve_cls(attr.cls)
+ 
++                    # A fragment is never instantiated, so nothing can ever
++                    # stand where this attribute points, whether it was written
++                    # as a containment or as a link. The rule matching a link's
++                    # name is a separate rule and may well be a fragment.
++                    for index, (ref, is_link) in enumerate(attr.written_targets):
++                        target = _resolve_cls(ref)
++                        if is_fragment(target):
++                            # A link names a class to find an object of, and a
++                            # fragment has none, so writing the body out changes
++                            # nothing there. An ordinary assignment reads
++                            # whatever the body leaves in its place.
++                            written_out = None if is_link else match_body_class(target)
++                            if (
++                                written_out is None
++                                and not is_link
++                                and match_body_is_matches_only(target)
++                            ):
++                                # a body of one match writes out as that match
++                                # standing here, which types the attribute the
++                                # way any match written directly does
++                                written_out = _resolve_cls(
++                                    ClassCrossRef(
++                                        cls_name="STRING", position=attr.position
++                                    )
++                                )
++                            if written_out is None:
++                                line, col = grammar_parser.pos_to_linecol(attr.position)
++                                raise TextXSemanticError(
++                                    f'Fragment rule "{target.__name__}" is never '
++                                    f"instantiated so it can not be the type of "
++                                    f'attribute "{attr.name}" of rule '
++                                    f'"{cls.__name__}".',
++                                    line=line,
++                                    col=col,
++                                    filename=metamodel.file_name,
++                                )
++                            target = written_out
++                        attr.written_targets[index] = (target, is_link)
++
++                    # The type textX folded while reading the grammar was folded
++                    # over the fragments as written, and two writes of one
++                    # attribute fold to OBJECT as soon as their names differ. A
++                    # fragment standing for the rule beside it is the same rule
++                    # written twice, so the type is settled again here, over what
++                    # each write turned out to name.
++                    settled = {id(t): t for t, _ in attr.written_targets}
++                    if attr.bool_assignment:
++                        # a bool assignment is a BOOL whatever it reads, and it
++                        # is the only write of its attribute, so there is
++                        # nothing here to settle
++                        pass
++                    elif len(settled) == 1:
++                        attr.cls = next(iter(settled.values()))
++                    elif attr.written_targets and is_fragment(attr.cls):
++                        attr.cls = _resolve_cls(
++                            ClassCrossRef(cls_name="OBJECT", position=attr.position)
++                        )
++
+                     # If target cls is of a base type or match rule
+                     # then attr can not be a reference.
+                     if (
+@@ -626,20 +738,30 @@ class TextXVisitor(RRELVisitor):
+         return str(node)
+ 
+     def visit_textx_rule(self, node, children):
+-        if len(children) > 2:
+-            rule_name, rule_params, root_rule = children
++        parts = list(children)
++        fragment = bool(parts) and parts[0] is True
++        if fragment:
++            parts = parts[1:]
++        if len(parts) > 2:
++            rule_name, rule_params, root_rule = parts
+         else:
+-            rule_name, root_rule = children
++            rule_name, root_rule = parts
+             rule_params = {}
+ 
+-        if root_rule.rule_name.startswith("__asgn") or (
+-            isinstance(root_rule, (Match, RuleCrossRef)) and rule_params
++        if (
++            root_rule.rule_name.startswith("__asgn")
++            or (isinstance(root_rule, (Match, RuleCrossRef)) and rule_params)
++            or (fragment and isinstance(root_rule, RuleCrossRef))
+         ):
+             # If it is assignment node it must be kept because it could be
+             # e.g. single assignment in the rule.
+             # Also, handle a special case where rule consists only of a single
+             # match or single rule reference and there are rule modifiers
+             # defined.
++            # A fragment whose body is a single rule reference is kept as well,
++            # as reference resolving would otherwise hand it the root of the
++            # referenced rule and the fragment would no longer be recognisable
++            # where it is written out.
+             root_rule = Sequence(
+                 nodes=[root_rule], rule_name=rule_name, root=True, **rule_params
+             )
+@@ -656,6 +778,9 @@ class TextXVisitor(RRELVisitor):
+         cls._tx_peg_rule = root_rule
+         root_rule._tx_class = cls
+ 
++        if fragment:
++            cls._tx_type = RULE_FRAGMENT
++
+         # Update end position for this rule.
+         cls._tx_position_end = node.position_end
+ 
+@@ -737,12 +862,18 @@ class TextXVisitor(RRELVisitor):
+ 
+         self._current_cls = cls
+ 
++        if self._first_cls is None:
++            self._first_cls = cls
++
+         # First class will be the root of the meta-model
+         if not self.metamodel.rootcls:
+             self.metamodel.rootcls = cls
+ 
+         return rule_name
+ 
++    def visit_rule_fragment_marker(self, node, children):
++        return True
++
+     def visit_rule_params(self, node, children):
+         params = {}
+         for name, value in children:
+@@ -924,8 +1055,11 @@ class TextXVisitor(RRELVisitor):
+             # If attribute already exists in the metamodel it is
+             # multiple assignment to the same attribute.
+ 
+-            # Cannot use operator ?= on multiple assignments
+-            if op == "?=":
++            cls_attr = cls._tx_attrs[attr_name]
++
++            # Cannot use operator ?= on multiple assignments, whichever of the
++            # two assignments is the one written with it.
++            if op == "?=" or cls_attr.bool_assignment:
+                 line, col = self.grammar_parser.pos_to_linecol(node.position)
+                 raise TextXSemanticError(
+                     'Cannot use "?=" operator on multiple'
+@@ -933,8 +1067,6 @@ class TextXVisitor(RRELVisitor):
+                     line,
+                     col,
+                 )
+-
+-            cls_attr = cls._tx_attrs[attr_name]
+         else:
+             cls_attr = self.metamodel._new_cls_attr(
+                 cls, name=attr_name, position=node.position
+@@ -953,6 +1085,9 @@ class TextXVisitor(RRELVisitor):
+             target_cls = rhs_rule.cls
+ 
+         base_rule_name = rhs_rule.rule_name
++        # what the assignment really reads, before "?=" replaces the type
++        # below with BOOL and leaves nothing of the rule standing there
++        written_name = target_cls or (base_rule_name if base_rule_name else "STRING")
+         if op == "+=":
+             assignment_rule = OneOrMore(
+                 nodes=[rhs_rule], rule_name="__asgn_oneormore", root=True
+@@ -1002,6 +1137,14 @@ class TextXVisitor(RRELVisitor):
+                 assignment_rule.eolterm = True
+ 
+         attr_type = target_cls or (base_rule_name if base_rule_name else "STRING")
++        # kept per assignment, since a second write of the same attribute folds
++        # the type below to OBJECT and leaves no trace of what either one named
++        cls_attr.written_targets.append(
++            (
++                ClassCrossRef(cls_name=written_name, position=node.position),
++                target_cls is not None,
++            )
++        )
+         if not cls_attr.cls:
+             cls_attr.cls = ClassCrossRef(cls_name=attr_type, position=node.position)
+         else:
+diff --git a/textx/metamodel.py b/textx/metamodel.py
+index e745e18..2111649 100644
+--- a/textx/metamodel.py
++++ b/textx/metamodel.py
+@@ -20,7 +20,7 @@ from textx.const import (
+     RULE_ABSTRACT,
+     RULE_MATCH,
+ )
+-from textx.exceptions import TextXError
++from textx.exceptions import TextXError, TextXSemanticError
+ from textx.lang import (
+     BASE_TYPE_NAMES,
+     BASETYPE,
+@@ -106,6 +106,20 @@ class MetaAttr:
+             assignment '?='. Default is False.
+         position(int): A position in the input string where attribute is
+             defined.
++        defined_by(TextXClass): The meta-class of the rule the assignment is
++            written in, which is the rule owning the attribute unless the
++            assignment comes from a fragment rule.
++        scope_provider: A scope provider for a link rule reference, if any.
++        match_rule_name(str): The rule matching the name of a link rule
++            reference, if any.
++        written_targets(list): One `(target, is_link)` pair per assignment
++            writing this attribute, in the order they were written. Writes of
++            differing types fold the attribute's own type to `OBJECT`, which
++            would otherwise hide what each of them named.
++        written_types(list): Set when an attribute is folded from more than
++            one assignment, to the types all of them were written with, so
++            that a rule writing the attribute out again settles its type from
++            all of them rather than from the one they were folded to.
+     """
+ 
+     def __init__(
+@@ -117,6 +131,10 @@ class MetaAttr:
+         ref: bool = False,
+         bool_assignment: bool = False,
+         position: int = 0,
++        defined_by: type[Any] | None = None,
++        scope_provider: Any = None,
++        match_rule_name: str | None = None,
++        written_targets: list | None = None,
+     ) -> None:
+         self.name = name
+         self.cls = cls
+@@ -125,6 +143,11 @@ class MetaAttr:
+         self.ref = ref
+         self.bool_assignment = bool_assignment
+         self.position = position
++        self.defined_by = defined_by
++        self.scope_provider = scope_provider
++        self.match_rule_name = match_rule_name
++        self.written_targets: list = list(written_targets) if written_targets else []
++        self.written_types: list | None = None
+ 
+     def __eq__(self, other: object) -> bool:
+         if not isinstance(other, MetaAttr):
+@@ -149,6 +172,8 @@ class TextXMetaClass(type):
+             Used by common rules.
+         _tx_inh_by(list): Classes that inherits this one. Used by
+             abstract rules.
++        _tx_fragments(list): Fragment rules written out into this rule, in
++            expansion order, each listed once.
+         _tx_position(int): A position in the input string where
+             this class is defined.
+         _tx_position_end(int): A position in the input string where
+@@ -165,6 +190,7 @@ class TextXMetaClass(type):
+     _tx_fqn: str
+     _tx_attrs: dict[str, MetaAttr]
+     _tx_inh_by: list[Any]
++    _tx_fragments: list[Any]
+     _tx_position: int
+     _tx_type: str
+     _tx_metamodel: TextXMetaModel
+@@ -403,6 +429,14 @@ class TextXMetaModel(DebugPrinter):
+         """
+         self._namespace_stack.pop()
+ 
++    def _is_main_grammar(self) -> bool:
++        """
++        True while the top level grammar is processed, i.e. the one the root of
++        a model is parsed with. Imported grammars are processed one namespace
++        deeper and only contribute rules.
++        """
++        return len(self._namespace_stack) == 1
++
+     def _new_import(self, import_name: str) -> None:
+         """
+         Starts a new import.
+@@ -458,7 +492,7 @@ class TextXMetaModel(DebugPrinter):
+             position(int): A position in the input where class is defined.
+             root(bool): Is this class a root class of the metamodel.
+             rule_type: The type of the rule this meta-class is for. One of
+-                RULE_COMMON, RULE_ABSTRACT or RULE_MATCH.
++                RULE_COMMON, RULE_ABSTRACT, RULE_MATCH or RULE_FRAGMENT.
+         """
+ 
+         class TextXClass(metaclass=TextXMetaClass):
+@@ -509,12 +543,15 @@ class TextXMetaModel(DebugPrinter):
+         # A list of inheriting classes
+         cls._tx_inh_by = inherits if inherits else []
+ 
++        # Fragment rules written out into this rule, in expansion order.
++        cls._tx_fragments = []
++
+         cls._tx_position = position
+ 
+         cls._tx_position_end = position if position_end is None else position_end
+ 
+         # The type of the rule this meta-class results from.
+-        # There are three rule types: common, abstract and match
++        # There are four rule types: common, abstract, match and fragment
+         # Base types are match rules.
+         cls._tx_type = rule_type
+ 
+@@ -586,7 +623,7 @@ class TextXMetaModel(DebugPrinter):
+         position: int = 0,
+     ) -> MetaAttr:
+         """Creates new meta attribute of this class."""
+-        attr = MetaAttr(name, cls, mult, cont, ref, bool_assignment, position)
++        attr = MetaAttr(name, cls, mult, cont, ref, bool_assignment, position, clazz)
+         clazz._tx_attrs[name] = attr
+         return attr
+ 
+@@ -638,8 +675,6 @@ class TextXMetaModel(DebugPrinter):
+         Validates metamodel. Called after construction to check for some
+         textX rules.
+         """
+-        # TODO: Implement complex textX validations.
+-        pass
+ 
+     def validate_user_classes(self) -> None:
+         """
+@@ -647,8 +682,6 @@ class TextXMetaModel(DebugPrinter):
+         Called after construction of the main metamodel (not
+         imported ones).
+         """
+-        from textx.exceptions import TextXSemanticError
+-
+         for user_class in self.user_classes.values():
+             if user_class.__name__ not in self._used_rule_names_for_user_classes:
+                 # It is not a user class used in the grammar
+diff --git a/textx/model.py b/textx/model.py
+index 4abe0c2..41438e3 100644
+--- a/textx/model.py
++++ b/textx/model.py
+@@ -19,10 +19,12 @@ from textx.const import (
+     MULT_OPTIONAL,
+     MULT_ZEROORMORE,
+     RULE_ABSTRACT,
++    RULE_FRAGMENT,
+     RULE_MATCH,
+     UNKNOWN_OBJ_ERROR,
+ )
+ from textx.exceptions import TextXError, TextXSemanticError, TextXSyntaxError
++from textx.fragments import fragment_of, is_assignment, written_out_nodes
+ from textx.lang import PRIMITIVE_PYTHON_TYPES
+ from textx.scoping import Postponed, get_included_models, remove_models_from_repositories
+ from textx.scoping.providers import PlainName as DefaultScopeProvider
+@@ -562,10 +564,77 @@ def parse_tree_to_objgraph(
+         pos_rule_dict = {}
+     pos_crossref_list: list[Any] = []
+ 
+-    def process_match(nt):
++    def written_out_value(nt):
++        """
++        What an assignment reads from the node standing on its right.
++
++        A fragment builds no object, so the ordinary path gives nothing, while
++        the body written out in its place would give what it matched. It is
++        read that way from the start, since walking it both ways would run the
++        processors in its body twice for one reference.
++        """
++        if fragment_of(getattr(nt, "rule", None)) is not None:
++            nodes = [] if isinstance(nt, Terminal) else list(nt)
++            # A lone assignment is read for its text here, not applied. The
++            # fragment is standing where a value is wanted, such as the rule
++            # naming a link, and there is no object of its own for it to
++            # write to: applying it would reach for the enclosing instance,
++            # which is not what the body written out in its place gives.
++            if len(nodes) == 1 and not is_assignment(nodes[0].rule):
++                return written_out_value(nodes[0])
++            return process_match(nt)
++        return process_node(nt)
++
++    def whole_terminal_value(node):
++        """
++        What a lone terminal gives as the whole of an assignment's value.
++
++        textX replaces a regular expression carrying exactly one group by that
++        group wherever the expression is the whole value, so the body written
++        out in a fragment's place gives the same. Inside a sequence the text it
++        matched is what joins, which `terminal_value` gives.
++        """
++        from arpeggio import RegExMatch
++
++        if (
++            metamodel.use_regexp_group
++            and isinstance(node.rule, RegExMatch)
++            and node.rule.regex.groups == 1
++        ):
++            return node.extra_info.group(1)
++        return node.value
++
++    def terminal_value(node, whole=True):
++        """
++        The text a terminal stands for, with no processor run: a fragment is
++        written out in place and leaves no rule one could be registered
++        against.
++
++        A regular expression carrying exactly one group is replaced by that
++        group only where the terminal is the WHOLE value, which is where textX
++        itself replaces it. Joined into a sequence it contributes the text it
++        matched, so `'x' /y([a-z]+)/` reads "xyabc" and not "xabc".
++        """
++        if whole:
++            return whole_terminal_value(node)
++        return node.value
++
++    def process_match(nt, whole=True):
+         """
+         Process subtree for match rules.
+         """
++        rule = getattr(nt, "rule", None)
++        if fragment_of(rule) is not None or getattr(rule, "_tx_fragment_root", False):
++            # Neither a fragment nor the root a rule is given to hold one stands
++            # in the body written out, so neither is a rule a processor can be
++            # registered against. What the body itself gives is carried through
++            # untouched, so that a lone match keeps the value its own rule made
++            # of it rather than the text it was made from.
++            if isinstance(nt, Terminal):
++                return terminal_value(nt, whole)
++            if len(nt) > 1:
++                return "".join(str(process_match(n, False)) for n in nt)
++            return process_match(nt[0], whole)
+         line, col = parser.pos_to_linecol(nt.position)
+         if isinstance(nt, Terminal):
+             return metamodel.process(
+@@ -575,15 +644,17 @@ def parse_tree_to_objgraph(
+             # If RHS of assignment is NonTerminal it is a product of
+             # complex match rule. Convert nodes to text and do the join.
+             if len(nt) > 1:
+-                result = "".join([str(process_match(n)) for n in nt])
++                result = "".join([str(process_match(n, False)) for n in nt])
+             else:
+-                result = process_match(nt[0])
++                result = process_match(nt[0], whole)
+             return metamodel.process(
+                 result, nt.rule_name, filename=parser.file_name, line=line, col=col
+             )
+ 
+     def process_node(node):
+         line, col = parser.pos_to_linecol(node.position)
++        if isinstance(node, Terminal) and fragment_of(getattr(node, "rule", None)):
++            return terminal_value(node)
+         if isinstance(node, Terminal):
+             from arpeggio import RegExMatch
+ 
+@@ -627,12 +698,16 @@ def parse_tree_to_objgraph(
+                 # If this meta-class is product of abstract rule replace it
+                 # with matched concrete meta-class down the inheritance tree.
+                 # Abstract meta-class should never be instantiated.
+-                if len(node) > 1:
++                # A fragment is written out where it is referenced, so the
++                # nodes of its body stand in its place while the concrete
++                # result is looked for.
++                nodes = list(written_out_nodes(node)) or list(node)
++                if len(nodes) > 1:
+                     try:
+                         return process_node(
+                             next(
+                                 n
+-                                for n in node
++                                for n in nodes
+                                 if type(n) is not Terminal
+                                 and n.rule._tx_class is not RULE_MATCH
+                             )
+@@ -641,7 +716,17 @@ def parse_tree_to_objgraph(
+                         # All nodes are match rules, do concatenation
+                         return "".join(str(n) for n in node)
+                 else:
+-                    return process_node(node[0])
++                    return process_node(nodes[0])
++            elif mclass._tx_type == RULE_FRAGMENT:
++                # A fragment is written out into the rule referencing it, so
++                # no object is created and the instance stack is left alone.
++                # Assignments below therefore land on the referencing object,
++                # and the fragment itself stands for no value, the rules above
++                # looking through it to the nodes of its body.
++                for n in node:
++                    process_node(n)
++                return None
++
+             elif mclass._tx_type == RULE_MATCH:
+                 # If this is a product of match rule handle it as a RHS
+                 # of assignment and return converted python type.
+@@ -739,7 +824,7 @@ def parse_tree_to_objgraph(
+                     )
+ 
+                 # Convert tree bellow assignment to proper value
+-                value = process_node(node[0])
++                value = written_out_value(node[0])
+ 
+                 if metaattr.ref and not metaattr.cont:
+                     # If this is non-containing reference create ObjCrossRef
+@@ -766,7 +851,7 @@ def parse_tree_to_objgraph(
+                     if n.rule_name != "sep":
+                         # Convert node to proper type
+                         # Rule links will be resolved later
+-                        value = process_node(n)
++                        value = written_out_value(n)
+ 
+                         if metaattr.ref and not metaattr.cont:
+                             # If this is non-containing reference
+diff --git a/textx/textx.tx b/textx/textx.tx
+index a5f5d45..2593a13 100644
+--- a/textx/textx.tx
++++ b/textx/textx.tx
+@@ -29,11 +29,16 @@ LanguageName:
+ 
+ // Rules
+ TextxRule:
++    fragment?=FragmentMarker
+     name=ID ('[' params+=RuleParam[','] ']')? ':'
+         body=TextxRuleBody
+     ';'
+ ;
+ 
++FragmentMarker:
++    /fragment\b/ !(':' | '[')
++;
++
+ RuleParam:
+     name=ID ('=' value=STRING)?
+ ;

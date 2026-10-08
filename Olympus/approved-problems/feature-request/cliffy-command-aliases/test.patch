@@ -1,0 +1,934 @@
+diff --git a/command/test/command/alias_rewriting_test.ts b/command/test/command/alias_rewriting_test.ts
+new file mode 100644
+index 00000000..a672c3bc
+--- /dev/null
++++ b/command/test/command/alias_rewriting_test.ts
+@@ -0,0 +1,877 @@
++import { test } from "@cliffy/internal/testing/test";
++import { assertEquals, assertRejects, assertThrows } from "@std/assert";
++import {
++  AliasConflictError,
++  AliasExpansionError,
++  AliasRegistry,
++  Command,
++  CommandError,
++  RecursiveAliasError,
++} from "../../mod.ts";
++import type { AliasDefinition } from "../../mod.ts";
++
++test({
++  name: "alias rewriting simple alias expands to subcommand",
++  fn: async () => {
++    let executed = "";
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .command("deploy")
++      .action(() => {
++        executed = "deploy";
++      });
++    await cmd.parse(["d"]);
++    assertEquals(executed, "deploy");
++  },
++});
++
++test({
++  name: "alias rewriting compound alias expands to subcommand with options",
++  fn: async () => {
++    let opts: Record<string, unknown> = {};
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("dp", ["deploy", "--prod"])
++      .command("deploy")
++      .option("--prod", "Production mode")
++      .action((o) => {
++        opts = o;
++      });
++    await cmd.parse(["dp"]);
++    assertEquals(opts.prod, true);
++  },
++});
++
++test({
++  name: "alias rewriting preserves trailing user args after expansion",
++  fn: async () => {
++    let opts: Record<string, unknown> = {};
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .command("deploy")
++      .option("--verbose", "Verbose output")
++      .action((o) => {
++        opts = o;
++      });
++    await cmd.parse(["d", "--verbose"]);
++    assertEquals(opts.verbose, true);
++  },
++});
++
++test({
++  name: "alias rewriting compound alias merges with trailing args",
++  fn: async () => {
++    let opts: Record<string, unknown> = {};
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("dp", ["deploy", "--prod"])
++      .command("deploy")
++      .option("--prod", "Production")
++      .option("--verbose", "Verbose")
++      .action((o) => {
++        opts = o;
++      });
++    await cmd.parse(["dp", "--verbose"]);
++    assertEquals(opts.prod, true);
++    assertEquals(opts.verbose, true);
++  },
++});
++
++test({
++  name: "alias rewriting nested alias resolution a->b->c",
++  fn: async () => {
++    let executed = "";
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("a", ["b"])
++      .addAlias("b", ["deploy"])
++      .command("deploy")
++      .action(() => {
++        executed = "deploy";
++      });
++    await cmd.parse(["a"]);
++    assertEquals(executed, "deploy");
++  },
++});
++
++test({
++  name: "alias rewriting nested alias with argument splicing",
++  fn: async () => {
++    let opts: Record<string, unknown> = {};
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("dp", ["d", "--prod"])
++      .addAlias("d", ["deploy"])
++      .command("deploy")
++      .option("--prod", "Production")
++      .option("--verbose", "Verbose")
++      .action((o) => {
++        opts = o;
++      });
++    await cmd.parse(["dp", "--verbose"]);
++    assertEquals(opts.prod, true);
++    assertEquals(opts.verbose, true);
++  },
++});
++
++test({
++  name: "alias rewriting non-alias arg passes through unchanged",
++  fn: async () => {
++    let executed = "";
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .command("deploy")
++      .action(() => {
++        executed = "deploy";
++      })
++      .command("build")
++      .action(() => {
++        executed = "build";
++      });
++    await cmd.parse(["build"]);
++    assertEquals(executed, "build");
++  },
++});
++
++test({
++  name: "alias rewriting multiple aliases coexist independently",
++  fn: async () => {
++    let executed = "";
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .addAlias("b", ["build"])
++      .command("deploy")
++      .action(() => {
++        executed = "deploy";
++      })
++      .command("build")
++      .action(() => {
++        executed = "build";
++      });
++    await cmd.parse(["d"]);
++    assertEquals(executed, "deploy");
++    executed = "";
++    await cmd.parse(["b"]);
++    assertEquals(executed, "build");
++  },
++});
++
++test({
++  name: "alias rewriting conditional alias active when condition returns true",
++  fn: async () => {
++    let executed = "";
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"], { when: () => true })
++      .command("deploy")
++      .action(() => {
++        executed = "deploy";
++      });
++    await cmd.parse(["d"]);
++    assertEquals(executed, "deploy");
++  },
++});
++
++test({
++  name: "alias rewriting conditional alias inactive when condition returns false",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"], { when: () => false })
++      .command("deploy")
++      .action(() => {});
++    await assertRejects(
++      async () => {
++        await cmd.parse(["d"]);
++      },
++      Error,
++    );
++  },
++});
++
++test({
++  name: "alias rewriting conditional alias re-evaluated on each parse",
++  fn: async () => {
++    let toggle = false;
++    let deployCount = 0;
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"], { when: () => toggle })
++      .command("deploy")
++      .action(() => {
++        deployCount++;
++      });
++    await assertRejects(async () => {
++      await cmd.parse(["d"]);
++    }, Error);
++    assertEquals(deployCount, 0);
++    toggle = true;
++    await cmd.parse(["d"]);
++    assertEquals(deployCount, 1);
++  },
++});
++
++test({
++  name: "alias rewriting recursive cycle detection throws RecursiveAliasError",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("a", ["b"])
++      .addAlias("b", ["a"])
++      .command("deploy")
++      .action(() => {});
++    await assertRejects(
++      async () => {
++        await cmd.parse(["a"]);
++      },
++      RecursiveAliasError,
++      "Recursive alias detected",
++    );
++  },
++});
++
++test({
++  name: "alias rewriting recursive cycle includes chain in error",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("x", ["y"])
++      .addAlias("y", ["z"])
++      .addAlias("z", ["x"])
++      .command("deploy")
++      .action(() => {});
++    await assertRejects(
++      async () => {
++        await cmd.parse(["x"]);
++      },
++      RecursiveAliasError,
++      "x -> y -> z -> x",
++    );
++  },
++});
++
++test({
++  name: "alias rewriting max depth exceeded throws AliasExpansionError",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .setAliasMaxDepth(2)
++      .addAlias("a", ["b"])
++      .addAlias("b", ["c"])
++      .addAlias("c", ["deploy"])
++      .command("deploy")
++      .action(() => {});
++    await assertRejects(
++      async () => {
++        await cmd.parse(["a"]);
++      },
++      AliasExpansionError,
++      "maximum expansion depth",
++    );
++  },
++});
++
++test({
++  name: "alias rewriting conflict with existing command throws AliasConflictError",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .command("deploy")
++      .action(() => {})
++      .reset();
++    assertThrows(
++      () => cmd.addAlias("deploy", ["build"]),
++      AliasConflictError,
++      "conflicts with existing command",
++    );
++  },
++});
++
++test({
++  name: "alias rewriting empty expansion throws AliasExpansionError",
++  fn: () => {
++    const cmd = new Command().throwErrors();
++    assertThrows(
++      () => cmd.addAlias("d", []),
++      AliasExpansionError,
++      "expansion cannot be empty",
++    );
++  },
++});
++
++test({
++  name: "alias rewriting removeAlias returns true for existing alias",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"]);
++    assertEquals(cmd.removeAlias("d"), true);
++  },
++});
++
++test({
++  name: "alias rewriting removeAlias returns false for non-existent alias",
++  fn: () => {
++    const cmd = new Command().throwErrors();
++    assertEquals(cmd.removeAlias("nonexistent"), false);
++  },
++});
++
++test({
++  name: "alias rewriting getAlias returns definition for registered alias",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"], { description: "Deploy shortcut" });
++    const def = cmd.getAlias("d");
++    assertEquals(def?.name, "d");
++    assertEquals(def?.expansion, ["deploy"]);
++    assertEquals(def?.description, "Deploy shortcut");
++  },
++});
++
++test({
++  name: "alias rewriting getAlias returns undefined for non-existent alias",
++  fn: () => {
++    const cmd = new Command().throwErrors();
++    assertEquals(cmd.getAlias("nonexistent"), undefined);
++  },
++});
++
++test({
++  name: "alias rewriting hasRegisteredAlias returns true for registered alias",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"]);
++    assertEquals(cmd.hasRegisteredAlias("d"), true);
++  },
++});
++
++test({
++  name: "alias rewriting hasRegisteredAlias returns false for command name alias",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .command("deploy")
++      .alias("d");
++    assertEquals(cmd.hasRegisteredAlias("d"), false);
++  },
++});
++
++test({
++  name: "alias rewriting globalAddAlias propagates to subcommand",
++  fn: async () => {
++    let executed = "";
++    const sub = new Command()
++      .throwErrors()
++      .command("build")
++      .action(() => {
++        executed = "build";
++      });
++    const cmd = new Command()
++      .throwErrors()
++      .globalAddAlias("b", ["build"])
++      .command("sub", sub);
++    await cmd.parse(["sub", "b"]);
++    assertEquals(executed, "build");
++  },
++});
++
++test({
++  name: "alias rewriting noGlobals blocks global alias inheritance",
++  fn: async () => {
++    const sub = new Command()
++      .throwErrors()
++      .noGlobals()
++      .command("build")
++      .action(() => {});
++    const cmd = new Command()
++      .throwErrors()
++      .globalAddAlias("b", ["build"])
++      .command("sub", sub);
++    await assertRejects(
++      async () => {
++        await cmd.parse(["sub", "b"]);
++      },
++      Error,
++    );
++  },
++});
++
++test({
++  name: "alias rewriting clearRegisteredAliases only removes local aliases",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .globalAddAlias("b", ["build"]);
++    cmd.clearRegisteredAliases();
++    assertEquals(cmd.hasRegisteredAlias("d"), false);
++    const registry = cmd.getAliasRegistry();
++    assertEquals(registry.has("b"), true);
++  },
++});
++
++test({
++  name: "alias rewriting getAliasRegistry returns registry with clear method",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .addAlias("b", ["build"]);
++    const registry = cmd.getAliasRegistry();
++    assertEquals(registry instanceof AliasRegistry, true);
++    assertEquals(registry.size(), 2);
++    registry.clear();
++    assertEquals(registry.size(), 0);
++  },
++});
++
++test({
++  name: "alias rewriting getLastAliasExpansion returns expansion result after parse",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("dp", ["deploy", "--prod"])
++      .command("deploy")
++      .option("--prod", "Production")
++      .action(() => {});
++    await cmd.parse(["dp"]);
++    const expansion = cmd.getLastAliasExpansion();
++    assertEquals(expansion?.original, ["dp"]);
++    assertEquals(expansion?.expanded, ["deploy", "--prod"]);
++    assertEquals(expansion?.chain, ["dp"]);
++    assertEquals(expansion?.depth, 1);
++  },
++});
++
++test({
++  name: "alias rewriting nested expansion chain tracked in result",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("a", ["b"])
++      .addAlias("b", ["deploy"])
++      .command("deploy")
++      .action(() => {});
++    await cmd.parse(["a"]);
++    const expansion = cmd.getLastAliasExpansion();
++    assertEquals(expansion?.chain, ["a", "b"]);
++    assertEquals(expansion?.depth, 2);
++  },
++});
++
++test({
++  name: "alias rewriting help output includes aliases section",
++  fn: () => {
++    const cmd = new Command()
++      .name("test-cli")
++      .addAlias("d", ["deploy"], { description: "Deploy shortcut" })
++      .addAlias("dp", ["deploy", "--prod"], { description: "Deploy production" })
++      .command("deploy")
++      .option("--prod", "Production mode");
++    const help = cmd.getHelp();
++    assertEquals(help.includes("Aliases"), true);
++    assertEquals(help.includes("deploy"), true);
++    assertEquals(help.includes("Deploy shortcut"), true);
++    assertEquals(help.includes("deploy --prod"), true);
++    assertEquals(help.includes("Deploy production"), true);
++  },
++});
++
++test({
++  name: "alias rewriting hidden alias excluded from help output",
++  fn: () => {
++    const cmd = new Command()
++      .name("test-cli")
++      .addAlias("d", ["deploy"], { hidden: true })
++      .addAlias("dp", ["deploy", "--prod"], { description: "Deploy prod" })
++      .command("deploy")
++      .option("--prod", "Production mode");
++    const help = cmd.getHelp();
++    assertEquals(help.includes("Aliases"), true);
++    assertEquals(help.includes("dp"), true);
++  },
++});
++
++test({
++  name: "alias rewriting no aliases section in help when none registered",
++  fn: () => {
++    const cmd = new Command()
++      .name("test-cli")
++      .command("deploy");
++    const help = cmd.getHelp();
++    assertEquals(help.includes("Aliases"), false);
++  },
++});
++
++test({
++  name: "alias rewriting empty args array produces no expansion",
++  fn: async () => {
++    let executed = false;
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .action(() => {
++        executed = true;
++      });
++    await cmd.parse([]);
++    assertEquals(executed, true);
++    const expansion = cmd.getLastAliasExpansion();
++    assertEquals(expansion, undefined);
++  },
++});
++
++test({
++  name: "alias rewriting setAliasMaxDepth configures depth limit",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .setAliasMaxDepth(1)
++      .addAlias("a", ["b"])
++      .addAlias("b", ["deploy"])
++      .command("deploy")
++      .action(() => {});
++    await assertRejects(
++      async () => {
++        await cmd.parse(["a"]);
++      },
++      AliasExpansionError,
++      "maximum expansion depth",
++    );
++  },
++});
++
++test({
++  name: "alias rewriting all error types extend CommandError",
++  fn: () => {
++    const conflict = new AliasConflictError("a", "b");
++    const expansion = new AliasExpansionError("a", "reason");
++    const recursive = new RecursiveAliasError("a", ["a", "b", "a"]);
++    assertEquals(conflict instanceof CommandError, true);
++    assertEquals(expansion instanceof CommandError, true);
++    assertEquals(recursive instanceof CommandError, true);
++  },
++});
++
++test({
++  name: "alias rewriting getRegisteredAliases includes global aliases from parent",
++  fn: () => {
++    const parent = new Command()
++      .throwErrors()
++      .globalAddAlias("gb", ["build"])
++      .command("sub");
++    const sub = parent.getCommand("sub", true)!;
++    const aliases = sub.getRegisteredAliases();
++    assertEquals(aliases.some((a: AliasDefinition) => a.name === "gb"), true);
++  },
++});
++
++test({
++  name: "alias rewriting alias takes priority over default command",
++  fn: async () => {
++    let executed = "";
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("run", ["build"])
++      .command("build")
++      .action(() => {
++        executed = "build";
++      })
++      .reset()
++      .default("build")
++      .command("run-other")
++      .action(() => {
++        executed = "run-other";
++      });
++    await cmd.parse(["run"]);
++    assertEquals(executed, "build");
++  },
++});
++
++test({
++  name: "alias rewriting globalAddAlias conflict with existing command throws",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .command("deploy")
++      .action(() => {})
++      .reset();
++    assertThrows(
++      () => cmd.globalAddAlias("deploy", ["build"]),
++      AliasConflictError,
++    );
++  },
++});
++
++test({
++  name: "alias rewriting command registration conflicts with existing alias",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("deploy", ["build"]);
++    assertThrows(
++      () => cmd.command("deploy").action(() => {}),
++      AliasConflictError,
++    );
++  },
++});
++
++test({
++  name: "alias rewriting onAliasExpand callback fires on expansion",
++  fn: async () => {
++    const expanded: string[] = [];
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .onAliasExpand((name, _expansion) => {
++        expanded.push(name);
++      })
++      .command("deploy")
++      .action(() => {});
++    await cmd.parse(["d"]);
++    assertEquals(expanded, ["d"]);
++  },
++});
++
++test({
++  name: "alias rewriting onAliasExpand cancel returns false stops expansion",
++  fn: async () => {
++    let executed = false;
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .onAliasExpand(() => false)
++      .command("deploy")
++      .action(() => {
++        executed = true;
++      });
++    try {
++      await cmd.parse(["d"]);
++    } catch (_) {
++      void 0;
++    }
++    assertEquals(executed, false);
++    const expansion = cmd.getLastAliasExpansion();
++    assertEquals(expansion?.cancelled, true);
++  },
++});
++
++test({
++  name: "alias rewriting onAliasExpand cancel mid-chain stops at intermediate",
++  fn: async () => {
++    let executed = "";
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("a", ["b"])
++      .addAlias("b", ["deploy"])
++      .onAliasExpand((name) => {
++        if (name === "b") return false;
++      })
++      .command("deploy")
++      .action(() => {
++        executed = "deploy";
++      });
++    try {
++      await cmd.parse(["a"]);
++    } catch (_) {
++      void 0;
++    }
++    assertEquals(executed, "");
++    const expansion = cmd.getLastAliasExpansion();
++    assertEquals(expansion?.cancelled, true);
++    assertEquals(expansion?.chain, ["a"]);
++  },
++});
++
++test({
++  name: "alias rewriting onAliasExpand stateful counter tracks expansions",
++  fn: async () => {
++    let count = 0;
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("a", ["b"])
++      .addAlias("b", ["deploy"])
++      .onAliasExpand(() => {
++        count++;
++      })
++      .command("deploy")
++      .action(() => {});
++    await cmd.parse(["a"]);
++    assertEquals(count, 2);
++  },
++});
++
++test({
++  name: "alias rewriting globalOnAliasExpand propagates to subcommand",
++  fn: async () => {
++    const expanded: string[] = [];
++    const sub = new Command()
++      .throwErrors()
++      .addAlias("b", ["build"])
++      .command("build")
++      .action(() => {});
++    const cmd = new Command()
++      .throwErrors()
++      .globalOnAliasExpand((name) => {
++        expanded.push(name);
++      })
++      .command("sub", sub);
++    await cmd.parse(["sub", "b"]);
++    assertEquals(expanded, ["b"]);
++  },
++});
++
++test({
++  name: "alias rewriting globalOnAliasExpand respects noGlobals",
++  fn: async () => {
++    let callbackFired = false;
++    const sub = new Command()
++      .throwErrors()
++      .noGlobals()
++      .addAlias("b", ["build"])
++      .command("build")
++      .action(() => {});
++    const cmd = new Command()
++      .throwErrors()
++      .globalOnAliasExpand(() => {
++        callbackFired = true;
++      })
++      .command("sub", sub);
++    await cmd.parse(["sub", "b"]);
++    assertEquals(callbackFired, false);
++  },
++});
++
++test({
++  name: "alias rewriting useRawArgs skips alias resolution",
++  fn: async () => {
++    let rawArgs: string[] = [];
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .useRawArgs()
++      .action((_opts, ...args: string[]) => {
++        rawArgs = args;
++      });
++    await cmd.parse(["d"]);
++    assertEquals(rawArgs, ["d"]);
++    assertEquals(cmd.getLastAliasExpansion(), undefined);
++  },
++});
++
++test({
++  name: "alias rewriting local alias shadows parent global alias",
++  fn: async () => {
++    let executed = "";
++    const sub = new Command()
++      .throwErrors()
++      .addAlias("d", ["test"])
++      .command("test")
++      .action(() => {
++        executed = "test";
++      })
++      .command("deploy")
++      .action(() => {
++        executed = "deploy";
++      });
++    const cmd = new Command()
++      .throwErrors()
++      .globalAddAlias("d", ["deploy"])
++      .command("sub", sub);
++    await cmd.parse(["sub", "d"]);
++    assertEquals(executed, "test");
++  },
++});
++
++test({
++  name: "alias rewriting multi-level global inheritance grandparent to child",
++  fn: async () => {
++    let executed = "";
++    const child = new Command()
++      .throwErrors()
++      .command("build")
++      .action(() => {
++        executed = "build";
++      });
++    const mid = new Command()
++      .throwErrors()
++      .command("child", child);
++    const root = new Command()
++      .throwErrors()
++      .globalAddAlias("b", ["build"])
++      .command("mid", mid);
++    await root.parse(["mid", "child", "b"]);
++    assertEquals(executed, "build");
++  },
++});
++
++test({
++  name: "alias rewriting cancelled expansion sets cancelled flag in result",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("d", ["deploy"])
++      .onAliasExpand(() => false)
++      .command("deploy")
++      .action(() => {});
++    try {
++      await cmd.parse(["d"]);
++    } catch (_) {
++      void 0;
++    }
++    const expansion = cmd.getLastAliasExpansion();
++    assertEquals(expansion?.cancelled, true);
++    assertEquals(expansion?.depth, 0);
++  },
++});
++
++test({
++  name: "alias rewriting onAliasExpand receives correct expansion array",
++  fn: async () => {
++    let receivedExpansion: string[] = [];
++    const cmd = new Command()
++      .throwErrors()
++      .addAlias("dp", ["deploy", "--prod"])
++      .onAliasExpand((_name, expansion) => {
++        receivedExpansion = expansion;
++      })
++      .command("deploy")
++      .option("--prod", "Production")
++      .action(() => {});
++    await cmd.parse(["dp"]);
++    assertEquals(receivedExpansion, ["deploy", "--prod"]);
++  },
++});
++
++test({
++  name: "alias rewriting bidirectional conflict checked for global alias too",
++  fn: () => {
++    const cmd = new Command()
++      .throwErrors()
++      .globalAddAlias("deploy", ["build"]);
++    assertThrows(
++      () => cmd.command("deploy").action(() => {}),
++      AliasConflictError,
++    );
++  },
++});
++
++test({
++  name: "alias rewriting help section omitted when all aliases are hidden",
++  fn: () => {
++    const cmd = new Command()
++      .name("test-cli")
++      .addAlias("d", ["deploy"], { hidden: true })
++      .addAlias("b", ["build"], { hidden: true })
++      .command("deploy")
++      .command("build");
++    const help = cmd.getHelp();
++    assertEquals(help.includes("Aliases"), false);
++  },
++});
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..5b5a7604
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,45 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++
++case "$1" in
++  base)
++    deno test --allow-run=deno --allow-env --allow-read --allow-write=./ --cached-only --parallel \
++      command/test/command/action_test.ts \
++      command/test/command/alias_test.ts \
++      command/test/command/allow_empty_test.ts \
++      command/test/command/argument_test.ts \
++      command/test/command/arguments_test.ts \
++      command/test/command/command_test.ts \
++      command/test/command/completion_test.ts \
++      command/test/command/default_command_test.ts \
++      command/test/command/dotted_options_test.ts \
++      command/test/command/env_var_test.ts \
++      command/test/command/error_handler_test.ts \
++      command/test/command/example_test.ts \
++      command/test/command/generic_types_test.ts \
++      command/test/command/global_command_test.ts \
++      command/test/command/help_command_test.ts \
++      command/test/command/help_test.ts \
++      command/test/command/hidden_command_test.ts \
++      command/test/command/literal_arguments_test.ts \
++      command/test/command/option_test.ts \
++      command/test/command/raw_args_test.ts \
++      command/test/command/standalone_test.ts \
++      command/test/command/stop_early_test.ts \
++      command/test/command/sub_command_test.ts \
++      command/test/command/throw_test.ts \
++      command/test/command/version_test.ts \
++      command/test/option/ \
++      command/test/type/ \
++      flags/test/
++    ;;
++  new)
++    deno test --allow-run=deno --allow-env --allow-read --allow-write=./ --cached-only \
++      command/test/command/alias_rewriting_test.ts
++    ;;
++  *)
++    echo "Usage: ./test.sh {base|new}"
++    exit 1
++    ;;
++esac

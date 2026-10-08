@@ -1,0 +1,595 @@
+diff --git a/command/alias.ts b/command/alias.ts
+new file mode 100644
+index 00000000..42cb8522
+--- /dev/null
++++ b/command/alias.ts
+@@ -0,0 +1,224 @@
++import {
++  AliasExpansionError,
++  RecursiveAliasError,
++} from "./_errors.ts";
++import type {
++  AliasDefinition,
++  AliasExpandCallback,
++  AliasExpansionResult,
++  AliasOptions,
++} from "./types.ts";
++
++export class AliasRegistry {
++  private aliases: Map<string, AliasDefinition> = new Map();
++  private maxDepth: number = 10;
++  private lastExpansion: AliasExpansionResult | undefined;
++  private expandCallbacks: AliasExpandCallback[] = [];
++  private globalExpandCallbacks: AliasExpandCallback[] = [];
++
++  public add(
++    name: string,
++    expansion: string[],
++    options: AliasOptions = {},
++  ): this {
++    if (!expansion.length) {
++      throw new AliasExpansionError(name, "expansion cannot be empty");
++    }
++    this.aliases.set(name, {
++      name,
++      expansion,
++      description: options.description,
++      hidden: options.hidden,
++      when: options.when,
++    });
++    return this;
++  }
++
++  public addGlobal(
++    name: string,
++    expansion: string[],
++    options: AliasOptions = {},
++  ): this {
++    if (!expansion.length) {
++      throw new AliasExpansionError(name, "expansion cannot be empty");
++    }
++    this.aliases.set(name, {
++      name,
++      expansion,
++      description: options.description,
++      hidden: options.hidden,
++      when: options.when,
++      global: true,
++    });
++    return this;
++  }
++
++  public remove(name: string): boolean {
++    return this.aliases.delete(name);
++  }
++
++  public get(name: string): AliasDefinition | undefined {
++    return this.aliases.get(name);
++  }
++
++  public has(name: string): boolean {
++    return this.aliases.has(name);
++  }
++
++  public getAll(): AliasDefinition[] {
++    return Array.from(this.aliases.values());
++  }
++
++  public getGlobals(): AliasDefinition[] {
++    return this.getAll().filter((def) => def.global);
++  }
++
++  public clear(): void {
++    this.aliases.clear();
++  }
++
++  public clearLocal(): void {
++    for (const [name, def] of this.aliases) {
++      if (!def.global) {
++        this.aliases.delete(name);
++      }
++    }
++  }
++
++  public setMaxDepth(depth: number): this {
++    this.maxDepth = depth;
++    return this;
++  }
++
++  public size(): number {
++    return this.aliases.size;
++  }
++
++  public resolve(
++    args: string[],
++    parentRegistry?: AliasRegistry,
++    noGlobals?: boolean,
++  ): AliasExpansionResult {
++    const original = args.slice();
++
++    if (!args.length) {
++      const result: AliasExpansionResult = {
++        original,
++        expanded: args,
++        chain: [],
++        depth: 0,
++      };
++      this.lastExpansion = result;
++      return result;
++    }
++
++    const chain: string[] = [];
++    let current = args.slice();
++    let depth = 0;
++    const seen = new Set<string>();
++
++    while (current.length > 0) {
++      const head = current[0];
++      const def = this.findAlias(head, parentRegistry, noGlobals);
++
++      if (!def) {
++        break;
++      }
++
++      if (def.when && !def.when()) {
++        break;
++      }
++
++      const callbacks = [...this.expandCallbacks];
++      if (!noGlobals && parentRegistry) {
++        callbacks.push(...parentRegistry.globalExpandCallbacks);
++      }
++      let cancelled = false;
++      for (const cb of callbacks) {
++        if (cb(head, def.expansion) === false) {
++          cancelled = true;
++          break;
++        }
++      }
++      if (cancelled) {
++        const result: AliasExpansionResult = {
++          original,
++          expanded: current,
++          chain,
++          depth,
++          cancelled: true,
++        };
++        this.lastExpansion = result;
++        return result;
++      }
++
++      if (seen.has(head)) {
++        chain.push(head);
++        throw new RecursiveAliasError(chain[0], chain);
++      }
++
++      if (depth >= this.maxDepth) {
++        throw new AliasExpansionError(
++          chain[0] || head,
++          `maximum expansion depth of ${this.maxDepth} exceeded`,
++        );
++      }
++
++      seen.add(head);
++      chain.push(head);
++      const tail = current.slice(1);
++      current = [...def.expansion, ...tail];
++      depth++;
++    }
++
++    const result: AliasExpansionResult = {
++      original,
++      expanded: current,
++      chain,
++      depth,
++    };
++    this.lastExpansion = result;
++    return result;
++  }
++
++  private findAlias(
++    name: string,
++    parentRegistry?: AliasRegistry,
++    noGlobals?: boolean,
++  ): AliasDefinition | undefined {
++    const local = this.aliases.get(name);
++    if (local) {
++      return local;
++    }
++
++    if (noGlobals || !parentRegistry) {
++      return undefined;
++    }
++
++    const parentDef = parentRegistry.aliases.get(name);
++    if (parentDef?.global) {
++      return parentDef;
++    }
++
++    return undefined;
++  }
++
++  public onExpand(callback: AliasExpandCallback): this {
++    this.expandCallbacks.push(callback);
++    return this;
++  }
++
++  public onExpandGlobal(callback: AliasExpandCallback): this {
++    this.globalExpandCallbacks.push(callback);
++    return this;
++  }
++
++  public getExpandCallbacks(): AliasExpandCallback[] {
++    return this.expandCallbacks.slice();
++  }
++
++  public getGlobalExpandCallbacks(): AliasExpandCallback[] {
++    return this.globalExpandCallbacks.slice();
++  }
++
++}
+diff --git a/command/_errors.ts b/command/_errors.ts
+index fb5af28f..820f347d 100644
+--- a/command/_errors.ts
++++ b/command/_errors.ts
+@@ -225,3 +225,28 @@ export class TooManyArgumentsError extends ValidationError {
+     Object.setPrototypeOf(this, TooManyArgumentsError.prototype);
+   }
+ }
++
++export class AliasConflictError extends CommandError {
++  constructor(aliasName: string, conflictTarget: string) {
++    super(
++      `Alias "${aliasName}" conflicts with existing command "${conflictTarget}".`,
++    );
++    Object.setPrototypeOf(this, AliasConflictError.prototype);
++  }
++}
++
++export class AliasExpansionError extends CommandError {
++  constructor(aliasName: string, reason: string) {
++    super(`Failed to expand alias "${aliasName}": ${reason}.`);
++    Object.setPrototypeOf(this, AliasExpansionError.prototype);
++  }
++}
++
++export class RecursiveAliasError extends CommandError {
++  constructor(aliasName: string, chain: string[]) {
++    super(
++      `Recursive alias detected for "${aliasName}": ${chain.join(" -> ")}.`,
++    );
++    Object.setPrototypeOf(this, RecursiveAliasError.prototype);
++  }
++}
+diff --git a/command/command.ts b/command/command.ts
+index edcd7e5f..3df4dc57 100644
+--- a/command/command.ts
++++ b/command/command.ts
+@@ -20,6 +20,7 @@ import type {
+   TypedType,
+ } from "./_argument_types.ts";
+ import {
++  AliasConflictError,
+   CommandNotFoundError,
+   DefaultCommandNotFoundError,
+   DuplicateCommandAliasError,
+@@ -51,10 +52,15 @@ import {
+   splitArguments,
+   underscoreToCamelCase,
+ } from "./_utils.ts";
++import { AliasRegistry } from "./alias.ts";
+ import { HelpGenerator, type HelpOptions } from "./help/_help_generator.ts";
+ import { Type } from "./type.ts";
+ import type {
+   ActionHandler,
++  AliasDefinition,
++  AliasExpandCallback,
++  AliasExpansionResult,
++  AliasOptions,
+   Argument,
+   ArgumentValue,
+   ArgumentValueHandler,
+@@ -118,6 +124,7 @@ interface CommandSettings {
+   noGlobals?: boolean;
+   meta: Record<string, string>;
+   commands: Map<string, Command<any>>;
++  aliasRegistry: AliasRegistry;
+   versionOptions?: DefaultOption | false;
+   helpOptions?: DefaultOption | false;
+ }
+@@ -131,6 +138,7 @@ interface CommandProps {
+   versionOption?: Option;
+   helpOption?: Option;
+   isRoot?: boolean;
++  lastAliasExpansion?: AliasExpansionResult;
+ }
+ 
+ interface BuilderProps {
+@@ -259,6 +267,7 @@ export class Command<
+     aliases: [],
+     meta: {},
+     commands: new Map<string, Command<any>>(),
++    aliasRegistry: new AliasRegistry(),
+   };
+   builder: BuilderProps = {
+     groupName: null,
+@@ -673,6 +682,10 @@ export class Command<
+       this.removeCommand(name);
+     }
+ 
++    if (this.settings.aliasRegistry.has(name)) {
++      throw new AliasConflictError(name, name);
++    }
++
+     let description: string | undefined;
+     let cmd: Command<any>;
+ 
+@@ -724,6 +737,130 @@ export class Command<
+     return this;
+   }
+ 
++  public addAlias(
++    name: string,
++    expansion: string[],
++    options?: AliasOptions,
++  ): this {
++    const existing = this.cmd.getBaseCommand(name, true);
++    if (existing) {
++      throw new AliasConflictError(name, existing.getName());
++    }
++    this.cmd.settings.aliasRegistry.add(name, expansion, options);
++    return this;
++  }
++
++  public globalAddAlias(
++    name: string,
++    expansion: string[],
++    options?: AliasOptions,
++  ): this {
++    const existing = this.cmd.getBaseCommand(name, true);
++    if (existing) {
++      throw new AliasConflictError(name, existing.getName());
++    }
++    this.cmd.settings.aliasRegistry.addGlobal(name, expansion, options);
++    return this;
++  }
++
++  public removeAlias(name: string): boolean {
++    return this.cmd.settings.aliasRegistry.remove(name);
++  }
++
++  public getAlias(name: string): AliasDefinition | undefined {
++    return this.cmd.settings.aliasRegistry.get(name) ??
++      this.getGlobalAlias(name);
++  }
++
++  public getRegisteredAliases(): AliasDefinition[] {
++    return [
++      ...this.cmd.settings.aliasRegistry.getAll(),
++      ...this.getGlobalRegisteredAliases(),
++    ];
++  }
++
++  public hasRegisteredAlias(name: string): boolean {
++    return this.cmd.settings.aliasRegistry.has(name) ||
++      !!this.getGlobalAlias(name);
++  }
++
++  public clearRegisteredAliases(): void {
++    this.cmd.settings.aliasRegistry.clearLocal();
++  }
++
++  public getAliasRegistry(): AliasRegistry {
++    return this.cmd.settings.aliasRegistry;
++  }
++
++  public getLastAliasExpansion(): AliasExpansionResult | undefined {
++    return this.props.lastAliasExpansion;
++  }
++
++  public setAliasMaxDepth(depth: number): this {
++    this.cmd.settings.aliasRegistry.setMaxDepth(depth);
++    return this;
++  }
++
++  public onAliasExpand(callback: AliasExpandCallback): this {
++    this.cmd.settings.aliasRegistry.onExpand(callback);
++    return this;
++  }
++
++  public globalOnAliasExpand(callback: AliasExpandCallback): this {
++    this.cmd.settings.aliasRegistry.onExpandGlobal(callback);
++    return this;
++  }
++
++  private getGlobalAlias(name: string): AliasDefinition | undefined {
++    if (!this.parent || this.settings.noGlobals) {
++      return undefined;
++    }
++    const parentDef = this.parent.settings.aliasRegistry.get(name);
++    if (parentDef?.global) {
++      return parentDef;
++    }
++    return this.parent.getGlobalAlias(name);
++  }
++
++  private collectAncestorAliasRegistry(): AliasRegistry | undefined {
++    if (!this.parent || this.settings.noGlobals) {
++      return undefined;
++    }
++    const collected = new AliasRegistry();
++    let ancestor: Command<any> | undefined = this.parent;
++    while (ancestor) {
++      for (const def of ancestor.settings.aliasRegistry.getGlobals()) {
++        if (!collected.has(def.name)) {
++          collected.addGlobal(def.name, def.expansion, {
++            description: def.description,
++            hidden: def.hidden,
++            when: def.when,
++          });
++        }
++      }
++      for (
++        const cb of ancestor.settings.aliasRegistry.getGlobalExpandCallbacks()
++      ) {
++        collected.onExpandGlobal(cb);
++      }
++      ancestor = ancestor.parent;
++    }
++    return collected.size() > 0 ||
++        collected.getGlobalExpandCallbacks().length > 0
++      ? collected
++      : undefined;
++  }
++
++  private getGlobalRegisteredAliases(): AliasDefinition[] {
++    if (!this.parent || this.settings.noGlobals) {
++      return [];
++    }
++    const globals = this.parent.settings.aliasRegistry.getGlobals().filter(
++      (def) => !this.settings.aliasRegistry.has(def.name),
++    );
++    return [...globals, ...this.parent.getGlobalRegisteredAliases()];
++  }
++
+   /** Reset internal command reference to main command. */
+   public reset(): OneOf<TParentCommand, this> {
+     this.builder.groupName = null;
+@@ -2067,6 +2204,21 @@ export class Command<
+       this.registerDefaults();
+       this.props.rawArgs = ctx.unknown.slice();
+ 
++      if (ctx.unknown.length > 0 && !this.settings.useRawArgs) {
++        const parentRegistry = this.collectAncestorAliasRegistry();
++        const result = this.settings.aliasRegistry.resolve(
++          ctx.unknown,
++          parentRegistry,
++          this.settings.noGlobals,
++        );
++        if (result.chain.length > 0) {
++          ctx.unknown = result.expanded.slice();
++          this.props.lastAliasExpansion = result;
++        } else if (result.cancelled) {
++          this.props.lastAliasExpansion = result;
++        }
++      }
++
+       if (!ctx.unknown.length && this.settings.defaultCommand) {
+         const defaultCommand = this.getCommand(
+           this.settings.defaultCommand,
+diff --git a/command/help/_help_generator.ts b/command/help/_help_generator.ts
+index c2560943..37c4b449 100644
+--- a/command/help/_help_generator.ts
++++ b/command/help/_help_generator.ts
+@@ -73,6 +73,7 @@ export class HelpGenerator {
+       this.generateArguments() +
+       this.generateOptions() +
+       this.generateCommands() +
++      this.generateAliases() +
+       this.generateEnvironmentVariables() +
+       this.generateExamples();
+ 
+@@ -293,6 +294,31 @@ export class HelpGenerator {
+       "\n";
+   }
+ 
++  private generateAliases(): string {
++    const aliases = this.cmd.getRegisteredAliases().filter((def) =>
++      !def.hidden
++    );
++    if (!aliases.length) {
++      return "";
++    }
++
++    return this.label("Aliases") +
++      Table.from([
++        ...aliases.map((def) => [
++          brightBlue(def.name),
++          red(bold("-")),
++          def.expansion.join(" "),
++          def.description ? dim(def.description) : "",
++          def.global ? `(${yellow("global")})` : "",
++        ]),
++      ])
++        .padding([2, 1, 2, 2])
++        .indent(this.indent)
++        .maxColWidth([30, 1, 80, 60, 10])
++        .toString() +
++      "\n";
++  }
++
+   private generateEnvironmentVariables(): string {
+     const envVars = this.cmd.getEnvVars(false);
+     if (!envVars.length) {
+diff --git a/command/mod.ts b/command/mod.ts
+index 585d2fad..d2940a8d 100644
+--- a/command/mod.ts
++++ b/command/mod.ts
+@@ -63,6 +63,10 @@
+  */
+ export type {
+   ActionHandler,
++  AliasDefinition,
++  AliasExpandCallback,
++  AliasExpansionResult,
++  AliasOptions,
+   Argument,
+   ArgumentValue,
+   CommandOptions,
+@@ -92,6 +96,7 @@ export type {
+   ValuesHandlerResult,
+   VersionHandler,
+ } from "./types.ts";
++export { AliasRegistry } from "./alias.ts";
+ export { Command } from "./command.ts";
+ export { ActionListType } from "./types/action_list.ts";
+ export { BooleanType } from "./types/boolean.ts";
+@@ -104,4 +109,11 @@ export { NumberType } from "./types/number.ts";
+ export { SecretType } from "./types/secret.ts";
+ export { StringType } from "./types/string.ts";
+ export { type InferType, Type } from "./type.ts";
+-export { ValidationError, type ValidationErrorOptions } from "./_errors.ts";
++export {
++  AliasConflictError,
++  AliasExpansionError,
++  CommandError,
++  RecursiveAliasError,
++  ValidationError,
++  type ValidationErrorOptions,
++} from "./_errors.ts";
+diff --git a/command/types.ts b/command/types.ts
+index 29094f36..e07afca2 100644
+--- a/command/types.ts
++++ b/command/types.ts
+@@ -569,3 +569,31 @@ export type ErrorHandler = (
+   error: Error | ValidationError,
+   cmd: Command,
+ ) => unknown;
++
++export interface AliasOptions {
++  description?: string;
++  hidden?: boolean;
++  when?: () => boolean;
++}
++
++export interface AliasDefinition {
++  name: string;
++  expansion: string[];
++  description?: string;
++  hidden?: boolean;
++  when?: () => boolean;
++  global?: boolean;
++}
++
++export interface AliasExpansionResult {
++  original: string[];
++  expanded: string[];
++  chain: string[];
++  depth: number;
++  cancelled?: boolean;
++}
++
++export type AliasExpandCallback = (
++  name: string,
++  expansion: string[],
++) => boolean | void;

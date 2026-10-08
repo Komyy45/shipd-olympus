@@ -1,0 +1,1539 @@
+diff --git a/command/test/command/option_group_test.ts b/command/test/command/option_group_test.ts
+new file mode 100644
+index 0000000..00d7fde
+--- /dev/null
++++ b/command/test/command/option_group_test.ts
+@@ -0,0 +1,1482 @@
++import { test } from "@cliffy/internal/testing/test";
++import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
++import { Command } from "../../command.ts";
++import { ExclusiveOptionGroupError, MissingRequiredOptionGroupError } from "../../mod.ts";
++
++test({
++  name: "optionGroup exclusive single option parses correctly",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--xml", "XML output", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json"]);
++    assertEquals(options.json, true);
++    assertEquals(options.yaml, undefined);
++    assertEquals(options.xml, undefined);
++  },
++});
++
++test({
++  name: "optionGroup exclusive rejects multiple options from same group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--yaml"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup required throws when no option provided",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--verbose", "Verbose mode")
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--verbose"]),
++      MissingRequiredOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup required passes when option provided",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--yaml"]);
++    assertEquals(options.yaml, true);
++  },
++});
++
++test({
++  name: "optionGroup default applied when no explicit option",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format", default: true })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse([]);
++    assertEquals(options.json, true);
++  },
++});
++
++test({
++  name: "optionGroup explicit option clears default from same group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format", default: true })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--yaml"]);
++    assertEquals(options.yaml, true);
++    assertEquals(options.json, undefined);
++  },
++});
++
++test({
++  name: "optionGroup non-exclusive allows multiple options",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("logging", { exclusive: false })
++      .option("--verbose", "Verbose", { group: "logging" })
++      .option("--debug", "Debug", { group: "logging" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--verbose", "--debug"]);
++    assertEquals(options.verbose, true);
++    assertEquals(options.debug, true);
++  },
++});
++
++test({
++  name: "optionGroup options coexist with ungrouped options",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--output <file>", "Output file")
++      .action(() => {});
++    const { options } = await cmd.parse(["--json", "--output", "out.txt"]);
++    assertEquals(options.json, true);
++    assertEquals(options.output, "out.txt");
++  },
++});
++
++test({
++  name: "optionGroup help includes group name in output",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .optionGroup("Output Format", { exclusive: true })
++      .option("--json", "JSON output", { group: "Output Format" })
++      .option("--yaml", "YAML output", { group: "Output Format" });
++    const help = cmd.getHelp();
++    assertStringIncludes(help, "Output Format");
++  },
++});
++
++test({
++  name: "optionGroup help shows exclusive indicator",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" });
++    const help = cmd.getHelp();
++    assertStringIncludes(help, "exclusive");
++  },
++});
++
++test({
++  name: "optionGroup help shows required indicator",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" });
++    const help = cmd.getHelp();
++    assertStringIncludes(help, "required");
++  },
++});
++
++test({
++  name: "optionGroup help omits indicators when flags not set",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .optionGroup("format", {})
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" });
++    const help = cmd.getHelp();
++    assertEquals(help.includes("exclusive"), false);
++    assertEquals(help.includes("required"), false);
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroups returns correct metadata",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true, required: true, description: "Output format selection" })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .optionGroup("logging", { exclusive: false })
++      .option("--verbose", "Verbose", { group: "logging" });
++    const groups = cmd.getOptionGroups();
++    assertEquals(groups.length, 2);
++    const formatGroup = groups.find((g) => g.name === "format");
++    assertEquals(formatGroup?.exclusive, true);
++    assertEquals(formatGroup?.required, true);
++    assertEquals(formatGroup?.description, "Output format selection");
++    assertEquals(formatGroup?.options.length, 2);
++    const loggingGroup = groups.find((g) => g.name === "logging");
++    assertEquals(loggingGroup?.exclusive, false);
++    assertEquals(loggingGroup?.description, undefined);
++    assertEquals(loggingGroup?.options.length, 1);
++  },
++});
++
++test({
++  name: "optionGroup multiple exclusive groups work independently",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .optionGroup("verbosity", { exclusive: true })
++      .option("--quiet", "Quiet mode", { group: "verbosity" })
++      .option("--verbose", "Verbose mode", { group: "verbosity" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json", "--verbose"]);
++    assertEquals(options.json, true);
++    assertEquals(options.verbose, true);
++  },
++});
++
++test({
++  name: "optionGroup violation in one group detected even with valid other group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .optionGroup("verbosity", { exclusive: true })
++      .option("--quiet", "Quiet mode", { group: "verbosity" })
++      .option("--verbose", "Verbose mode", { group: "verbosity" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--yaml", "--verbose"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup with value type in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--format <type:string>", "Custom format", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--format", "csv"]);
++    assertEquals(options.format, "csv");
++  },
++});
++
++test({
++  name: "optionGroup value option conflicts with boolean in same group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--format <type:string>", "Custom format", { group: "format" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--format", "csv"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup interacts correctly with conflicts constraint",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--pretty", "Pretty print", { conflicts: ["compact"] })
++      .option("--compact", "Compact output", { conflicts: ["pretty"] })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--pretty", "--compact"]),
++      Error,
++    );
++  },
++});
++
++test({
++  name: "optionGroup interacts correctly with depends constraint",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--indent <n:number>", "Indent level", { depends: ["json"] })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json", "--indent", "2"]);
++    assertEquals(options.json, true);
++    assertEquals(options.indent, 2);
++  },
++});
++
++test({
++  name: "optionGroup required fails even with allowEmpty",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .allowEmpty()
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON output", { group: "format" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse([]),
++      MissingRequiredOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup global inherited by subcommand",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .globalOption("--json", "JSON output", { group: "format" })
++      .globalOption("--yaml", "YAML output", { group: "format" })
++      .optionGroup("format", { exclusive: true, global: true })
++      .command("sub")
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["sub", "--json", "--yaml"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup error mentions conflicting option names",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    let errorMessage = "";
++    try {
++      await cmd.parse(["--json", "--yaml"]);
++    } catch (e) {
++      errorMessage = (e as Error).message;
++    }
++    assertStringIncludes(errorMessage, "json");
++  },
++});
++
++test({
++  name: "optionGroup negatable option works in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("color", { exclusive: true })
++      .option("--color", "Enable color", { group: "color" })
++      .option("--no-color", "Disable color", { group: "color" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--no-color"]);
++    assertEquals(options.color, false);
++  },
++});
++
++test({
++  name: "optionGroup short flags trigger exclusivity check",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("-j, --json", "JSON output", { group: "format" })
++      .option("-y, --yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["-j", "-y"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup collect option works within exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("input", { exclusive: true })
++      .option("--file <path:string>", "Input file", { group: "input", collect: true })
++      .option("--stdin", "Read from stdin", { group: "input" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--file", "a.txt", "--file", "b.txt"]);
++    assertEquals(options.file, ["a.txt", "b.txt"]);
++  },
++});
++
++test({
++  name: "optionGroup required satisfied by default value",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON output", { group: "format", default: true })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse([]);
++    assertEquals(options.json, true);
++  },
++});
++
++test({
++  name: "optionGroup description appears in help output",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .optionGroup("format", {
++        exclusive: true,
++        description: "Choose output format",
++      })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" });
++    const help = cmd.getHelp();
++    assertStringIncludes(help, "Choose output format");
++  },
++});
++
++test({
++  name: "optionGroup three options all conflict pairwise in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--xml", "XML output", { group: "format" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--xml"]),
++      ExclusiveOptionGroupError,
++    );
++    await assertRejects(
++      async () => await cmd.parse(["--yaml", "--xml"]),
++      ExclusiveOptionGroupError,
++    );
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--yaml", "--xml"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup combined with existing group display method",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .group("Display Group")
++      .option("--verbose", "Verbose mode")
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" });
++    const help = cmd.getHelp();
++    assertStringIncludes(help, "Display Group");
++    assertStringIncludes(help, "format");
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroups returns empty array when no groups defined",
++  fn: () => {
++    const cmd = new Command()
++      .option("--verbose", "Verbose mode")
++      .option("--debug", "Debug mode");
++    const groups = cmd.getOptionGroups();
++    assertEquals(groups.length, 0);
++  },
++});
++
++test({
++  name: "optionGroup exclusive rejects multiple options with actions",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", {
++        group: "format",
++        action: () => {},
++      })
++      .option("--yaml", "YAML output", {
++        group: "format",
++        action: () => {},
++      })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--yaml"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup exclusive with required both flags work together",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json"]);
++    assertEquals(options.json, true);
++    await assertRejects(
++      async () => await cmd.parse([]),
++      MissingRequiredOptionGroupError,
++    );
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--yaml"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup default not cleared when same option provided explicitly",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format", default: true })
++      .option("--yaml", "YAML output", { group: "format" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json"]);
++    assertEquals(options.json, true);
++  },
++});
++
++test({
++  name: "optionGroup with four options only allows one",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("output", { exclusive: true })
++      .option("--json", "JSON", { group: "output" })
++      .option("--yaml", "YAML", { group: "output" })
++      .option("--xml", "XML", { group: "output" })
++      .option("--csv", "CSV", { group: "output" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--csv"]);
++    assertEquals(options.csv, true);
++    assertEquals(options.json, undefined);
++    assertEquals(options.yaml, undefined);
++    assertEquals(options.xml, undefined);
++  },
++});
++
++test({
++  name: "optionGroup with number value option in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("limit", { exclusive: true })
++      .option("--all", "Show all", { group: "limit" })
++      .option("--count <n:number>", "Show count", { group: "limit" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--count", "10"]);
++    assertEquals(options.count, 10);
++    assertEquals(options.all, undefined);
++  },
++});
++
++test({
++  name: "optionGroup explicit option clears other defaults in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("mode", { exclusive: true })
++      .option("--dev", "Dev mode", { group: "mode", default: true })
++      .option("--prod", "Prod mode", { group: "mode" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--prod"]);
++    assertEquals(options.prod, true);
++    assertEquals(options.dev, undefined);
++  },
++});
++
++test({
++  name: "optionGroup required group with multiple required flags",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("auth", { exclusive: true, required: true })
++      .option("--token <t:string>", "Token auth", { group: "auth" })
++      .option("--basic", "Basic auth", { group: "auth" })
++      .option("--oauth", "OAuth", { group: "auth" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse([]),
++      MissingRequiredOptionGroupError,
++    );
++    const { options } = await cmd.parse(["--token", "abc123"]);
++    assertEquals(options.token, "abc123");
++  },
++});
++
++test({
++  name: "optionGroup works with subcommand arguments",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .arguments("<file:string>")
++      .action(() => {});
++    const { options, args } = await cmd.parse(["--json", "input.txt"]);
++    assertEquals(options.json, true);
++    assertEquals(args[0], "input.txt");
++  },
++});
++
++test({
++  name: "optionGroup non-exclusive non-required allows empty",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("logging", { exclusive: false, required: false })
++      .option("--verbose", "Verbose", { group: "logging" })
++      .option("--debug", "Debug", { group: "logging" })
++      .action(() => {});
++    const { options } = await cmd.parse([]);
++    assertEquals(options.verbose, undefined);
++    assertEquals(options.debug, undefined);
++  },
++});
++
++test({
++  name: "optionGroup maintains order in getOptionGroups",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("first", { exclusive: true })
++      .option("--a", "A", { group: "first" })
++      .optionGroup("second", { exclusive: false })
++      .option("--b", "B", { group: "second" })
++      .optionGroup("third", { required: true })
++      .option("--c", "C", { group: "third" });
++    const groups = cmd.getOptionGroups();
++    assertEquals(groups[0].name, "first");
++    assertEquals(groups[1].name, "second");
++    assertEquals(groups[2].name, "third");
++  },
++});
++
++test({
++  name: "optionGroup error message includes group name",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("output-format", { exclusive: true })
++      .option("--json", "JSON", { group: "output-format" })
++      .option("--yaml", "YAML", { group: "output-format" })
++      .action(() => {});
++    let errorMessage = "";
++    try {
++      await cmd.parse(["--json", "--yaml"]);
++    } catch (e) {
++      errorMessage = (e as Error).message;
++    }
++    assertStringIncludes(errorMessage, "output-format");
++  },
++});
++
++test({
++  name: "optionGroup with hidden option in group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--internal", "Internal format", { group: "format", hidden: true })
++      .action(() => {});
++    const { options } = await cmd.parse(["--internal"]);
++    assertEquals(options.internal, true);
++    const help = cmd.getHelp();
++    assertStringIncludes(help, "--json");
++  },
++});
++
++test({
++  name: "optionGroup exclusive group with optional value option",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("output", { exclusive: true })
++      .option("--stdout", "Write to stdout", { group: "output" })
++      .option("--file [path:string]", "Write to file", { group: "output" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--file"]);
++    assertEquals(options.file, true);
++  },
++});
++
++test({
++  name: "optionGroup with variadic option in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("input", { exclusive: true })
++      .option("--stdin", "Read from stdin", { group: "input" })
++      .option("--files <files...:string>", "Input files", { group: "input" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--files", "a.txt", "b.txt", "c.txt"]);
++    assertEquals(options.files, ["a.txt", "b.txt", "c.txt"]);
++  },
++});
++
++test({
++  name: "optionGroup help shows both exclusive and required when both set",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .optionGroup("mode", { exclusive: true, required: true })
++      .option("--dev", "Dev", { group: "mode" })
++      .option("--prod", "Prod", { group: "mode" });
++    const help = cmd.getHelp();
++    assertStringIncludes(help, "exclusive");
++    assertStringIncludes(help, "required");
++  },
++});
++
++test({
++  name: "optionGroup with equalsSign option in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--custom=<format:string>", "Custom format", { group: "format", equalsSign: true })
++      .action(() => {});
++    const { options } = await cmd.parse(["--custom=myformat"]);
++    assertEquals(options.custom, "myformat");
++  },
++});
++
++test({
++  name: "optionGroup deeply nested subcommand inherits global group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .globalOption("--json", "JSON", { group: "format" })
++      .globalOption("--yaml", "YAML", { group: "format" })
++      .optionGroup("format", { exclusive: true, global: true })
++      .command("level1")
++      .command("level2")
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["level1", "level2", "--json", "--yaml"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup with action handler in group option",
++  fn: async () => {
++    let actionCalled = false;
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", {
++        group: "format",
++        action: () => { actionCalled = true; },
++      })
++      .option("--yaml", "YAML", { group: "format" })
++      .action(() => {});
++    await cmd.parse(["--json"]);
++    assertEquals(actionCalled, true);
++  },
++});
++
++test({
++  name: "optionGroup multiple groups each with different settings",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .optionGroup("verbosity", { exclusive: true, required: false })
++      .option("--quiet", "Quiet", { group: "verbosity" })
++      .option("--verbose", "Verbose", { group: "verbosity" })
++      .optionGroup("features", { exclusive: false, required: false })
++      .option("--color", "Color", { group: "features" })
++      .option("--timestamps", "Timestamps", { group: "features" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json", "--verbose", "--color", "--timestamps"]);
++    assertEquals(options.json, true);
++    assertEquals(options.verbose, true);
++    assertEquals(options.color, true);
++    assertEquals(options.timestamps, true);
++  },
++});
++
++test({
++  name: "optionGroup required group with all options having value requirements",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("auth", { exclusive: true, required: true })
++      .option("--api-key <key:string>", "API Key", { group: "auth" })
++      .option("--username <user:string>", "Username", { group: "auth" })
++      .option("--certificate <path:string>", "Certificate path", { group: "auth" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse([]),
++      MissingRequiredOptionGroupError,
++    );
++    const { options } = await cmd.parse(["--api-key", "secret123"]);
++    assertEquals(options.apiKey, "secret123");
++  },
++});
++
++test({
++  name: "optionGroup option with value handler in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("count", { exclusive: true })
++      .option("--all", "All items", { group: "count" })
++      .option("--limit <n:number>", "Limit items", {
++        group: "count",
++        value: (val: number) => val * 2,
++      })
++      .action(() => {});
++    const { options } = await cmd.parse(["--limit", "5"]);
++    assertEquals(options.limit, 10);
++  },
++});
++
++test({
++  name: "optionGroup validates before action is called",
++  fn: async () => {
++    let actionCalled = false;
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .action(() => { actionCalled = true; });
++    await assertRejects(
++      async () => await cmd.parse(["--json", "--yaml"]),
++      ExclusiveOptionGroupError,
++    );
++    assertEquals(actionCalled, false);
++  },
++});
++
++test({
++  name: "optionGroup with prefix in option names",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("output-type", { exclusive: true })
++      .option("--output-json", "JSON output", { group: "output-type" })
++      .option("--output-yaml", "YAML output", { group: "output-type" })
++      .option("--output-xml", "XML output", { group: "output-type" })
++      .action(() => {});
++    const { options } = await cmd.parse(["--output-yaml"]);
++    assertEquals(options.outputYaml, true);
++  },
++});
++
++test({
++  name: "optionGroup with aliases in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("-j, --json, --output-json", "JSON", { group: "format" })
++      .option("-y, --yaml, --output-yaml", "YAML", { group: "format" })
++      .action(() => {});
++    await assertRejects(
++      async () => await cmd.parse(["--output-json", "-y"]),
++      ExclusiveOptionGroupError,
++    );
++  },
++});
++
++test({
++  name: "optionGroup empty group name is valid",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("", { exclusive: true })
++      .option("--json", "JSON", { group: "" })
++      .option("--yaml", "YAML", { group: "" });
++    const groups = cmd.getOptionGroups();
++    assertEquals(groups.length, 1);
++    assertEquals(groups[0].name, "");
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroups includes global groups",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true, global: true })
++      .option("--json", "JSON", { group: "format" });
++    const groups = cmd.getOptionGroups();
++    assertEquals(groups.length, 1);
++    assertEquals(groups[0].global, true);
++  },
++});
++
++test({
++  name: "optionGroup required error lists group name and all options",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true, required: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .option("--xml", "XML", { group: "format" })
++      .action(() => {});
++    let errorMessage = "";
++    try {
++      await cmd.parse([]);
++    } catch (e) {
++      errorMessage = (e as Error).message;
++    }
++    assertStringIncludes(errorMessage, "format");
++    assertStringIncludes(errorMessage, "json");
++    assertStringIncludes(errorMessage, "yaml");
++    assertStringIncludes(errorMessage, "xml");
++  },
++});
++
++test({
++  name: "optionGroup exclusive violation only reports provided options",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .option("--xml", "XML", { group: "format" })
++      .option("--csv", "CSV", { group: "format" })
++      .action(() => {});
++    let errorMessage = "";
++    try {
++      await cmd.parse(["--json", "--yaml"]);
++    } catch (e) {
++      errorMessage = (e as Error).message;
++    }
++    assertStringIncludes(errorMessage, "json");
++    assertStringIncludes(errorMessage, "yaml");
++  },
++});
++
++test({
++  name: "optionGroup with boolean default false in exclusive group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("feature", { exclusive: true })
++      .option("--enable", "Enable feature", { group: "feature" })
++      .option("--disable", "Disable feature", { group: "feature", default: false })
++      .action(() => {});
++    const { options } = await cmd.parse(["--enable"]);
++    assertEquals(options.enable, true);
++    assertEquals(options.disable, undefined);
++  },
++});
++
++test({
++  name: "optionGroup help output groups options together",
++  fn: () => {
++    const cmd = new Command()
++      .name("test")
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--verbose", "Verbose mode");
++    const help = cmd.getHelp();
++    const jsonIdx = help.indexOf("--json");
++    const yamlIdx = help.indexOf("--yaml");
++    const verboseIdx = help.indexOf("--verbose");
++    assertEquals(jsonIdx < yamlIdx, true);
++    assertEquals(verboseIdx < jsonIdx || verboseIdx > yamlIdx, true);
++  },
++});
++
++test({
++  name: "optionGroup with standalone option outside group",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .option("--version", "Show version", { standalone: true })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json"]);
++    assertEquals(options.json, true);
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroup returns specific group",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true, description: "Output format" })
++      .optionGroup("verbosity", { required: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .option("--verbose", "Verbose", { group: "verbosity" });
++    const group = cmd.getOptionGroup("format");
++    assertEquals(group?.name, "format");
++    assertEquals(group?.exclusive, true);
++    assertEquals(group?.description, "Output format");
++    assertEquals(group?.options.length, 2);
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroup returns undefined for non-existent group",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" });
++    const group = cmd.getOptionGroup("nonexistent");
++    assertEquals(group, undefined);
++  },
++});
++
++test({
++  name: "optionGroup hasOptionGroup returns true for existing group",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" });
++    assertEquals(cmd.hasOptionGroup("format"), true);
++    assertEquals(cmd.hasOptionGroup("nonexistent"), false);
++  },
++});
++
++test({
++  name: "optionGroup getOptionsInGroup returns options for group",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .option("--verbose", "Verbose");
++    const options = cmd.getOptionsInGroup("format");
++    assertEquals(options.length, 2);
++  },
++});
++
++test({
++  name: "optionGroup isOptionInExclusiveGroup returns correct value",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("verbosity", { exclusive: false })
++      .option("--json", "JSON", { group: "format" })
++      .option("--verbose", "Verbose", { group: "verbosity" })
++      .option("--debug", "Debug");
++    assertEquals(cmd.isOptionInExclusiveGroup("json"), true);
++    assertEquals(cmd.isOptionInExclusiveGroup("verbose"), false);
++    assertEquals(cmd.isOptionInExclusiveGroup("debug"), false);
++  },
++});
++
++test({
++  name: "optionGroup getExclusiveGroups filters correctly",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("verbosity", { exclusive: false })
++      .optionGroup("output", { exclusive: true, required: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--verbose", "Verbose", { group: "verbosity" })
++      .option("--file", "File", { group: "output" });
++    const exclusiveGroups = cmd.getExclusiveGroups();
++    assertEquals(exclusiveGroups.length, 2);
++    const names = exclusiveGroups.map((g) => g.name);
++    assertEquals(names.includes("format"), true);
++    assertEquals(names.includes("output"), true);
++  },
++});
++
++test({
++  name: "optionGroup getRequiredGroups filters correctly",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("output", { exclusive: true, required: true })
++      .optionGroup("input", { required: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--file", "File", { group: "output" })
++      .option("--stdin", "Stdin", { group: "input" });
++    const requiredGroups = cmd.getRequiredGroups();
++    assertEquals(requiredGroups.length, 2);
++    const names = requiredGroups.map((g) => g.name);
++    assertEquals(names.includes("output"), true);
++    assertEquals(names.includes("input"), true);
++  },
++});
++
++test({
++  name: "optionGroup getGlobalOptionGroups filters correctly",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true, global: true })
++      .optionGroup("output", { exclusive: true })
++      .optionGroup("verbosity", { global: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--file", "File", { group: "output" })
++      .option("--verbose", "Verbose", { group: "verbosity" });
++    const globalGroups = cmd.getGlobalOptionGroups();
++    assertEquals(globalGroups.length, 2);
++    const names = globalGroups.map((g) => g.name);
++    assertEquals(names.includes("format"), true);
++    assertEquals(names.includes("verbosity"), true);
++  },
++});
++
++test({
++  name: "optionGroup validateOptionGroupReferences throws for invalid reference",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "nonexistent" });
++    let errorMessage = "";
++    try {
++      cmd.validateOptionGroupReferences();
++    } catch (e) {
++      errorMessage = (e as Error).message;
++    }
++    assertStringIncludes(errorMessage, "nonexistent");
++    assertStringIncludes(errorMessage, "json");
++  },
++});
++
++test({
++  name: "optionGroup validateOptionGroupReferences passes for valid references",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--verbose", "Verbose");
++    cmd.validateOptionGroupReferences();
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroupSummary returns correct stats",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("output", { exclusive: true, required: true })
++      .optionGroup("verbosity", { global: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .option("--file", "File", { group: "output" })
++      .option("--verbose", "Verbose", { group: "verbosity" })
++      .option("--debug", "Debug");
++    const summary = cmd.getOptionGroupSummary();
++    assertEquals(summary.totalGroups, 3);
++    assertEquals(summary.exclusiveGroups, 2);
++    assertEquals(summary.requiredGroups, 1);
++    assertEquals(summary.globalGroups, 1);
++    assertEquals(summary.optionsWithGroups, 4);
++    assertEquals(summary.optionsWithoutGroups, 1);
++  },
++});
++
++test({
++  name: "optionGroup multiple groups with mixed configurations",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true, description: "Output format" })
++      .optionGroup("input", { required: true, description: "Input source" })
++      .optionGroup("verbosity", { global: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--file <path:string>", "Input file", { group: "input" })
++      .option("--stdin", "Read from stdin", { group: "input" })
++      .option("--verbose", "Verbose mode", { group: "verbosity" })
++      .option("--quiet", "Quiet mode")
++      .action(() => {});
++    const { options } = await cmd.parse(["--json", "--file", "test.txt"]);
++    assertEquals(options.json, true);
++    assertEquals(options.file, "test.txt");
++  },
++});
++
++test({
++  name: "optionGroup interaction with depends constraint",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--pretty", "Pretty print", { depends: ["json"] })
++      .action(() => {});
++    const { options } = await cmd.parse(["--json", "--pretty"]);
++    assertEquals(options.json, true);
++    assertEquals(options.pretty, true);
++  },
++});
++
++test({
++  name: "optionGroup interaction with conflicts constraint",
++  fn: async () => {
++    const cmd = new Command()
++      .throwErrors()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON output", { group: "format" })
++      .option("--yaml", "YAML output", { group: "format" })
++      .option("--compact", "Compact output", { conflicts: ["pretty"] })
++      .option("--pretty", "Pretty output")
++      .action(() => {});
++    const { options } = await cmd.parse(["--json", "--compact"]);
++    assertEquals(options.json, true);
++    assertEquals(options.compact, true);
++  },
++});
++
++test({
++  name: "optionGroup removeOptionGroup removes a group",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("verbosity", { required: true })
++      .option("--json", "JSON", { group: "format" });
++    assertEquals(cmd.hasOptionGroup("format"), true);
++    cmd.removeOptionGroup("format");
++    assertEquals(cmd.hasOptionGroup("format"), false);
++    assertEquals(cmd.hasOptionGroup("verbosity"), true);
++  },
++});
++
++test({
++  name: "optionGroup clearOptionGroups removes all groups",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("verbosity", { required: true })
++      .option("--json", "JSON", { group: "format" });
++    assertEquals(cmd.getOptionGroupCount(), 2);
++    cmd.clearOptionGroups();
++    assertEquals(cmd.getOptionGroupCount(), 0);
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroupNames returns names",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("verbosity", { required: true });
++    const names = cmd.getOptionGroupNames();
++    assertEquals(names.length, 2);
++    assertEquals(names.includes("format"), true);
++    assertEquals(names.includes("verbosity"), true);
++  },
++});
++
++test({
++  name: "optionGroup getOptionGroupCount returns count",
++  fn: () => {
++    const cmd = new Command();
++    assertEquals(cmd.getOptionGroupCount(), 0);
++    cmd.optionGroup("format", { exclusive: true });
++    assertEquals(cmd.getOptionGroupCount(), 1);
++    cmd.optionGroup("verbosity", {});
++    assertEquals(cmd.getOptionGroupCount(), 2);
++  },
++});
++
++test({
++  name: "optionGroup hasExclusiveGroups returns correct value",
++  fn: () => {
++    const cmd1 = new Command().optionGroup("format", { exclusive: true });
++    assertEquals(cmd1.hasExclusiveGroups(), true);
++    const cmd2 = new Command().optionGroup("format", { required: true });
++    assertEquals(cmd2.hasExclusiveGroups(), false);
++    const cmd3 = new Command();
++    assertEquals(cmd3.hasExclusiveGroups(), false);
++  },
++});
++
++test({
++  name: "optionGroup hasRequiredGroups returns correct value",
++  fn: () => {
++    const cmd1 = new Command().optionGroup("format", { required: true });
++    assertEquals(cmd1.hasRequiredGroups(), true);
++    const cmd2 = new Command().optionGroup("format", { exclusive: true });
++    assertEquals(cmd2.hasRequiredGroups(), false);
++  },
++});
++
++test({
++  name: "optionGroup getUngroupedOptions returns options without group",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--verbose", "Verbose")
++      .option("--debug", "Debug");
++    const ungrouped = cmd.getUngroupedOptions();
++    assertEquals(ungrouped.length, 2);
++  },
++});
++
++test({
++  name: "optionGroup getGroupedOptions returns options with group",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" })
++      .option("--verbose", "Verbose");
++    const grouped = cmd.getGroupedOptions();
++    assertEquals(grouped.length, 2);
++  },
++});
++
++test({
++  name: "optionGroup isGroupExclusive returns correct value",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("verbosity", { required: true });
++    assertEquals(cmd.isGroupExclusive("format"), true);
++    assertEquals(cmd.isGroupExclusive("verbosity"), false);
++    assertEquals(cmd.isGroupExclusive("nonexistent"), false);
++  },
++});
++
++test({
++  name: "optionGroup isGroupRequired returns correct value",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("input", { required: true });
++    assertEquals(cmd.isGroupRequired("input"), true);
++    assertEquals(cmd.isGroupRequired("format"), false);
++  },
++});
++
++test({
++  name: "optionGroup isGroupGlobal returns correct value",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { global: true })
++      .optionGroup("input", { required: true });
++    assertEquals(cmd.isGroupGlobal("format"), true);
++    assertEquals(cmd.isGroupGlobal("input"), false);
++  },
++});
++
++test({
++  name: "optionGroup getGroupDescription returns description",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true, description: "Output format" })
++      .optionGroup("input", { required: true });
++    assertEquals(cmd.getGroupDescription("format"), "Output format");
++    assertEquals(cmd.getGroupDescription("input"), undefined);
++  },
++});
++
++test({
++  name: "optionGroup setGroupDescription updates description",
++  fn: () => {
++    const cmd = new Command().optionGroup("format", { exclusive: true });
++    assertEquals(cmd.getGroupDescription("format"), undefined);
++    cmd.setGroupDescription("format", "New description");
++    assertEquals(cmd.getGroupDescription("format"), "New description");
++  },
++});
++
++test({
++  name: "optionGroup getEmptyGroups returns groups without options",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("empty", { required: true })
++      .option("--json", "JSON", { group: "format" });
++    const emptyGroups = cmd.getEmptyGroups();
++    assertEquals(emptyGroups.length, 1);
++    assertEquals(emptyGroups[0].name, "empty");
++  },
++});
++
++test({
++  name: "optionGroup getNonEmptyGroups returns groups with options",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("empty", { required: true })
++      .option("--json", "JSON", { group: "format" });
++    const nonEmpty = cmd.getNonEmptyGroups();
++    assertEquals(nonEmpty.length, 1);
++    assertEquals(nonEmpty[0].name, "format");
++  },
++});
++
++test({
++  name: "optionGroup getGroupOptionCount returns count",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" });
++    assertEquals(cmd.getGroupOptionCount("format"), 2);
++    assertEquals(cmd.getGroupOptionCount("nonexistent"), 0);
++  },
++});
++
++test({
++  name: "optionGroup hasOptionsInGroup returns correct value",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .optionGroup("empty", {})
++      .option("--json", "JSON", { group: "format" });
++    assertEquals(cmd.hasOptionsInGroup("format"), true);
++    assertEquals(cmd.hasOptionsInGroup("empty"), false);
++  },
++});
++
++test({
++  name: "optionGroup getFirstOptionInGroup returns first option",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" });
++    const first = cmd.getFirstOptionInGroup("format");
++    assertEquals(first?.name, "json");
++  },
++});
++
++test({
++  name: "optionGroup getLastOptionInGroup returns last option",
++  fn: () => {
++    const cmd = new Command()
++      .optionGroup("format", { exclusive: true })
++      .option("--json", "JSON", { group: "format" })
++      .option("--yaml", "YAML", { group: "format" });
++    const last = cmd.getLastOptionInGroup("format");
++    assertEquals(last?.name, "yaml");
++  },
++});
++
++test({
++  name: "optionGroup getFirstOptionInGroup returns undefined for empty group",
++  fn: () => {
++    const cmd = new Command().optionGroup("empty", {});
++    const first = cmd.getFirstOptionInGroup("empty");
++    assertEquals(first, undefined);
++  },
++});
++
++test({
++  name: "optionGroup getLastOptionInGroup returns undefined for empty group",
++  fn: () => {
++    const cmd = new Command().optionGroup("empty", {});
++    const last = cmd.getLastOptionInGroup("empty");
++    assertEquals(last, undefined);
++  },
++});
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..0272b3d
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,45 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++
++case "$1" in
++  base)
++    deno test --allow-run=deno --allow-env --allow-read --allow-write=./ --cached-only --parallel \
++      command/test/command/action_test.ts \
++      command/test/command/alias_test.ts \
++      command/test/command/allow_empty_test.ts \
++      command/test/command/argument_test.ts \
++      command/test/command/arguments_test.ts \
++      command/test/command/command_test.ts \
++      command/test/command/completion_test.ts \
++      command/test/command/default_command_test.ts \
++      command/test/command/dotted_options_test.ts \
++      command/test/command/env_var_test.ts \
++      command/test/command/error_handler_test.ts \
++      command/test/command/example_test.ts \
++      command/test/command/generic_types_test.ts \
++      command/test/command/global_command_test.ts \
++      command/test/command/help_command_test.ts \
++      command/test/command/help_test.ts \
++      command/test/command/hidden_command_test.ts \
++      command/test/command/literal_arguments_test.ts \
++      command/test/command/option_test.ts \
++      command/test/command/raw_args_test.ts \
++      command/test/command/standalone_test.ts \
++      command/test/command/stop_early_test.ts \
++      command/test/command/sub_command_test.ts \
++      command/test/command/throw_test.ts \
++      command/test/command/version_test.ts \
++      command/test/option/ \
++      command/test/type/ \
++      flags/test/
++    ;;
++  new)
++    deno test --allow-run=deno --allow-env --allow-read --allow-write=./ --cached-only \
++      command/test/command/option_group_test.ts
++    ;;
++  *)
++    echo "Usage: ./test.sh {base|new}"
++    exit 1
++    ;;
++esac

@@ -1,0 +1,3967 @@
+diff --git a/crates/resvg/tests/painted_frames_a9cf3f.rs b/crates/resvg/tests/painted_frames_a9cf3f.rs
+new file mode 100644
+index 0000000..8fd63b4
+--- /dev/null
++++ b/crates/resvg/tests/painted_frames_a9cf3f.rs
+@@ -0,0 +1,717 @@
++// Copyright 2026 the Resvg Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++fn painted_columns(svg: &str) -> Vec<usize> {
++    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++
++    let mut columns = Vec::new();
++    for x in 0..100u32 {
++        if pixmap.pixel(x, 50).map(|p| p.alpha() > 128) == Some(true) {
++            columns.push(x as usize);
++        }
++    }
++    columns
++}
++
++fn vertical_line(transform: &str, extra: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='{}'><path d='M 10 0 L 10 100' stroke='black' stroke-width='2' fill='none' {}/></g></svg>",
++        transform, extra
++    )
++}
++
++fn painted_width(transform: &str, extra: &str) -> usize {
++    painted_columns(&vertical_line(transform, extra)).len()
++}
++
++fn painted_centre(transform: &str, extra: &str) -> f64 {
++    let columns = painted_columns(&vertical_line(transform, extra));
++    assert!(!columns.is_empty(), "nothing was painted");
++    (columns[0] + columns[columns.len() - 1]) as f64 / 2.0
++}
++
++const EFFECT: &str = "vector-effect='non-scaling-stroke'";
++
++#[test]
++fn painted_non_scaling_stroke_width_is_independent_of_the_transform() {
++    let reference = painted_width("translate(0)", EFFECT) as i64;
++    for transform in ["scale(4,1)", "scale(4)", "scale(8)"] {
++        let painted = painted_width(transform, EFFECT) as i64;
++        assert!(
++            (painted - reference).abs() <= 1,
++            "{} painted {} columns, expected about {}",
++            transform,
++            painted,
++            reference
++        );
++    }
++}
++
++#[test]
++fn painted_non_scaling_stroke_is_narrower_than_a_scaled_stroke() {
++    for transform in ["scale(4,1)", "scale(4)", "scale(8)"] {
++        assert!(
++            painted_width(transform, EFFECT) < painted_width(transform, ""),
++            "{} should paint a narrower outline with the effect",
++            transform
++        );
++    }
++}
++
++#[test]
++fn painted_non_scaling_stroke_stays_centred_on_the_geometry() {
++    let reference = painted_width("translate(0)", EFFECT) as i64;
++    for (transform, expected) in [("scale(4,1)", 40.0), ("scale(4)", 40.0), ("scale(8)", 80.0)] {
++        let centre = painted_centre(transform, EFFECT);
++        assert!(
++            (centre - expected).abs() <= 1.0,
++            "{} painted around {}, expected about {}",
++            transform,
++            centre,
++            expected
++        );
++
++        let painted = painted_width(transform, EFFECT) as i64;
++        assert!(
++            (painted - reference).abs() <= 1,
++            "{} painted a {}-column band, expected the declared {}",
++            transform,
++            painted,
++            reference
++        );
++    }
++}
++
++#[test]
++fn painted_non_scaling_stroke_matches_the_unscaled_stroke_footprint() {
++    let plain = painted_width("translate(0)", "") as i64;
++    let effect = painted_width("scale(4)", EFFECT) as i64;
++    assert!(
++        (effect - plain).abs() <= 1,
++        "the effect should paint the declared width, got {} against {}",
++        effect,
++        plain
++    );
++}
++
++fn dashed_line(transform: &str, extra: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='{}'><path d='M 0 50 L 100 50' stroke='black' stroke-width='4' fill='none' stroke-dasharray='5 5' {}/></g></svg>",
++        transform, extra
++    )
++}
++
++fn painted_run_count(svg: &str) -> usize {
++    let columns = painted_columns(svg);
++    let mut runs = 0;
++    let mut previous: Option<usize> = None;
++    for column in &columns {
++        if previous.map(|p| *column > p + 1) != Some(false) {
++            runs += 1;
++        }
++        previous = Some(*column);
++    }
++    runs
++}
++
++#[test]
++fn painted_dashes_follow_the_declared_length() {
++    let plain = painted_run_count(&dashed_line("translate(0)", ""));
++    let stretched = painted_run_count(&dashed_line("translate(0)", "pathLength='50'"));
++    assert!(plain > 0, "the dashed line should paint something");
++    assert!(
++        stretched < plain,
++        "declaring half the real length doubles each dash, so fewer dashes are painted: {} against {}",
++        stretched,
++        plain
++    );
++}
++
++fn painted_area(transform: &str, extra: &str) -> usize {
++    let svg = format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='{}'><path d='M 20 15 L 30 35' stroke='black' stroke-width='2' fill='none' {}/></g></svg>",
++        transform, extra
++    );
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++
++    let mut painted = 0;
++    for y in 0..100u32 {
++        for x in 0..100u32 {
++            if pixmap.pixel(x, y).map(|p| p.alpha() > 128) == Some(true) {
++                painted += 1;
++            }
++        }
++    }
++    painted
++}
++
++#[test]
++fn painted_non_scaling_stroke_is_unchanged_by_rotation() {
++    let upright = painted_area("scale(2)", EFFECT) as i64;
++    let rotated = painted_area("rotate(20 50 50) scale(2)", EFFECT) as i64;
++    assert!(
++        (rotated - upright).abs() <= upright / 8,
++        "rotation is a rigid motion, so the painted outline should keep its area: {} against {}",
++        rotated,
++        upright
++    );
++
++    let scaled = painted_area("rotate(20 50 50) scale(2)", "") as i64;
++    assert!(
++        rotated * 3 < scaled * 2,
++        "and it must stay far below a stroke that scales with the transform: {} against {}",
++        rotated,
++        scaled
++    );
++}
++
++#[test]
++fn painted_non_scaling_stroke_is_narrower_under_rotation_with_scale() {
++    let transform = "rotate(20 50 50) scale(2)";
++    assert!(
++        painted_area(transform, EFFECT) < painted_area(transform, ""),
++        "the effect should paint less ink than a stroke scaled by 2"
++    );
++}
++
++#[test]
++fn painted_non_scaling_stroke_is_narrower_under_skew_with_scale() {
++    let transform = "skewX(30) scale(2)";
++    assert!(
++        painted_area(transform, EFFECT) < painted_area(transform, ""),
++        "the effect should paint less ink than a skewed and scaled stroke"
++    );
++}
++
++fn painted_centroid(svg: &str) -> (f64, f64, usize) {
++    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++
++    let (mut sum_x, mut sum_y, mut painted) = (0.0, 0.0, 0usize);
++    for y in 0..100u32 {
++        for x in 0..100u32 {
++            if pixmap.pixel(x, y).map(|p| p.alpha() > 128) == Some(true) {
++                sum_x += x as f64;
++                sum_y += y as f64;
++                painted += 1;
++            }
++        }
++    }
++    assert!(painted > 0, "nothing was painted");
++    (sum_x / painted as f64, sum_y / painted as f64, painted)
++}
++
++fn rotated_rect(transform_box: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><rect x='10' y='40' width='40' height='20' fill='green' transform-box='{}' transform-origin='50% 50%' transform='rotate(90)'/></svg>",
++        transform_box
++    )
++}
++
++#[test]
++fn painted_fill_box_rotation_turns_about_the_shape_itself() {
++    let plain = painted_centroid(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><rect x='10' y='40' width='40' height='20' fill='green'/></svg>",
++    );
++    let fill_box = painted_centroid(&rotated_rect("fill-box"));
++
++    assert!(
++        (fill_box.0 - plain.0).abs() <= 1.0 && (fill_box.1 - plain.1).abs() <= 1.0,
++        "rotating about the shape's own centre should leave it in place: {:?} against {:?}",
++        fill_box,
++        plain
++    );
++    assert!(
++        (fill_box.2 as i64 - plain.2 as i64).abs() <= plain.2 as i64 / 8,
++        "rotation preserves area"
++    );
++}
++
++#[test]
++fn painted_view_box_rotation_swings_the_shape_across_the_viewport() {
++    let fill_box = painted_centroid(&rotated_rect("fill-box"));
++    let view_box = painted_centroid(&rotated_rect("view-box"));
++
++    assert!(
++        (fill_box.0 - view_box.0).abs() > 10.0 || (fill_box.1 - view_box.1).abs() > 10.0,
++        "the two reference boxes should land the shape in different places: {:?} against {:?}",
++        fill_box,
++        view_box
++    );
++    assert!(
++        (view_box.2 as i64 - fill_box.2 as i64).abs() <= fill_box.2 as i64 / 8,
++        "both are rigid rotations, so the painted area matches"
++    );
++}
++
++fn nested_viewport_line(extra: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><svg x='0' y='0' width='100' height='100' viewBox='0 0 10 10'><path d='M 4 0 L 4 10' stroke='black' stroke-width='2' fill='none' {}/></svg></svg>",
++        extra
++    )
++}
++
++#[test]
++fn painted_non_scaling_stroke_crosses_a_nested_viewport() {
++    let plain = painted_columns(&nested_viewport_line("")).len();
++    let effect = painted_columns(&nested_viewport_line(EFFECT));
++    let unnested = painted_width("translate(0)", EFFECT);
++
++    assert!(
++        plain >= effect.len() * 4,
++        "without the effect the nested viewport scales the stroke up: {} against {}",
++        plain,
++        effect.len()
++    );
++    assert!(
++        (effect.len() as i64 - unnested as i64).abs() <= 1,
++        "through a nested viewport the effect still paints the declared width: {} against {}",
++        effect.len(),
++        unnested
++    );
++    let centre = (effect[0] + effect[effect.len() - 1]) as f64 / 2.0;
++    assert!(
++        (centre - 40.0).abs() <= 1.0,
++        "and stays on the mapped geometry, got {}",
++        centre
++    );
++}
++
++fn offset_line(extra: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><path d='M 0 50 L 100 50' stroke='black' stroke-width='4' fill='none' stroke-dasharray='6 4' {}/></svg>",
++        extra
++    )
++}
++
++fn first_painted(extra: &str) -> i64 {
++    let columns = painted_columns(&offset_line(extra));
++    *columns.first().expect("nothing was painted") as i64
++}
++
++#[test]
++fn painted_dash_offset_follows_the_declared_length() {
++    let aligned = first_painted("");
++    let shifted = first_painted("stroke-dashoffset='-3'");
++    let scaled = first_painted("stroke-dashoffset='-3' pathLength='50'");
++    assert!(
++        shifted > aligned,
++        "a negative offset should delay the first dash: {} against {}",
++        shifted,
++        aligned
++    );
++    assert!(
++        (scaled - shifted * 2).abs() <= 1,
++        "declaring half the real length should double the delay: {} against {}",
++        scaled,
++        shifted
++    );
++    assert!(
++        painted_run_count(&offset_line("stroke-dashoffset='-3' pathLength='50'"))
++            < painted_run_count(&offset_line("stroke-dashoffset='-3'")),
++        "the same declaration should also lengthen each dash"
++    );
++}
++
++fn gradient_stroked_box(effect: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><linearGradient id='g' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/></linearGradient></defs><g transform='scale(4)'><rect x='2' y='2' width='21' height='21' fill='none' stroke='url(#g)' stroke-width='2' {}/></g></svg>",
++        effect
++    )
++}
++
++fn stroke_pixel(effect: &str, x: u32, y: u32) -> (u8, u8, u8, u8) {
++    let svg = gradient_stroked_box(effect);
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++    let p = pixmap.pixel(x, y).expect("pixel in range").demultiply();
++    (p.red(), p.green(), p.blue(), p.alpha())
++}
++
++#[test]
++fn painted_non_scaling_stroke_keeps_its_gradient_in_place() {
++    let (_, _, _, narrow) = stroke_pixel(EFFECT, 11, 50);
++    let (_, _, _, wide) = stroke_pixel("", 11, 50);
++    assert!(
++        narrow < 128 && wide > 128,
++        "the effect should narrow the painted outline, alpha {} with it and {} without",
++        narrow,
++        wide
++    );
++
++    let (er, _, eb, ea) = stroke_pixel(EFFECT, 8, 50);
++    let (pr, _, pb, pa) = stroke_pixel("", 8, 50);
++    assert!(
++        ea > 128 && pa > 128,
++        "expected the stroke to cover the probe"
++    );
++    assert!(
++        (er as i32 - pr as i32).abs() <= 40 && (eb as i32 - pb as i32).abs() <= 40,
++        "the effect should not move the paint: with effect rgb({},_,{}), without rgb({},_,{})",
++        er,
++        eb,
++        pr,
++        pb
++    );
++    assert!(
++        er > 60 && eb > 60,
++        "the midpoint of the gradient should blend both stops, got rgb({},_,{})",
++        er,
++        eb
++    );
++}
++
++fn gradient_pixmap(effect: &str, transform: &str) -> tiny_skia::Pixmap {
++    let svg = format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><linearGradient id='g' x1='0' y1='0' x2='0' y2='1'><stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/></linearGradient></defs><g transform='{}'><rect x='2' y='2' width='21' height='21' fill='none' stroke='url(#g)' stroke-width='2' {}/></g></svg>",
++        transform, effect
++    );
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++    pixmap
++}
++
++#[test]
++fn painted_non_scaling_stroke_keeps_its_gradient_under_hard_transforms() {
++    for transform in [
++        "scale(4,1.5)",
++        "rotate(20) scale(3)",
++        "skewX(25) scale(3,1.5)",
++    ] {
++        let with = gradient_pixmap(EFFECT, transform);
++        let without = gradient_pixmap("", transform);
++        let covered = |p: &tiny_skia::Pixmap| {
++            (0..100u32)
++                .flat_map(|y| (0..100u32).map(move |x| (x, y)))
++                .filter(|(x, y)| p.pixel(*x, *y).map(|c| c.alpha() > 200) == Some(true))
++                .count()
++        };
++        assert!(
++            covered(&with) < covered(&without),
++            "{} should paint a narrower outline with the effect, {} covered pixels against {}",
++            transform,
++            covered(&with),
++            covered(&without)
++        );
++        let mut compared = 0;
++        for y in 0..100u32 {
++            for x in 0..100u32 {
++                let a = match with.pixel(x, y) {
++                    Some(p) => p,
++                    None => continue,
++                };
++                let b = match without.pixel(x, y) {
++                    Some(p) => p,
++                    None => continue,
++                };
++                if a.alpha() > 200 && b.alpha() > 200 {
++                    let (a, b) = (a.demultiply(), b.demultiply());
++                    assert!(
++                        (a.red() as i32 - b.red() as i32).abs() <= 40
++                            && (a.blue() as i32 - b.blue() as i32).abs() <= 40,
++                        "{} moved the paint at ({},{}): rgb({},_,{}) with the effect, rgb({},_,{}) without",
++                        transform,
++                        x,
++                        y,
++                        a.red(),
++                        a.blue(),
++                        b.red(),
++                        b.blue()
++                    );
++                    compared += 1;
++                }
++            }
++        }
++        assert!(
++            compared > 0,
++            "{} painted no outline that the ordinary stroke also covers",
++            transform
++        );
++    }
++}
++
++fn pattern_pixmap(effect: &str, transform: &str) -> tiny_skia::Pixmap {
++    let svg = format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><pattern id='p' width='8' height='8' patternUnits='userSpaceOnUse'><rect x='0' y='0' width='8' height='4' fill='#ff0000'/><rect x='0' y='4' width='8' height='4' fill='#0000ff'/></pattern></defs><g transform='{}'><rect x='2' y='2' width='21' height='21' fill='none' stroke='url(#p)' stroke-width='2' {}/></g></svg>",
++        transform, effect
++    );
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++    pixmap
++}
++
++#[test]
++fn painted_non_scaling_stroke_keeps_its_pattern_phase() {
++    for transform in ["scale(4)", "scale(4,1.5)", "skewX(25) scale(3,1.5)"] {
++        let with = pattern_pixmap(EFFECT, transform);
++        let without = pattern_pixmap("", transform);
++        let covered = |p: &tiny_skia::Pixmap| {
++            (0..100u32)
++                .flat_map(|y| (0..100u32).map(move |x| (x, y)))
++                .filter(|(x, y)| p.pixel(*x, *y).map(|c| c.alpha() > 200) == Some(true))
++                .count()
++        };
++        assert!(
++            covered(&with) < covered(&without),
++            "{} should paint a narrower outline with the effect",
++            transform
++        );
++
++        let mut compared = 0;
++        for y in 0..100u32 {
++            for x in 0..100u32 {
++                let a = match with.pixel(x, y) {
++                    Some(p) => p,
++                    None => continue,
++                };
++                let b = match without.pixel(x, y) {
++                    Some(p) => p,
++                    None => continue,
++                };
++                if a.alpha() > 200 && b.alpha() > 200 {
++                    let (a, b) = (a.demultiply(), b.demultiply());
++                    assert!(
++                        (a.red() as i32 - b.red() as i32).abs() <= 40
++                            && (a.blue() as i32 - b.blue() as i32).abs() <= 40,
++                        "{} moved the pattern at ({},{}): rgb({},_,{}) with the effect, rgb({},_,{}) without",
++                        transform,
++                        x,
++                        y,
++                        a.red(),
++                        a.blue(),
++                        b.red(),
++                        b.blue()
++                    );
++                    compared += 1;
++                }
++            }
++        }
++        assert!(
++            compared > 0,
++            "{} painted no outline that the ordinary stroke also covers",
++            transform
++        );
++    }
++}
++
++fn painted_width_at(transform: &str, extra: &str, scale: f32) -> usize {
++    let svg = vertical_line(transform, extra);
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
++    let size = (100.0 * scale) as u32;
++    let mut pixmap = tiny_skia::Pixmap::new(size, size).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::from_scale(scale, scale),
++        &mut pixmap.as_mut(),
++    );
++    let row = size / 2;
++    (0..size)
++        .filter(|x| pixmap.pixel(*x, row).map(|p| p.alpha() > 128) == Some(true))
++        .count()
++}
++
++#[test]
++fn painted_non_scaling_stroke_follows_the_output_transform() {
++    let unscaled = painted_width_at("translate(0)", EFFECT, 1.0) as i64;
++
++    for scale in [2.0f32, 4.0] {
++        let effected = painted_width_at("translate(0)", EFFECT, scale) as i64;
++        let plain = painted_width_at("translate(0)", "", scale) as i64;
++        assert!(
++            (effected - unscaled * scale as i64).abs() <= 1,
++            "the output transform should scale the outline: {} columns at {}x, {} unscaled",
++            effected,
++            scale,
++            unscaled
++        );
++        assert!(
++            (effected - plain).abs() <= 1,
++            "with no transform in the document the effect should match a plain stroke, {} against {}",
++            effected,
++            plain
++        );
++    }
++
++    let document_scaled = painted_width_at("scale(4,1)", EFFECT, 4.0) as i64;
++    let plain_document_scaled = painted_width_at("scale(4,1)", "", 4.0) as i64;
++    assert!(
++        (document_scaled - unscaled * 4).abs() <= 1,
++        "a transform inside the document must not widen the outline, got {}",
++        document_scaled
++    );
++    assert!(
++        plain_document_scaled > document_scaled * 2,
++        "a plain stroke should still widen with both transforms, {} against {}",
++        plain_document_scaled,
++        document_scaled
++    );
++}
++
++fn painted_dash_runs(extra: &str, transform: &str) -> Vec<usize> {
++    let svg = format!(
++        "<svg viewBox='0 0 200 200' width='200' height='200' xmlns='http://www.w3.org/2000/svg'><g transform='{}'><path d='M 20 0 L 20 200' fill='none' stroke='black' stroke-width='2' stroke-dasharray='10 10' {}/></g></svg>",
++        transform, extra
++    );
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(200, 200).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++    let column = (0..200u32)
++        .max_by_key(|x| {
++            (0..200u32)
++                .filter(|y| pixmap.pixel(*x, *y).map(|p| p.alpha() > 128) == Some(true))
++                .count()
++        })
++        .expect("a painted column");
++    let mut runs = Vec::new();
++    let mut run = 0;
++    for y in 0..200u32 {
++        if pixmap.pixel(column, y).map(|p| p.alpha() > 128) == Some(true) {
++            run += 1;
++        } else if run > 0 {
++            runs.push(run);
++            run = 0;
++        }
++    }
++    if run > 0 {
++        runs.push(run);
++    }
++    runs
++}
++
++#[test]
++fn painted_dashes_follow_the_stroke_space_under_an_anisotropic_transform() {
++    let near = |runs: &[usize], want: usize, what: &str| {
++        assert!(!runs.is_empty(), "{} painted nothing", what);
++        for run in runs.iter().take(2) {
++            assert!(
++                (*run as i64 - want as i64).abs() <= 2,
++                "{} expected dashes near {}, got {:?}",
++                what,
++                want,
++                runs
++            );
++        }
++    };
++
++    near(&painted_dash_runs("", "scale(1,3)"), 30, "a plain dash");
++    near(
++        &painted_dash_runs(EFFECT, "scale(1,3)"),
++        10,
++        "a non-scaling dash",
++    );
++    near(
++        &painted_dash_runs("pathLength='100'", "scale(1,3)"),
++        60,
++        "a declared length",
++    );
++    near(
++        &painted_dash_runs(&format!("pathLength='100' {}", EFFECT), "scale(1,3)"),
++        60,
++        "a declared length in the outer stroke space",
++    );
++}
++
++fn radial_pixmap(effect: &str, transform: &str) -> tiny_skia::Pixmap {
++    let svg = format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><radialGradient id='g' cx='0.5' cy='0.5' r='0.5'><stop offset='0' stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/></radialGradient></defs><g transform='{}'><rect x='2' y='2' width='21' height='21' fill='none' stroke='url(#g)' stroke-width='2' {}/></g></svg>",
++        transform, effect
++    );
++    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
++    let mut pixmap = tiny_skia::Pixmap::new(100, 100).unwrap();
++    resvg::render(
++        &tree,
++        tiny_skia::Transform::identity(),
++        &mut pixmap.as_mut(),
++    );
++    pixmap
++}
++
++#[test]
++fn painted_non_scaling_stroke_keeps_its_radial_gradient_in_place() {
++    for transform in ["scale(4)", "scale(4,1.5)", "skewX(25) scale(3,1.5)"] {
++        let with = radial_pixmap(EFFECT, transform);
++        let without = radial_pixmap("", transform);
++        let covered = |p: &tiny_skia::Pixmap| {
++            (0..100u32)
++                .flat_map(|y| (0..100u32).map(move |x| (x, y)))
++                .filter(|(x, y)| p.pixel(*x, *y).map(|c| c.alpha() > 200) == Some(true))
++                .count()
++        };
++        assert!(
++            covered(&with) < covered(&without),
++            "{} should paint a narrower outline with the effect",
++            transform
++        );
++
++        let mut compared = 0;
++        for y in 0..100u32 {
++            for x in 0..100u32 {
++                let a = match with.pixel(x, y) {
++                    Some(p) => p,
++                    None => continue,
++                };
++                let b = match without.pixel(x, y) {
++                    Some(p) => p,
++                    None => continue,
++                };
++                if a.alpha() > 200 && b.alpha() > 200 {
++                    let (a, b) = (a.demultiply(), b.demultiply());
++                    assert!(
++                        (a.red() as i32 - b.red() as i32).abs() <= 40
++                            && (a.blue() as i32 - b.blue() as i32).abs() <= 40,
++                        "{} moved the radial paint at ({},{}): rgb({},_,{}) with the effect, rgb({},_,{}) without",
++                        transform,
++                        x,
++                        y,
++                        a.red(),
++                        a.blue(),
++                        b.red(),
++                        b.blue()
++                    );
++                    compared += 1;
++                }
++            }
++        }
++        assert!(
++            compared > 0,
++            "{} painted no outline that the ordinary stroke also covers",
++            transform
++        );
++    }
++}
+diff --git a/crates/usvg/tests/reference_frames_a9cf3f.rs b/crates/usvg/tests/reference_frames_a9cf3f.rs
+new file mode 100644
+index 0000000..dc4728c
+--- /dev/null
++++ b/crates/usvg/tests/reference_frames_a9cf3f.rs
+@@ -0,0 +1,3070 @@
++// Copyright 2026 the Resvg Authors
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++use usvg::*;
++
++fn parse(svg: &str) -> Tree {
++    Tree::from_str(svg, &Options::default()).unwrap()
++}
++
++fn wrap(body: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'>{}</svg>",
++        body
++    )
++}
++
++fn tree(body: &str) -> Tree {
++    parse(&wrap(body))
++}
++
++fn find_path<'a>(group: &'a Group) -> Option<&'a Path> {
++    for child in group.children() {
++        match child {
++            Node::Path(path) => return Some(path),
++            Node::Group(inner) => {
++                if let Some(path) = find_path(inner) {
++                    return Some(path);
++                }
++            }
++            _ => {}
++        }
++    }
++    None
++}
++
++fn path_of(tree: &Tree) -> &Path {
++    find_path(tree.root()).expect("expected a path")
++}
++
++fn first_group<'a>(group: &'a Group) -> Option<&'a Group> {
++    group.children().iter().find_map(|child| match child {
++        Node::Group(inner) => Some(&**inner),
++        _ => None,
++    })
++}
++
++fn stroked_rect(extra: &str) -> String {
++    format!(
++        "<rect x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2' {}/>",
++        extra
++    )
++}
++
++fn assert_rect(actual: tiny_skia_path::Rect, x: f32, y: f32, w: f32, h: f32) {
++    let expected = [x, y, w, h];
++    let got = [actual.x(), actual.y(), actual.width(), actual.height()];
++    for i in 0..4 {
++        assert!(
++            (got[i] - expected[i]).abs() < 0.01,
++            "expected {:?}, got {:?}",
++            expected,
++            got
++        );
++    }
++}
++
++fn assert_transform(actual: Transform, sx: f32, kx: f32, ky: f32, sy: f32, tx: f32, ty: f32) {
++    let expected = [sx, kx, ky, sy, tx, ty];
++    let got = [
++        actual.sx, actual.kx, actual.ky, actual.sy, actual.tx, actual.ty,
++    ];
++    for i in 0..6 {
++        assert!(
++            (got[i] - expected[i]).abs() < 0.01,
++            "expected {:?}, got {:?}",
++            expected,
++            got
++        );
++    }
++}
++
++#[test]
++fn effect_defaults_to_none() {
++    let tree = tree(&stroked_rect(""));
++    assert_eq!(path_of(&tree).vector_effect(), VectorEffect::None);
++}
++
++#[test]
++fn effect_none_keyword_is_none() {
++    let tree = tree(&stroked_rect("vector-effect='none'"));
++    assert_eq!(path_of(&tree).vector_effect(), VectorEffect::None);
++}
++
++#[test]
++fn effect_non_scaling_stroke_is_resolved() {
++    let tree = tree(&stroked_rect("vector-effect='non-scaling-stroke'"));
++    assert_eq!(
++        path_of(&tree).vector_effect(),
++        VectorEffect::NonScalingStroke
++    );
++}
++
++#[test]
++fn effect_unknown_keyword_is_none() {
++    let tree = tree(&stroked_rect("vector-effect='fixed-position'"));
++    assert_eq!(path_of(&tree).vector_effect(), VectorEffect::None);
++}
++
++#[test]
++fn effect_empty_value_is_none() {
++    let tree = tree(&stroked_rect("vector-effect=''"));
++    assert_eq!(path_of(&tree).vector_effect(), VectorEffect::None);
++}
++
++#[test]
++fn scaled_stroke_widens_with_the_transform_by_default() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)'>{}</g>",
++        stroked_rect("")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        0.0,
++        0.0,
++        60.0,
++        60.0,
++    );
++}
++
++#[test]
++fn non_scaling_stroke_keeps_its_width_under_uniform_scale() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        9.0,
++        9.0,
++        42.0,
++        42.0,
++    );
++}
++
++#[test]
++fn non_scaling_stroke_local_bounds_are_mapped_back() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(path_of(&tree).stroke_bounding_box(), 0.9, 0.9, 4.2, 4.2);
++}
++
++#[test]
++fn non_scaling_stroke_is_uniform_under_anisotropic_scale() {
++    let tree = tree(&format!(
++        "<g transform='scale(4,1)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        3.0,
++        0.0,
++        18.0,
++        6.0,
++    );
++}
++
++#[test]
++fn scaled_stroke_is_anisotropic_without_the_effect() {
++    let tree = tree(&format!(
++        "<g transform='scale(4,1)'>{}</g>",
++        stroked_rect("")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        0.0,
++        0.0,
++        24.0,
++        6.0,
++    );
++}
++
++#[test]
++fn non_scaling_stroke_local_bounds_under_anisotropic_scale() {
++    let tree = tree(&format!(
++        "<g transform='scale(4,1)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(path_of(&tree).stroke_bounding_box(), 0.75, 0.0, 4.5, 6.0);
++}
++
++#[test]
++fn non_scaling_stroke_survives_rotation_with_scale() {
++    let tree = tree(&format!(
++        "<g transform='rotate(30) scale(4,1)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        -0.402,
++        1.5,
++        18.588,
++        14.196,
++    );
++}
++
++#[test]
++fn non_scaling_stroke_survives_skew() {
++    let tree = tree(&format!(
++        "<g transform='skewX(45) scale(2)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        1.5858,
++        1.0,
++        20.8284,
++        10.0,
++    );
++}
++
++#[test]
++fn non_scaling_stroke_under_translation_matches_plain_stroke() {
++    let plain = tree(&format!(
++        "<g transform='translate(7,3)'>{}</g>",
++        stroked_rect("")
++    ));
++    let effect = tree(&format!(
++        "<g transform='translate(7,3)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    let a = plain.root().abs_stroke_bounding_box();
++    let b = effect.root().abs_stroke_bounding_box();
++    assert_rect(b, a.x(), a.y(), a.width(), a.height());
++}
++
++#[test]
++fn non_scaling_stroke_without_transform_matches_plain_stroke() {
++    let tree = tree(&stroked_rect("vector-effect='non-scaling-stroke'"));
++    assert_rect(path_of(&tree).abs_stroke_bounding_box(), 0.0, 0.0, 6.0, 6.0);
++}
++
++#[test]
++fn non_scaling_stroke_accumulates_nested_transforms() {
++    let tree = tree(&format!(
++        "<g transform='scale(5)'><g transform='scale(2)'>{}</g></g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        9.0,
++        9.0,
++        42.0,
++        42.0,
++    );
++}
++
++#[test]
++fn non_scaling_stroke_leaves_fill_bounds_alone() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(path_of(&tree).abs_bounding_box(), 10.0, 10.0, 40.0, 40.0);
++}
++
++#[test]
++fn non_scaling_stroke_leaves_local_fill_bounds_alone() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(path_of(&tree).bounding_box(), 1.0, 1.0, 4.0, 4.0);
++}
++
++#[test]
++fn effect_without_a_stroke_leaves_bounds_at_the_fill() {
++    let tree = tree(
++        "<g transform='scale(10)'><rect x='1' y='1' width='4' height='4' fill='green' vector-effect='non-scaling-stroke'/></g>",
++    );
++    let path = path_of(&tree);
++    assert_rect(path.stroke_bounding_box(), 1.0, 1.0, 4.0, 4.0);
++    assert_rect(path.abs_stroke_bounding_box(), 10.0, 10.0, 40.0, 40.0);
++}
++
++#[test]
++fn effect_is_not_inherited_from_a_group() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)' vector-effect='non-scaling-stroke'>{}</g>",
++        stroked_rect("")
++    ));
++    let path = path_of(&tree);
++    assert_eq!(path.vector_effect(), VectorEffect::None);
++    assert_rect(path.abs_stroke_bounding_box(), 0.0, 0.0, 60.0, 60.0);
++}
++
++#[test]
++fn effect_is_not_inherited_through_nested_groups() {
++    let tree = tree(&format!(
++        "<g vector-effect='non-scaling-stroke'><g transform='scale(10)'>{}</g></g>",
++        stroked_rect("")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        0.0,
++        0.0,
++        60.0,
++        60.0,
++    );
++}
++
++#[test]
++fn effect_on_the_element_wins_over_an_ancestor_none() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)' vector-effect='none'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        9.0,
++        9.0,
++        42.0,
++        42.0,
++    );
++}
++
++#[test]
++fn transform_box_defaults_to_the_viewport() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-origin='50% 50%' transform='rotate(90)'/>",
++    );
++    assert_rect(path_of(&tree).abs_bounding_box(), 80.0, 10.0, 10.0, 20.0);
++}
++
++#[test]
++fn fill_box_measures_from_the_object_bounding_box() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='fill-box' transform-origin='50% 50%' transform='rotate(90)'/>",
++    );
++    assert_rect(path_of(&tree).abs_bounding_box(), 15.0, 5.0, 10.0, 20.0);
++}
++
++#[test]
++fn fill_box_rebuilds_the_group_transform() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='fill-box' transform-origin='50% 50%' transform='rotate(90)'/>",
++    );
++    assert_transform(
++        path_of(&tree).abs_transform(),
++        0.0,
++        -1.0,
++        1.0,
++        0.0,
++        35.0,
++        -5.0,
++    );
++}
++
++#[test]
++fn content_box_behaves_like_fill_box() {
++    let fill = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='fill-box' transform-origin='50% 50%' transform='rotate(90)'/>",
++    );
++    let content = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='content-box' transform-origin='50% 50%' transform='rotate(90)'/>",
++    );
++    let expected = path_of(&fill).abs_bounding_box();
++    assert_rect(
++        path_of(&content).abs_bounding_box(),
++        expected.x(),
++        expected.y(),
++        expected.width(),
++        expected.height(),
++    );
++}
++
++#[test]
++fn stroke_box_includes_the_stroke() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='none' stroke='black' stroke-width='4' transform-box='stroke-box' transform-origin='0% 0%' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&tree).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -8.0,
++        -8.0,
++    );
++}
++
++#[test]
++fn border_box_behaves_like_stroke_box() {
++    let stroke = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='none' stroke='black' stroke-width='4' transform-box='stroke-box' transform-origin='0% 0%' transform='scale(2)'/>",
++    );
++    let border = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='none' stroke='black' stroke-width='4' transform-box='border-box' transform-origin='0% 0%' transform='scale(2)'/>",
++    );
++    let expected = path_of(&stroke).abs_transform();
++    assert_transform(
++        path_of(&border).abs_transform(),
++        expected.sx,
++        expected.kx,
++        expected.ky,
++        expected.sy,
++        expected.tx,
++        expected.ty,
++    );
++}
++
++#[test]
++fn fill_box_and_stroke_box_differ_when_stroked() {
++    let fill = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='none' stroke='black' stroke-width='4' transform-box='fill-box' transform-origin='0% 0%' transform='scale(2)'/>",
++    );
++    let stroke = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='none' stroke='black' stroke-width='4' transform-box='stroke-box' transform-origin='0% 0%' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&fill).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -10.0,
++        -10.0,
++    );
++    assert_transform(
++        path_of(&stroke).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -8.0,
++        -8.0,
++    );
++}
++
++#[test]
++fn absolute_origin_offsets_start_at_the_reference_box_corner() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='fill-box' transform-origin='0 0' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&tree).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -10.0,
++        -10.0,
++    );
++}
++
++#[test]
++fn fill_box_of_a_group_spans_all_children() {
++    let tree = tree(
++        "<g transform-box='fill-box' transform-origin='0% 0%' transform='scale(2)'><rect x='10' y='10' width='10' height='10' fill='green'/><rect x='30' y='30' width='10' height='10' fill='blue'/></g>",
++    );
++    let group = first_group(tree.root()).expect("group");
++    assert_transform(group.transform(), 2.0, 0.0, 0.0, 2.0, -10.0, -10.0);
++}
++
++#[test]
++fn fill_box_keeps_descendant_absolute_transforms_consistent() {
++    let tree = tree(
++        "<g transform-box='fill-box' transform-origin='100% 100%' transform='scale(2)'><g transform='translate(5,5)'><rect x='0' y='0' width='10' height='10' fill='green'/></g></g>",
++    );
++    let path = path_of(&tree);
++    assert_transform(path.abs_transform(), 2.0, 0.0, 0.0, 2.0, -5.0, -5.0);
++}
++
++#[test]
++fn fill_box_keeps_descendant_absolute_bounds_consistent() {
++    let tree = tree(
++        "<g transform-box='fill-box' transform-origin='100% 100%' transform='scale(2)'><g transform='translate(5,5)'><rect x='0' y='0' width='10' height='10' fill='green'/></g></g>",
++    );
++    assert_rect(path_of(&tree).abs_bounding_box(), -5.0, -5.0, 20.0, 20.0);
++}
++
++#[test]
++fn stroke_box_uses_the_non_scaling_extent() {
++    let tree = tree(
++        "<g transform='scale(2)'><rect x='10' y='10' width='20' height='10' fill='none' stroke='black' stroke-width='4' vector-effect='non-scaling-stroke' transform-box='stroke-box' transform-origin='0% 0%' transform='translate(1,1)'/></g>",
++    );
++    let path = path_of(&tree);
++    assert_eq!(path.vector_effect(), VectorEffect::NonScalingStroke);
++    assert_rect(path.stroke_bounding_box(), 9.0, 9.0, 22.0, 12.0);
++}
++
++#[test]
++fn writer_emits_the_effect() {
++    let tree = tree(&stroked_rect("vector-effect='non-scaling-stroke'"));
++    let out = tree.to_string(&WriteOptions::default());
++    assert!(
++        out.contains("vector-effect=\"non-scaling-stroke\""),
++        "missing attribute in {}",
++        out
++    );
++}
++
++#[test]
++fn writer_omits_the_effect_when_unset() {
++    let tree = tree(&stroked_rect(""));
++    let out = tree.to_string(&WriteOptions::default());
++    assert!(
++        !out.contains("vector-effect"),
++        "unexpected attribute in {}",
++        out
++    );
++}
++
++#[test]
++fn writer_output_round_trips_the_effect() {
++    let tree = tree(&format!(
++        "<g transform='scale(10)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    let out = tree.to_string(&WriteOptions::default());
++    let again = parse(&out);
++    assert_eq!(
++        path_of(&again).vector_effect(),
++        VectorEffect::NonScalingStroke
++    );
++    assert_rect(
++        path_of(&again).abs_stroke_bounding_box(),
++        9.0,
++        9.0,
++        42.0,
++        42.0,
++    );
++}
++
++fn dashed_square(extra: &str) -> String {
++    format!(
++        "<path d='M 100 100 L 900 100 L 900 900 L 100 900 Z' fill='none' stroke='black' stroke-width='10' stroke-dasharray='100 100' {}/>",
++        extra
++    )
++}
++
++fn big(body: &str) -> Tree {
++    parse(&format!(
++        "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'>{}</svg>",
++        body
++    ))
++}
++
++fn dash_of(tree: &Tree) -> Vec<f32> {
++    path_of(tree)
++        .stroke()
++        .expect("stroke")
++        .dasharray()
++        .expect("dasharray")
++        .to_vec()
++}
++
++fn assert_dash(actual: Vec<f32>, expected: &[f32]) {
++    assert_eq!(actual.len(), expected.len(), "got {:?}", actual);
++    for (a, b) in actual.iter().zip(expected) {
++        assert!(
++            (a - b).abs() < 0.05,
++            "expected {:?}, got {:?}",
++            expected,
++            actual
++        );
++    }
++}
++
++#[test]
++fn dashes_are_untouched_without_a_declared_length() {
++    assert_dash(dash_of(&big(&dashed_square(""))), &[100.0, 100.0]);
++}
++
++#[test]
++fn declared_length_rescales_the_dash_pattern() {
++    assert_dash(
++        dash_of(&big(&dashed_square("pathLength='1000'"))),
++        &[320.0, 320.0],
++    );
++}
++
++#[test]
++fn declared_length_rescales_the_dash_offset() {
++    let tree = big(&dashed_square("stroke-dashoffset='50' pathLength='1000'"));
++    let offset = path_of(&tree).stroke().expect("stroke").dashoffset();
++    assert!((offset - 160.0).abs() < 0.05, "got {}", offset);
++}
++
++#[test]
++fn declared_length_matching_the_real_length_changes_nothing() {
++    assert_dash(
++        dash_of(&big(&dashed_square("pathLength='3200'"))),
++        &[100.0, 100.0],
++    );
++}
++
++#[test]
++fn zero_declared_length_is_ignored() {
++    assert_dash(
++        dash_of(&big(&dashed_square("pathLength='0'"))),
++        &[100.0, 100.0],
++    );
++}
++
++#[test]
++fn negative_declared_length_is_ignored() {
++    assert_dash(
++        dash_of(&big(&dashed_square("pathLength='-500'"))),
++        &[100.0, 100.0],
++    );
++}
++
++#[test]
++fn declared_length_is_measured_in_user_space_by_default() {
++    let tree = big(&format!(
++        "<g transform='scale(2)'>{}</g>",
++        dashed_square("pathLength='1000'")
++    ));
++    assert_dash(dash_of(&tree), &[320.0, 320.0]);
++}
++
++#[test]
++fn declared_length_follows_the_stroke_into_the_viewport() {
++    let tree = big(&format!(
++        "<g transform='scale(2)'>{}</g>",
++        dashed_square("pathLength='1000' vector-effect='non-scaling-stroke'")
++    ));
++    assert_dash(dash_of(&tree), &[640.0, 640.0]);
++}
++
++#[test]
++fn declared_length_applies_to_basic_shapes() {
++    let tree = big(
++        "<rect x='0' y='0' width='100' height='100' fill='none' stroke='black' stroke-dasharray='10' pathLength='100'/>",
++    );
++    assert_dash(dash_of(&tree), &[40.0, 40.0]);
++}
++
++#[test]
++fn declared_length_without_dashes_changes_nothing() {
++    let tree = big(
++        "<path d='M 100 100 L 900 100' fill='none' stroke='black' stroke-width='10' pathLength='100'/>",
++    );
++    let stroke = path_of(&tree).stroke().expect("stroke");
++    assert!(stroke.dasharray().is_none());
++    assert!((stroke.dashoffset() - 0.0).abs() < 0.001);
++}
++
++fn marker_doc(reference: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='10' markerHeight='10' {}><rect x='0' y='0' width='10' height='10' fill='green'/></marker></defs><path d='M 20 20 L 80 20' stroke='black' marker-start='url(#m)'/></svg>",
++        reference
++    )
++}
++
++fn marker_bbox(svg: &str) -> tiny_skia_path::Rect {
++    let tree = parse(svg);
++    fn scan(group: &Group, out: &mut Vec<tiny_skia_path::Rect>) {
++        for child in group.children() {
++            match child {
++                Node::Path(path) => {
++                    if path
++                        .fill()
++                        .map(|f| matches!(f.paint(), Paint::Color(c) if c.green == 128))
++                        == Some(true)
++                    {
++                        out.push(path.abs_bounding_box());
++                    }
++                }
++                Node::Group(inner) => scan(inner, out),
++                _ => {}
++            }
++        }
++    }
++    let mut found = Vec::new();
++    scan(tree.root(), &mut found);
++    *found.first().expect("marker content")
++}
++
++#[test]
++fn marker_reference_defaults_to_the_origin() {
++    assert_rect(marker_bbox(&marker_doc("")), 20.0, 20.0, 10.0, 10.0);
++}
++
++#[test]
++fn marker_reference_accepts_numbers() {
++    assert_rect(
++        marker_bbox(&marker_doc("refX='5' refY='5'")),
++        15.0,
++        15.0,
++        10.0,
++        10.0,
++    );
++}
++
++#[test]
++fn marker_reference_keyword_left_top_is_the_origin() {
++    assert_rect(
++        marker_bbox(&marker_doc("refX='left' refY='top'")),
++        20.0,
++        20.0,
++        10.0,
++        10.0,
++    );
++}
++
++#[test]
++fn marker_reference_keyword_center_halves_the_viewport() {
++    assert_rect(
++        marker_bbox(&marker_doc("refX='center' refY='center'")),
++        15.0,
++        15.0,
++        10.0,
++        10.0,
++    );
++}
++
++#[test]
++fn marker_reference_keyword_right_bottom_spans_the_viewport() {
++    assert_rect(
++        marker_bbox(&marker_doc("refX='right' refY='bottom'")),
++        10.0,
++        10.0,
++        10.0,
++        10.0,
++    );
++}
++
++#[test]
++fn marker_reference_keywords_follow_the_view_box() {
++    let svg = "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='10' markerHeight='10' viewBox='0 0 20 20' refX='right' refY='bottom'><rect x='0' y='0' width='20' height='20' fill='green'/></marker></defs><path d='M 20 20 L 80 20' stroke='black' marker-start='url(#m)'/></svg>";
++    assert_rect(marker_bbox(svg), 10.0, 10.0, 10.0, 10.0);
++}
++
++fn text_options() -> Options<'static> {
++    let mut opt = Options::default();
++    opt.fontdb_mut()
++        .load_fonts_dir(env!("CARGO_MANIFEST_DIR").to_string() + "/../resvg/tests/fonts");
++    opt.font_family = "Noto Sans".to_string();
++    opt
++}
++
++fn start_offset_of(svg: &str) -> f32 {
++    let tree = Tree::from_str(svg, &text_options()).unwrap();
++
++    fn scan(group: &Group) -> Option<f32> {
++        for child in group.children() {
++            match child {
++                Node::Text(text) => {
++                    for chunk in text.chunks() {
++                        if let TextFlow::Path(path) = chunk.text_flow() {
++                            return Some(path.start_offset());
++                        }
++                    }
++                }
++                Node::Group(inner) => {
++                    if let Some(v) = scan(inner) {
++                        return Some(v);
++                    }
++                }
++                _ => {}
++            }
++        }
++        None
++    }
++
++    scan(tree.root()).expect("expected a text path")
++}
++
++fn text_on_path(path_extra: &str, offset: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><defs><path id='p' d='M 0 100 L 800 100' {}/></defs><text font-size='16'><textPath href='#p' startOffset='{}'>abc</textPath></text></svg>",
++        path_extra, offset
++    )
++}
++
++#[test]
++fn text_path_offset_ignores_a_missing_declared_length() {
++    let offset = start_offset_of(&text_on_path("", "10"));
++    assert!((offset - 10.0).abs() < 0.01, "got {}", offset);
++}
++
++#[test]
++fn text_path_offset_follows_the_declared_length() {
++    let offset = start_offset_of(&text_on_path("pathLength='100'", "10"));
++    assert!((offset - 80.0).abs() < 0.01, "got {}", offset);
++}
++
++#[test]
++fn text_path_percentage_offset_ignores_the_declared_length() {
++    let plain = start_offset_of(&text_on_path("", "25%"));
++    let declared = start_offset_of(&text_on_path("pathLength='100'", "25%"));
++    assert!((plain - declared).abs() < 0.01, "{} vs {}", plain, declared);
++}
++
++#[test]
++fn transform_box_is_not_inherited() {
++    let tree = tree(
++        "<g transform-box='fill-box'><rect x='10' y='10' width='20' height='10' fill='green' transform-origin='50% 50%' transform='rotate(90)'/></g>",
++    );
++    assert_rect(path_of(&tree).abs_bounding_box(), 80.0, 10.0, 10.0, 20.0);
++}
++
++#[test]
++fn declared_length_is_not_inherited() {
++    let tree = big(&format!("<g pathLength='1000'>{}</g>", dashed_square("")));
++    assert_dash(dash_of(&tree), &[100.0, 100.0]);
++}
++
++#[test]
++fn marker_reference_is_not_inherited() {
++    let svg = "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><g refX='right' refY='bottom'><marker id='m' markerWidth='10' markerHeight='10'><rect x='0' y='0' width='10' height='10' fill='green'/></marker></g></defs><path d='M 20 20 L 80 20' stroke='black' marker-start='url(#m)'/></svg>";
++    assert_rect(marker_bbox(svg), 20.0, 20.0, 10.0, 10.0);
++}
++
++#[test]
++fn text_path_offset_is_unchanged_when_the_declared_length_is_real() {
++    let offset = start_offset_of(&text_on_path("pathLength='800'", "10"));
++    assert!((offset - 10.0).abs() < 0.01, "got {}", offset);
++}
++
++#[test]
++fn nested_viewport_scaling_counts_toward_the_stroke_space() {
++    let nested = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><svg x='0' y='0' width='100' height='100' viewBox='0 0 10 10'><rect x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/></svg></svg>",
++    );
++    assert_rect(
++        path_of(&nested).abs_stroke_bounding_box(),
++        9.0,
++        9.0,
++        42.0,
++        42.0,
++    );
++}
++
++#[test]
++fn nested_viewport_matches_an_equivalent_group_transform() {
++    let nested = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><svg x='0' y='0' width='100' height='100' viewBox='0 0 10 10'><rect x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/></svg></svg>",
++    );
++    let grouped = tree(&format!(
++        "<g transform='scale(10)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    let expected = path_of(&grouped).abs_stroke_bounding_box();
++    assert_rect(
++        path_of(&nested).abs_stroke_bounding_box(),
++        expected.x(),
++        expected.y(),
++        expected.width(),
++        expected.height(),
++    );
++}
++
++#[test]
++fn nested_viewport_scaling_counts_toward_the_declared_length() {
++    let tree = parse(
++        "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><svg x='0' y='0' width='1000' height='1000' viewBox='0 0 500 500'><path d='M 100 100 L 900 100 L 900 900 L 100 900 Z' fill='none' stroke='black' stroke-dasharray='100 100' pathLength='1000' vector-effect='non-scaling-stroke'/></svg></svg>",
++    );
++    assert_dash(dash_of(&tree), &[640.0, 640.0]);
++}
++
++#[test]
++fn text_path_offset_ignores_a_zero_declared_length() {
++    let offset = start_offset_of(&text_on_path("pathLength='0'", "10"));
++    assert!((offset - 10.0).abs() < 0.01, "got {}", offset);
++}
++
++#[test]
++fn text_path_offset_ignores_a_negative_declared_length() {
++    let offset = start_offset_of(&text_on_path("pathLength='-500'", "10"));
++    assert!((offset - 10.0).abs() < 0.01, "got {}", offset);
++}
++
++fn transform_box_of(body: &str) -> TransformBox {
++    let tree = tree(body);
++    first_group(tree.root()).expect("group").transform_box()
++}
++
++#[test]
++fn transform_box_defaults_to_view_box() {
++    assert_eq!(
++        transform_box_of("<g transform='scale(2)'><rect width='10' height='10' fill='green'/></g>"),
++        TransformBox::ViewBox
++    );
++}
++
++#[test]
++fn transform_box_resolves_each_keyword() {
++    assert_eq!(
++        transform_box_of(
++            "<g transform-box='fill-box' transform='scale(2)'><rect width='10' height='10' fill='green'/></g>"
++        ),
++        TransformBox::FillBox
++    );
++    assert_eq!(
++        transform_box_of(
++            "<g transform-box='stroke-box' transform='scale(2)'><rect width='10' height='10' fill='green'/></g>"
++        ),
++        TransformBox::StrokeBox
++    );
++    assert_eq!(
++        transform_box_of(
++            "<g transform-box='view-box' transform='scale(2)'><rect width='10' height='10' fill='green'/></g>"
++        ),
++        TransformBox::ViewBox
++    );
++}
++
++#[test]
++fn transform_box_aliases_resolve_to_their_targets() {
++    assert_eq!(
++        transform_box_of(
++            "<g transform-box='content-box' transform='scale(2)'><rect width='10' height='10' fill='green'/></g>"
++        ),
++        TransformBox::FillBox
++    );
++    assert_eq!(
++        transform_box_of(
++            "<g transform-box='border-box' transform='scale(2)'><rect width='10' height='10' fill='green'/></g>"
++        ),
++        TransformBox::StrokeBox
++    );
++}
++
++#[test]
++fn transform_box_falls_back_to_view_box_for_an_invalid_keyword() {
++    assert_eq!(
++        transform_box_of(
++            "<g transform-box='padding-box' transform='scale(2)'><rect width='10' height='10' fill='green'/></g>"
++        ),
++        TransformBox::ViewBox
++    );
++}
++
++#[test]
++fn marker_reference_keywords_use_the_view_box_origin() {
++    let doc = |reference: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='10' markerHeight='10' viewBox='10 20 20 20' {}><rect x='10' y='20' width='20' height='20' fill='green'/></marker></defs><path d='M 20 20 L 80 20' stroke='black' marker-start='url(#m)'/></svg>",
++            reference
++        )
++    };
++    assert_rect(
++        marker_bbox(&doc("refX='left' refY='top'")),
++        20.0,
++        20.0,
++        10.0,
++        10.0,
++    );
++    assert_rect(
++        marker_bbox(&doc("refX='right' refY='bottom'")),
++        10.0,
++        10.0,
++        10.0,
++        10.0,
++    );
++}
++
++#[test]
++fn declared_length_measures_curved_geometry() {
++    let tree = parse(
++        "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><circle cx='500' cy='500' r='100' fill='none' stroke='black' stroke-dasharray='10 10' pathLength='100'/></svg>",
++    );
++    let dash = dash_of(&tree);
++    assert_eq!(dash.len(), 2);
++    assert!(
++        (dash[0] - 62.84).abs() < 0.05,
++        "expected about 62.84 (a full circle is 2*pi*100 = 628.3), got {:?}",
++        dash
++    );
++}
++
++#[test]
++fn declared_length_on_a_cubic_matches_its_real_length() {
++    let straight = big(
++        "<path d='M 0 0 L 800 0' fill='none' stroke='black' stroke-dasharray='100 100' pathLength='800'/>",
++    );
++    assert_dash(dash_of(&straight), &[100.0, 100.0]);
++
++    let curved = big(
++        "<path d='M 0 0 C 0 400 800 400 800 0' fill='none' stroke='black' stroke-dasharray='100 100' pathLength='1000'/>",
++    );
++    let dash = dash_of(&curved);
++    assert!(
++        (dash[0] - 111.57).abs() < 0.1,
++        "a bowed cubic measures about 1115.7, not its 800 chord nor its 1600 control polygon, got {:?}",
++        dash
++    );
++}
++
++#[test]
++fn writer_omits_an_explicit_none_and_round_trips_it() {
++    let tree = tree(&stroked_rect("vector-effect='none'"));
++    let out = tree.to_string(&WriteOptions::default());
++    assert!(
++        !out.contains("vector-effect"),
++        "unexpected attribute in {}",
++        out
++    );
++
++    let again = parse(&out);
++    assert_eq!(path_of(&again).vector_effect(), VectorEffect::None);
++}
++
++#[test]
++fn declared_length_remeasures_a_curve_under_anisotropic_scale() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><g transform='scale(4,1)'><circle cx='200' cy='200' r='100' fill='none' stroke='black' stroke-dasharray='10 10' pathLength='100' {}/></g></svg>",
++            extra
++        )
++    };
++
++    let local = dash_of(&parse(&doc("")));
++    assert!(
++        (local[0] - 62.84).abs() < 0.05,
++        "in user space the circle measures 628.3, got {:?}",
++        local
++    );
++
++    let viewport = dash_of(&parse(&doc("vector-effect='non-scaling-stroke'")));
++    assert!(
++        (viewport[0] - 171.59).abs() < 0.2,
++        "in the viewport the circle is an ellipse measuring about 1715.7, which is not any single multiple of 628.3, got {:?}",
++        viewport
++    );
++}
++
++#[test]
++fn declared_length_remeasures_a_curve_under_skew() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><g transform='skewX(45)'><circle cx='200' cy='200' r='100' fill='none' stroke='black' stroke-dasharray='10 10' pathLength='100' {}/></g></svg>",
++            extra
++        )
++    };
++
++    let local = dash_of(&parse(&doc("")));
++    let skewed = dash_of(&parse(&doc("vector-effect='non-scaling-stroke'")));
++    assert!(
++        skewed[0] > local[0] * 1.05,
++        "a skewed circle is longer than the original, got {:?} against {:?}",
++        skewed,
++        local
++    );
++}
++
++#[test]
++fn writer_output_round_trips_a_declared_length() {
++    let tree = big(&dashed_square("pathLength='1000'"));
++    let before = dash_of(&tree);
++    assert_dash(before.clone(), &[320.0, 320.0]);
++
++    let again = parse(&tree.to_string(&WriteOptions::default()));
++    assert_dash(dash_of(&again), &before);
++}
++
++#[test]
++fn writer_output_round_trips_a_reference_box() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='fill-box' transform-origin='50% 50%' transform='rotate(90)'/>",
++    );
++    let before = path_of(&tree).abs_bounding_box();
++    assert_rect(before, 15.0, 5.0, 10.0, 20.0);
++
++    let again = parse(&tree.to_string(&WriteOptions::default()));
++    assert_rect(
++        path_of(&again).abs_bounding_box(),
++        before.x(),
++        before.y(),
++        before.width(),
++        before.height(),
++    );
++}
++
++#[test]
++fn marker_reference_axes_resolve_independently() {
++    assert_rect(
++        marker_bbox(&marker_doc("refX='center' refY='3'")),
++        15.0,
++        17.0,
++        10.0,
++        10.0,
++    );
++    assert_rect(
++        marker_bbox(&marker_doc("refX='3' refY='bottom'")),
++        17.0,
++        10.0,
++        10.0,
++        10.0,
++    );
++}
++
++#[test]
++fn writer_does_not_re_emit_resolved_declarations() {
++    let lengths = big(&dashed_square("pathLength='1000'")).to_string(&WriteOptions::default());
++    assert!(
++        !lengths.contains("pathLength"),
++        "a resolved declared length must not be written back: {}",
++        lengths
++    );
++
++    let boxes = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='fill-box' transform-origin='50% 50%' transform='rotate(90)'/>",
++    )
++    .to_string(&WriteOptions::default());
++    assert!(
++        !boxes.contains("transform-box"),
++        "a resolved reference box must not be written back: {}",
++        boxes
++    );
++}
++
++#[test]
++fn dash_offset_follows_the_stroke_into_the_viewport() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><g transform='scale(2)'><path d='M 100 100 L 900 100 L 900 900 L 100 900 Z' fill='none' stroke='black' stroke-dasharray='100 100' stroke-dashoffset='50' pathLength='1000' {}/></g></svg>",
++            extra
++        )
++    };
++
++    let local = parse(&doc(""));
++    let local_stroke = path_of(&local).stroke().expect("stroke");
++    assert_dash(dash_of(&local), &[320.0, 320.0]);
++    assert!(
++        (local_stroke.dashoffset() - 160.0).abs() < 0.05,
++        "got {}",
++        local_stroke.dashoffset()
++    );
++
++    let viewport = parse(&doc("vector-effect='non-scaling-stroke'"));
++    let viewport_stroke = path_of(&viewport).stroke().expect("stroke");
++    assert_dash(dash_of(&viewport), &[640.0, 640.0]);
++    assert!(
++        (viewport_stroke.dashoffset() - 320.0).abs() < 0.05,
++        "the offset must use the same viewport factor as the pattern, got {}",
++        viewport_stroke.dashoffset()
++    );
++}
++
++#[test]
++fn writer_omits_an_unrecognised_effect() {
++    let tree = tree(&stroked_rect("vector-effect='fixed-position'"));
++    let out = tree.to_string(&WriteOptions::default());
++    assert!(
++        !out.contains("vector-effect"),
++        "unexpected attribute in {}",
++        out
++    );
++    assert_eq!(path_of(&parse(&out)).vector_effect(), VectorEffect::None);
++}
++
++#[test]
++fn marker_reference_falls_back_per_axis_for_an_invalid_keyword() {
++    assert_rect(
++        marker_bbox(&marker_doc("refX='bogus' refY='center'")),
++        20.0,
++        15.0,
++        10.0,
++        10.0,
++    );
++    assert_rect(
++        marker_bbox(&marker_doc("refX='center' refY=''")),
++        15.0,
++        20.0,
++        10.0,
++        10.0,
++    );
++    assert_rect(
++        marker_bbox(&marker_doc("refX='' refY=''")),
++        20.0,
++        20.0,
++        10.0,
++        10.0,
++    );
++}
++
++#[test]
++fn stroke_box_without_a_stroke_matches_the_fill_box() {
++    let doc = |transform_box: &str| {
++        format!(
++            "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='{}' transform-origin='0% 0%' transform='scale(2)'/>",
++            transform_box
++        )
++    };
++    let fill = path_of(&tree(&doc("fill-box"))).abs_transform();
++    assert_transform(
++        path_of(&tree(&doc("stroke-box"))).abs_transform(),
++        fill.sx,
++        fill.kx,
++        fill.ky,
++        fill.sy,
++        fill.tx,
++        fill.ty,
++    );
++    assert_transform(fill, 2.0, 0.0, 0.0, 2.0, -10.0, -10.0);
++}
++
++#[test]
++fn nested_viewport_translation_and_origin_count_toward_the_stroke_space() {
++    let tree = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><svg x='20' y='10' width='80' height='80' viewBox='5 5 8 8'><rect x='6' y='6' width='4' height='4' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/></svg></svg>",
++    );
++    let path = path_of(&tree);
++    assert_transform(path.abs_transform(), 10.0, 0.0, 0.0, 10.0, -30.0, -40.0);
++    assert_rect(path.abs_stroke_bounding_box(), 29.0, 19.0, 42.0, 42.0);
++}
++
++#[test]
++fn non_scaling_stroke_counts_the_elements_own_transform() {
++    let own = tree(&stroked_rect(
++        "transform='scale(4,1)' vector-effect='non-scaling-stroke'",
++    ));
++    assert_rect(path_of(&own).abs_stroke_bounding_box(), 3.0, 0.0, 18.0, 6.0);
++    assert_rect(path_of(&own).stroke_bounding_box(), 0.75, 0.0, 4.5, 6.0);
++}
++
++#[test]
++fn an_own_transform_matches_the_same_transform_on_an_ancestor() {
++    let own = tree(&stroked_rect(
++        "transform='scale(4,1)' vector-effect='non-scaling-stroke'",
++    ));
++    let ancestor = tree(&format!(
++        "<g transform='scale(4,1)'>{}</g>",
++        stroked_rect("vector-effect='non-scaling-stroke'")
++    ));
++    let expected = path_of(&ancestor).abs_stroke_bounding_box();
++    assert_rect(
++        path_of(&own).abs_stroke_bounding_box(),
++        expected.x(),
++        expected.y(),
++        expected.width(),
++        expected.height(),
++    );
++}
++
++#[test]
++fn non_scaling_stroke_combines_own_and_ancestor_transforms() {
++    let tree = tree(&format!(
++        "<g transform='scale(2)'>{}</g>",
++        stroked_rect("transform='scale(2,0.5)' vector-effect='non-scaling-stroke'")
++    ));
++    assert_rect(
++        path_of(&tree).abs_stroke_bounding_box(),
++        3.0,
++        0.0,
++        18.0,
++        6.0,
++    );
++}
++
++#[test]
++fn marker_reference_centre_uses_the_view_box_origin() {
++    let svg = "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='10' markerHeight='10' viewBox='10 20 20 20' refX='center' refY='center'><rect x='10' y='20' width='20' height='20' fill='green'/></marker></defs><path d='M 20 20 L 80 20' stroke='black' marker-start='url(#m)'/></svg>";
++    assert_rect(marker_bbox(svg), 15.0, 15.0, 10.0, 10.0);
++}
++
++#[test]
++fn nonzero_absolute_origin_offsets_add_to_the_box_corner() {
++    let fill = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='none' transform-box='fill-box' transform-origin='3 4' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&fill).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -13.0,
++        -14.0,
++    );
++
++    let stroke = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='none' stroke='black' stroke-width='4' transform-box='stroke-box' transform-origin='3 4' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&stroke).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -11.0,
++        -12.0,
++    );
++}
++
++#[test]
++fn malformed_declared_lengths_are_ignored() {
++    for value in ["abc", "", "nan"] {
++        let tree = big(&dashed_square(&format!("pathLength='{}'", value)));
++        assert_dash(dash_of(&tree), &[100.0, 100.0]);
++    }
++}
++
++#[test]
++fn a_declared_length_in_exponent_form_still_counts() {
++    let tree = big(&dashed_square("pathLength='1e3'"));
++    assert_dash(dash_of(&tree), &[320.0, 320.0]);
++}
++
++#[test]
++fn fill_box_handles_geometry_with_no_height() {
++    let tree = tree(
++        "<path d='M 10 10 L 30 10' fill='none' stroke='black' stroke-width='2' transform-box='fill-box' transform-origin='50% 50%' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&tree).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -20.0,
++        -10.0,
++    );
++}
++
++#[test]
++fn a_flat_reference_box_still_differs_from_the_viewport() {
++    let flat = tree(
++        "<path d='M 10 10 L 30 10' fill='none' stroke='black' stroke-width='2' transform-box='fill-box' transform-origin='50% 50%' transform='scale(2)'/>",
++    );
++    let viewport = tree(
++        "<path d='M 10 10 L 30 10' fill='none' stroke='black' stroke-width='2' transform-origin='50% 50%' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&viewport).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -50.0,
++        -50.0,
++    );
++    let flat_transform = path_of(&flat).abs_transform();
++    assert!(
++        (flat_transform.tx + 20.0).abs() < 0.01 && flat_transform.tx.is_finite(),
++        "a zero-height box must still resolve finitely, got {:?}",
++        flat_transform
++    );
++}
++
++#[test]
++fn an_ignored_declared_length_round_trips_unchanged() {
++    let tree = big(&dashed_square("pathLength='abc'"));
++    let before = dash_of(&tree);
++    assert_dash(before.clone(), &[100.0, 100.0]);
++
++    let out = tree.to_string(&WriteOptions::default());
++    assert!(
++        !out.contains("pathLength"),
++        "unexpected attribute in {}",
++        out
++    );
++    assert_dash(dash_of(&parse(&out)), &before);
++}
++
++#[test]
++fn an_ignored_reference_box_round_trips_unchanged() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='padding-box' transform-origin='50% 50%' transform='rotate(90)'/>",
++    );
++    let before = path_of(&tree).abs_bounding_box();
++    assert_rect(before, 80.0, 10.0, 10.0, 20.0);
++
++    let out = tree.to_string(&WriteOptions::default());
++    assert!(
++        !out.contains("transform-box"),
++        "unexpected attribute in {}",
++        out
++    );
++    assert_rect(
++        path_of(&parse(&out)).abs_bounding_box(),
++        before.x(),
++        before.y(),
++        before.width(),
++        before.height(),
++    );
++}
++
++#[test]
++fn marker_reference_keywords_precede_the_aspect_ratio_fit() {
++    let doc = |ratio: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='20' markerHeight='10' viewBox='0 0 40 10' preserveAspectRatio='{}' refX='right' refY='bottom'><rect x='0' y='0' width='40' height='10' fill='green'/></marker></defs><path d='M 30 30 L 90 30' stroke='black' marker-start='url(#m)'/></svg>",
++            ratio
++        )
++    };
++
++    assert_rect(marker_bbox(&doc("none")), 10.0, 20.0, 20.0, 10.0);
++    assert_rect(marker_bbox(&doc("xMidYMid meet")), 10.0, 25.0, 20.0, 5.0);
++    assert_rect(marker_bbox(&doc("xMinYMin meet")), 10.0, 25.0, 20.0, 5.0);
++}
++
++#[test]
++fn stroke_box_includes_the_line_caps() {
++    let doc = |cap: &str| {
++        format!(
++            "<path d='M 10 10 L 30 10' fill='none' stroke='black' stroke-width='4' stroke-linecap='{}' transform-box='stroke-box' transform-origin='0% 0%' transform='scale(2)'/>",
++            cap
++        )
++    };
++
++    assert_transform(
++        path_of(&tree(&doc("butt"))).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -10.0,
++        -8.0,
++    );
++    for cap in ["square", "round"] {
++        assert_transform(
++            path_of(&tree(&doc(cap))).abs_transform(),
++            2.0,
++            0.0,
++            0.0,
++            2.0,
++            -8.0,
++            -8.0,
++        );
++    }
++}
++
++#[test]
++fn stroke_box_includes_a_sharp_miter_join() {
++    let tree = tree(
++        "<path d='M 10 30 L 20 10 L 30 30' fill='none' stroke='black' stroke-width='4' stroke-linejoin='miter' stroke-miterlimit='10' transform-box='stroke-box' transform-origin='0% 0%' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&tree).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -8.211,
++        -5.528,
++    );
++}
++
++#[test]
++fn declared_length_sums_subpaths_without_the_gaps() {
++    let tree = big(
++        "<path d='M 0 0 L 300 0 M 0 100 L 400 100' fill='none' stroke='black' stroke-dasharray='10 10' pathLength='100'/>",
++    );
++    assert_dash(dash_of(&tree), &[70.0, 70.0]);
++}
++
++#[test]
++fn text_path_offset_counts_the_referenced_paths_own_transform() {
++    let offset = start_offset_of(&text_on_path("pathLength='100' transform='scale(2)'", "10"));
++    assert!(
++        (offset - 160.0).abs() < 0.05,
++        "the reference path measures 1600 once its own transform applies, got {}",
++        offset
++    );
++}
++
++#[test]
++fn text_path_offset_ignores_a_stroking_effect_on_the_reference_path() {
++    let plain = start_offset_of(&text_on_path("pathLength='100'", "10"));
++    let effect = start_offset_of(&text_on_path(
++        "pathLength='100' vector-effect='non-scaling-stroke'",
++        "10",
++    ));
++    assert!(
++        (effect - plain).abs() < 0.05,
++        "a stroking effect must not change a layout offset, got {} against {}",
++        effect,
++        plain
++    );
++}
++
++#[test]
++fn text_path_percentage_offset_follows_the_transformed_length() {
++    let plain = start_offset_of(&text_on_path("", "25%"));
++    let scaled = start_offset_of(&text_on_path("transform='scale(2)'", "25%"));
++    assert!((plain - 200.0).abs() < 0.05, "got {}", plain);
++    assert!(
++        (scaled - 400.0).abs() < 0.05,
++        "a quarter of the transformed 1600 length, got {}",
++        scaled
++    );
++}
++
++#[test]
++fn mixed_origin_units_resolve_per_axis() {
++    let tree = tree(
++        "<rect x='10' y='10' width='20' height='10' fill='green' transform-box='fill-box' transform-origin='3 50%' transform='scale(2)'/>",
++    );
++    assert_transform(
++        path_of(&tree).abs_transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -13.0,
++        -15.0,
++    );
++}
++
++#[test]
++fn the_effect_can_arrive_through_css() {
++    let expected = |body: &str| {
++        let tree = tree(&format!("<g transform='scale(10)'>{}</g>", body));
++        let path = path_of(&tree);
++        assert_eq!(path.vector_effect(), VectorEffect::NonScalingStroke);
++        assert_rect(path.abs_stroke_bounding_box(), 9.0, 9.0, 42.0, 42.0);
++    };
++
++    expected(&stroked_rect("vector-effect='non-scaling-stroke'"));
++    expected(&stroked_rect("style='vector-effect:non-scaling-stroke'"));
++
++    let styled = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><style>rect{vector-effect:non-scaling-stroke}</style><g transform='scale(10)'><rect x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2'/></g></svg>",
++    );
++    assert_eq!(
++        path_of(&styled).vector_effect(),
++        VectorEffect::NonScalingStroke
++    );
++    assert_rect(
++        path_of(&styled).abs_stroke_bounding_box(),
++        9.0,
++        9.0,
++        42.0,
++        42.0,
++    );
++}
++
++#[test]
++fn a_reference_box_can_arrive_through_css() {
++    let rect = |extra: &str| {
++        format!(
++            "<rect x='10' y='10' width='20' height='10' fill='green' {} transform-origin='50% 50%' transform='rotate(90)'/>",
++            extra
++        )
++    };
++
++    assert_rect(
++        path_of(&tree(&rect("transform-box='fill-box'"))).abs_bounding_box(),
++        15.0,
++        5.0,
++        10.0,
++        20.0,
++    );
++    assert_rect(
++        path_of(&tree(&rect("style='transform-box:fill-box'"))).abs_bounding_box(),
++        15.0,
++        5.0,
++        10.0,
++        20.0,
++    );
++
++    let styled = parse(&format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><style>rect{{transform-box:fill-box}}</style>{}</svg>",
++        rect("")
++    ));
++    assert_rect(path_of(&styled).abs_bounding_box(), 15.0, 5.0, 10.0, 20.0);
++}
++
++#[test]
++fn a_negative_dash_offset_keeps_its_sign_in_both_spaces() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><g transform='scale(2)'><path d='M 100 100 L 900 100 L 900 900 L 100 900 Z' fill='none' stroke='black' stroke-dasharray='100 100' stroke-dashoffset='-50' pathLength='1000' {}/></g></svg>",
++            extra
++        )
++    };
++
++    let local = parse(&doc(""));
++    assert_dash(dash_of(&local), &[320.0, 320.0]);
++    let local_offset = path_of(&local).stroke().expect("stroke").dashoffset();
++    assert!((local_offset + 160.0).abs() < 0.05, "got {}", local_offset);
++
++    let viewport = parse(&doc("vector-effect='non-scaling-stroke'"));
++    assert_dash(dash_of(&viewport), &[640.0, 640.0]);
++    let viewport_offset = path_of(&viewport).stroke().expect("stroke").dashoffset();
++    assert!(
++        (viewport_offset + 320.0).abs() < 0.05,
++        "the sign must survive the viewport factor, got {}",
++        viewport_offset
++    );
++}
++
++fn effect_with_sources(sheet: &str, attrs: &str) -> VectorEffect {
++    let style = if sheet.is_empty() {
++        String::new()
++    } else {
++        format!("<style>{}</style>", sheet)
++    };
++    let tree = parse(&format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'>{}<g transform='scale(10)'><rect x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2' {}/></g></svg>",
++        style, attrs
++    ));
++    path_of(&tree).vector_effect()
++}
++
++#[test]
++fn a_stylesheet_outranks_the_effect_attribute() {
++    assert_eq!(
++        effect_with_sources(
++            "rect{vector-effect:none}",
++            "vector-effect='non-scaling-stroke'"
++        ),
++        VectorEffect::None
++    );
++    assert_eq!(
++        effect_with_sources(
++            "rect{vector-effect:non-scaling-stroke}",
++            "vector-effect='none'"
++        ),
++        VectorEffect::NonScalingStroke
++    );
++}
++
++#[test]
++fn an_inline_style_outranks_the_effect_stylesheet_and_attribute() {
++    assert_eq!(
++        effect_with_sources(
++            "rect{vector-effect:none}",
++            "style='vector-effect:non-scaling-stroke'"
++        ),
++        VectorEffect::NonScalingStroke
++    );
++    assert_eq!(
++        effect_with_sources(
++            "rect{vector-effect:non-scaling-stroke}",
++            "style='vector-effect:none'"
++        ),
++        VectorEffect::None
++    );
++    assert_eq!(
++        effect_with_sources(
++            "",
++            "vector-effect='non-scaling-stroke' style='vector-effect:none'"
++        ),
++        VectorEffect::None
++    );
++}
++
++#[test]
++fn the_cascade_settles_a_disputed_reference_box() {
++    let boxed = |sheet: &str, attrs: &str| {
++        let tree = parse(&format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><style>{}</style><rect x='10' y='10' width='20' height='10' fill='green' {} transform-origin='50% 50%' transform='rotate(90)'/></svg>",
++            sheet, attrs
++        ));
++        path_of(&tree).abs_bounding_box()
++    };
++
++    assert_rect(
++        boxed("rect{transform-box:view-box}", "transform-box='fill-box'"),
++        80.0,
++        10.0,
++        10.0,
++        20.0,
++    );
++    assert_rect(
++        boxed("rect{transform-box:fill-box}", "transform-box='view-box'"),
++        15.0,
++        5.0,
++        10.0,
++        20.0,
++    );
++    assert_rect(
++        boxed(
++            "rect{transform-box:fill-box}",
++            "style='transform-box:view-box'",
++        ),
++        80.0,
++        10.0,
++        10.0,
++        20.0,
++    );
++    assert_rect(
++        boxed(
++            "rect{transform-box:view-box}",
++            "style='transform-box:fill-box'",
++        ),
++        15.0,
++        5.0,
++        10.0,
++        20.0,
++    );
++}
++
++#[test]
++fn an_ignored_declared_length_leaves_the_dash_offset_alone() {
++    let offset_of = |tree: &Tree| tree_stroke_offset(tree);
++
++    let plain = big(&dashed_square("stroke-dashoffset='50'"));
++    assert_dash(dash_of(&plain), &[100.0, 100.0]);
++    assert!((offset_of(&plain) - 50.0).abs() < 0.05);
++
++    for value in ["0", "-5", "abc"] {
++        let tree = big(&dashed_square(&format!(
++            "stroke-dashoffset='50' pathLength='{}'",
++            value
++        )));
++        assert_dash(dash_of(&tree), &[100.0, 100.0]);
++        let offset = offset_of(&tree);
++        assert!(
++            (offset - 50.0).abs() < 0.05,
++            "pathLength='{}' must leave the offset at 50, got {}",
++            value,
++            offset
++        );
++    }
++
++    let valid = big(&dashed_square("stroke-dashoffset='50' pathLength='1000'"));
++    assert!((offset_of(&valid) - 160.0).abs() < 0.05);
++}
++
++fn tree_stroke_offset(tree: &Tree) -> f32 {
++    path_of(tree).stroke().expect("stroke").dashoffset()
++}
++
++#[test]
++fn an_invalid_effect_falls_back_through_every_source() {
++    assert_eq!(
++        effect_with_sources("", "vector-effect='bogus'"),
++        VectorEffect::None
++    );
++    assert_eq!(
++        effect_with_sources("", "style='vector-effect:bogus'"),
++        VectorEffect::None
++    );
++    assert_eq!(
++        effect_with_sources("rect{vector-effect:bogus}", ""),
++        VectorEffect::None
++    );
++}
++
++#[test]
++fn an_invalid_reference_box_falls_back_through_every_source() {
++    let boxed = |sheet: &str, attrs: &str| {
++        let style = if sheet.is_empty() {
++            String::new()
++        } else {
++            format!("<style>{}</style>", sheet)
++        };
++        let tree = parse(&format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'>{}<rect x='10' y='10' width='20' height='10' fill='green' {} transform-origin='50% 50%' transform='rotate(90)'/></svg>",
++            style, attrs
++        ));
++        path_of(&tree).abs_bounding_box()
++    };
++
++    for (sheet, attrs) in [
++        ("", "transform-box='bogus'"),
++        ("", "style='transform-box:bogus'"),
++        ("rect{transform-box:bogus}", ""),
++    ] {
++        assert_rect(boxed(sheet, attrs), 80.0, 10.0, 10.0, 20.0);
++    }
++}
++
++#[test]
++fn a_stylesheet_on_an_ancestor_is_not_inherited() {
++    let effect = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><style>g{vector-effect:non-scaling-stroke}</style><g transform='scale(10)'><rect x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2'/></g></svg>",
++    );
++    assert_eq!(path_of(&effect).vector_effect(), VectorEffect::None);
++    assert_rect(
++        path_of(&effect).abs_stroke_bounding_box(),
++        0.0,
++        0.0,
++        60.0,
++        60.0,
++    );
++
++    let boxed = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><style>g{transform-box:fill-box}</style><g><rect x='10' y='10' width='20' height='10' fill='green' transform-origin='50% 50%' transform='rotate(90)'/></g></svg>",
++    );
++    assert_rect(path_of(&boxed).abs_bounding_box(), 80.0, 10.0, 10.0, 20.0);
++}
++
++#[test]
++fn an_important_declaration_wins_over_an_inline_style() {
++    assert_eq!(
++        effect_with_sources(
++            "rect{vector-effect:non-scaling-stroke !important}",
++            "style='vector-effect:none'"
++        ),
++        VectorEffect::NonScalingStroke
++    );
++    assert_eq!(
++        effect_with_sources(
++            "rect{vector-effect:non-scaling-stroke !important}",
++            "vector-effect='none'"
++        ),
++        VectorEffect::NonScalingStroke
++    );
++}
++
++#[test]
++fn selector_specificity_settles_the_effect_regardless_of_order() {
++    assert_eq!(
++        effect_with_sources(
++            "rect{vector-effect:none} #r{vector-effect:non-scaling-stroke}",
++            "id='r'"
++        ),
++        VectorEffect::NonScalingStroke
++    );
++    assert_eq!(
++        effect_with_sources(
++            "#r{vector-effect:none} rect{vector-effect:non-scaling-stroke}",
++            "id='r'"
++        ),
++        VectorEffect::None
++    );
++}
++
++fn group_box(sheet: &str, attrs: &str) -> (TransformBox, Transform) {
++    let tree = parse(&format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><style>{}</style><g id='g1' {} transform-origin='50% 50%' transform='rotate(90)'><rect x='10' y='10' width='20' height='10' fill='green'/></g></svg>",
++        sheet, attrs
++    ));
++    let group = first_group(tree.root()).expect("group");
++    (group.transform_box(), group.transform())
++}
++
++#[test]
++fn an_important_declaration_wins_for_the_reference_box() {
++    let (kind, transform) = group_box(
++        "g{transform-box:fill-box !important}",
++        "style='transform-box:view-box'",
++    );
++    assert_eq!(kind, TransformBox::FillBox);
++    assert!((transform.tx - 35.0).abs() < 0.01, "got {}", transform.tx);
++}
++
++#[test]
++fn selector_specificity_settles_the_reference_box() {
++    let (kind, transform) = group_box("g{transform-box:view-box} #g1{transform-box:fill-box}", "");
++    assert_eq!(kind, TransformBox::FillBox);
++    assert!((transform.tx - 35.0).abs() < 0.01, "got {}", transform.tx);
++}
++
++#[test]
++fn the_reference_box_accessor_reports_a_css_sourced_value() {
++    assert_eq!(
++        group_box("", "style='transform-box:fill-box'").0,
++        TransformBox::FillBox
++    );
++    assert_eq!(
++        group_box("g{transform-box:fill-box}", "").0,
++        TransformBox::FillBox
++    );
++    assert_eq!(group_box("", "").0, TransformBox::ViewBox);
++}
++
++#[test]
++fn percentage_dash_distances_resolve_before_the_declared_length() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><path d='M 100 100 L 900 100 L 900 900 L 100 900 Z' fill='none' stroke='black' stroke-dasharray='10% 10%' stroke-dashoffset='5%' {}/></svg>",
++            extra
++        )
++    };
++
++    let plain = parse(&doc(""));
++    assert_dash(dash_of(&plain), &[100.0, 100.0]);
++    let plain_offset = path_of(&plain).stroke().expect("stroke").dashoffset();
++    assert!((plain_offset - 50.0).abs() < 0.05, "got {}", plain_offset);
++
++    let declared = parse(&doc("pathLength='1000'"));
++    assert_dash(dash_of(&declared), &[320.0, 320.0]);
++    let declared_offset = path_of(&declared).stroke().expect("stroke").dashoffset();
++    assert!(
++        (declared_offset - 160.0).abs() < 0.05,
++        "the resolved percentage is then scaled like any other distance, got {}",
++        declared_offset
++    );
++}
++
++#[test]
++fn a_reference_box_with_negative_corners_still_adds_the_offset() {
++    let doc = |transform_box: &str, origin: &str| {
++        format!(
++            "<svg viewBox='-100 -100 200 200' width='200' height='200' xmlns='http://www.w3.org/2000/svg'><rect x='-30' y='-20' width='20' height='10' fill='none' stroke='black' stroke-width='4' transform-box='{}' transform-origin='{}' transform='scale(2)'/></svg>",
++            transform_box, origin
++        )
++    };
++    let at = |transform_box: &str, origin: &str| {
++        path_of(&parse(&doc(transform_box, origin))).abs_transform()
++    };
++
++    assert_transform(at("fill-box", "0 0"), 2.0, 0.0, 0.0, 2.0, 130.0, 120.0);
++    assert_transform(at("fill-box", "50% 50%"), 2.0, 0.0, 0.0, 2.0, 120.0, 115.0);
++    assert_transform(at("fill-box", "3 4"), 2.0, 0.0, 0.0, 2.0, 127.0, 116.0);
++    assert_transform(at("stroke-box", "0 0"), 2.0, 0.0, 0.0, 2.0, 132.0, 122.0);
++}
++
++#[test]
++fn percentage_dashes_compose_with_the_declared_length_and_the_stroke_space() {
++    let doc = |body: &str| {
++        format!(
++            "<svg viewBox='0 0 800 600' width='800' height='600' xmlns='http://www.w3.org/2000/svg'>{}</svg>",
++            body
++        )
++    };
++    let shape = |extra: &str| {
++        format!(
++            "<path d='M 0 0 L 300 0 L 300 400 Z' fill='none' stroke='black' stroke-dasharray='10%' stroke-dashoffset='5%' {}/>",
++            extra
++        )
++    };
++
++    let percent = parse(&doc(&shape("")));
++    assert_dash(dash_of(&percent), &[70.7107, 70.7107]);
++
++    let declared = parse(&doc(&shape("pathLength='100'")));
++    assert_dash(dash_of(&declared), &[848.528, 848.528]);
++
++    let transformed = parse(&doc(&format!(
++        "<g transform='scale(2,1)'>{}</g>",
++        shape("pathLength='100'")
++    )));
++    assert_dash(dash_of(&transformed), &[848.528, 848.528]);
++
++    let viewport = parse(&doc(&format!(
++        "<g transform='scale(2,1)'>{}</g>",
++        shape("pathLength='100' vector-effect='non-scaling-stroke'")
++    )));
++    assert_dash(dash_of(&viewport), &[1217.009, 1217.009]);
++    let offset = path_of(&viewport).stroke().expect("stroke").dashoffset();
++    assert!((offset - 608.504).abs() < 0.05, "got {}", offset);
++}
++
++#[test]
++fn origin_offsets_honour_font_relative_and_absolute_units() {
++    let at = |origin: &str| {
++        let tree = tree(&format!(
++            "<rect x='10' y='10' width='20' height='10' fill='green' font-size='20' transform-box='fill-box' transform-origin='{}' transform='scale(2)'/>",
++            origin
++        ));
++        path_of(&tree).abs_transform()
++    };
++
++    assert_transform(at("1em 0"), 2.0, 0.0, 0.0, 2.0, -30.0, -10.0);
++    assert_transform(at("0.5in 0"), 2.0, 0.0, 0.0, 2.0, -58.0, -10.0);
++
++    let pt = at("10pt 0");
++    assert!((pt.tx + 23.333).abs() < 0.01, "got {}", pt.tx);
++}
++
++fn stroke_width_marker(units: &str, reference: &str, width: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerUnits='{}' markerWidth='10' markerHeight='10' viewBox='0 0 20 20' {}><rect x='0' y='0' width='20' height='20' fill='green'/></marker></defs><path d='M 30 30 L 90 30' stroke='black' stroke-width='{}' marker-start='url(#m)'/></svg>",
++        units, reference, width
++    )
++}
++
++#[test]
++fn marker_keyword_reference_scales_with_the_stroke_width_units() {
++    let far = "refX='right' refY='bottom'";
++    assert_rect(
++        marker_bbox(&stroke_width_marker("strokeWidth", far, "1")),
++        20.0,
++        20.0,
++        10.0,
++        10.0,
++    );
++    assert_rect(
++        marker_bbox(&stroke_width_marker("strokeWidth", far, "3")),
++        0.0,
++        0.0,
++        30.0,
++        30.0,
++    );
++    assert_rect(
++        marker_bbox(&stroke_width_marker("userSpaceOnUse", far, "3")),
++        20.0,
++        20.0,
++        10.0,
++        10.0,
++    );
++}
++
++fn offset_view_box_marker(reference: &str, width: &str) -> String {
++    format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerUnits='strokeWidth' markerWidth='10' markerHeight='10' viewBox='4 6 20 20' {}><rect x='4' y='6' width='20' height='20' fill='green'/></marker></defs><path d='M 30 30 L 90 30' stroke='black' stroke-width='{}' marker-start='url(#m)'/></svg>",
++        reference, width
++    )
++}
++
++#[test]
++fn marker_keyword_axes_compose_with_the_stroke_width_units() {
++    let centre = "refX='center' refY='center'";
++    assert_rect(
++        marker_bbox(&offset_view_box_marker(centre, "1")),
++        25.0,
++        25.0,
++        10.0,
++        10.0,
++    );
++    assert_rect(
++        marker_bbox(&offset_view_box_marker(centre, "3")),
++        15.0,
++        15.0,
++        30.0,
++        30.0,
++    );
++    assert_rect(
++        marker_bbox(&offset_view_box_marker("refX='left' refY='top'", "3")),
++        30.0,
++        30.0,
++        30.0,
++        30.0,
++    );
++}
++
++fn empty_box_group(box_kind: &str) -> Tree {
++    tree(&format!(
++        "<g transform-box='{}' transform-origin='50% 50%' transform='scale(2)'></g><rect x='1' y='1' width='2' height='2' fill='green'/>",
++        box_kind
++    ))
++}
++
++#[test]
++fn an_empty_reference_box_sits_at_the_origin() {
++    for kind in ["fill-box", "stroke-box"] {
++        let parsed = empty_box_group(kind);
++        let group = first_group(parsed.root()).expect("group");
++        assert_transform(group.transform(), 2.0, 0.0, 0.0, 2.0, 0.0, 0.0);
++        assert_rect(group.bounding_box(), 0.0, 0.0, 0.0, 0.0);
++    }
++    let viewport = empty_box_group("view-box");
++    assert_transform(
++        first_group(viewport.root()).expect("group").transform(),
++        2.0,
++        0.0,
++        0.0,
++        2.0,
++        -50.0,
++        -50.0,
++    );
++}
++
++#[test]
++fn a_point_sized_reference_box_uses_its_corner() {
++    let parsed = tree(
++        "<g transform-box='fill-box' transform-origin='50% 50%' transform='scale(2)'><path d='M 10 10 L 10 10' fill='none' stroke='black' stroke-width='2'/></g>",
++    );
++    let group = first_group(parsed.root()).expect("group");
++    assert_rect(group.bounding_box(), 10.0, 10.0, 0.0, 0.0);
++    assert_transform(group.transform(), 2.0, 0.0, 0.0, 2.0, -10.0, -10.0);
++}
++
++fn marker_bboxes(svg: &str) -> Vec<tiny_skia_path::Rect> {
++    let tree = parse(svg);
++    fn scan(group: &Group, out: &mut Vec<tiny_skia_path::Rect>) {
++        for child in group.children() {
++            match child {
++                Node::Path(path) => {
++                    if path
++                        .fill()
++                        .map(|f| matches!(f.paint(), Paint::Color(c) if c.green == 128))
++                        == Some(true)
++                    {
++                        out.push(path.abs_bounding_box());
++                    }
++                }
++                Node::Group(inner) => scan(inner, out),
++                _ => {}
++            }
++        }
++    }
++    let mut found = Vec::new();
++    scan(tree.root(), &mut found);
++    found
++}
++
++fn every_placement(reference: &str, data: &str) -> Vec<tiny_skia_path::Rect> {
++    marker_bboxes(&format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='10' markerHeight='10' viewBox='0 0 10 10' orient='auto' {}><rect x='0' y='0' width='10' height='10' fill='green'/></marker></defs><path d='{}' fill='none' stroke='black' marker-start='url(#m)' marker-mid='url(#m)' marker-end='url(#m)'/></svg>",
++        reference, data
++    ))
++}
++
++#[test]
++fn marker_keyword_references_apply_at_every_placement() {
++    let straight = "M 20 30 L 50 30 L 80 30";
++    let corners = every_placement("refX='left' refY='top'", straight);
++    assert_eq!(corners.len(), 3);
++    for (index, x) in [20.0, 50.0, 80.0].iter().enumerate() {
++        assert_rect(corners[index], *x, 30.0, 10.0, 10.0);
++    }
++    let centres = every_placement("refX='center' refY='center'", straight);
++    for (index, x) in [15.0, 45.0, 75.0].iter().enumerate() {
++        assert_rect(centres[index], *x, 25.0, 10.0, 10.0);
++    }
++    let far = every_placement("refX='right' refY='bottom'", straight);
++    for (index, x) in [10.0, 40.0, 70.0].iter().enumerate() {
++        assert_rect(far[index], *x, 20.0, 10.0, 10.0);
++    }
++}
++
++#[test]
++fn marker_keyword_centre_stays_on_the_vertex_under_orientation() {
++    let turning = every_placement("refX='center' refY='center'", "M 20 20 L 60 20 L 60 60");
++    assert_eq!(turning.len(), 3);
++    let vertices = [(20.0, 20.0), (60.0, 20.0), (60.0, 60.0)];
++    for (bbox, (x, y)) in turning.iter().zip(vertices) {
++        let centre = (
++            bbox.x() + bbox.width() / 2.0,
++            bbox.y() + bbox.height() / 2.0,
++        );
++        assert!(
++            (centre.0 - x).abs() < 0.01 && (centre.1 - y).abs() < 0.01,
++            "expected the marker centre at {:?}, got {:?}",
++            (x, y),
++            centre
++        );
++    }
++    assert!(
++        turning[1].width() > turning[0].width(),
++        "the rotated middle marker should cover a wider axis-aligned box"
++    );
++}
++
++#[test]
++fn an_explicit_inherit_keyword_does_not_pull_the_reference_box_down() {
++    let nested = |declaration: &str| {
++        let parsed = tree(&format!(
++            "<g style='transform-box: fill-box'><g style='{}' transform-origin='50% 50%' transform='scale(2)'><rect x='10' y='10' width='20' height='20' fill='green'/></g></g>",
++            declaration
++        ));
++        let outer = first_group(parsed.root()).expect("outer group");
++        let inner = first_group(outer).expect("inner group");
++        (inner.transform_box(), inner.transform())
++    };
++    let (inherited, inherited_transform) = nested("transform-box: inherit");
++    assert_eq!(inherited, TransformBox::ViewBox);
++    assert_transform(inherited_transform, 2.0, 0.0, 0.0, 2.0, -50.0, -50.0);
++    let (declared, declared_transform) = nested("transform-box: fill-box");
++    assert_eq!(declared, TransformBox::FillBox);
++    assert_transform(declared_transform, 2.0, 0.0, 0.0, 2.0, -20.0, -20.0);
++    assert_eq!(nested("").0, TransformBox::ViewBox);
++}
++
++#[test]
++fn an_explicit_inherit_keyword_does_not_pull_the_effect_down() {
++    let nested = |declaration: &str| {
++        let parsed = tree(&format!(
++            "<g style='vector-effect: non-scaling-stroke'><path d='M 1 1 L 5 5' style='{}' stroke='black' stroke-width='2' fill='none'/></g>",
++            declaration
++        ));
++        path_of(&parsed).vector_effect()
++    };
++    assert_eq!(nested("vector-effect: inherit"), VectorEffect::None);
++    assert_eq!(nested(""), VectorEffect::None);
++    assert_eq!(
++        nested("vector-effect: non-scaling-stroke"),
++        VectorEffect::NonScalingStroke
++    );
++}
++
++fn assert_subtree_bounds_match(group: &Group) {
++    for child in group.children() {
++        if let Node::Group(inner) = child {
++            let expected = inner
++                .bounding_box()
++                .transform(inner.abs_transform())
++                .expect("the absolute bounds should stay finite");
++            assert_rect(
++                inner.abs_bounding_box(),
++                expected.x(),
++                expected.y(),
++                expected.width(),
++                expected.height(),
++            );
++            assert_subtree_bounds_match(inner);
++        }
++    }
++}
++
++fn assert_subtree_bounds_enclosed(group: &Group) {
++    for child in group.children() {
++        if let Node::Group(inner) = child {
++            let mapped = inner
++                .bounding_box()
++                .transform(inner.abs_transform())
++                .expect("the absolute bounds should stay finite");
++            let actual = inner.abs_bounding_box();
++            assert!(
++                actual.left() >= mapped.left() - 0.01
++                    && actual.top() >= mapped.top() - 0.01
++                    && actual.right() <= mapped.right() + 0.01
++                    && actual.bottom() <= mapped.bottom() + 0.01,
++                "nested absolute bounds {:?} should sit inside the mapped local bounds {:?}",
++                (actual.x(), actual.y(), actual.width(), actual.height()),
++                (mapped.x(), mapped.y(), mapped.width(), mapped.height())
++            );
++            assert_subtree_bounds_enclosed(inner);
++        }
++    }
++}
++
++#[test]
++fn a_reference_box_keeps_nested_group_bounds_consistent() {
++    let parsed = tree(
++        "<g transform-box='fill-box' transform-origin='50% 50%' transform='scale(2)'><g transform='translate(5,5)'><rect x='10' y='10' width='20' height='20' fill='green'/></g></g>",
++    );
++    let outer = first_group(parsed.root()).expect("outer group");
++    let inner = first_group(outer).expect("inner group");
++    assert_transform(outer.transform(), 2.0, 0.0, 0.0, 2.0, -25.0, -25.0);
++    assert_transform(inner.abs_transform(), 2.0, 0.0, 0.0, 2.0, -15.0, -15.0);
++    assert_rect(inner.abs_bounding_box(), 5.0, 5.0, 40.0, 40.0);
++    assert_rect(outer.abs_bounding_box(), 5.0, 5.0, 40.0, 40.0);
++    assert_rect(path_of(&parsed).abs_bounding_box(), 5.0, 5.0, 40.0, 40.0);
++    let layer = inner.abs_layer_bounding_box();
++    assert!(
++        (layer.x() - 5.0).abs() < 0.01 && (layer.y() - 5.0).abs() < 0.01,
++        "the nested layer bounds should follow the rebuilt transform, got {:?}",
++        (layer.x(), layer.y())
++    );
++}
++
++#[test]
++fn a_reference_box_keeps_a_deep_subtree_consistent() {
++    let parsed = tree(
++        "<g transform-box='fill-box' transform-origin='25% 75%' transform='scale(1.5,2)'><g transform='translate(4,6)'><g transform='scale(2,3)'><rect x='2' y='3' width='6' height='8' fill='green'/></g><g transform='translate(-3,7)'><rect x='1' y='1' width='5' height='5' fill='green'/></g></g></g>",
++    );
++    assert_subtree_bounds_match(parsed.root());
++    let outer = first_group(parsed.root()).expect("outer group");
++    assert_eq!(outer.transform_box(), TransformBox::FillBox);
++    assert_transform(outer.transform(), 1.5, 0.0, 0.0, 2.0, -3.25, -32.75);
++}
++
++#[test]
++fn a_rotated_reference_box_keeps_a_deep_subtree_enclosed() {
++    let parsed = tree(
++        "<g transform-box='stroke-box' transform-origin='25% 75%' transform='rotate(30) scale(1.5)'><g transform='translate(4,6)'><g transform='scale(2,3)'><rect x='2' y='3' width='6' height='8' fill='none' stroke='black' stroke-width='2'/></g><g transform='skewX(12)'><rect x='1' y='1' width='5' height='5' fill='green'/></g></g></g>",
++    );
++    assert_subtree_bounds_enclosed(parsed.root());
++    let outer = first_group(parsed.root()).expect("outer group");
++    assert_eq!(outer.transform_box(), TransformBox::StrokeBox);
++    let inner = first_group(outer).expect("inner group");
++    assert!(
++        inner.abs_bounding_box().width() > 0.0 && inner.abs_bounding_box().height() > 0.0,
++        "the nested absolute bounds should stay finite and non-empty"
++    );
++}
++
++#[test]
++fn writer_round_trips_a_css_sourced_effect() {
++    let svg = format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><style>rect {{ vector-effect: non-scaling-stroke; }}</style><g transform='scale(10)'>{}</g></svg>",
++        stroked_rect("")
++    );
++    let tree = parse(&svg);
++    assert_eq!(
++        path_of(&tree).vector_effect(),
++        VectorEffect::NonScalingStroke
++    );
++    let out = tree.to_string(&WriteOptions::default());
++    let again = parse(&out);
++    assert_eq!(
++        path_of(&again).vector_effect(),
++        VectorEffect::NonScalingStroke
++    );
++    assert_rect(
++        path_of(&again).abs_stroke_bounding_box(),
++        9.0,
++        9.0,
++        42.0,
++        42.0,
++    );
++}
++
++#[test]
++fn marker_keyword_reference_survives_a_slice_fit() {
++    let doc = |ratio: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='20' markerHeight='10' viewBox='0 0 40 10' preserveAspectRatio='{}' refX='right' refY='bottom'><rect x='0' y='0' width='40' height='10' fill='green'/></marker></defs><path d='M 30 30 L 90 30' stroke='black' marker-start='url(#m)'/></svg>",
++            ratio
++        )
++    };
++
++    assert_rect(marker_bbox(&doc("xMidYMid slice")), -10.0, 20.0, 40.0, 10.0);
++    assert_rect(marker_bbox(&doc("xMidYMid meet")), 10.0, 25.0, 20.0, 5.0);
++}
++
++fn text_node_frame(extra: &str) -> (Transform, tiny_skia_path::Rect) {
++    let svg = format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><text x='10' y='30' font-size='10' fill='green' {}>abc</text></svg>",
++        extra
++    );
++    let parsed = Tree::from_str(&svg, &text_options()).unwrap();
++    fn scan(group: &Group, out: &mut Vec<(Transform, tiny_skia_path::Rect)>) {
++        for child in group.children() {
++            match child {
++                Node::Text(text) => out.push((text.abs_transform(), text.abs_bounding_box())),
++                Node::Group(inner) => scan(inner, out),
++                _ => {}
++            }
++        }
++    }
++    let mut found = Vec::new();
++    scan(parsed.root(), &mut found);
++    *found.first().expect("expected a text node")
++}
++
++#[test]
++fn fill_box_measures_a_text_element() {
++    let (_, plain) = text_node_frame("");
++    let (scaled, _) =
++        text_node_frame("transform-box='fill-box' transform-origin='0 0' transform='scale(2)'");
++    assert_transform(scaled, 2.0, 0.0, 0.0, 2.0, -plain.x(), -plain.y());
++
++    let (viewport, _) = text_node_frame("transform-origin='0 0' transform='scale(2)'");
++    assert_transform(viewport, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0);
++}
++
++fn image_node_box(extra: &str) -> tiny_skia_path::Rect {
++    let svg = format!(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><image x='10' y='10' width='20' height='10' preserveAspectRatio='none' href='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' {}/></svg>",
++        extra
++    );
++    let parsed = parse(&svg);
++    fn scan(group: &Group, out: &mut Vec<tiny_skia_path::Rect>) {
++        for child in group.children() {
++            match child {
++                Node::Image(image) => out.push(image.abs_bounding_box()),
++                Node::Group(inner) => scan(inner, out),
++                _ => {}
++            }
++        }
++    }
++    let mut found = Vec::new();
++    scan(parsed.root(), &mut found);
++    *found.first().expect("expected an image node")
++}
++
++#[test]
++fn fill_box_measures_an_image_element() {
++    let plain = image_node_box("");
++    let own =
++        image_node_box("transform-box='fill-box' transform-origin='0 0' transform='scale(2)'");
++    assert_rect(
++        own,
++        plain.x(),
++        plain.y(),
++        plain.width() * 2.0,
++        plain.height() * 2.0,
++    );
++
++    let viewport = image_node_box("transform-origin='0 0' transform='scale(2)'");
++    assert_rect(
++        viewport,
++        plain.x() * 2.0,
++        plain.y() * 2.0,
++        plain.width() * 2.0,
++        plain.height() * 2.0,
++    );
++}
++
++#[test]
++fn a_reference_box_without_an_origin_uses_its_corner() {
++    let boxed = tree(
++        "<g transform-box='fill-box' transform='scale(3)'><rect x='5' y='5' width='20' height='15' fill='green'/></g>",
++    );
++    assert_transform(
++        path_of(&boxed).abs_transform(),
++        3.0,
++        0.0,
++        0.0,
++        3.0,
++        -10.0,
++        -10.0,
++    );
++
++    let viewport =
++        tree("<g transform='scale(3)'><rect x='5' y='5' width='20' height='15' fill='green'/></g>");
++    assert_transform(
++        path_of(&viewport).abs_transform(),
++        3.0,
++        0.0,
++        0.0,
++        3.0,
++        0.0,
++        0.0,
++    );
++}
++
++#[test]
++fn non_scaling_stroke_caps_and_joins_are_generated_in_the_viewport() {
++    let doc = |cap: &str, join: &str, xf: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='{}'><path d='M 5 5 L 20 5 L 20 18' fill='none' stroke='black' stroke-width='4' stroke-linecap='{}' stroke-linejoin='{}' stroke-miterlimit='10' vector-effect='non-scaling-stroke'/></g></svg>",
++            xf, cap, join
++        )
++    };
++
++    assert_rect(
++        path_of(&parse(&doc("round", "miter", "scale(4,1)"))).abs_stroke_bounding_box(),
++        18.0,
++        3.0,
++        64.0,
++        17.0,
++    );
++    assert_rect(
++        path_of(&parse(&doc("butt", "bevel", "scale(4,1)"))).abs_stroke_bounding_box(),
++        20.0,
++        3.0,
++        62.0,
++        15.0,
++    );
++    assert_rect(
++        path_of(&parse(&doc("square", "round", "scale(1,4)"))).abs_stroke_bounding_box(),
++        3.0,
++        18.0,
++        19.0,
++        56.0,
++    );
++}
++
++#[test]
++fn an_inherit_keyword_falls_back_for_the_length_and_the_marker_reference() {
++    let inherited = big(&dashed_square("pathLength='inherit'"));
++    assert_dash(dash_of(&inherited), &[100.0, 100.0]);
++
++    let marker = |value: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><marker id='m' markerWidth='20' markerHeight='10' viewBox='0 0 20 10' refX='{}' refY='{}'><rect width='20' height='10' fill='green'/></marker></defs><path d='M 30 30 L 90 30' stroke='black' marker-start='url(#m)'/></svg>",
++            value, value
++        )
++    };
++    assert_rect(marker_bbox(&marker("inherit")), 30.0, 30.0, 20.0, 10.0);
++    assert_rect(marker_bbox(&marker("bogus")), 30.0, 30.0, 20.0, 10.0);
++}
++
++#[test]
++fn the_effect_resolves_on_basic_shapes() {
++    for shape in [
++        "<circle cx='10' cy='10' r='5' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/>",
++        "<ellipse cx='10' cy='10' rx='6' ry='4' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/>",
++        "<line x1='2' y1='2' x2='20' y2='20' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/>",
++        "<polyline points='2,2 20,2 20,20' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/>",
++        "<polygon points='2,2 20,2 20,20' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/>",
++    ] {
++        let tree = tree(&format!("<g transform='scale(2)'>{}</g>", shape));
++        assert_eq!(
++            path_of(&tree).vector_effect(),
++            VectorEffect::NonScalingStroke,
++            "{}",
++            shape
++        );
++    }
++}
++
++#[test]
++fn a_css_resolved_none_is_omitted_on_write() {
++    let cases = [
++        "<style>rect { vector-effect: none; }</style><g transform='scale(3)'><rect x='2' y='2' width='10' height='6' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/></g>",
++        "<style>rect { vector-effect: non-scaling-stroke; }</style><g transform='scale(3)'><rect x='2' y='2' width='10' height='6' fill='none' stroke='black' stroke-width='2' style='vector-effect:none'/></g>",
++        "<style>rect { vector-effect: none !important; }</style><g transform='scale(3)'><rect x='2' y='2' width='10' height='6' fill='none' stroke='black' stroke-width='2' style='vector-effect:non-scaling-stroke'/></g>",
++        "<style>rect { vector-effect: non-scaling-stroke; } #a { vector-effect: none; }</style><g transform='scale(3)'><rect id='a' x='2' y='2' width='10' height='6' fill='none' stroke='black' stroke-width='2'/></g>",
++    ];
++
++    for body in cases {
++        let tree = parse(&wrap(body));
++        assert_eq!(
++            path_of(&tree).vector_effect(),
++            VectorEffect::None,
++            "{}",
++            body
++        );
++
++        let out = tree.to_string(&WriteOptions::default());
++        assert!(
++            !out.contains("vector-effect"),
++            "{} emitted the attribute",
++            body
++        );
++
++        let again = parse(&out);
++        assert_eq!(
++            path_of(&again).vector_effect(),
++            VectorEffect::None,
++            "{}",
++            body
++        );
++        assert_rect(
++            path_of(&again).abs_stroke_bounding_box(),
++            path_of(&tree).abs_stroke_bounding_box().x(),
++            path_of(&tree).abs_stroke_bounding_box().y(),
++            path_of(&tree).abs_stroke_bounding_box().width(),
++            path_of(&tree).abs_stroke_bounding_box().height(),
++        );
++    }
++}
++
++#[test]
++fn a_stroke_box_reference_holds_over_a_non_scaling_descendant() {
++    let doc = |xf: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='{}'><g transform-box='stroke-box' transform='translate(2,3)'><g><path d='M 5 5 L 20 5 L 20 15' fill='none' stroke='black' stroke-width='4' vector-effect='non-scaling-stroke'/></g></g></g></svg>",
++            xf
++        )
++    };
++
++    let scaled = parse(&doc("scale(4,1)"));
++    let path = path_of(&scaled);
++    assert_transform(path.abs_transform(), 4.0, 0.0, 0.0, 1.0, 8.0, 3.0);
++    assert_rect(path.abs_bounding_box(), 28.0, 8.0, 60.0, 10.0);
++    assert_rect(path.abs_stroke_bounding_box(), 28.0, 6.0, 62.0, 12.0);
++
++    for xf in [
++        "scale(4,1)",
++        "skewX(25) scale(3,1)",
++        "rotate(20) scale(3,1.5)",
++    ] {
++        let tree = parse(&doc(xf));
++        let outer = first_group(tree.root()).expect("outer group");
++        let boxed = first_group(outer).expect("stroke-box group");
++        let inner = first_group(boxed).expect("inner group");
++        let leaf = path_of(&tree).abs_transform();
++        for t in [boxed.abs_transform(), inner.abs_transform()] {
++            assert_transform(t, leaf.sx, leaf.kx, leaf.ky, leaf.sy, leaf.tx, leaf.ty);
++        }
++    }
++}
++
++#[test]
++fn a_reference_box_leaves_a_nested_viewport_in_place() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><svg x='20' y='10' width='80' height='80' viewBox='0 0 8 8' {}><rect x='1' y='1' width='2' height='2' fill='green'/></svg></svg>",
++            extra
++        )
++    };
++
++    for extra in [
++        "",
++        "transform-box='fill-box'",
++        "transform-box='stroke-box'",
++        "overflow='visible'",
++        "overflow='visible' transform-box='fill-box'",
++    ] {
++        assert_rect(
++            path_of(&parse(&doc(extra))).abs_bounding_box(),
++            30.0,
++            20.0,
++            20.0,
++            20.0,
++        );
++    }
++
++    let offset = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><svg x='20' y='10' width='80' height='80' viewBox='5 5 8 8' {}><rect x='6' y='6' width='4' height='4' fill='green'/></svg></svg>",
++            extra
++        )
++    };
++    for extra in [
++        "",
++        "transform-box='fill-box'",
++        "overflow='visible' transform-box='fill-box'",
++    ] {
++        assert_rect(
++            path_of(&parse(&offset(extra))).abs_bounding_box(),
++            30.0,
++            20.0,
++            40.0,
++            40.0,
++        );
++    }
++}
++
++#[test]
++fn non_scaling_local_bounds_follow_the_outline_under_rotation() {
++    let doc = |xf: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='{}'><rect x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2' vector-effect='non-scaling-stroke'/></g></svg>",
++            xf
++        )
++    };
++
++    assert_rect(
++        path_of(&parse(&doc("rotate(45)"))).stroke_bounding_box(),
++        0.0,
++        0.0,
++        6.0,
++        6.0,
++    );
++    assert_rect(
++        path_of(&parse(&doc("rotate(30)"))).stroke_bounding_box(),
++        0.0,
++        0.0,
++        6.0,
++        6.0,
++    );
++    assert_rect(
++        path_of(&parse(&doc("translate(3,4)"))).stroke_bounding_box(),
++        0.0,
++        0.0,
++        6.0,
++        6.0,
++    );
++}
++
++#[test]
++fn a_view_box_corner_anchors_the_default_origin() {
++    let doc = |view_box: &str, extra: &str| {
++        format!(
++            "<svg viewBox='{}' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><rect x='10' y='20' width='10' height='10' fill='green' transform='scale(2)' {}/></svg>",
++            view_box, extra
++        )
++    };
++
++    for extra in [
++        "",
++        "transform-origin='0 0'",
++        "transform-box='view-box' transform-origin='0 0'",
++    ] {
++        assert_rect(
++            path_of(&parse(&doc("10 20 100 100", extra))).abs_bounding_box(),
++            0.0,
++            0.0,
++            20.0,
++            20.0,
++        );
++    }
++
++    assert_rect(
++        path_of(&parse(&doc("0 0 100 100", "transform-origin='0 0'"))).abs_bounding_box(),
++        20.0,
++        40.0,
++        20.0,
++        20.0,
++    );
++}
++
++#[test]
++fn an_ignored_text_effect_leaves_the_geometry_sound() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='scale(3)'><text x='2' y='15' font-size='10' text-decoration='underline' fill='none' stroke='black' stroke-width='2' {}>abc</text></g></svg>",
++            extra
++        )
++    };
++
++    fn boxes(tree: &Tree) -> Vec<tiny_skia_path::Rect> {
++        fn scan(group: &Group, out: &mut Vec<tiny_skia_path::Rect>) {
++            for child in group.children() {
++                match child {
++                    Node::Path(path) => out.push(path.abs_stroke_bounding_box()),
++                    Node::Group(inner) => scan(inner, out),
++                    Node::Text(text) => scan(text.flattened(), out),
++                    _ => {}
++                }
++            }
++        }
++        let mut found = Vec::new();
++        scan(tree.root(), &mut found);
++        found
++    }
++
++    for extra in ["", "vector-effect='non-scaling-stroke'"] {
++        let tree = Tree::from_str(&doc(extra), &text_options()).unwrap();
++        let found = boxes(&tree);
++        assert!(!found.is_empty(), "{} produced no flattened paths", extra);
++        for rect in found {
++            assert!(
++                rect.width().is_finite() && rect.height().is_finite(),
++                "{} produced a non-finite box {:?}",
++                extra,
++                rect
++            );
++            assert!(
++                rect.width() > 0.0 && rect.height() > 0.0,
++                "{} produced a collapsed box {:?}",
++                extra,
++                rect
++            );
++        }
++    }
++}
++
++#[test]
++fn zero_and_negative_declared_lengths_round_trip_unchanged() {
++    for value in ["0", "-5"] {
++        let tree = big(&dashed_square(&format!("pathLength='{}'", value)));
++        let before = dash_of(&tree);
++        assert_dash(before.clone(), &[100.0, 100.0]);
++
++        let out = tree.to_string(&WriteOptions::default());
++        assert!(
++            !out.contains("pathLength"),
++            "{} left the attribute in {}",
++            value,
++            out
++        );
++        assert_dash(dash_of(&parse(&out)), &before);
++    }
++}
++
++#[test]
++fn a_stroke_box_measures_a_stroked_text_element() {
++    let doc = |reference: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><text x='10' y='30' font-size='10' fill='none' stroke='black' stroke-width='4' transform-box='{}' transform-origin='0 0' transform='scale(2)'>abc</text></svg>",
++            reference
++        )
++    };
++
++    fn text_transform(tree: &Tree) -> Transform {
++        fn scan(group: &Group, out: &mut Vec<Transform>) {
++            for child in group.children() {
++                match child {
++                    Node::Text(text) => out.push(text.abs_transform()),
++                    Node::Group(inner) => scan(inner, out),
++                    _ => {}
++                }
++            }
++        }
++        let mut found = Vec::new();
++        scan(tree.root(), &mut found);
++        *found.first().expect("expected a text node")
++    }
++
++    let fill = text_transform(&Tree::from_str(&doc("fill-box"), &text_options()).unwrap());
++    let stroke = text_transform(&Tree::from_str(&doc("stroke-box"), &text_options()).unwrap());
++    let border = text_transform(&Tree::from_str(&doc("border-box"), &text_options()).unwrap());
++
++    assert!(
++        stroke.tx > fill.tx,
++        "the stroke box reaches further left than the fill box, so its corner pivots nearer the origin: {} against {}",
++        stroke.tx,
++        fill.tx
++    );
++    assert_transform(
++        border, stroke.sx, stroke.kx, stroke.ky, stroke.sy, stroke.tx, stroke.ty,
++    );
++}
++
++#[test]
++fn a_text_path_offset_measures_the_transformed_curve() {
++    let placed = |data: &str, xf: &str, offset: &str| {
++        let svg = format!(
++            "<svg viewBox='0 0 600 200' width='600' height='200' xmlns='http://www.w3.org/2000/svg'><defs><path id='c' d='{}' transform='{}'/></defs><text font-size='10' fill='black'><textPath href='#c' startOffset='{}'>abc</textPath></text></svg>",
++            data, xf, offset
++        );
++        let tree = Tree::from_str(&svg, &text_options()).unwrap();
++        fn scan(group: &Group, out: &mut Vec<tiny_skia_path::Rect>) {
++            for child in group.children() {
++                match child {
++                    Node::Path(path) => out.push(path.abs_bounding_box()),
++                    Node::Group(inner) => scan(inner, out),
++                    Node::Text(text) => scan(text.flattened(), out),
++                    _ => {}
++                }
++            }
++        }
++        let mut found = Vec::new();
++        scan(tree.root(), &mut found);
++        *found.first().expect("expected a glyph")
++    };
++
++    let curve = "M 10 100 C 40 20, 120 20, 160 100";
++    let widened = "M 30 100 C 120 20, 360 20, 480 100";
++
++    for offset in ["0", "40", "90"] {
++        let transformed = placed(curve, "scale(3,1)", offset);
++        let baked = placed(widened, "translate(0)", offset);
++        assert_rect(
++            transformed,
++            baked.x(),
++            baked.y(),
++            baked.width(),
++            baked.height(),
++        );
++    }
++
++    let plain = placed(curve, "translate(0)", "40");
++    let stretched = placed(curve, "scale(3,1)", "40");
++    assert!(
++        (plain.x() - stretched.x()).abs() > 1.0,
++        "stretching the curve should move where the offset lands, {} against {}",
++        plain.x(),
++        stretched.x()
++    );
++}
++
++#[test]
++fn a_negative_percentage_dash_offset_composes_with_the_declared_length() {
++    let doc = |extra: &str| {
++        format!(
++            "<svg viewBox='0 0 1000 1000' width='1000' height='1000' xmlns='http://www.w3.org/2000/svg'><g transform='scale(2)'><path d='M 100 100 L 900 100 L 900 900 Z' fill='none' stroke='black' stroke-dasharray='10% 10%' stroke-dashoffset='-5%' {}/></g></svg>",
++            extra
++        )
++    };
++    let offset_of = |extra: &str| {
++        path_of(&parse(&doc(extra)))
++            .stroke()
++            .expect("stroke")
++            .dashoffset()
++    };
++
++    let plain = offset_of("");
++    assert!(
++        (plain + 50.0).abs() < 0.05,
++        "a percentage resolves against the viewport first, got {}",
++        plain
++    );
++
++    let declared = offset_of("pathLength='1000'");
++    assert!(
++        declared < plain,
++        "the declared length should scale the resolved offset while keeping its sign, got {}",
++        declared
++    );
++
++    let in_stroke_space = offset_of("pathLength='1000' vector-effect='non-scaling-stroke'");
++    assert!(
++        (in_stroke_space - declared * 2.0).abs() < 0.05,
++        "measuring in the outer stroke space doubles it under scale(2), got {} against {}",
++        in_stroke_space,
++        declared
++    );
++}
++
++fn every_box_is_finite(tree: &Tree) -> usize {
++    fn scan(group: &Group, out: &mut Vec<(tiny_skia_path::Rect, tiny_skia_path::Rect)>) {
++        for child in group.children() {
++            match child {
++                Node::Path(path) => {
++                    out.push((path.abs_bounding_box(), path.abs_stroke_bounding_box()))
++                }
++                Node::Group(inner) => scan(inner, out),
++                Node::Text(text) => scan(text.flattened(), out),
++                _ => {}
++            }
++        }
++    }
++    let mut found = Vec::new();
++    scan(tree.root(), &mut found);
++    for (fill, stroke) in &found {
++        for value in [
++            fill.x(),
++            fill.y(),
++            fill.width(),
++            fill.height(),
++            stroke.x(),
++            stroke.y(),
++            stroke.width(),
++            stroke.height(),
++        ] {
++            assert!(value.is_finite(), "expected finite bounds, got {:?}", found);
++        }
++    }
++    found.len()
++}
++
++#[test]
++fn a_singular_transform_stays_sound() {
++    let tree = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><g transform='matrix(1,1,1,1,0,0)'><rect x='5' y='5' width='20' height='10' fill='none' stroke='black' stroke-width='4' stroke-dasharray='6 6' pathLength='50' vector-effect='non-scaling-stroke' transform-box='fill-box' transform-origin='0 0' transform='scale(2)'/></g></svg>",
++    );
++    let before = every_box_is_finite(&tree);
++    let out = tree.to_string(&WriteOptions::default());
++    assert_eq!(
++        every_box_is_finite(&parse(&out)),
++        before,
++        "the written output should reparse to the same geometry"
++    );
++}
++
++#[test]
++fn a_use_instance_stays_sound() {
++    let tree = parse(
++        "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'><defs><rect id='r' x='5' y='5' width='20' height='10' fill='none' stroke='black' stroke-width='2' stroke-dasharray='6 6' pathLength='50'/></defs><use href='#r' transform='scale(2)' transform-box='fill-box' transform-origin='50% 50%' vector-effect='non-scaling-stroke'/></svg>",
++    );
++    let before = every_box_is_finite(&tree);
++    let out = tree.to_string(&WriteOptions::default());
++    assert_eq!(
++        every_box_is_finite(&parse(&out)),
++        before,
++        "the written output should reparse to the same geometry"
++    );
++}
++
++#[test]
++fn a_stylesheet_can_select_a_reference_box_for_text() {
++    let doc = |source: &str, body: &str| {
++        format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'>{}<text x='10' y='30' font-size='10' fill='none' stroke='black' stroke-width='4' transform-origin='0 0' transform='scale(2)' {}>abc</text></svg>",
++            source, body
++        )
++    };
++    let placed = |source: &str, body: &str| {
++        let tree = Tree::from_str(&doc(source, body), &text_options()).unwrap();
++        fn scan(group: &Group, out: &mut Vec<Transform>) {
++            for child in group.children() {
++                match child {
++                    Node::Text(text) => out.push(text.abs_transform()),
++                    Node::Group(inner) => scan(inner, out),
++                    _ => {}
++                }
++            }
++        }
++        let mut found = Vec::new();
++        scan(tree.root(), &mut found);
++        *found.first().expect("expected a text node")
++    };
++
++    let attribute = placed("", "transform-box='fill-box'");
++    for (source, body) in [
++        ("<style>text { transform-box: fill-box; }</style>", ""),
++        ("", "style='transform-box:fill-box'"),
++        (
++            "<style>text { transform-box: view-box; }</style>",
++            "style='transform-box:fill-box'",
++        ),
++    ] {
++        let cascaded = placed(source, body);
++        assert_transform(
++            cascaded,
++            attribute.sx,
++            attribute.kx,
++            attribute.ky,
++            attribute.sy,
++            attribute.tx,
++            attribute.ty,
++        );
++    }
++
++    let default = placed("", "");
++    assert!(
++        (default.tx - attribute.tx).abs() > 1.0,
++        "selecting the fill box should move the pivot away from the viewport default, {} against {}",
++        attribute.tx,
++        default.tx
++    );
++}
++
++#[test]
++fn equally_specific_declarations_settle_by_order() {
++    let effect = |style: &str| {
++        let svg = format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'>{}<rect class='b' x='1' y='1' width='4' height='4' fill='none' stroke='black' stroke-width='2'/></svg>",
++            style
++        );
++        path_of(&parse(&svg)).vector_effect()
++    };
++    assert_eq!(
++        effect(
++            "<style>.b { vector-effect: none; } .b { vector-effect: non-scaling-stroke; }</style>"
++        ),
++        VectorEffect::NonScalingStroke
++    );
++    assert_eq!(
++        effect(
++            "<style>.b { vector-effect: non-scaling-stroke; } .b { vector-effect: none; }</style>"
++        ),
++        VectorEffect::None
++    );
++
++    let reference = |style: &str| {
++        let svg = format!(
++            "<svg viewBox='0 0 100 100' width='100' height='100' xmlns='http://www.w3.org/2000/svg'>{}<g class='b'><rect x='1' y='1' width='4' height='4' fill='green'/></g></svg>",
++            style
++        );
++        first_group(parse(&svg).root())
++            .expect("group")
++            .transform_box()
++    };
++    assert_eq!(
++        reference("<style>.b { transform-box: view-box; } .b { transform-box: fill-box; }</style>"),
++        TransformBox::FillBox
++    );
++    assert_eq!(
++        reference("<style>.b { transform-box: fill-box; } .b { transform-box: view-box; }</style>"),
++        TransformBox::ViewBox
++    );
++}
++
++#[test]
++fn declared_length_applies_to_every_basic_shape() {
++    let dashes = |shape: &str| {
++        let svg = format!(
++            "<svg viewBox='0 0 200 200' width='200' height='200' xmlns='http://www.w3.org/2000/svg'>{}</svg>",
++            shape
++        );
++        dash_of(&parse(&svg))
++    };
++
++    assert_dash(
++        dashes(
++            "<line x1='0' y1='0' x2='100' y2='0' stroke='black' stroke-dasharray='10 10' pathLength='50'/>",
++        ),
++        &[20.0, 20.0],
++    );
++    assert_dash(
++        dashes(
++            "<polyline points='0,0 100,0' fill='none' stroke='black' stroke-dasharray='10 10' pathLength='50'/>",
++        ),
++        &[20.0, 20.0],
++    );
++    assert_dash(
++        dashes(
++            "<polygon points='0,0 100,0 100,100' fill='none' stroke='black' stroke-dasharray='10 10' pathLength='50'/>",
++        ),
++        &[68.28, 68.28],
++    );
++
++    let ellipse = dashes(
++        "<ellipse cx='50' cy='50' rx='40' ry='20' fill='none' stroke='black' stroke-dasharray='10 10' pathLength='50'/>",
++    );
++    assert!(
++        (ellipse[0] - 38.76).abs() < 0.5,
++        "an ellipse should scale by its measured circumference, got {:?}",
++        ellipse
++    );
++}
++
++#[test]
++fn text_combines_a_reference_box_with_a_declared_length() {
++    let doc = |reference: &str, declared: &str| {
++        format!(
++            "<svg viewBox='0 0 200 200' width='200' height='200' xmlns='http://www.w3.org/2000/svg'><defs><path id='c' d='M 10 100 L 190 100' {}/></defs><text font-size='10' fill='none' stroke='black' stroke-width='4' transform-box='{}' transform-origin='0 0' transform='scale(2)'><textPath href='#c' startOffset='40'>abc</textPath></text></svg>",
++            declared, reference
++        )
++    };
++    let measured = |reference: &str, declared: &str| {
++        let tree = Tree::from_str(&doc(reference, declared), &text_options()).unwrap();
++        fn scan(group: &Group, out: &mut Vec<(Transform, tiny_skia_path::Rect)>) {
++            for child in group.children() {
++                match child {
++                    Node::Text(text) => out.push((text.abs_transform(), text.abs_bounding_box())),
++                    Node::Group(inner) => scan(inner, out),
++                    _ => {}
++                }
++            }
++        }
++        let mut found = Vec::new();
++        scan(tree.root(), &mut found);
++        *found.first().expect("expected a text node")
++    };
++
++    for declared in ["", "pathLength='90'"] {
++        let (transform, bounds) = measured("fill-box", declared);
++        assert!(
++            (transform.tx + bounds.x()).abs() < 0.05 && (transform.ty + bounds.y()).abs() < 0.05,
++            "the fill box corner should anchor the origin, transform {:?} against bounds {:?}",
++            transform,
++            bounds
++        );
++    }
++
++    let plain = measured("fill-box", "").1;
++    let declared = measured("fill-box", "pathLength='90'").1;
++    assert!(
++        (plain.x() - declared.x()).abs() > 1.0,
++        "a declared length should move where the offset lands, {} against {}",
++        plain.x(),
++        declared.x()
++    );
++
++    let viewport = measured("view-box", "pathLength='90'").0;
++    assert_transform(viewport, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0);
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..bff5f68
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,162 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++export PATH="/opt/cargo/bin:/root/.cargo/bin:$PATH"
++export CARGO_INCREMENTAL=0
++export RUSTC_BOOTSTRAP=1
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="/tmp/resvg_${MODE}.xml"
++
++NEW_TARGET="reference_frames_a9cf3f"
++NEW_RENDER_TARGET="painted_frames_a9cf3f"
++NEW_SOURCES="crates/usvg/tests/${NEW_TARGET}.rs crates/resvg/tests/${NEW_RENDER_TARGET}.rs"
++JSON_OUT=$(mktemp)
++ERR_OUT=$(mktemp)
++ERR_A=$(mktemp)
++ERR_B=$(mktemp)
++STATUS=0
++FAILED_TARGETS=""
++BASE_A=$(mktemp)
++BASE_B=$(mktemp)
++
++# A target that never produced a libtest event did not build or collect.
++# One that produced events ran, so any failures are real assertions.
++ran() { grep -q '"type"' "$1" 2>/dev/null; }
++
++# The diagnostic for one target, taken from that target's own log.
++diag() {
++  local d
++  d=$( grep -E '^(error|[[:space:]]+-->)' "$1" | head -c 3000 )
++  [ -z "$d" ] && d=$( tail -c 3000 "$1" )
++  printf '%s' "$d" | sed -e 's/]]>/]]]]><![CDATA[>/g'
++}
++
++case "$MODE" in
++  base)
++    cargo test --offline -p usvg --lib --test parser --test write \
++      -- -Z unstable-options --format json --report-time >> "$BASE_A" 2>> "$ERR_A" || { STATUS=$?; ran "$BASE_A" || FAILED_TARGETS="$FAILED_TARGETS usvg-lib-parser-write"; }
++    cargo test --offline -p resvg --lib --test integration \
++      -- -Z unstable-options --format json --report-time >> "$BASE_B" 2>> "$ERR_B" || { STATUS=$?; ran "$BASE_B" || FAILED_TARGETS="$FAILED_TARGETS resvg-lib-integration"; }
++    ;;
++  new)
++    cargo test --offline -p usvg --test "$NEW_TARGET" \
++      -- -Z unstable-options --format json --report-time >> "$JSON_OUT" 2>> "$ERR_A" || STATUS=$?
++    cargo test --offline -p resvg --test "$NEW_RENDER_TARGET" \
++      -- -Z unstable-options --format json --report-time >> "$JSON_OUT" 2>> "$ERR_B" || STATUS=$?
++    ;;
++esac
++
++cat "$BASE_A" "$BASE_B" >> "$JSON_OUT" 2>/dev/null
++cat "$ERR_A" "$ERR_B" >> "$ERR_OUT" 2>/dev/null
++
++cat "$ERR_OUT" >&2
++
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++cargo2junit < "$JSON_OUT" > "$OUTPUT_PATH" 2>/dev/null || true
++
++if [ "$MODE" = "new" ]; then
++  PRESENT=$(mktemp)
++  SYN=$(mktemp)
++  SYN_COUNT=0
++  grep -o '<testcase name="[^"]*"' "$OUTPUT_PATH" 2>/dev/null     | sed -e 's/^<testcase name="//' -e 's/"$//' | sort -u > "$PRESENT"
++
++  for pair in "crates/usvg/tests/${NEW_TARGET}.rs|${ERR_A}|${NEW_TARGET}"               "crates/resvg/tests/${NEW_RENDER_TARGET}.rs|${ERR_B}|${NEW_RENDER_TARGET}"; do
++    src="${pair%%|*}"; rest="${pair#*|}"; err="${rest%%|*}"; label="${rest#*|}"
++    EXPECTED=$(mktemp); MISSING=$(mktemp)
++    awk '/^#\[test\]/ { want = 1; next }
++         want && /^fn / { n = $2; sub(/\(.*/, "", n); print n; want = 0; next }'       "$src" 2>/dev/null | sort -u > "$EXPECTED"
++    comm -23 "$EXPECTED" "$PRESENT" > "$MISSING"
++    if [ -s "$MISSING" ]; then
++      COUNT=$(wc -l < "$MISSING" | tr -d ' ')
++      SYN_COUNT=$((SYN_COUNT + COUNT))
++      {
++        printf '  <testsuite name="%s" tests="%s" failures="%s" errors="0">
++' "$label" "$COUNT" "$COUNT"
++        while IFS= read -r name; do
++          [ -z "$name" ] && continue
++          printf '    <testcase name="%s" classname="%s"><failure type="cargo build" message="test did not run: %s failed to build" /></testcase>
++' "$name" "$label" "$label"
++        done < "$MISSING"
++        printf '    <system-err><![CDATA[
++%s
++]]></system-err>
++' "$(diag "$err")"
++        printf '  </testsuite>
++'
++      } >> "$SYN"
++    fi
++  done
++
++  if [ "$SYN_COUNT" -gt 0 ]; then
++    {
++      if grep -q '</testsuites>' "$OUTPUT_PATH" 2>/dev/null; then
++        sed '$d' "$OUTPUT_PATH"
++      else
++        printf '<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++'
++      fi
++      cat "$SYN"
++      printf '</testsuites>
++'
++    } > "$OUTPUT_PATH.tmp" && mv "$OUTPUT_PATH.tmp" "$OUTPUT_PATH"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  fi
++elif [ -n "$FAILED_TARGETS" ]; then
++  COUNT=$( printf '%s' "$FAILED_TARGETS" | wc -w | tr -d ' ' )
++  {
++    if grep -q '</testsuites>' "$OUTPUT_PATH" 2>/dev/null; then
++      sed '$d' "$OUTPUT_PATH"
++    else
++      printf '<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++'
++    fi
++    printf '  <testsuite name="cargo-build" tests="%s" failures="%s" errors="0">
++' "$COUNT" "$COUNT"
++    for target in $FAILED_TARGETS; do
++      printf '    <testcase name="%s" classname="cargo-build"><failure type="cargo build" message="target failed to build or collect" /></testcase>
++' "$target"
++    done
++    printf '    <system-err><![CDATA[
++'
++    for target in $FAILED_TARGETS; do
++      case "$target" in
++        usvg-*) tlog="$ERR_A" ;;
++        *)      tlog="$ERR_B" ;;
++      esac
++      printf '%s:
++%s
++' "$target" "$(diag "$tlog")"
++    done
++    printf ']]></system-err>
++'
++    printf '  </testsuite>
++</testsuites>
++'
++  } > "$OUTPUT_PATH.tmp" && mv "$OUTPUT_PATH.tmp" "$OUTPUT_PATH"
++  [ "$STATUS" -eq 0 ] && STATUS=1
++elif ! grep -q '<testcase' "$OUTPUT_PATH" 2>/dev/null; then
++  SANITIZED=$( { cat "$ERR_OUT"; cat "$JSON_OUT"; } | tail -c 4000 | sed -e 's/]]>/]]]]><![CDATA[>/g' )
++  printf '<?xml version="1.0" encoding="UTF-8"?>
++<testsuites>
++  <testsuite name="cargo-test" tests="1" failures="1" errors="0">
++    <testcase name="compilation" classname="cargo-test"><failure message="build failed"><![CDATA[%s]]></failure></testcase>
++  </testsuite>
++</testsuites>
++' "$SANITIZED" > "$OUTPUT_PATH"
++  [ "$STATUS" -eq 0 ] && STATUS=1
++fi
++
++exit $STATUS

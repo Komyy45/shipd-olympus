@@ -1,0 +1,831 @@
+diff --git a/parsing/kdl/kdl_test.go b/parsing/kdl/kdl_test.go
+new file mode 100644
+index 0000000..3b48fdd
+--- /dev/null
++++ b/parsing/kdl/kdl_test.go
+@@ -0,0 +1,804 @@
++//go:build kdl
++
++package kdl_test
++
++import (
++	"math"
++	"testing"
++
++	"github.com/tomwright/dasel/v3/model"
++	"github.com/tomwright/dasel/v3/parsing"
++	_ "github.com/tomwright/dasel/v3/parsing/kdl"
++)
++
++func mustRead(t *testing.T, input string) *model.Value {
++	t.Helper()
++	f := parsing.Format("kdl")
++	reader, err := f.NewReader(parsing.DefaultReaderOptions())
++	if err != nil {
++		t.Fatalf("failed to create reader: %v", err)
++	}
++	v, err := reader.Read([]byte(input))
++	if err != nil {
++		t.Fatalf("unexpected read error: %v", err)
++	}
++	return v
++}
++
++func mustWrite(t *testing.T, value *model.Value) string {
++	t.Helper()
++	f := parsing.Format("kdl")
++	writer, err := f.NewWriter(parsing.DefaultWriterOptions())
++	if err != nil {
++		t.Fatalf("failed to create writer: %v", err)
++	}
++	b, err := writer.Write(value)
++	if err != nil {
++		t.Fatalf("unexpected write error: %v", err)
++	}
++	return string(b)
++}
++
++func expectReadError(t *testing.T, input string) {
++	t.Helper()
++	f := parsing.Format("kdl")
++	reader, err := f.NewReader(parsing.DefaultReaderOptions())
++	if err != nil {
++		t.Fatalf("failed to create reader: %v", err)
++	}
++	_, err = reader.Read([]byte(input))
++	if err == nil {
++		t.Fatalf("expected error, got nil")
++	}
++}
++
++func expectMapKey(t *testing.T, v *model.Value, key string) *model.Value {
++	t.Helper()
++	val, err := v.GetMapKey(key)
++	if err != nil {
++		t.Fatalf("expected key %q: %v", key, err)
++	}
++	return val
++}
++
++func expectString(t *testing.T, v *model.Value, expected string) {
++	t.Helper()
++	s, err := v.StringValue()
++	if err != nil {
++		t.Fatalf("expected string: %v", err)
++	}
++	if s != expected {
++		t.Fatalf("expected string %q, got %q", expected, s)
++	}
++}
++
++func expectInt(t *testing.T, v *model.Value, expected int64) {
++	t.Helper()
++	i, err := v.IntValue()
++	if err != nil {
++		t.Fatalf("expected int: %v", err)
++	}
++	if i != expected {
++		t.Fatalf("expected int %d, got %d", expected, i)
++	}
++}
++
++func expectFloat(t *testing.T, v *model.Value, expected float64) {
++	t.Helper()
++	f, err := v.FloatValue()
++	if err != nil {
++		t.Fatalf("expected float: %v", err)
++	}
++	if math.Abs(f-expected) > 1e-9 {
++		t.Fatalf("expected float %f, got %f", expected, f)
++	}
++}
++
++func expectBool(t *testing.T, v *model.Value, expected bool) {
++	t.Helper()
++	b, err := v.BoolValue()
++	if err != nil {
++		t.Fatalf("expected bool: %v", err)
++	}
++	if b != expected {
++		t.Fatalf("expected bool %v, got %v", expected, b)
++	}
++}
++
++func expectNull(t *testing.T, v *model.Value) {
++	t.Helper()
++	if !v.IsNull() {
++		t.Fatalf("expected null, got %v", v.Type())
++	}
++}
++
++func expectSliceLen(t *testing.T, v *model.Value, expected int) {
++	t.Helper()
++	l, err := v.SliceLen()
++	if err != nil {
++		t.Fatalf("expected slice: %v", err)
++	}
++	if l != expected {
++		t.Fatalf("expected slice length %d, got %d", expected, l)
++	}
++}
++
++func sliceAt(t *testing.T, v *model.Value, i int) *model.Value {
++	t.Helper()
++	elem, err := v.GetSliceIndex(i)
++	if err != nil {
++		t.Fatalf("expected slice index %d: %v", i, err)
++	}
++	return elem
++}
++
++func TestKDLReadEmptyDocument(t *testing.T) {
++	v := mustRead(t, "")
++	if !v.IsMap() {
++		t.Fatalf("expected map, got %v", v.Type())
++	}
++}
++
++func TestKDLReadSingleNodeNoArgs(t *testing.T) {
++	v := mustRead(t, "node")
++	expectNull(t, expectMapKey(t, v, "node"))
++}
++
++func TestKDLReadSingleNodeOneArg(t *testing.T) {
++	v := mustRead(t, `node "hello"`)
++	expectString(t, expectMapKey(t, v, "node"), "hello")
++}
++
++func TestKDLReadSingleNodeIntArg(t *testing.T) {
++	v := mustRead(t, "node 42")
++	expectInt(t, expectMapKey(t, v, "node"), 42)
++}
++
++func TestKDLReadSingleNodeFloatArg(t *testing.T) {
++	v := mustRead(t, "node 3.14")
++	expectFloat(t, expectMapKey(t, v, "node"), 3.14)
++}
++
++func TestKDLReadSingleNodeBoolTrue(t *testing.T) {
++	v := mustRead(t, "node #true")
++	expectBool(t, expectMapKey(t, v, "node"), true)
++}
++
++func TestKDLReadSingleNodeBoolFalse(t *testing.T) {
++	v := mustRead(t, "node #false")
++	expectBool(t, expectMapKey(t, v, "node"), false)
++}
++
++func TestKDLReadSingleNodeNullArg(t *testing.T) {
++	v := mustRead(t, "node #null")
++	val := expectMapKey(t, v, "node")
++	if !val.IsMap() {
++		t.Fatalf("expected map with -args, got %v", val.Type())
++	}
++	argsVal := expectMapKey(t, val, "-args")
++	expectSliceLen(t, argsVal, 1)
++	expectNull(t, sliceAt(t, argsVal, 0))
++}
++
++func TestKDLReadMultipleArgs(t *testing.T) {
++	v := mustRead(t, `node "a" "b" "c"`)
++	val := expectMapKey(t, v, "node")
++	argsVal := expectMapKey(t, val, "-args")
++	expectSliceLen(t, argsVal, 3)
++	expectString(t, sliceAt(t, argsVal, 0), "a")
++	expectString(t, sliceAt(t, argsVal, 1), "b")
++	expectString(t, sliceAt(t, argsVal, 2), "c")
++}
++
++func TestKDLReadProperty(t *testing.T) {
++	v := mustRead(t, `node key="value"`)
++	val := expectMapKey(t, v, "node")
++	expectString(t, expectMapKey(t, val, "key"), "value")
++}
++
++func TestKDLReadMultipleProperties(t *testing.T) {
++	v := mustRead(t, `node x=1 y=2 z=3`)
++	val := expectMapKey(t, v, "node")
++	expectInt(t, expectMapKey(t, val, "x"), 1)
++	expectInt(t, expectMapKey(t, val, "y"), 2)
++	expectInt(t, expectMapKey(t, val, "z"), 3)
++}
++
++func TestKDLReadArgsAndProperties(t *testing.T) {
++	v := mustRead(t, `node "arg1" key="val"`)
++	val := expectMapKey(t, v, "node")
++	argsVal := expectMapKey(t, val, "-args")
++	expectSliceLen(t, argsVal, 1)
++	expectString(t, sliceAt(t, argsVal, 0), "arg1")
++	expectString(t, expectMapKey(t, val, "key"), "val")
++}
++
++func TestKDLReadChildren(t *testing.T) {
++	v := mustRead(t, "parent {\n    child 1\n}")
++	parent := expectMapKey(t, v, "parent")
++	expectInt(t, expectMapKey(t, parent, "child"), 1)
++}
++
++func TestKDLReadNestedChildren(t *testing.T) {
++	v := mustRead(t, "a {\n    b {\n        c 42\n    }\n}")
++	a := expectMapKey(t, v, "a")
++	b := expectMapKey(t, a, "b")
++	expectInt(t, expectMapKey(t, b, "c"), 42)
++}
++
++func TestKDLReadSameSiblingsMergeToSlice(t *testing.T) {
++	v := mustRead(t, "item 1\nitem 2\nitem 3")
++	items := expectMapKey(t, v, "item")
++	expectSliceLen(t, items, 3)
++	expectInt(t, sliceAt(t, items, 0), 1)
++	expectInt(t, sliceAt(t, items, 1), 2)
++	expectInt(t, sliceAt(t, items, 2), 3)
++}
++
++func TestKDLReadSameSiblingsAsChildren(t *testing.T) {
++	v := mustRead(t, "parent {\n    child 1\n    child 2\n}")
++	parent := expectMapKey(t, v, "parent")
++	children := expectMapKey(t, parent, "child")
++	expectSliceLen(t, children, 2)
++	expectInt(t, sliceAt(t, children, 0), 1)
++	expectInt(t, sliceAt(t, children, 1), 2)
++}
++
++func TestKDLReadSingleLineComment(t *testing.T) {
++	v := mustRead(t, "// comment\nnode 1")
++	expectInt(t, expectMapKey(t, v, "node"), 1)
++}
++
++func TestKDLReadMultiLineComment(t *testing.T) {
++	v := mustRead(t, "/* comment\nstill comment */\nnode 1")
++	expectInt(t, expectMapKey(t, v, "node"), 1)
++}
++
++func TestKDLReadNestedMultiLineComment(t *testing.T) {
++	v := mustRead(t, "/* outer /* inner */ still outer */\nnode 1")
++	expectInt(t, expectMapKey(t, v, "node"), 1)
++}
++
++func TestKDLReadSlashdashNode(t *testing.T) {
++	v := mustRead(t, "/-node1 1\nnode2 2")
++	if v.IsMap() {
++		_, err := v.GetMapKey("node1")
++		if err == nil {
++			t.Fatalf("node1 should be commented out")
++		}
++	}
++	expectInt(t, expectMapKey(t, v, "node2"), 2)
++}
++
++func TestKDLReadSlashdashArg(t *testing.T) {
++	v := mustRead(t, `node "kept" /- "removed" "also-kept"`)
++	val := expectMapKey(t, v, "node")
++	argsVal := expectMapKey(t, val, "-args")
++	expectSliceLen(t, argsVal, 2)
++	expectString(t, sliceAt(t, argsVal, 0), "kept")
++	expectString(t, sliceAt(t, argsVal, 1), "also-kept")
++}
++
++func TestKDLReadSlashdashProperty(t *testing.T) {
++	v := mustRead(t, `node kept=1 /-removed=2 also=3`)
++	val := expectMapKey(t, v, "node")
++	expectInt(t, expectMapKey(t, val, "kept"), 1)
++	expectInt(t, expectMapKey(t, val, "also"), 3)
++	_, err := val.GetMapKey("removed")
++	if err == nil {
++		t.Fatalf("removed property should be commented out")
++	}
++}
++
++func TestKDLReadSlashdashChildren(t *testing.T) {
++	v := mustRead(t, "node /- {\n    hidden 1\n}")
++	expectNull(t, expectMapKey(t, v, "node"))
++}
++
++func TestKDLReadSemicolonTerminator(t *testing.T) {
++	v := mustRead(t, "a 1; b 2; c 3")
++	expectInt(t, expectMapKey(t, v, "a"), 1)
++	expectInt(t, expectMapKey(t, v, "b"), 2)
++	expectInt(t, expectMapKey(t, v, "c"), 3)
++}
++
++func TestKDLReadSemicolonInChildren(t *testing.T) {
++	v := mustRead(t, "parent { child1 1; child2 2 }")
++	parent := expectMapKey(t, v, "parent")
++	expectInt(t, expectMapKey(t, parent, "child1"), 1)
++	expectInt(t, expectMapKey(t, parent, "child2"), 2)
++}
++
++func TestKDLReadQuotedNodeName(t *testing.T) {
++	v := mustRead(t, `"my node" 42`)
++	expectInt(t, expectMapKey(t, v, "my node"), 42)
++}
++
++func TestKDLReadEscapesInString(t *testing.T) {
++	v := mustRead(t, `node "hello\nworld"`)
++	expectString(t, expectMapKey(t, v, "node"), "hello\nworld")
++}
++
++func TestKDLReadTabEscape(t *testing.T) {
++	v := mustRead(t, `node "a\tb"`)
++	expectString(t, expectMapKey(t, v, "node"), "a\tb")
++}
++
++func TestKDLReadUnicodeEscape(t *testing.T) {
++	v := mustRead(t, `node "\u{1F600}"`)
++	expectString(t, expectMapKey(t, v, "node"), "\U0001F600")
++}
++
++func TestKDLReadRawString(t *testing.T) {
++	v := mustRead(t, `node #"hello\nworld"#`)
++	expectString(t, expectMapKey(t, v, "node"), `hello\nworld`)
++}
++
++func TestKDLReadRawStringMultiHash(t *testing.T) {
++	v := mustRead(t, `node ##"has "# inside"##`)
++	expectString(t, expectMapKey(t, v, "node"), `has "# inside`)
++}
++
++func TestKDLReadHexNumber(t *testing.T) {
++	v := mustRead(t, "node 0xff")
++	expectInt(t, expectMapKey(t, v, "node"), 255)
++}
++
++func TestKDLReadOctalNumber(t *testing.T) {
++	v := mustRead(t, "node 0o77")
++	expectInt(t, expectMapKey(t, v, "node"), 63)
++}
++
++func TestKDLReadBinaryNumber(t *testing.T) {
++	v := mustRead(t, "node 0b1010")
++	expectInt(t, expectMapKey(t, v, "node"), 10)
++}
++
++func TestKDLReadNegativeInt(t *testing.T) {
++	v := mustRead(t, "node -42")
++	expectInt(t, expectMapKey(t, v, "node"), -42)
++}
++
++func TestKDLReadPositiveInt(t *testing.T) {
++	v := mustRead(t, "node +42")
++	expectInt(t, expectMapKey(t, v, "node"), 42)
++}
++
++func TestKDLReadExponentFloat(t *testing.T) {
++	v := mustRead(t, "node 1.5e2")
++	expectFloat(t, expectMapKey(t, v, "node"), 150.0)
++}
++
++func TestKDLReadNegativeExponent(t *testing.T) {
++	v := mustRead(t, "node 1.5e-2")
++	expectFloat(t, expectMapKey(t, v, "node"), 0.015)
++}
++
++func TestKDLReadUnderscoreInNumber(t *testing.T) {
++	v := mustRead(t, "node 1_000_000")
++	expectInt(t, expectMapKey(t, v, "node"), 1000000)
++}
++
++func TestKDLReadKeywordInf(t *testing.T) {
++	v := mustRead(t, "node #inf")
++	f, err := expectMapKey(t, v, "node").FloatValue()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !math.IsInf(f, 1) {
++		t.Fatalf("expected +Inf, got %f", f)
++	}
++}
++
++func TestKDLReadKeywordNegInf(t *testing.T) {
++	v := mustRead(t, "node #-inf")
++	f, err := expectMapKey(t, v, "node").FloatValue()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !math.IsInf(f, -1) {
++		t.Fatalf("expected -Inf, got %f", f)
++	}
++}
++
++func TestKDLReadKeywordNaN(t *testing.T) {
++	v := mustRead(t, "node #nan")
++	f, err := expectMapKey(t, v, "node").FloatValue()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !math.IsNaN(f) {
++		t.Fatalf("expected NaN, got %f", f)
++	}
++}
++
++func TestKDLReadLineContinuation(t *testing.T) {
++	v := mustRead(t, "node \\\n    42")
++	expectInt(t, expectMapKey(t, v, "node"), 42)
++}
++
++func TestKDLReadMultipleTopLevelNodes(t *testing.T) {
++	v := mustRead(t, "a 1\nb 2\nc 3")
++	expectInt(t, expectMapKey(t, v, "a"), 1)
++	expectInt(t, expectMapKey(t, v, "b"), 2)
++	expectInt(t, expectMapKey(t, v, "c"), 3)
++}
++
++func TestKDLReadPropertyOverride(t *testing.T) {
++	v := mustRead(t, `node a=1 a=2`)
++	val := expectMapKey(t, v, "node")
++	expectInt(t, expectMapKey(t, val, "a"), 2)
++}
++
++func TestKDLReadMixedArgsPropChildren(t *testing.T) {
++	v := mustRead(t, "node \"arg1\" key=10 {\n    child \"val\"\n}")
++	val := expectMapKey(t, v, "node")
++	argsVal := expectMapKey(t, val, "-args")
++	expectSliceLen(t, argsVal, 1)
++	expectString(t, sliceAt(t, argsVal, 0), "arg1")
++	expectInt(t, expectMapKey(t, val, "key"), 10)
++	expectString(t, expectMapKey(t, val, "child"), "val")
++}
++
++func TestKDLReadIdentifierAsArg(t *testing.T) {
++	v := mustRead(t, "node bare-word")
++	expectString(t, expectMapKey(t, v, "node"), "bare-word")
++}
++
++func TestKDLReadComplexDocument(t *testing.T) {
++	input := `package {
++    name "my-app"
++    version "1.0.0"
++    dependencies {
++        lodash "4.17.21"
++        react "18.2.0"
++    }
++    scripts {
++        build "npm run build"
++        test "npm test"
++    }
++}`
++	v := mustRead(t, input)
++	pkg := expectMapKey(t, v, "package")
++	expectString(t, expectMapKey(t, pkg, "name"), "my-app")
++	expectString(t, expectMapKey(t, pkg, "version"), "1.0.0")
++	deps := expectMapKey(t, pkg, "dependencies")
++	expectString(t, expectMapKey(t, deps, "lodash"), "4.17.21")
++	expectString(t, expectMapKey(t, deps, "react"), "18.2.0")
++	scripts := expectMapKey(t, pkg, "scripts")
++	expectString(t, expectMapKey(t, scripts, "build"), "npm run build")
++	expectString(t, expectMapKey(t, scripts, "test"), "npm test")
++}
++
++func TestKDLReadEmptyChildBlock(t *testing.T) {
++	v := mustRead(t, "node {}")
++	expectNull(t, expectMapKey(t, v, "node"))
++}
++
++func TestKDLReadNullProperty(t *testing.T) {
++	v := mustRead(t, "node key=#null")
++	val := expectMapKey(t, v, "node")
++	expectNull(t, expectMapKey(t, val, "key"))
++}
++
++func TestKDLReadBoolProperty(t *testing.T) {
++	v := mustRead(t, "node enabled=#true disabled=#false")
++	val := expectMapKey(t, v, "node")
++	expectBool(t, expectMapKey(t, val, "enabled"), true)
++	expectBool(t, expectMapKey(t, val, "disabled"), false)
++}
++
++func TestKDLReadNegativeFloat(t *testing.T) {
++	v := mustRead(t, "node -3.14")
++	expectFloat(t, expectMapKey(t, v, "node"), -3.14)
++}
++
++func TestKDLReadHexNegative(t *testing.T) {
++	v := mustRead(t, "node -0xff")
++	expectInt(t, expectMapKey(t, v, "node"), -255)
++}
++
++func TestKDLReadEmptyString(t *testing.T) {
++	v := mustRead(t, `node ""`)
++	expectString(t, expectMapKey(t, v, "node"), "")
++}
++
++func TestKDLReadWhitespaceOnlyLines(t *testing.T) {
++	v := mustRead(t, "node1 1\n   \nnode2 2")
++	expectInt(t, expectMapKey(t, v, "node1"), 1)
++	expectInt(t, expectMapKey(t, v, "node2"), 2)
++}
++
++func TestKDLWriteSimpleNode(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("node", model.NewStringValue("hello"))
++	out := mustWrite(t, v)
++	if out != "node \"hello\"\n" {
++		t.Fatalf("expected 'node \"hello\"\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteIntNode(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("count", model.NewIntValue(42))
++	out := mustWrite(t, v)
++	if out != "count 42\n" {
++		t.Fatalf("expected 'count 42\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteNullNode(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("empty", model.NewNullValue())
++	out := mustWrite(t, v)
++	if out != "empty\n" {
++		t.Fatalf("expected 'empty\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteBoolNode(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("flag", model.NewBoolValue(true))
++	out := mustWrite(t, v)
++	if out != "flag #true\n" {
++		t.Fatalf("expected 'flag #true\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteNodeWithChildren(t *testing.T) {
++	grandchild := model.NewMapValue()
++	_ = grandchild.SetMapKey("value", model.NewIntValue(1))
++	child := model.NewMapValue()
++	_ = child.SetMapKey("inner", grandchild)
++	v := model.NewMapValue()
++	_ = v.SetMapKey("outer", child)
++	out := mustWrite(t, v)
++	expected := "outer {\n  inner value=1\n}\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLWriteSliceSiblings(t *testing.T) {
++	sl := model.NewSliceValue()
++	_ = sl.Append(model.NewIntValue(1))
++	_ = sl.Append(model.NewIntValue(2))
++	_ = sl.Append(model.NewIntValue(3))
++	v := model.NewMapValue()
++	_ = v.SetMapKey("item", sl)
++	out := mustWrite(t, v)
++	expected := "item 1\nitem 2\nitem 3\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLWriteProperties(t *testing.T) {
++	props := model.NewMapValue()
++	_ = props.SetMapKey("x", model.NewIntValue(1))
++	_ = props.SetMapKey("y", model.NewIntValue(2))
++	v := model.NewMapValue()
++	_ = v.SetMapKey("point", props)
++	out := mustWrite(t, v)
++	expected := "point x=1 y=2\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLWriteQuotedNodeName(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("my node", model.NewIntValue(1))
++	out := mustWrite(t, v)
++	expected := "\"my node\" 1\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLWriteEscapedString(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("node", model.NewStringValue("hello\nworld"))
++	out := mustWrite(t, v)
++	expected := "node \"hello\\nworld\"\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLWriteFloat(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("pi", model.NewFloatValue(3.14))
++	out := mustWrite(t, v)
++	if out != "pi 3.14\n" {
++		t.Fatalf("expected 'pi 3.14\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteFloatWholeNumber(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("val", model.NewFloatValue(2.0))
++	out := mustWrite(t, v)
++	if out != "val 2.0\n" {
++		t.Fatalf("expected 'val 2.0\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteInfFloat(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("val", model.NewFloatValue(math.Inf(1)))
++	out := mustWrite(t, v)
++	if out != "val #inf\n" {
++		t.Fatalf("expected 'val #inf\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteNegInfFloat(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("val", model.NewFloatValue(math.Inf(-1)))
++	out := mustWrite(t, v)
++	if out != "val #-inf\n" {
++		t.Fatalf("expected 'val #-inf\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteNaNFloat(t *testing.T) {
++	v := model.NewMapValue()
++	_ = v.SetMapKey("val", model.NewFloatValue(math.NaN()))
++	out := mustWrite(t, v)
++	if out != "val #nan\n" {
++		t.Fatalf("expected 'val #nan\\n', got %q", out)
++	}
++}
++
++func TestKDLWriteArgsKey(t *testing.T) {
++	inner := model.NewMapValue()
++	args := model.NewSliceValue()
++	_ = args.Append(model.NewStringValue("a"))
++	_ = args.Append(model.NewStringValue("b"))
++	_ = inner.SetMapKey("-args", args)
++	_ = inner.SetMapKey("key", model.NewIntValue(1))
++	v := model.NewMapValue()
++	_ = v.SetMapKey("node", inner)
++	out := mustWrite(t, v)
++	expected := "node \"a\" \"b\" key=1\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLRoundTripSimple(t *testing.T) {
++	input := "node 42\n"
++	v := mustRead(t, input)
++	out := mustWrite(t, v)
++	v2 := mustRead(t, out)
++	expectInt(t, expectMapKey(t, v2, "node"), 42)
++}
++
++func TestKDLRoundTripComplex(t *testing.T) {
++	input := `parent "arg" key=10 {
++    child1 "val"
++    child2 99
++}
++`
++	v := mustRead(t, input)
++	out := mustWrite(t, v)
++	v2 := mustRead(t, out)
++	parent := expectMapKey(t, v2, "parent")
++	argsVal := expectMapKey(t, parent, "-args")
++	expectSliceLen(t, argsVal, 1)
++	expectString(t, sliceAt(t, argsVal, 0), "arg")
++	expectInt(t, expectMapKey(t, parent, "key"), 10)
++	expectString(t, expectMapKey(t, parent, "child1"), "val")
++	expectInt(t, expectMapKey(t, parent, "child2"), 99)
++}
++
++func TestKDLRoundTripSiblings(t *testing.T) {
++	input := "item 1\nitem 2\nitem 3\n"
++	v := mustRead(t, input)
++	out := mustWrite(t, v)
++	v2 := mustRead(t, out)
++	items := expectMapKey(t, v2, "item")
++	expectSliceLen(t, items, 3)
++	expectInt(t, sliceAt(t, items, 0), 1)
++	expectInt(t, sliceAt(t, items, 1), 2)
++	expectInt(t, sliceAt(t, items, 2), 3)
++}
++
++func TestKDLReadErrorUnterminatedString(t *testing.T) {
++	expectReadError(t, `node "unterminated`)
++}
++
++func TestKDLReadErrorUnterminatedChildren(t *testing.T) {
++	expectReadError(t, "node {")
++}
++
++func TestKDLReadErrorInvalidEscape(t *testing.T) {
++	expectReadError(t, `node "\x"`)
++}
++
++func TestKDLReadBackslashEscape(t *testing.T) {
++	v := mustRead(t, `node "\\"`)
++	expectString(t, expectMapKey(t, v, "node"), `\`)
++}
++
++func TestKDLReadQuoteEscape(t *testing.T) {
++	v := mustRead(t, `node "\""`)
++	expectString(t, expectMapKey(t, v, "node"), `"`)
++}
++
++func TestKDLReadPropertyLastWins(t *testing.T) {
++	v := mustRead(t, "node x=1 y=2 x=99")
++	val := expectMapKey(t, v, "node")
++	expectInt(t, expectMapKey(t, val, "x"), 99)
++	expectInt(t, expectMapKey(t, val, "y"), 2)
++}
++
++func TestKDLReadSlashdashNodeWithChildren(t *testing.T) {
++	v := mustRead(t, "/-parent {\n    child 1\n}\nkept 2")
++	_, err := v.GetMapKey("parent")
++	if err == nil {
++		t.Fatalf("parent should be commented out")
++	}
++	expectInt(t, expectMapKey(t, v, "kept"), 2)
++}
++
++func TestKDLReadCommentAfterNode(t *testing.T) {
++	v := mustRead(t, "node 1 // comment")
++	expectInt(t, expectMapKey(t, v, "node"), 1)
++}
++
++func TestKDLReadInlineCommentInChildren(t *testing.T) {
++	v := mustRead(t, "parent {\n    // comment\n    child 1\n}")
++	parent := expectMapKey(t, v, "parent")
++	expectInt(t, expectMapKey(t, parent, "child"), 1)
++}
++
++func TestKDLWriteNullProperty(t *testing.T) {
++	inner := model.NewMapValue()
++	_ = inner.SetMapKey("key", model.NewNullValue())
++	v := model.NewMapValue()
++	_ = v.SetMapKey("node", inner)
++	out := mustWrite(t, v)
++	expected := "node key=#null\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLWriteBoolProperty(t *testing.T) {
++	inner := model.NewMapValue()
++	_ = inner.SetMapKey("enabled", model.NewBoolValue(true))
++	_ = inner.SetMapKey("disabled", model.NewBoolValue(false))
++	v := model.NewMapValue()
++	_ = v.SetMapKey("config", inner)
++	out := mustWrite(t, v)
++	expected := "config enabled=#true disabled=#false\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLWriteNestedSliceChildren(t *testing.T) {
++	sl := model.NewSliceValue()
++	c1 := model.NewMapValue()
++	_ = c1.SetMapKey("name", model.NewStringValue("a"))
++	c2 := model.NewMapValue()
++	_ = c2.SetMapKey("name", model.NewStringValue("b"))
++	_ = sl.Append(c1)
++	_ = sl.Append(c2)
++	parent := model.NewMapValue()
++	_ = parent.SetMapKey("item", sl)
++	v := model.NewMapValue()
++	_ = v.SetMapKey("parent", parent)
++	out := mustWrite(t, v)
++	expected := "parent {\n  item name=\"a\"\n  item name=\"b\"\n}\n"
++	if out != expected {
++		t.Fatalf("expected %q, got %q", expected, out)
++	}
++}
++
++func TestKDLReadLineContinuationWithComment(t *testing.T) {
++	v := mustRead(t, "node \\\n    // comment\n    42")
++	expectInt(t, expectMapKey(t, v, "node"), 42)
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..2370d78
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,15 @@
++#!/bin/bash
++set -euo pipefail
++
++MODE="${1:-new}"
++
++if [ "$MODE" = "base" ]; then
++    echo "Running base tests..."
++    go test ./... -count=1
++elif [ "$MODE" = "new" ]; then
++    echo "Running new KDL tests..."
++    go test -v -tags=kdl -run '^TestKDL' ./parsing/kdl/ -count=1
++else
++    echo "Unknown mode: $MODE"
++    exit 1
++fi

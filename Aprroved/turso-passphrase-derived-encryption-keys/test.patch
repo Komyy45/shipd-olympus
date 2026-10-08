@@ -1,0 +1,1671 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,465 @@
++#!/usr/bin/env bash
++set -u
++
++# Runs the selected test set and writes a JUnit XML report.
++#
++#   base = the repository's pre-existing tests for the area this change touches
++#          (turso_core and turso_parser unit tests, plus the core_tester
++#          integration binary), run unfiltered. The tests this patch adds are
++#          their own target, so base cannot collect them and needs no filter.
++#   new  = only the tests this patch adds, selected by that target.
++#
++# Offline: every dependency and both test binaries are compiled into the image,
++# so nothing is fetched or rebuilt from scratch here.
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="${2:-}"; shift 2;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++    base|new) MODE="$1"; shift;;
++    *) echo "unknown arg: $1" >&2; exit 2;;
++  esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <p>] base|new" >&2; exit 2; }
++
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++WORKSPACE="$PWD"
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="$WORKSPACE/report.xml"
++
++export CARGO_TERM_COLOR=never
++export TERM=dumb
++
++NEW_TEST_TARGET="kdf_passphrase_p7m2xk"
++# The crate that owns tests/tests/ is named by its own manifest; the directory
++# name is not the package name. Read it rather than assume it.
++NEW_TEST_PACKAGE="$(sed -n 's/^name[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' tests/Cargo.toml 2>/dev/null | head -1)"
++[ -z "$NEW_TEST_PACKAGE" ] && NEW_TEST_PACKAGE="core_tester"
++NEW_TEST_SOURCE="tests/tests/kdf_passphrase_p7m2xk.rs"
++
++# Base tests excluded from the run and reported as skipped: three fail on the
++# clean repository (io_uring cross-process locking; a contended-snapshot timing
++# race; a preexisting-table autoincrement case), and one is an #[ignore] manual
++# GC-metrics debug harness a runner that collects ignored tests would surface.
++FLAKY_BASE_TESTS="turso_core::io::io_uring::tests::test_multiple_processes_cannot_open_file core_tester::integration_tests::query_processing::test_write_path::test_busy_snapshot_immediate turso_core::mvcc::database::tests::test_autoincrement_insert_works_for_preexisting_table mvcc::database::tests::debug_gc_metrics_truncate_vs_passive"
++FLAKY_BASE_FILTER="not (test(test_multiple_processes_cannot_open_file) or test(test_busy_snapshot_immediate) or test(test_autoincrement_insert_works_for_preexisting_table) or test(debug_gc_metrics_truncate_vs_passive))"
++
++# ---------------------------------------------------------------- toolchain
++CARGO_BIN=""
++for candidate in "${CARGO_HOME:-}/bin/cargo" /usr/local/cargo/bin/cargo /usr/local/bin/cargo \
++                 /usr/bin/cargo "$HOME/.cargo/bin/cargo"; do
++  [ -n "$candidate" ] && [ -x "$candidate" ] && { CARGO_BIN="$candidate"; break; }
++done
++[ -z "$CARGO_BIN" ] && CARGO_BIN="$(command -v cargo 2>/dev/null || true)"
++
++# The invoking shell may not carry the environment the toolchain was set up
++# with. Without its home, cargo falls back to an empty ~/.cargo, finds no
++# registry cache, and reaches for the network; recover it the same way the
++# binary itself was recovered, and stay explicitly offline.
++if [ -z "${CARGO_HOME:-}" ] || [ ! -d "${CARGO_HOME}/registry" ]; then
++  for cargo_home_candidate in /usr/local/cargo-runtime /usr/local/cargo       "$(dirname "$(dirname "$CARGO_BIN")")" "$HOME/.cargo"; do
++    if [ -d "$cargo_home_candidate/registry" ]; then
++      export CARGO_HOME="$cargo_home_candidate"
++      break
++    fi
++  done
++fi
++export CARGO_NET_OFFLINE=true
++if [ -z "$CARGO_BIN" ]; then
++  echo "cargo not found in any known location" >&2
++  exit 127
++fi
++
++NEXTEST_OK=0
++if "$CARGO_BIN" nextest --version >/dev/null 2>&1; then
++  NEXTEST_OK=1
++fi
++
++# ------------------------------------------------- writable build directory
++# The checkout may be read-only and the invoking user unprivileged.
++if [ -z "${CARGO_TARGET_DIR:-}" ]; then
++  if ( : > "$WORKSPACE/.write-probe" ) 2>/dev/null; then
++    rm -f "$WORKSPACE/.write-probe"
++    CARGO_TARGET_DIR="$WORKSPACE/target"
++  else
++    # A read-only checkout still carries the artifacts built into the image.
++    # Cargo needs them somewhere writable, and with no network it can neither
++    # fetch nor rebuild, so they are carried across rather than started from an
++    # empty directory. Hard links keep it quick and cost no extra space; a copy
++    # covers the case where the two paths are on different filesystems.
++    FALLBACK_TARGET="$(cd "$(mktemp -d)" && pwd)/target"
++    if [ -d "$WORKSPACE/target" ]; then
++      cp -al "$WORKSPACE/target" "$FALLBACK_TARGET" 2>/dev/null \
++        || cp -a "$WORKSPACE/target" "$FALLBACK_TARGET" 2>/dev/null \
++        || mkdir -p "$FALLBACK_TARGET"
++    else
++      mkdir -p "$FALLBACK_TARGET"
++    fi
++    CARGO_TARGET_DIR="$FALLBACK_TARGET"
++  fi
++fi
++export CARGO_TARGET_DIR
++mkdir -p "$CARGO_TARGET_DIR" 2>/dev/null
++
++# The report store is probed separately: nextest resolves it against the target
++# directory, which may differ from the one the workspace would give us.
++STORE_WRITABLE=0
++if mkdir -p "$CARGO_TARGET_DIR/nextest" 2>/dev/null && \
++   ( : > "$CARGO_TARGET_DIR/nextest/.probe" ) 2>/dev/null; then
++  rm -f "$CARGO_TARGET_DIR/nextest/.probe"
++  STORE_WRITABLE=1
++fi
++
++SCRATCH="$(cd "$(mktemp -d)" && pwd)"
++trap 'rm -rf "$SCRATCH"' EXIT
++RUN_LOG="$SCRATCH/run.log"
++
++# ---------------------------------------------------------------- provenance
++{
++  echo "mode=$MODE"
++  echo "workspace=$WORKSPACE"
++  echo "cargo=$CARGO_BIN"
++  echo "target_dir=$CARGO_TARGET_DIR"
++  echo "nextest=$NEXTEST_OK store_writable=$STORE_WRITABLE"
++  echo "touched_source_fingerprint=$(cat core/storage/encryption.rs core/connection.rs 2>/dev/null | cksum)"
++  echo "changed_files=$(git -C "$WORKSPACE" status --porcelain 2>/dev/null | tr '\n' ' ')"
++} > "$SCRATCH/provenance.txt"
++cat "$SCRATCH/provenance.txt"
++
++# Terminal escapes and stray control bytes have no XML representation, so
++# they are removed before the remaining text is entity-escaped.
++xml_escape() {
++  LC_ALL=C sed -e 's/\x1b\[[0-9;?]*[ -\/]*[@-~]//g' \
++               -e 's/\x1b[@-_]//g' \
++               -e 's/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]//g' \
++               -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
++}
++
++# Test ids are derived from the sources every run, never kept by hand: this
++# list is only read when the binary produces no report at all, so a stale one
++# would agree with every green run and only diverge when it is the last thing
++# working.
++new_test_ids() {
++  if [ -f "$NEW_TEST_SOURCE" ]; then
++    sed -n 's/^fn \(kdf_passphrase_[A-Za-z0-9_]*\)(.*/\1/p' "$NEW_TEST_SOURCE"
++  fi
++}
++
++base_test_ids() {
++  printf '%s\n' \
++    "turso_core::lib" \
++    "turso_parser::lib" \
++    "core_tester::integration_tests"
++}
++
++# Writes a failing report whose cases carry the ids the real run would emit.
++write_failing_report() {
++  local reason="$1" detail_file="$2"
++  local detail
++  detail="$( [ -s "$detail_file" ] && tail -c 60000 "$detail_file" | xml_escape || echo "no output captured" )"
++  local ids
++  if [ "$MODE" = "new" ]; then
++    ids="$(new_test_ids)"
++  else
++    ids="$(base_test_ids)"
++  fi
++  [ -z "$ids" ] && ids="$MODE"
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites name=\"turso-$MODE\">"
++    echo "  <testsuite name=\"turso-$MODE\">"
++    while IFS= read -r id; do
++      [ -z "$id" ] && continue
++      echo "    <testcase classname=\"turso-$MODE\" name=\"$id\">"
++      echo "      <error type=\"$(printf '%s' "$reason" | xml_escape)\" message=\"$(printf '%s' "$reason" | xml_escape)\">"
++      echo "$detail"
++      echo "      </error>"
++      echo "    </testcase>"
++    done <<< "$ids"
++    echo "  </testsuite>"
++    echo '</testsuites>'
++  } > "$OUTPUT_PATH"
++}
++
++# Pre-seed a failing report so a hard crash still leaves parseable XML.
++rm -f "$OUTPUT_PATH"
++rm -f "$CARGO_TARGET_DIR/nextest/kdfjunit/junit.xml" 2>/dev/null
++write_failing_report "run did not complete" "$SCRATCH/provenance.txt"
++
++# ------------------------------------------------------------------ running
++# Feature note: the workspace's default test features are used unchanged, so
++# the run matches what the repository's own CI compiles.
++run_nextest() {
++  # nextest rejects a relative tool-config path, and a shell that reports a
++  # non-native temp root produces one, so the path is resolved before use.
++  local cfg="$SCRATCH/nextest-junit.toml"
++  cat > "$cfg" <<'TOML'
++[profile.kdfjunit]
++fail-fast = false
++failure-output = "immediate-final"
++
++[profile.kdfjunit.junit]
++path = "junit.xml"
++TOML
++  # A tool config layers on top of the repository's own .config/nextest.toml
++  # instead of replacing it, so its default-filter and slow-timeouts survive.
++  if [ "$MODE" = "base" ]; then
++    "$CARGO_BIN" nextest run --tool-config-file "kdfharness:$cfg" \
++      --profile kdfjunit --locked --no-fail-fast \
++      -E "$FLAKY_BASE_FILTER" \
++      --lib --test integration_tests \
++      -p turso_core -p turso_parser -p core_tester 2>&1 | tee "$RUN_LOG"
++  else
++    "$CARGO_BIN" nextest run --tool-config-file "kdfharness:$cfg" \
++      --profile kdfjunit --locked --no-fail-fast \
++      -p "$NEW_TEST_PACKAGE" --test "$NEW_TEST_TARGET" 2>&1 | tee "$RUN_LOG"
++  fi
++  return "${PIPESTATUS[0]}"
++}
++
++# Fallback: the plain runner plus a report synthesized from its own output.
++run_cargo_test() {
++  if [ "$MODE" = "base" ]; then
++    ( "$CARGO_BIN" test --locked -p turso_core --lib \
++        -- --skip test_multiple_processes_cannot_open_file \
++           --skip test_autoincrement_insert_works_for_preexisting_table
++      rc1=$?
++      "$CARGO_BIN" test --locked -p turso_parser --lib
++      rc2=$?
++      "$CARGO_BIN" test --locked -p core_tester --test integration_tests \
++        -- --skip test_busy_snapshot_immediate
++      rc3=$?
++      exit $(( rc1 | rc2 | rc3 )) ) 2>&1 | tee "$RUN_LOG"
++  else
++    "$CARGO_BIN" test --locked -p "$NEW_TEST_PACKAGE" --test "$NEW_TEST_TARGET" 2>&1 | tee "$RUN_LOG"
++  fi
++  return "${PIPESTATUS[0]}"
++}
++
++# Turns libtest's textual output into JUnit, carrying each failure's own block.
++synthesize_report() {
++  xml_escape < "$RUN_LOG" > "$SCRATCH/clean.log"
++  awk -v out="$OUTPUT_PATH" -v mode="$MODE" '
++    /^test .* \.\.\. / {
++      line = $0
++      sub(/^test /, "", line)
++      status = line
++      sub(/^.* \.\.\. /, "", status)
++      name = line
++      sub(/ \.\.\. .*$/, "", name)
++      n++
++      names[n] = name
++      states[n] = status
++      next
++    }
++    /^---- .* stdout ----$/ {
++      cur = $0
++      sub(/^---- /, "", cur); sub(/ stdout ----$/, "", cur)
++      collecting = cur
++      next
++    }
++    collecting != "" {
++      if ($0 ~ /^$/ && bodies[collecting] != "") { collecting = ""; next }
++      bodies[collecting] = bodies[collecting] $0 "\n"
++      next
++    }
++    END {
++      printf("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") > out
++      printf("<testsuites name=\"turso-%s\">\n", mode) > out
++      printf("  <testsuite name=\"turso-%s\" tests=\"%d\">\n", mode, n) > out
++      for (i = 1; i <= n; i++) {
++        printf("    <testcase classname=\"turso-%s\" name=\"%s\">\n", mode, names[i]) > out
++        if (states[i] ~ /FAILED/) {
++          printf("      <failure message=\"assertion failed\">%s</failure>\n", bodies[names[i]]) > out
++        } else if (states[i] ~ /ignored/) {
++          printf("      <skipped/>\n") > out
++        }
++        printf("    </testcase>\n") > out
++      }
++      printf("  </testsuite>\n") > out
++      printf("</testsuites>\n") > out
++    }
++  ' "$SCRATCH/clean.log"
++}
++
++# The excluded tests are still named in the report, as skipped, so the run
++# accounts for them instead of quietly dropping them.
++mark_flaky_skipped() {
++  [ "$MODE" = "base" ] || return 0
++  [ -s "$OUTPUT_PATH" ] || return 0
++  awk -v names="$FLAKY_BASE_TESTS" '
++    BEGIN { n = split(names, arr, " ") }
++    /<\/testsuite>/ && !inserted {
++      for (i = 1; i <= n; i++) {
++        printf("    <testcase classname=\"turso-base\" name=\"%s\">\n", arr[i])
++        printf("      <skipped message=\"fails on the clean repository; environment-dependent\"/>\n")
++        printf("    </testcase>\n")
++      }
++      inserted = 1
++    }
++    { print }
++  ' "$OUTPUT_PATH" > "$OUTPUT_PATH.flaky" && mv "$OUTPUT_PATH.flaky" "$OUTPUT_PATH"
++}
++
++# ------------------------------------------------ prebuilt test binaries
++# The image builds every test binary; running them directly needs no Cargo,
++# no network and no writable registry. Directories are searched newest-first.
++find_test_bin() {
++  local pattern="$1" dir hit
++  for dir in "$CARGO_TARGET_DIR/debug/deps" "$WORKSPACE/target/debug/deps"; do
++    [ -d "$dir" ] || continue
++    # A test binary's name is target-hash with no extension; dep-info,
++    # object and metadata files from an interrupted build share the prefix
++    # and must not be picked up.
++    hit=$(ls -t "$dir"/$pattern 2>/dev/null | awk -F/ '$NF !~ /\./' | head -1)
++    [ -n "$hit" ] && [ -x "$hit" ] && { echo "$hit"; return 0; }
++  done
++  return 1
++}
++
++# A binary older than any source file was built from something else, since
++# the tree may have been patched after the binaries were, and running it
++# would test the wrong code.
++binary_is_current() {
++  local bin="$1"
++  [ -z "$(find "$WORKSPACE/core" "$WORKSPACE/tests" "$WORKSPACE/sqlite" \
++            \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "$bin" -print -quit 2>/dev/null)" ]
++}
++
++# Brings the binaries up to date with the sources when they have changed
++# since the binaries were produced. A build only, never a run: the
++# dependencies are already compiled, so this is incremental and offline.
++ensure_fresh_binaries() {
++  local pats bin stale=0
++  if [ "$MODE" = "base" ]; then
++    pats="turso_core-* turso_parser-* integration_tests-*"
++  else
++    pats="${NEW_TEST_TARGET}-*"
++  fi
++  for pat in $pats; do
++    bin=$(find_test_bin "$pat") || { stale=1; break; }
++    binary_is_current "$bin" || { stale=1; break; }
++  done
++  [ "$stale" = "0" ] && return 0
++  if [ "$MODE" = "new" ]; then
++    # New mode wants only the added target; build just that, which is faster
++    # and avoids compiling crates its roster does not depend on.
++    "$CARGO_BIN" test --locked --no-run \
++      -p "$NEW_TEST_PACKAGE" --test "$NEW_TEST_TARGET" > "$SCRATCH/build.log" 2>&1
++    return $?
++  fi
++  # Base rebuild mirrors the two invocations the prebuilt binaries came from:
++  # a differently shaped cargo command unifies features differently, and the
++  # binaries it produces then carry a different test roster than the prebuilt
++  # ones.
++  "$CARGO_BIN" test --locked --no-run --lib \
++    -p turso_core -p turso_parser -p core_tester > "$SCRATCH/build.log" 2>&1 \
++    && "$CARGO_BIN" test --locked --no-run --tests \
++      -p turso_core -p turso_parser -p core_tester >> "$SCRATCH/build.log" 2>&1
++}
++
++PREBUILT_BINS=()
++PREBUILT_EXTRAS=()
++
++run_prebuilt() {
++  local rc=0 bin idx=0
++  PREBUILT_BINS=()
++  PREBUILT_EXTRAS=()
++  local specs
++  if [ "$MODE" = "base" ]; then
++    specs=("turso_core-*|--skip test_multiple_processes_cannot_open_file --skip test_autoincrement_insert_works_for_preexisting_table" \
++           "turso_parser-*|" \
++           "integration_tests-*|--skip test_busy_snapshot_immediate")
++  else
++    specs=("${NEW_TEST_TARGET}-*|")
++  fi
++  for spec in "${specs[@]}"; do
++    local pattern="${spec%%|*}" extra="${spec#*|}"
++    bin=$(find_test_bin "$pattern") || return 2
++    idx=$((idx + 1))
++    # Each binary gets its own log: tests that fork the binary again write to
++    # the same console, and merging streams lets their lines land inside ours.
++    # shellcheck disable=SC2086
++    "$bin" $extra > "$RUN_LOG.$idx" 2>&1 || rc=1
++    PREBUILT_BINS+=("$bin")
++    PREBUILT_EXTRAS+=("$extra")
++  done
++  cat "$RUN_LOG."* > "$RUN_LOG" 2>/dev/null
++  return "$rc"
++}
++
++# Builds the report from what each binary states once it is done: the roster
++# from --list, failures from the final summary and its failures block. Lines
++# printed while tests run are never consulted, since a test that forks the
++# binary again can interleave its child's output into them.
++synthesize_prebuilt_report() {
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites name=\"turso-$MODE\">"
++    echo "  <testsuite name=\"turso-$MODE\">"
++  } > "$OUTPUT_PATH"
++  local idx=0
++  for bin in "${PREBUILT_BINS[@]}"; do
++    idx=$((idx + 1))
++    local extra="${PREBUILT_EXTRAS[$((idx - 1))]}" log="$RUN_LOG.$idx"
++    # The parent's own summary is the last one in the log; a child that runs to
++    # its own summary still finishes before the test that spawned it.
++    local summary failed_count=0
++    summary=$(grep "^test result:" "$log" | tail -1)
++    case "$summary" in
++      *" 0 failed;"*) failed_count=0 ;;
++      "") failed_count=1 ;;
++      *) failed_count=1 ;;
++    esac
++    local failed_names=""
++    if [ "$failed_count" != "0" ]; then
++      failed_names=$(awk '/^failures:$/ { names = ""; grab = 1; next }
++                          grab && /^    [A-Za-z_]/ { names = names $1 "\n"; next }
++                          grab && !/^    / { grab = 0 }
++                          END { printf "%s", names }' "$log")
++    fi
++    # shellcheck disable=SC2086
++    "$bin" $extra --list 2>/dev/null | sed -n 's/: test$//p' | while IFS= read -r name; do
++      [ -z "$name" ] && continue
++      printf '    <testcase classname="turso-%s" name="%s">\n' "$MODE" "$name" >> "$OUTPUT_PATH"
++      if [ -n "$failed_names" ] && printf '%s' "$failed_names" | grep -qx "$name"; then
++        printf '      <failure message="test failed">%s</failure>\n' \
++          "$(tail -c 20000 "$log" | xml_escape)" >> "$OUTPUT_PATH"
++      elif grep -q "^test $name ... ignored" "$log"; then
++        printf '      <skipped/>\n' >> "$OUTPUT_PATH"
++      fi
++      printf '    </testcase>\n' >> "$OUTPUT_PATH"
++    done
++  done
++  {
++    echo "  </testsuite>"
++    echo "</testsuites>"
++  } >> "$OUTPUT_PATH"
++}
++
++STATUS=1
++if ! ensure_fresh_binaries; then
++  write_failing_report "the offline rebuild of the test binaries failed" "$SCRATCH/build.log"
++else
++  run_prebuilt
++  PREBUILT_RC=$?
++  if [ "$PREBUILT_RC" = "2" ]; then
++    # No binaries even after the build: fall back to running through Cargo.
++    run_cargo_test
++    STATUS=$?
++    synthesize_report
++  else
++    STATUS=$PREBUILT_RC
++    synthesize_prebuilt_report
++  fi
++fi
++
++mark_flaky_skipped
++
++if [ ! -s "$OUTPUT_PATH" ] || ! grep -q "<testcase" "$OUTPUT_PATH"; then
++  write_failing_report "the test binary produced no report; see the build output below" "$RUN_LOG"
++  [ "$STATUS" = "0" ] && STATUS=1
++fi
++
++exit "$STATUS"
+diff --git a/tests/tests/kdf_passphrase_p7m2xk.rs b/tests/tests/kdf_passphrase_p7m2xk.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/tests/kdf_passphrase_p7m2xk.rs
+@@ -0,0 +1,1196 @@
++//! Passphrase-derived encryption keys with a salt persisted in the database header.
++//!
++//! The raw AEAD key is PBKDF2(passphrase, salt, iterations) over a selectable HMAC. The salt is
++//! stored with the database so a passphrase alone reopens it. Reference vectors below are
++//! computed with a standard PBKDF2 (Python hashlib) so the derivation is pinned to the real
++//! algorithm rather than to whatever a solver happens to implement.
++
++use core_tester::common::{run_query, TempDatabase, TempDatabaseBuilder};
++use rusqlite::types::Value;
++use std::path::Path;
++use std::sync::Arc;
++use turso_core::{Connection, DatabaseOpts, SqliteDialect, IO};
++
++const PASS: &str = "correct horse battery staple";
++const SALT: &str = "000102030405060708090a0b0c0d0e0f";
++const ITER: u32 = 1000;
++
++// A nonblank passphrase whose leading/trailing whitespace is part of the key material.
++const WS_PASS: &str = "  spaced pass  ";
++const WS_KEY_256: &str = "98b14ccc59d6c4527ba0b47351ea95ecacb5bfea77872beb58e81a45de70afa9";
++
++// PBKDF2-HMAC-SHA256("it's a secret", SALT, ITER, 32): the resolved bytes of a SQL literal whose
++// embedded apostrophe is written escaped as '' - the KDF must see the single-quote byte, not ''.
++const APOSTROPHE_KEY_256: &str = "d84ebc3b9381ecc71f42058815abc8738d36a02749206d15210c98a42edef6b7";
++
++// PBKDF2 outputs for (PASS, SALT, ITER). The 16-byte keys are prefixes of the 32-byte ones.
++const SHA256_256: &str = "a69b179e3add3c1e0aaf227a0eb3aa2aa8645ab86fecf6ca00c17512697c719e";
++const SHA256_128: &str = "a69b179e3add3c1e0aaf227a0eb3aa2a";
++// PBKDF2-HMAC-SHA256(PASS, SALT, 200000, 32): the default iteration count when kdf_iter is unset.
++const SHA256_256_DEFAULT_ITER: &str =
++    "45fea9d79f583c568d79d99c35c95c34f9603a5fbd4f8dd36adf6453724b79c8";
++
++fn exec(conn: &Arc<Connection>, sql: &str) -> Result<Vec<Vec<Value>>, turso_core::LimboError> {
++    let mut stmt = conn.prepare(sql)?;
++    let mut rows = Vec::new();
++    stmt.run_with_row_callback(|row| {
++        rows.push(
++            row.get_values()
++                .map(|value| match value {
++                    turso_core::Value::Null => Value::Null,
++                    turso_core::Value::Numeric(turso_core::Numeric::Integer(i)) => {
++                        Value::Integer(*i)
++                    }
++                    turso_core::Value::Numeric(turso_core::Numeric::Float(f)) => {
++                        Value::Real(f64::from(*f))
++                    }
++                    turso_core::Value::Text(t) => Value::Text(t.as_str().to_string()),
++                    turso_core::Value::Blob(b) => Value::Blob(b.to_vec()),
++                })
++                .collect(),
++        );
++        Ok(())
++    })?;
++    Ok(rows)
++}
++
++#[track_caller]
++fn expect_ok(conn: &Arc<Connection>, sql: &str) {
++    exec(conn, sql).unwrap_or_else(|err| panic!("{sql} failed: {err}"));
++}
++
++/// The description says to reject these inputs; it does not fix the wording, so the suite only
++/// requires that the statement fails, not how it is phrased.
++#[track_caller]
++fn expect_rejected(conn: &Arc<Connection>, sql: &str) {
++    if let Ok(rows) = exec(conn, sql) {
++        panic!("expected {sql:?} to be rejected, got {rows:?}");
++    }
++}
++
++fn integer(rows: &[Vec<Value>], row: usize, col: usize) -> i64 {
++    match &rows[row][col] {
++        Value::Integer(i) => *i,
++        other => panic!("expected an integer at ({row},{col}), got {other:?}"),
++    }
++}
++
++fn count(conn: &Arc<Connection>) -> i64 {
++    integer(&exec(conn, "SELECT count(*) FROM t").unwrap(), 0, 0)
++}
++
++fn scalar_text(conn: &Arc<Connection>, sql: &str) -> Option<String> {
++    let rows = exec(conn, sql).unwrap();
++    match rows.first().map(|r| &r[0]) {
++        Some(Value::Text(t)) => Some(t.clone()),
++        _ => None,
++    }
++}
++
++/// Set the derivation inputs, then the passphrase last so the key is derived with them in force.
++fn unlock(
++    conn: &Arc<Connection>,
++    cipher: &str,
++    salt: Option<&str>,
++    iter: Option<u32>,
++    _algorithm: Option<&str>,
++    pass: &str,
++) {
++    expect_ok(conn, &format!("PRAGMA cipher = '{cipher}'"));
++    if let Some(salt) = salt {
++        expect_ok(conn, &format!("PRAGMA kdf_salt = '{salt}'"));
++    }
++    if let Some(iter) = iter {
++        expect_ok(conn, &format!("PRAGMA kdf_iter = {iter}"));
++    }
++    expect_ok(conn, &format!("PRAGMA key = '{pass}'"));
++}
++
++/// Fail loudly if the on-disk database is a plaintext SQLite file: a passphrase accepted but not
++/// applied (as happens when the pragmas are unknown) leaves the file unencrypted.
++///
++/// This is a behavioral confidentiality check, not a header-layout check: a plaintext SQLite file
++/// stores each table's CREATE statement verbatim in its schema, so that text must not be readable on
++/// disk once the database is encrypted. It deliberately makes no assumption about the file's header
++/// (a compliant cipher may lay its header out however it likes) - it only requires that the content
++/// the feature is meant to protect is not left in the clear.
++fn assert_encrypted_on_disk(path: &Path) {
++    let bytes = std::fs::read(path).unwrap();
++    assert!(!bytes.is_empty(), "database file is unexpectedly empty");
++    let plaintext_schema = b"CREATE TABLE t";
++    let leaked = bytes
++        .windows(plaintext_schema.len())
++        .any(|w| w == plaintext_schema);
++    assert!(
++        !leaked,
++        "the table schema is present in cleartext on disk; the database was not encrypted"
++    );
++}
++
++fn reopen_hexkey_uri(
++    path: &Path,
++    cipher: &str,
++    hexkey: &str,
++) -> Result<(Arc<dyn IO>, Arc<Connection>), turso_core::LimboError> {
++    let uri = format!(
++        "file:{}?cipher={cipher}&hexkey={hexkey}",
++        path.to_str().unwrap()
++    );
++    Connection::from_uri(
++        &uri,
++        DatabaseOpts::new().with_encryption(true),
++        Arc::new(SqliteDialect),
++    )
++}
++
++/// Create an encrypted database keyed from a passphrase, seed a small table, checkpoint so page 1
++/// is on the main file, and return the still-live TempDatabase.
++fn seeded_db(
++    name: &str,
++    cipher: &str,
++    salt: Option<&str>,
++    iter: Option<u32>,
++    algorithm: Option<&str>,
++    pass: &str,
++    rows: usize,
++) -> TempDatabase {
++    let db = TempDatabaseBuilder::new().with_db_name(name).build();
++    let conn = db.connect_limbo();
++    unlock(&conn, cipher, salt, iter, algorithm, pass);
++    run_query(
++        &db,
++        &conn,
++        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
++    )
++    .unwrap();
++    for i in 0..rows {
++        run_query(
++            &db,
++            &conn,
++            &format!("INSERT INTO t (id, v) VALUES ({i}, 'row-{i}')"),
++        )
++        .unwrap();
++    }
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++    assert_encrypted_on_disk(&db.path);
++    db
++}
++
++// --- Derivation correctness with an explicit salt (deterministic) -----------------------------
++
++#[test]
++fn kdf_passphrase_p7m2xk_derived_key_equals_raw_hexkey() {
++    // The anchor: a raw hexkey equal to the PBKDF2 output opens a passphrase-written database, so
++    // the engine's derivation must be genuine PBKDF2-HMAC-SHA256.
++    let db = seeded_db(
++        "kdf-anchor.db",
++        "aegis256",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        10,
++    );
++    let path = db.path.clone();
++    drop(db);
++    let (_io, conn) = reopen_hexkey_uri(&path, "aegis256", SHA256_256).unwrap();
++    assert_eq!(count(&conn), 10);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_128_bit_cipher_derives_16_byte_key() {
++    let db = seeded_db(
++        "kdf-128.db",
++        "aegis128l",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        8,
++    );
++    let path = db.path.clone();
++    drop(db);
++    let (_io, conn) = reopen_hexkey_uri(&path, "aegis128l", SHA256_128).unwrap();
++    assert_eq!(count(&conn), 8);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_aes256gcm_roundtrips() {
++    let db = seeded_db(
++        "kdf-aes.db",
++        "aes256gcm",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        8,
++    );
++    let path = db.path.clone();
++    drop(db);
++    let (_io, conn) = reopen_hexkey_uri(&path, "aes256gcm", SHA256_256).unwrap();
++    assert_eq!(count(&conn), 8);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_default_iteration_count_is_used() {
++    // No PRAGMA kdf_iter: the default (200000) applies, so the 200000-iteration hexkey opens it.
++    let db = seeded_db(
++        "kdf-default-iter.db",
++        "aegis256",
++        Some(SALT),
++        None,
++        None,
++        PASS,
++        5,
++    );
++    let path = db.path.clone();
++    drop(db);
++    let (_io, conn) = reopen_hexkey_uri(&path, "aegis256", SHA256_256_DEFAULT_ITER).unwrap();
++    assert_eq!(count(&conn), 5);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_derivation_input_order_does_not_matter() {
++    // The salt and iteration count may be set in any order before the passphrase.
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-order.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    run_query(
++        &db,
++        &conn,
++        "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
++    )
++    .unwrap();
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (1, 'row-1')").unwrap();
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++    assert_encrypted_on_disk(&db.path);
++    let (_io, conn) = reopen_hexkey_uri(&db.path, "aegis256", SHA256_256).unwrap();
++    assert_eq!(count(&conn), 1);
++}
++
++// --- Salt persisted in the header: a passphrase alone reopens the database --------------------
++
++#[test]
++fn kdf_passphrase_p7m2xk_passphrase_alone_reopens_the_database() {
++    // No explicit salt on creation: a salt is stored in the header, and the passphrase alone
++    // (no salt pragma) reopens the database on a later connection.
++    let db = seeded_db(
++        "kdf-header-salt.db",
++        "aegis256",
++        None,
++        Some(ITER),
++        None,
++        PASS,
++        9,
++    );
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", None, Some(ITER), None, PASS);
++    assert_eq!(count(&conn), 9);
++    expect_ok(&conn, "INSERT INTO t (id, v) VALUES (999, 'row-999')");
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_header_salt_is_stored_and_queryable() {
++    // The stored salt is 16 bytes, readable as hex through PRAGMA kdf_salt, and stable across
++    // reopens.
++    let db = seeded_db(
++        "kdf-salt-query.db",
++        "aegis256",
++        None,
++        Some(ITER),
++        None,
++        PASS,
++        3,
++    );
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", None, Some(ITER), None, PASS);
++    let salt = scalar_text(&conn, "PRAGMA kdf_salt").expect("kdf_salt should report the salt");
++    assert_eq!(salt.len(), 32, "a 16-byte salt is 32 hex characters");
++    assert!(
++        salt.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
++        "the stored salt reads back as lower-case hexadecimal"
++    );
++
++    drop(conn);
++    let conn2 = db.connect_limbo();
++    unlock(&conn2, "aegis256", None, Some(ITER), None, PASS);
++    assert_eq!(
++        scalar_text(&conn2, "PRAGMA kdf_salt"),
++        Some(salt),
++        "the salt is stable across reopens"
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_salt_survives_further_writes_and_reopen() {
++    // The stored salt is durable across a later header-rewrite cycle, not just an immediate reopen:
++    // after reopening from the salt, writing more rows and checkpointing (which rewrites page 1) and
++    // then reopening again from the passphrase alone leaves the salt unchanged and every row present.
++    // An implementation that persisted the salt on first creation but dropped it on a later page-1
++    // rewrite would pass the single-reopen test yet fail here.
++    let db = seeded_db("kdf-salt-durable.db", "aegis256", None, Some(ITER), None, PASS, 3);
++
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", None, Some(ITER), None, PASS);
++    let salt = scalar_text(&conn, "PRAGMA kdf_salt").expect("kdf_salt should report the salt");
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (100, 'row-100')").unwrap();
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (101, 'row-101')").unwrap();
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++
++    let conn2 = db.connect_limbo();
++    unlock(&conn2, "aegis256", None, Some(ITER), None, PASS);
++    assert_eq!(
++        scalar_text(&conn2, "PRAGMA kdf_salt"),
++        Some(salt),
++        "the stored salt is unchanged after further writes and a header rewrite"
++    );
++    assert_eq!(count(&conn2), 5); // the original 3 rows plus the 2 added after the first reopen
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_explicit_salt_survives_further_writes_and_reopen() {
++    // An EXPLICIT salt is as durable as a generated one across a later header-rewrite cycle: after
++    // reopening, writing more rows and checkpointing (which rewrites page 1), a fresh reopen without
++    // resupplying the salt still finds the exact explicit salt unchanged and every row present.
++    let db = seeded_db("kdf-explicit-durable.db", "aegis256", Some(SALT), Some(ITER), None, PASS, 3);
++
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", None, Some(ITER), None, PASS); // reopen from the passphrase alone
++    assert_eq!(scalar_text(&conn, "PRAGMA kdf_salt"), Some(SALT.to_string()));
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (100, 'row-100')").unwrap();
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (101, 'row-101')").unwrap();
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++
++    let conn2 = db.connect_limbo();
++    unlock(&conn2, "aegis256", None, Some(ITER), None, PASS);
++    assert_eq!(
++        scalar_text(&conn2, "PRAGMA kdf_salt"),
++        Some(SALT.to_string()),
++        "the explicit salt is unchanged after further writes and a header rewrite"
++    );
++    assert_eq!(count(&conn2), 5);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_header_salt_reads_back_through_raw_reopen() {
++    // kdf_salt readback is DATABASE-ORIGIN: it reflects the salt the page-1 header carries, not the
++    // current connection's key path. A database created through the passphrase path with an explicit
++    // salt still reports that exact salt when reopened through the EQUIVALENT RAW HEXKEY, because the
++    // salt lives in the header the raw reopen reads. An implementation that gated the readback on
++    // per-connection passphrase provenance would return nothing here and fail.
++    let db = seeded_db("kdf-salt-raw-reopen.db", "aegis256", Some(SALT), Some(ITER), None, PASS, 2);
++    let path = db.path.clone();
++    drop(db);
++
++    let (_io, conn) = reopen_hexkey_uri(&path, "aegis256", SHA256_256).unwrap();
++    assert_eq!(count(&conn), 2); // the raw hexkey genuinely opened the passphrase-created database
++    assert_eq!(
++        scalar_text(&conn, "PRAGMA kdf_salt"),
++        Some(SALT.to_string()),
++        "the header's stored salt reads back regardless of the connection's key path"
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_explicit_override_does_not_leak_into_readback() {
++    // Readback stays database-origin even when a connection derives against an EXISTING database with
++    // a DIFFERENT explicit override salt: PRAGMA kdf_salt reports the salt the header actually carries,
++    // not the connection's chosen override. (An override that does not match the stored salt derives a
++    // wrong key, so the install may fail - but the readback must still reflect the stored salt.) The
++    // database is created with a known explicit salt (SALT); the override below is a distinct constant,
++    // so the two differ deterministically with no reliance on a generated salt's value.
++    let db = seeded_db("kdf-override-noleak.db", "aegis256", Some(SALT), Some(ITER), None, PASS, 2);
++    let override_salt = "0f0e0d0c0b0a09080706050403020100"; // a valid 16-byte salt, distinct from SALT
++
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA kdf_salt = '{override_salt}'"));
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    // Completing the pair derives with the override (a wrong key); whether or not that install
++    // surfaces an error, the salt readback must remain the header's stored value (SALT).
++    let _ = exec(&conn, "PRAGMA cipher = 'aegis256'");
++    assert_eq!(
++        scalar_text(&conn, "PRAGMA kdf_salt"),
++        Some(SALT.to_string()),
++        "an explicit override against an existing database must not replace the stored-salt readback"
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_failed_override_leaves_the_database_intact() {
++    // A failed unlock attempt with a wrong-but-valid explicit override must not corrupt the database
++    // on disk: after that attempt is dropped, a fresh connection with the ORIGINAL parameters still
++    // opens the database and reports the original stored salt. The database is created with a known
++    // explicit salt (SALT); the override is a distinct constant, so no generated-salt value is relied
++    // on.
++    let db = seeded_db("kdf-failed-override.db", "aegis256", Some(SALT), Some(ITER), None, PASS, 3);
++    let override_salt = "0f0e0d0c0b0a09080706050403020100"; // a valid 16-byte salt, distinct from SALT
++
++    // A doomed unlock with a wrong-but-valid override, then dropped.
++    {
++        let bad = db.connect_limbo();
++        expect_ok(&bad, &format!("PRAGMA kdf_salt = '{override_salt}'"));
++        expect_ok(&bad, &format!("PRAGMA kdf_iter = {ITER}"));
++        expect_ok(&bad, &format!("PRAGMA key = '{PASS}'"));
++        let _ = exec(&bad, "PRAGMA cipher = 'aegis256'"); // derives a wrong key
++        let _ = exec(&bad, "SELECT count(*) FROM t"); // and cannot read the database
++    }
++
++    // The database is intact: the original parameters still open it and report the original salt.
++    let good = db.connect_limbo();
++    unlock(&good, "aegis256", None, Some(ITER), None, PASS);
++    assert_eq!(count(&good), 3, "the original data survives the failed override attempt");
++    assert_eq!(
++        scalar_text(&good, "PRAGMA kdf_salt"),
++        Some(SALT.to_string()),
++        "the original stored salt survives the failed override attempt"
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_passphrase_before_cipher_installs_on_cipher() {
++    // The inputs may arrive in any order: here the passphrase comes first and the cipher last, so
++    // the context is installed when the cipher, the final prerequisite, is supplied.
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-key-first.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    run_query(&db, &conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (1, 'a')").unwrap();
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++    assert_encrypted_on_disk(&db.path);
++
++    let reopened = db.connect_limbo();
++    unlock(&reopened, "aegis256", None, None, None, PASS);
++    assert_eq!(count(&reopened), 1);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_reopens_with_cipher_and_passphrase_only() {
++    // The core default flow: a database created without an explicit salt, the default iteration
++    // count, and the default algorithm reopens on a later connection given only cipher and passphrase.
++    let db = seeded_db("kdf-defaults.db", "aegis256", None, None, None, PASS, 3);
++    let reopened = db.connect_limbo();
++    expect_ok(&reopened, "PRAGMA cipher = 'aegis256'");
++    expect_ok(&reopened, &format!("PRAGMA key = '{PASS}'"));
++    assert_eq!(count(&reopened), 3);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_rejected_conflict_leaves_the_accepted_provenance_usable() {
++    // A rejected provenance conflict before installation changes nothing: the originally accepted
++    // key path still installs and opens the database when the cipher completes the pair.
++
++    // Raw key accepted first, conflicting passphrase rejected: the raw path still works.
++    let raw = TempDatabaseBuilder::new()
++        .with_db_name("kdf-prov-raw.db")
++        .build();
++    let cr = raw.connect_limbo();
++    expect_ok(&cr, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++    expect_rejected(&cr, &format!("PRAGMA key = '{PASS}'"));
++    expect_ok(&cr, "PRAGMA cipher = 'aegis256'");
++    run_query(&raw, &cr, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    run_query(&raw, &cr, "INSERT INTO t (id) VALUES (1)").unwrap();
++    assert_eq!(count(&cr), 1);
++
++    // Passphrase accepted first, conflicting raw key rejected: the passphrase path still works.
++    let derived = TempDatabaseBuilder::new()
++        .with_db_name("kdf-prov-derived.db")
++        .build();
++    let cd = derived.connect_limbo();
++    expect_ok(&cd, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&cd, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&cd, &format!("PRAGMA key = '{PASS}'"));
++    expect_rejected(&cd, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++    expect_ok(&cd, "PRAGMA cipher = 'aegis256'");
++    run_query(&derived, &cd, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    run_query(&derived, &cd, "INSERT INTO t (id) VALUES (1)").unwrap();
++    assert_eq!(count(&cd), 1);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_explicit_salt_is_persisted_in_the_header() {
++    // An explicit salt supplied on creation is stored just like an implicit one, so the passphrase
++    // alone reopens the database and the stored salt is the explicit value.
++    let db = seeded_db(
++        "kdf-explicit-persist.db",
++        "aegis256",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        6,
++    );
++    let conn = db.connect_limbo();
++    // Reopen resupplies the cipher, the nondefault iteration count and the passphrase, but NOT the
++    // salt: the salt is the one derivation input recovered from the header, which is what this test
++    // isolates. (The iteration count IS resupplied, so a default-200000 reopen is not what happens.)
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    assert_eq!(count(&conn), 6);
++    assert_eq!(
++        scalar_text(&conn, "PRAGMA kdf_salt"),
++        Some(SALT.to_string())
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_all_zero_explicit_salt_is_a_valid_salt() {
++    // An explicit all-zero salt is a valid 16-byte salt, distinct from an absent one: it reads back
++    // as all-zero and a later connection reopens from the passphrase alone, without re-supplying it.
++    let zero = "00000000000000000000000000000000";
++    let db = seeded_db("kdf-zerosalt.db", "aegis256", Some(zero), Some(ITER), None, PASS, 3);
++    let conn = db.connect_limbo();
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    assert_eq!(count(&conn), 3);
++    assert_eq!(
++        scalar_text(&conn, "PRAGMA kdf_salt"),
++        Some(zero.to_string())
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_only_passphrase_databases_have_a_salt() {
++    // The kdf_salt readback reflects the STORED salt, tied to the installed key's provenance - not a
++    // value merely staged on the connection. A passphrase database reports a salt; an unencrypted
++    // database, a raw-keyed one (even if kdf_salt was staged first), and a connection that has only
++    // staged inputs without a cipher all report nothing. (The first assertion doubles as the
++    // fail-to-pass hook: seeded_db writes an encrypted file that a clean tree, ignoring the passphrase
++    // pragmas, cannot produce.)
++    let encrypted = seeded_db(
++        "kdf-has-salt.db",
++        "aegis256",
++        None,
++        Some(ITER),
++        None,
++        PASS,
++        1,
++    );
++    let ce = encrypted.connect_limbo();
++    unlock(&ce, "aegis256", None, Some(ITER), None, PASS);
++    assert!(scalar_text(&ce, "PRAGMA kdf_salt").is_some());
++
++    let plain = TempDatabaseBuilder::new()
++        .with_db_name("kdf-plain.db")
++        .build();
++    let cp = plain.connect_limbo();
++    run_query(&plain, &cp, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    assert!(
++        scalar_text(&cp, "PRAGMA kdf_salt").is_none(),
++        "an unencrypted database has no derivation salt"
++    );
++    // Staging an explicit salt alone (no passphrase, no cipher) does not make it readable either:
++    // nothing is stored, so nothing is reported - the "or salt" half of the staged-without-a-cipher
++    // rule, isolated from any key path.
++    expect_ok(&cp, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    assert!(
++        scalar_text(&cp, "PRAGMA kdf_salt").is_none(),
++        "staging a salt alone on an unencrypted connection reports nothing"
++    );
++
++    let raw = TempDatabaseBuilder::new()
++        .with_db_name("kdf-rawkey.db")
++        .build();
++    let cr = raw.connect_limbo();
++    expect_ok(&cr, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++    expect_ok(&cr, "PRAGMA cipher = 'aegis256'");
++    run_query(&raw, &cr, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    assert!(
++        scalar_text(&cr, "PRAGMA kdf_salt").is_none(),
++        "a raw-keyed database has no derivation salt"
++    );
++
++    // Leak vector 1: staging kdf_salt and THEN taking the raw hexkey path still yields a raw-keyed
++    // database, which must report nothing - a readback gated on "a salt was staged" rather than on
++    // the installed key's provenance would leak the staged salt. Nor may the staged salt be persisted
++    // into the raw-keyed header: a fresh raw-key reopen must also report nothing.
++    let raw_staged = TempDatabaseBuilder::new()
++        .with_db_name("kdf-rawkey-staged-salt.db")
++        .build();
++    let crs = raw_staged.connect_limbo();
++    expect_ok(&crs, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&crs, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++    expect_ok(&crs, "PRAGMA cipher = 'aegis256'");
++    run_query(&raw_staged, &crs, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    assert!(
++        scalar_text(&crs, "PRAGMA kdf_salt").is_none(),
++        "a raw-keyed database must report no salt even if kdf_salt was staged before the hexkey"
++    );
++    drop(crs);
++    let (_io, crs2) = reopen_hexkey_uri(&raw_staged.path, "aegis256", SHA256_256).unwrap();
++    assert!(
++        scalar_text(&crs2, "PRAGMA kdf_salt").is_none(),
++        "the staged salt must not have been persisted into the raw-keyed header"
++    );
++
++    // Leak vector 2: a passphrase staged with no cipher leaves the context uninstalled, so the
++    // database is unencrypted and must report nothing - a readback gated on "a passphrase is set"
++    // would fabricate an ephemeral salt here. Staging the remaining inputs, still without a cipher,
++    // installs nothing either.
++    let staged = TempDatabaseBuilder::new()
++        .with_db_name("kdf-staged-no-cipher.db")
++        .build();
++    let cs = staged.connect_limbo();
++    expect_ok(&cs, &format!("PRAGMA key = '{PASS}'"));
++    assert!(
++        scalar_text(&cs, "PRAGMA kdf_salt").is_none(),
++        "a passphrase staged without a cipher is unencrypted and must report no salt"
++    );
++    expect_ok(&cs, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&cs, &format!("PRAGMA kdf_iter = {ITER}"));
++    assert!(
++        scalar_text(&cs, "PRAGMA kdf_salt").is_none(),
++        "staging derivation inputs without a cipher installs no context and reports no salt"
++    );
++
++    // Leak vector 3: a passphrase open ATTEMPT - cipher AND passphrase both present, so derivation
++    // actually runs - against a database that already EXISTS and was NOT created through the passphrase
++    // path. Its header carries no KDF salt, so kdf_salt must read back as none. An impl that eagerly
++    // records a generated salt on the derivation attempt - before distinguishing creating a NEW
++    // database from opening an existing one - leaks a synthetic per-connection value here. This reaches
++    // the derivation-salt record path the raw-key and staged-without-cipher vectors above do not (they
++    // take the raw path or never install a cipher), so it is a distinct vector. It rides on this test's
++    // fail-to-pass hook (the is_some() assertion at the top, which the base cannot satisfy), so it is
++    // not a negative-only check that the base - reporting nothing for every kdf_salt query - would pass.
++    let plain_existing = TempDatabaseBuilder::new()
++        .with_db_name("kdf-plaintext-attempt.db")
++        .build();
++    {
++        let c = plain_existing.connect_limbo();
++        run_query(&plain_existing, &c, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    }
++    let cpa = plain_existing.connect_limbo();
++    expect_ok(&cpa, "PRAGMA cipher = 'aegis256'");
++    let _ = exec(&cpa, &format!("PRAGMA key = '{PASS}'"));
++    assert!(
++        scalar_text(&cpa, "PRAGMA kdf_salt").is_none(),
++        "a passphrase attempt against an existing non-passphrase database must report no KDF salt"
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_nonblank_whitespace_is_key_material() {
++    // Leading and trailing whitespace in a nonblank passphrase is key material: the key derives
++    // from the exact untrimmed bytes, so the raw key equal to those bytes opens the database and
++    // the trimmed passphrase, a different string, does not.
++    let db = seeded_db("kdf-ws.db", "aegis256", Some(SALT), Some(ITER), None, WS_PASS, 3);
++    let opened = reopen_hexkey_uri(&db.path, "aegis256", WS_KEY_256).unwrap().1;
++    assert_eq!(count(&opened), 3);
++
++    let trimmed = db.connect_limbo();
++    unlock(&trimmed, "aegis256", Some(SALT), Some(ITER), None, WS_PASS.trim());
++    expect_rejected(&trimmed, "SELECT count(*) FROM t");
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_apostrophe_passphrase_uses_exact_resolved_bytes() {
++    // A passphrase with an embedded apostrophe is written as a SQL-escaped literal ('' for a single
++    // quote). The KDF must see the RESOLVED text bytes ("it's a secret"), not the doubled-quote
++    // source: the exact raw vector for the resolved bytes opens the database, proving the
++    // parser-to-KDF path preserves the decoded string, not the literal as typed.
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-apostrophe.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, "PRAGMA key = 'it''s a secret'"); // resolves to the bytes: it's a secret
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    run_query(&db, &conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (1, 'a')").unwrap();
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++    assert_encrypted_on_disk(&db.path);
++
++    // The exact 32-byte raw vector for the resolved bytes "it's a secret" opens the database.
++    let opened = reopen_hexkey_uri(&db.path, "aegis256", APOSTROPHE_KEY_256).unwrap().1;
++    assert_eq!(count(&opened), 1);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_unicode_passphrase_uses_exact_utf8_bytes() {
++    // The passphrase is fed to PBKDF2 as its exact UTF-8 bytes with no normalization applied: the
++    // raw key equal to the vector for those bytes opens a database created from the passphrase.
++    let pass = "café ☕ 秘密";
++    let vector = "011d7bee967780b6c3bfcc8693c2dfcf06445b68c4e733bb1bf091c1a9dc869f";
++    let db = seeded_db("kdf-unicode.db", "aegis256", Some(SALT), Some(ITER), None, pass, 2);
++    let opened = reopen_hexkey_uri(&db.path, "aegis256", vector).unwrap().1;
++    assert_eq!(count(&opened), 2);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_passphrase_is_not_unicode_normalized() {
++    // The exact passphrase bytes are used with no Unicode normalization: a canonically-equivalent
++    // decomposed (NFD) spelling has different bytes, so it derives a different key and does not open
++    // a database created from the composed (NFC) spelling.
++    let composed = "caf\u{00e9}"; // "cafe" + precomposed e-acute (NFC)
++    let decomposed = "cafe\u{0301}"; // "cafe" + combining acute accent (NFD)
++    let db = seeded_db("kdf-nfc.db", "aegis256", Some(SALT), Some(ITER), None, composed, 3);
++
++    let same = db.connect_limbo();
++    unlock(&same, "aegis256", Some(SALT), Some(ITER), None, composed);
++    assert_eq!(count(&same), 3);
++
++    let other = db.connect_limbo();
++    unlock(&other, "aegis256", Some(SALT), Some(ITER), None, decomposed);
++    expect_rejected(&other, "SELECT count(*) FROM t");
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_aes128gcm_derives_16_byte_key() {
++    // The 16-byte derivation path also works through AES-128-GCM, and the equal raw 16-byte key
++    // interoperates.
++    let db = seeded_db("kdf-aes128.db", "aes128gcm", Some(SALT), Some(ITER), None, PASS, 3);
++    let opened = reopen_hexkey_uri(&db.path, "aes128gcm", SHA256_128).unwrap().1;
++    assert_eq!(count(&opened), 3);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_generated_salt_reopen_under_aes128gcm() {
++    // Generated-salt persistence and passphrase-only reopen work under a 128-bit AES cipher, not just
++    // AEGIS-256: with no explicit salt, a salt is generated and stored in the header, and a fresh
++    // connection reopens the database from the passphrase and cipher alone, deriving the 16-byte key.
++    let db = seeded_db("kdf-aes128-implicit.db", "aes128gcm", None, Some(ITER), None, PASS, 4);
++    let conn = db.connect_limbo();
++    unlock(&conn, "aes128gcm", None, Some(ITER), None, PASS);
++    assert_eq!(count(&conn), 4);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_reported_generated_salt_is_the_derivation_salt() {
++    // The salt PRAGMA kdf_salt reports IS the salt the key was derived with, for a GENERATED
++    // (implicit) salt too - not just for explicit ones pinned by vectors. Supplying the reported value
++    // back as an EXPLICIT kdf_salt (with the passphrase) reopens the database: an implementation that
++    // derived from one salt while persisting or reporting another would derive a wrong key here and
++    // fail to open. (No PBKDF2 oracle needed - the passphrase path itself checks the linkage.)
++    let db = seeded_db("kdf-salt-linkage.db", "aegis256", None, Some(ITER), None, PASS, 3);
++    let reported = {
++        let c = db.connect_limbo();
++        unlock(&c, "aegis256", None, Some(ITER), None, PASS);
++        scalar_text(&c, "PRAGMA kdf_salt").expect("the database reports its generated salt")
++    };
++    // A fresh connection deriving from that reported salt as an explicit override must open it.
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", Some(reported.as_str()), Some(ITER), None, PASS);
++    assert_eq!(
++        count(&conn),
++        3,
++        "the reported generated salt must be the exact salt the key was derived with"
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_derives_across_cipher_variants() {
++    // Every exposed cipher derives a key of its required length: the 128-bit family a 16-byte key,
++    // the 256-bit family a 32-byte key, and the equal raw key reopens each database.
++    let cases: &[(&str, &str)] = &[
++        ("aegis128x2", SHA256_128),
++        ("aegis128x4", SHA256_128),
++        ("aegis256x2", SHA256_256),
++        ("aegis256x4", SHA256_256),
++    ];
++    for (i, (cipher, raw_key)) in cases.iter().enumerate() {
++        let db = seeded_db(
++            &format!("kdf-variant-{i}.db"),
++            cipher,
++            Some(SALT),
++            Some(ITER),
++            None,
++            PASS,
++            2,
++        );
++        let opened = reopen_hexkey_uri(&db.path, cipher, raw_key).unwrap().1;
++        assert_eq!(count(&opened), 2, "{cipher} should derive and reopen");
++    }
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_rejected_passphrase_leaves_the_valid_one_standing() {
++    // A rejected passphrase replacement changes nothing: the passphrase already set is still the one
++    // that derives the key when the cipher completes the pair.
++    let db = seeded_db("kdf-pass-atomic.db", "aegis256", Some(SALT), Some(ITER), None, PASS, 2);
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    expect_rejected(&conn, "PRAGMA key = ''"); // blank replacement rejected
++    expect_rejected(&conn, "PRAGMA key = 12345"); // non-text replacement rejected
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    assert_eq!(count(&conn), 2);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_rejected_first_passphrase_leaves_a_fresh_connection_usable() {
++    // A rejected value changes nothing even when nothing was set yet: a refused blank/non-text key on
++    // a fresh connection does not poison the unset state, so a later valid passphrase still installs
++    // and creates an openable database. (The complement of rejected_passphrase_leaves_the_valid_one_
++    // standing, which covers rejection AFTER a valid passphrase is already staged.)
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-rejected-first.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_rejected(&conn, "PRAGMA key = ''"); // blank, on an otherwise-fresh connection
++    expect_rejected(&conn, "PRAGMA key = 12345"); // non-text, still on the fresh connection
++    // Not poisoned: a valid passphrase now installs and the database is created and reopenable.
++    expect_ok(&conn, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    run_query(&db, &conn, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    run_query(&db, &conn, "INSERT INTO t (id) VALUES (1)").unwrap();
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++    assert_encrypted_on_disk(&db.path);
++
++    let opened = reopen_hexkey_uri(&db.path, "aegis256", SHA256_256).unwrap().1;
++    assert_eq!(count(&opened), 1);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_salt_reads_back_lower_case() {
++    // An explicit salt given with upper-case hex digits reads back canonicalized to lower-case.
++    let upper = "AABBCCDDEEFF00112233445566778899";
++    let lower = "aabbccddeeff00112233445566778899";
++    let db = seeded_db("kdf-salt-case.db", "aegis256", Some(upper), Some(ITER), None, PASS, 2);
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", None, Some(ITER), None, PASS);
++    assert_eq!(
++        scalar_text(&conn, "PRAGMA kdf_salt"),
++        Some(lower.to_string()),
++        "an upper-case explicit salt reads back as lower-case hexadecimal"
++    );
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_parameters_after_passphrase_before_cipher_are_honored() {
++    // The salt and iteration count may be set after the passphrase, as long as it is before the
++    // cipher completes the pair and installs the context: the resulting key is the exact PBKDF2
++    // vector for those inputs.
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-pass-first-params.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    expect_ok(&conn, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    run_query(&db, &conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
++    run_query(&db, &conn, "INSERT INTO t (id, v) VALUES (1, 'a')").unwrap();
++    expect_ok(&conn, "PRAGMA wal_checkpoint(TRUNCATE)");
++    drop(conn);
++    assert_encrypted_on_disk(&db.path);
++
++    let opened = reopen_hexkey_uri(&db.path, "aegis256", SHA256_256).unwrap().1;
++    assert_eq!(count(&opened), 1);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_key_rejected_after_raw_context() {
++    // A passphrase cannot be added on top of an installed raw hexkey context: the two provenances
++    // are mutually exclusive.
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-raw-lockout.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    run_query(&db, &conn, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
++    expect_rejected(&conn, &format!("PRAGMA key = '{PASS}'"));
++}
++
++// --- A wrong passphrase / salt / iteration count / algorithm fails to open --------------------
++
++#[test]
++fn kdf_passphrase_p7m2xk_wrong_passphrase_fails() {
++    let db = seeded_db(
++        "kdf-wrongpass.db",
++        "aegis256",
++        None,
++        Some(ITER),
++        None,
++        PASS,
++        4,
++    );
++    let conn = db.connect_limbo();
++    unlock(
++        &conn,
++        "aegis256",
++        None,
++        Some(ITER),
++        None,
++        "not the passphrase",
++    );
++    expect_rejected(&conn, "SELECT count(*) FROM t");
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_wrong_derivation_input_is_ordinary_decryption_failure() {
++    // Every wrong derivation input - passphrase, salt, iteration count or algorithm - must surface as
++    // the same ordinary decryption failure a wrong raw key produces, not a distinct passphrase error.
++    // After the key is derived, all paths run the identical context-install and page-read code, so a
++    // correct implementation fails identically. Comparing the error KIND (LimboError variant), not
++    // its rendered text, keeps this robust to incidental message context.
++    let db = seeded_db("kdf-errcmp.db", "aegis256", Some(SALT), Some(ITER), None, PASS, 2);
++
++    // Baseline: the error kind a wrong raw key produces.
++    let wrong_raw_key = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
++    let by_raw_key = reopen_hexkey_uri(&db.path, "aegis256", wrong_raw_key).unwrap().1;
++    let raw_kind = std::mem::discriminant(
++        &exec(&by_raw_key, "SELECT count(*) FROM t").expect_err("a wrong raw key must fail"),
++    );
++
++    // Each wrong KDF input must fail with that same kind.
++    let cases: [(&str, Option<&str>, Option<u32>, Option<&str>, &str); 3] = [
++        ("passphrase", None, Some(ITER), None, "the wrong passphrase"),
++        ("salt", Some("0f0e0d0c0b0a09080706050403020100"), Some(ITER), None, PASS),
++        ("iteration count", Some(SALT), Some(ITER + 1), None, PASS),
++    ];
++    for (label, salt, iter, algorithm, pass) in cases {
++        let conn = db.connect_limbo();
++        unlock(&conn, "aegis256", salt, iter, algorithm, pass);
++        let err = exec(&conn, "SELECT count(*) FROM t").expect_err("a wrong derivation input fails");
++        assert_eq!(
++            std::mem::discriminant(&err),
++            raw_kind,
++            "a wrong {label} must fail with the same ordinary decryption kind as a wrong raw key"
++        );
++    }
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_wrong_explicit_salt_fails() {
++    let db = seeded_db(
++        "kdf-wrongsalt.db",
++        "aegis256",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        4,
++    );
++    let conn = db.connect_limbo();
++    unlock(
++        &conn,
++        "aegis256",
++        Some("0f0e0d0c0b0a09080706050403020100"),
++        Some(ITER),
++        None,
++        PASS,
++    );
++    expect_rejected(&conn, "SELECT count(*) FROM t");
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_wrong_iteration_count_fails() {
++    let db = seeded_db(
++        "kdf-wrongiter.db",
++        "aegis256",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        4,
++    );
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", Some(SALT), Some(ITER + 1), None, PASS);
++    expect_rejected(&conn, "SELECT count(*) FROM t");
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_wrong_cipher_fails() {
++    // The derived key drives the encryption context chosen with PRAGMA cipher, so reopening with a
++    // different cipher does not open the database even with the correct derived key.
++    let db = seeded_db("kdf-wrongcipher.db", "aegis256", Some(SALT), Some(ITER), None, PASS, 3);
++    let path = db.path.clone();
++    drop(db);
++    let result = reopen_hexkey_uri(&path, "aes256gcm", SHA256_256)
++        .and_then(|(_io, c)| exec(&c, "SELECT count(*) FROM t"));
++    assert!(
++        result.is_err(),
++        "a different cipher must not open the database"
++    );
++}
++
++// --- The raw hexkey path stays separate -------------------------------------------------------
++
++#[test]
++fn kdf_passphrase_p7m2xk_hexkey_then_key_is_rejected() {
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-both-a.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++    expect_rejected(&conn, &format!("PRAGMA key = '{PASS}'"));
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_key_then_hexkey_is_rejected() {
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-both-b.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    expect_rejected(&conn, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++}
++
++// --- Value validation, each rejected on its own -----------------------------------------------
++
++#[test]
++fn kdf_passphrase_p7m2xk_blank_passphrase_is_rejected() {
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-empty.db")
++        .build();
++    let conn = db.connect_limbo();
++    // Blank means empty or whitespace-only, across ASCII whitespace and non-ASCII Unicode whitespace.
++    expect_rejected(&conn, "PRAGMA key = ''");
++    expect_rejected(&conn, "PRAGMA key = '   '");
++    expect_rejected(&conn, "PRAGMA key = '\t'");
++    expect_rejected(&conn, "PRAGMA key = '\n'");
++    expect_rejected(&conn, "PRAGMA key = '\r'");
++    expect_rejected(&conn, "PRAGMA key = '\u{00a0}'"); // non-breaking space
++    expect_rejected(&conn, "PRAGMA key = '\u{2003}'"); // em space
++    // A multi-character string mixing ASCII and non-ASCII whitespace is still "only whitespace":
++    // blank detection must scan the whole string by Unicode whitespace semantics, not match a fixed
++    // set of single characters. Every code point here is individually rejected above, so their
++    // concatenation must be too.
++    expect_rejected(&conn, "PRAGMA key = ' \t\u{00a0}\u{2003}'");
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_non_text_passphrase_is_rejected() {
++    // Every non-text value is rejected, across the distinct non-text classes.
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-nontext.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_rejected(&conn, "PRAGMA key = 1234"); // integer
++    expect_rejected(&conn, "PRAGMA key = 3.14"); // real
++    expect_rejected(&conn, "PRAGMA key = NULL"); // null
++    expect_rejected(&conn, "PRAGMA key = x'00112233'"); // blob
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_bad_salt_is_rejected() {
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-badsalt.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_rejected(&conn, "PRAGMA kdf_salt = '00112233'"); // too short
++    expect_rejected(&conn, "PRAGMA kdf_salt = '000102030405060708090a0b0c0d0e0f1011'"); // too long (18 bytes)
++    expect_rejected(&conn, "PRAGMA kdf_salt = '000102030405060708090a0b0c0d0e0f1'"); // odd length (half byte)
++    expect_rejected(&conn, "PRAGMA kdf_salt = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'"); // not hex
++    expect_rejected(&conn, "PRAGMA kdf_salt = 42"); // not text (generic type error)
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_minimum_iteration_count_is_accepted() {
++    // The smallest positive iteration count, 1, is accepted (the minimum-valid boundary beside the
++    // zero/negative rejections) and derives the exact PBKDF2 vector.
++    const ITER1_KEY: &str = "d63fa1f74cd7e3db498fdd14a1e8aa34937ba1e9cf663db83a790d458a8e849a";
++    let db = seeded_db("kdf-iter1.db", "aegis256", Some(SALT), Some(1), None, PASS, 2);
++    let opened = reopen_hexkey_uri(&db.path, "aegis256", ITER1_KEY).unwrap().1;
++    assert_eq!(count(&opened), 2);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_bad_iteration_count_is_rejected() {
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-baditer.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_rejected(&conn, "PRAGMA kdf_iter = 0");
++    expect_rejected(&conn, "PRAGMA kdf_iter = -5");
++    expect_rejected(&conn, "PRAGMA kdf_iter = 'lots'");
++    expect_rejected(&conn, "PRAGMA kdf_iter = 1.5");
++    // Numeric-looking text is still text, not an integer, and must not be coerced; NULL and a blob
++    // are likewise non-integers.
++    expect_rejected(&conn, "PRAGMA kdf_iter = '1000'");
++    expect_rejected(&conn, "PRAGMA kdf_iter = NULL");
++    expect_rejected(&conn, "PRAGMA kdf_iter = x'0f'");
++}
++
++// --- Ordering, atomicity and post-unlock lockout ----------------------------------------------
++
++#[test]
++fn kdf_passphrase_p7m2xk_rejected_value_leaves_earlier_ones_standing() {
++    let db = seeded_db(
++        "kdf-atomic.db",
++        "aegis256",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        4,
++    );
++    let conn = db.connect_limbo();
++    // Each invalid update is rejected and leaves the prior valid value in force: the reopen only
++    // succeeds if the cipher, salt and iteration count all survived their rejected update.
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    expect_rejected(&conn, "PRAGMA cipher = 'not-a-cipher'");
++    expect_ok(&conn, &format!("PRAGMA kdf_salt = '{SALT}'"));
++    expect_rejected(&conn, "PRAGMA kdf_salt = 'not-sixteen-bytes'");
++    expect_ok(&conn, &format!("PRAGMA kdf_iter = {ITER}"));
++    expect_rejected(&conn, "PRAGMA kdf_iter = 0");
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    assert_eq!(count(&conn), 4);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_inputs_are_frozen_after_unlock() {
++    let db = seeded_db(
++        "kdf-frozen.db",
++        "aegis256",
++        Some(SALT),
++        Some(ITER),
++        None,
++        PASS,
++        4,
++    );
++    let conn = db.connect_limbo();
++    unlock(&conn, "aegis256", Some(SALT), Some(ITER), None, PASS);
++    // The context is installed; nothing about the key may change now. The freeze is on the act of
++    // setting, independent of the value: reassigning a frozen input to the SAME value it already
++    // holds is refused just like changing it, for the passphrase, cipher, salt and iteration count
++    // alike.
++    expect_rejected(&conn, &format!("PRAGMA key = '{PASS}'")); // same passphrase
++    expect_rejected(&conn, "PRAGMA cipher = 'aegis256'"); // same cipher
++    expect_rejected(&conn, &format!("PRAGMA kdf_salt = '{SALT}'")); // same salt
++    expect_rejected(&conn, &format!("PRAGMA kdf_iter = {ITER}")); // same iteration count
++    // Changing them to a different value, or supplying a raw hexkey, is likewise refused.
++    expect_rejected(&conn, "PRAGMA key = 'a different passphrase'"); // different, still nonblank
++    expect_rejected(&conn, "PRAGMA kdf_salt = '0f0e0d0c0b0a09080706050403020100'"); // different valid salt
++    expect_rejected(&conn, "PRAGMA kdf_iter = 4096");
++    expect_rejected(&conn, &format!("PRAGMA hexkey = '{SHA256_256}'"));
++    expect_rejected(&conn, "PRAGMA cipher = 'aes256gcm'");
++    // Those rejected reassignments changed nothing: the installed context is still usable.
++    assert_eq!(count(&conn), 4);
++}
++
++#[test]
++fn kdf_passphrase_p7m2xk_parameters_set_after_the_passphrase_are_too_late() {
++    // The key is derived once the cipher and passphrase are both present, so a derivation input
++    // supplied afterwards is refused rather than silently ignored.
++    let db = TempDatabaseBuilder::new()
++        .with_db_name("kdf-late.db")
++        .build();
++    let conn = db.connect_limbo();
++    expect_ok(&conn, "PRAGMA cipher = 'aegis256'");
++    expect_ok(&conn, &format!("PRAGMA key = '{PASS}'"));
++    expect_rejected(&conn, "PRAGMA kdf_iter = 4096");
++    expect_rejected(&conn, &format!("PRAGMA kdf_salt = '{SALT}'"));
++}

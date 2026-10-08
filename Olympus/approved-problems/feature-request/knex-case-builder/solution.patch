@@ -1,0 +1,240 @@
+diff --git a/lib/query/case.js b/lib/query/case.js
+new file mode 100644
+index 00000000..bfe17ebb
+--- /dev/null
++++ b/lib/query/case.js
+@@ -0,0 +1,81 @@
++'use strict';
++
++class CaseBuilder {
++  constructor(client, operand) {
++    this.client = client;
++    this.type = 'case';
++    this.grouping = 'columns';
++    this._operand = operand !== undefined ? operand : null;
++    this._clauses = [];
++    this._elseValue = undefined;
++    this._alias = null;
++    this._hasElse = false;
++  }
++
++  when(...args) {
++    if (this._operand !== null) {
++      if (args.length === 1) {
++        this._clauses.push({ value: args[0], then: undefined });
++      } else {
++        throw new Error(
++          'Simple case when() takes exactly one argument'
++        );
++      }
++    } else {
++      if (args.length === 2) {
++        this._clauses.push({
++          column: args[0],
++          operator: '=',
++          value: args[1],
++          then: undefined,
++        });
++      } else if (args.length === 3) {
++        this._clauses.push({
++          column: args[0],
++          operator: args[1],
++          value: args[2],
++          then: undefined,
++        });
++      } else {
++        throw new Error(
++          'Searched case when() takes two or three arguments'
++        );
++      }
++    }
++    return this;
++  }
++
++  then(value) {
++    if (this._clauses.length === 0) {
++      throw new Error('then() must be called after when()');
++    }
++    const last = this._clauses[this._clauses.length - 1];
++    if (last.then !== undefined) {
++      throw new Error('then() has already been called for this when()');
++    }
++    last.then = value;
++    return this;
++  }
++
++  else(value) {
++    this._elseValue = value;
++    this._hasElse = true;
++    return this;
++  }
++
++  as(alias) {
++    this._alias = alias;
++    return this;
++  }
++
++  clone() {
++    const cloned = new CaseBuilder(this.client, this._operand);
++    cloned._clauses = this._clauses.map((c) => ({ ...c }));
++    cloned._elseValue = this._elseValue;
++    cloned._alias = this._alias;
++    cloned._hasElse = this._hasElse;
++    return cloned;
++  }
++}
++
++module.exports = CaseBuilder;
+diff --git a/lib/dialects/mssql/query/mssql-querycompiler.js b/lib/dialects/mssql/query/mssql-querycompiler.js
+index 74c9b8ae..72d73617 100644
+--- a/lib/dialects/mssql/query/mssql-querycompiler.js
++++ b/lib/dialects/mssql/query/mssql-querycompiler.js
+@@ -332,6 +332,8 @@ class QueryCompiler_MSSQL extends QueryCompiler {
+           sql.push(this.aggregateRaw(stmt));
+         } else if (stmt.type === 'analytic') {
+           sql.push(this.analytic(stmt));
++        } else if (stmt.type === 'case') {
++          sql.push(this.case(stmt));
+         } else if (stmt.type === 'json') {
+           sql.push(this.json(stmt));
+         } else if (stmt.value && stmt.value.length > 0) {
+diff --git a/lib/query/querybuilder.js b/lib/query/querybuilder.js
+index 0d3cff51..ca5c6d75 100644
+--- a/lib/query/querybuilder.js
++++ b/lib/query/querybuilder.js
+@@ -15,6 +15,7 @@ const toArray = require('lodash/toArray');
+ const { addQueryContext, normalizeArr } = require('../util/helpers');
+ const JoinClause = require('./joinclause');
+ const Analytic = require('./analytic');
++const CaseBuilder = require('./case');
+ const saveAsyncStack = require('../util/save-async-stack');
+ const {
+   isBoolean,
+@@ -1631,6 +1632,28 @@ class Builder extends EventEmitter {
+     return this._analyticMethod('row_number')._analytic(...args);
+   }
+ 
++  case(alias, callback) {
++    alias = typeof alias === 'string' ? alias : null;
++    const caseExpr = new CaseBuilder(this.client);
++    caseExpr._alias = alias;
++    if (isFunction(callback)) {
++      callback.call(caseExpr, caseExpr);
++    }
++    this._statements.push(caseExpr);
++    return this;
++  }
++
++  caseColumn(operand, alias, callback) {
++    alias = typeof alias === 'string' ? alias : null;
++    const caseExpr = new CaseBuilder(this.client, operand);
++    caseExpr._alias = alias;
++    if (isFunction(callback)) {
++      callback.call(caseExpr, caseExpr);
++    }
++    this._statements.push(caseExpr);
++    return this;
++  }
++
+   // ----------------------------------------------------------------------
+ 
+   // Helper for the incrementing/decrementing queries.
+diff --git a/lib/query/querycompiler.js b/lib/query/querycompiler.js
+index 8b433c6d..2e32809c 100644
+--- a/lib/query/querycompiler.js
++++ b/lib/query/querycompiler.js
+@@ -344,6 +344,8 @@ class QueryCompiler {
+           sql.push(this.aggregateRaw(stmt));
+         } else if (stmt.type === 'analytic') {
+           sql.push(this.analytic(stmt));
++        } else if (stmt.type === 'case') {
++          sql.push(this.case(stmt));
+         } else if (stmt.type === 'json') {
+           sql.push(this.json(stmt));
+         } else if (stmt.value && stmt.value.length > 0) {
+@@ -1249,6 +1251,85 @@ class QueryCompiler {
+     return sql;
+   }
+ 
++  case(stmt) {
++    const self = this;
++    let sql = 'case';
++
++    if (stmt._operand !== null) {
++      sql +=
++        ' ' +
++        wrap_(
++          stmt._operand,
++          undefined,
++          this.builder,
++          this.client,
++          this.bindingsHolder
++        );
++    }
++
++    for (let i = 0; i < stmt._clauses.length; i++) {
++      const clause = stmt._clauses[i];
++      if (stmt._operand !== null) {
++        sql += ' when ';
++        sql += this.client.parameter(
++          clause.value,
++          this.builder,
++          this.bindingsHolder
++        );
++      } else {
++        sql += ' when ';
++        sql += wrap_(
++          clause.column,
++          undefined,
++          this.builder,
++          this.client,
++          this.bindingsHolder
++        );
++        sql +=
++          ' ' +
++          operator_(
++            clause.operator,
++            this.builder,
++            this.client,
++            this.bindingsHolder
++          );
++        sql +=
++          ' ' +
++          this.client.parameter(
++            clause.value,
++            this.builder,
++            this.bindingsHolder
++          );
++      }
++      sql +=
++        ' then ' +
++        this.client.parameter(
++          clause.then,
++          this.builder,
++          this.bindingsHolder
++        );
++    }
++
++    if (stmt._hasElse) {
++      sql +=
++        ' else ' +
++        this.client.parameter(
++          stmt._elseValue,
++          this.builder,
++          this.bindingsHolder
++        );
++    }
++
++    sql += ' end';
++
++    if (stmt._alias) {
++      sql +=
++        ' as ' + self.formatter.wrap(stmt._alias);
++    }
++
++    return sql;
++  }
++
+   // Compiles all `with` statements on the query.
+   with() {
+     if (!this.grouped.with || !this.grouped.with.length) {

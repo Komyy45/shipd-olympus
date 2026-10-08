@@ -1,0 +1,1143 @@
+diff --git a/ml_collections/config_flags/tests/override_replay_7ff814_test.py b/ml_collections/config_flags/tests/override_replay_7ff814_test.py
+new file mode 100644
+index 0000000..4e1e845
+--- /dev/null
++++ b/ml_collections/config_flags/tests/override_replay_7ff814_test.py
+@@ -0,0 +1,1063 @@
++# Copyright 2026 The ML Collections Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for replaying configs as command-line overrides."""
++
++import copy
++import dataclasses
++import enum
++from typing import Dict, Optional, Tuple
++
++from absl import flags
++from absl.testing import absltest
++from ml_collections import config_dict
++from ml_collections import config_flags
++from ml_collections.config_flags import config_path
++
++_CONFIG_FILE = 'ml_collections/config_flags/tests/replay_7ff814_config.py'
++
++
++class _Mode(enum.Enum):
++  TRAIN = 'train-mode'
++  EVAL = 'eval-mode'
++
++
++class _SpanParser(flags.ArgumentParser):
++
++  def parse(self, argument):
++    if isinstance(argument, _Span):
++      return argument
++    low, high = argument.split(':')
++    return _Span(int(low), int(high))
++
++
++class _SpanSerializer(flags.ArgumentSerializer):
++
++  def serialize(self, value):
++    return '{}:{}'.format(value.low, value.high)
++
++
++@config_flags.register_flag_parser(
++    parser=_SpanParser(), serializer=_SpanSerializer()
++)
++@dataclasses.dataclass
++class _Span:
++  low: int = 0
++  high: int = 1
++
++
++class _LabelsParser(flags.ArgumentParser):
++
++  def parse(self, argument):
++    if isinstance(argument, _Labels):
++      return argument
++    return _Labels(item.split('=', 1) for item in argument.split(',') if item)
++
++
++class _LabelsSerializer(flags.ArgumentSerializer):
++
++  def serialize(self, value):
++    return ','.join('{}={}'.format(key, item) for key, item in value.items())
++
++
++@config_flags.register_flag_parser(
++    parser=_LabelsParser(), serializer=_LabelsSerializer()
++)
++class _Labels(dict):
++  pass
++
++
++class _Experiment(config_dict.ConfigDict):
++  pass
++
++
++@dataclasses.dataclass
++class _Schedule:
++  warmup: int = 10
++  kind: str = 'cosine'
++
++
++@dataclasses.dataclass
++class _OtherSchedule:
++  warmup: int = 10
++  kind: str = 'cosine'
++
++
++@dataclasses.dataclass
++class _Trainer:
++  steps: int = 100
++  seed: Optional[int] = None
++  schedule: Optional[_Schedule] = None
++  eval_schedule: Optional[_Schedule] = dataclasses.field(
++      default_factory=_Schedule
++  )
++  weights: Dict[str, float] = dataclasses.field(
++      default_factory=lambda: {'l1': 0.5, 'l2.norm': 1.0}
++  )
++  mode: _Mode = _Mode.TRAIN
++  sizes: Tuple[int, ...] = ()
++  span: Optional[_Span] = None
++  ranks: Dict[str, int] = dataclasses.field(
++      default_factory=lambda: {'zeta': 1, 'alpha': 2, 'mid': 3}
++  )
++  stages: Dict[str, _Schedule] = dataclasses.field(
++      default_factory=lambda: {'b': _Schedule(), 'a': _Schedule()}
++  )
++  labels: _Labels = dataclasses.field(
++      default_factory=lambda: _Labels(team='core')
++  )
++
++
++def _model():
++  config = config_dict.ConfigDict()
++  config.learning_rate = 0.1
++  config.name = 'resnet'
++  config.steps = 100
++  config.use_bias = True
++  config.shape = (32, 32)
++  config.optimizer = config_dict.ConfigDict({'kind': 'adam', 'decay': 0.9})
++  config.layers = [
++      config_dict.ConfigDict({'width': 64}),
++      config_dict.ConfigDict({'width': 128}),
++  ]
++  config.tags = ['a', 'b']
++  config.mode = _Mode.TRAIN
++  config.comment = config_dict.placeholder(str)
++  return config
++
++
++def _geometry():
++  config = config_dict.ConfigDict()
++  config.width = 3
++  config.area = config.get_ref('width') * 2
++  config.alias = config.get_ref('width')
++  config.depth = 1
++  return config
++
++
++def _typed(value):
++  if isinstance(value, config_dict.ConfigDict):
++    return {key: _typed(value[key]) for key in value.keys()}
++  if dataclasses.is_dataclass(value):
++    return (
++        type(value).__name__,
++        {
++            field.name: _typed(getattr(value, field.name))
++            for field in dataclasses.fields(value)
++        },
++    )
++  if isinstance(value, dict):
++    return {key: _typed(item) for key, item in value.items()}
++  if isinstance(value, (list, tuple)):
++    return (type(value).__name__, [_typed(item) for item in value])
++  return (type(value).__name__, value)
++
++
++def _replay(base, overrides, override_mode=None):
++  argv = ['program', *overrides]
++  flag_values = flags.FlagValues()
++  base = copy.deepcopy(base)
++  if dataclasses.is_dataclass(base):
++    holder = config_flags.DEFINE_config_dataclass(
++        'config', base, flag_values=flag_values, sys_argv=argv
++    )
++  elif override_mode is None:
++    holder = config_flags.DEFINE_config_dict(
++        'config', base, flag_values=flag_values, sys_argv=argv
++    )
++  else:
++    holder = config_flags.DEFINE_config_dict(
++        'config',
++        base,
++        flag_values=flag_values,
++        sys_argv=argv,
++        lock_config=False,
++        override_mode=override_mode,
++    )
++  flag_values(argv)
++  return holder.value
++
++
++def _paths(overrides, name='config'):
++  paths = []
++  for override in overrides:
++    flag_name, _ = override.split('=', 1)
++    prefix = '--{}.'.format(name)
++    if not flag_name.startswith(prefix):
++      raise AssertionError(
++          '{!r} does not start with {}'.format(override, prefix)
++      )
++    paths.append(config_path.split(flag_name[len(prefix) :]))
++  return paths
++
++
++class ComputeOverridesTest(absltest.TestCase):
++
++  def assertReplays(self, base, target, overrides, override_mode=None):
++    replayed = _replay(base, overrides, override_mode=override_mode)
++    self.assertEqual(_typed(replayed), _typed(target))
++    return replayed
++
++  def testUnchangedConfigNeedsNoOverrides(self):
++    self.assertEqual(config_flags.compute_overrides(_model(), _model()), [])
++
++  def testScalarFieldsInConfigOrder(self):
++    target = _model()
++    target.use_bias = False
++    target.learning_rate = 0.25
++    target.steps = 7
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(
++        _paths(overrides),
++        [('learning_rate',), ('steps',), ('use_bias',)],
++    )
++    self.assertReplays(_model(), target, overrides)
++
++  def testOverridesUseTheGivenName(self):
++    target = _model()
++    target.steps = 9
++    for name in ['experiment', 'run_config']:
++      overrides = config_flags.compute_overrides(_model(), target, name=name)
++      self.assertEqual(_paths(overrides, name=name), [('steps',)])
++
++  def testTextFieldsKeepTheirText(self):
++    for text in ['12', 'True', "'quoted'", '[1, 2]', 'a=b', 'two words', '']:
++      target = _model()
++      target.name = text
++      overrides = config_flags.compute_overrides(_model(), target)
++      self.assertEqual(_paths(overrides), [('name',)])
++      self.assertReplays(_model(), target, overrides)
++
++  def testPlaceholderUsesItsDeclaredType(self):
++    target = _model()
++    target.comment = '42'
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(_paths(overrides), [('comment',)])
++    self.assertReplays(_model(), target, overrides)
++
++  def testEnumAndBooleanFields(self):
++    target = _model()
++    target.mode = _Mode.EVAL
++    target.use_bias = False
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(_paths(overrides), [('mode',), ('use_bias',)])
++    self.assertReplays(_model(), target, overrides)
++
++  def testNestedFieldIsOverriddenAlone(self):
++    target = _model()
++    target.optimizer.decay = 0.5
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(_paths(overrides), [('optimizer', 'decay')])
++    self.assertReplays(_model(), target, overrides)
++
++  def testListItemsAreOverriddenInPlace(self):
++    target = _model()
++    target.layers[1].width = 256
++    target.tags[0] = 'z'
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(_paths(overrides), [('layers', 1, 'width'), ('tags', 0)])
++    self.assertReplays(_model(), target, overrides)
++
++  def testSiblingsKeepListOrderDepthFirst(self):
++    target = _model()
++    target.layers[1].width = 256
++    target.layers[0].width = 32
++    target.tags[1] = 'y'
++    target.tags[0] = 'x'
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(
++        _paths(overrides),
++        [
++            ('layers', 0, 'width'),
++            ('layers', 1, 'width'),
++            ('tags', 0),
++            ('tags', 1),
++        ],
++    )
++    self.assertReplays(_model(), target, overrides)
++
++  def testListWithNewLengthIsReplaced(self):
++    target = _model()
++    target.tags = ['a', 'b', 'c']
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(_paths(overrides), [('tags',)])
++    self.assertReplays(_model(), target, overrides)
++
++  def testTupleIsReplacedWhole(self):
++    for shape in [(32, 64), ('a,b',), ()]:
++      target = _model()
++      target.shape = shape
++      overrides = config_flags.compute_overrides(_model(), target)
++      self.assertEqual(_paths(overrides), [('shape',)])
++      self.assertReplays(_model(), target, overrides)
++
++  def testNestedConfigWithOtherKeysIsReplaced(self):
++    target = _model()
++    target.optimizer = config_dict.ConfigDict({'kind': 'sgd', 'momentum': 0.8})
++    target.steps = 5
++    overrides = config_flags.compute_overrides(_model(), target)
++    self.assertEqual(_paths(overrides), [('optimizer',), ('steps',)])
++    self.assertReplays(_model(), target, overrides)
++
++  def testKeysThatAreNotIdentifiers(self):
++    base = config_dict.ConfigDict(
++        {'names': {'class': 1, 'my-key': 2}, 'ids': {3: 'x', 4: 'y'}}
++    )
++    target = copy.deepcopy(base)
++    target.names['class'] = 5
++    target.names['my-key'] = 6
++    target.ids[3] = 'z'
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(
++        _paths(overrides),
++        [('ids', 3), ('names', 'class'), ('names', 'my-key')],
++    )
++    self.assertReplays(base, target, overrides)
++
++  def testFieldWithARegisteredParserIsWrittenWhole(self):
++    base = config_dict.ConfigDict({'window': _Span(0, 1), 'steps': 1})
++    target = copy.deepcopy(base)
++    target.window = _Span(2, 5)
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(overrides, ['--config.window=2:5'])
++    self.assertReplays(base, target, overrides)
++
++  def testUnsortedConfigKeepsInsertionOrder(self):
++    base = config_dict.ConfigDict(sort_keys=False)
++    base.zeta = 1
++    base.alpha = 2
++    target = copy.deepcopy(base)
++    target.zeta = 3
++    target.alpha = 4
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('zeta',), ('alpha',)])
++
++
++class ReferenceOverridesTest(absltest.TestCase):
++
++  def testSharedReferenceIsSetThroughItsFirstField(self):
++    target = _geometry()
++    target.width = 5
++    overrides = config_flags.compute_overrides(_geometry(), target)
++    self.assertEqual(_paths(overrides), [('alias',)])
++    replayed = _replay(_geometry(), overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++    replayed.width = 8
++    self.assertEqual(replayed.alias, 8)
++
++  def testComputedFieldSortedBeforeItsSourceIsLeftAlone(self):
++    base = config_dict.ConfigDict()
++    base.width = 3
++    base.area = base.get_ref('width') * 2
++    target = copy.deepcopy(base)
++    target.width = 5
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('width',)])
++    replayed = _replay(base, overrides)
++    self.assertEqual(replayed.area, 10)
++    replayed.width = 7
++    self.assertEqual(replayed.area, 14)
++
++  def testComputedFieldWithItsOwnValueComesAfterItsSource(self):
++    target = _geometry()
++    target.width = 5
++    target.area = 11
++    overrides = config_flags.compute_overrides(_geometry(), target)
++    self.assertEqual(_paths(overrides), [('alias',), ('area',)])
++    replayed = _replay(_geometry(), overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testFollowerIsVisitedRightAfterItsSources(self):
++    base = config_dict.ConfigDict()
++    base.b_side = 3
++    base.c_plain = 1
++    base.area = base.get_ref('b_side') * 2
++    target = copy.deepcopy(base)
++    target.b_side = 4
++    target.area = 1
++    target.c_plain = 2
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('b_side',), ('area',), ('c_plain',)])
++    replayed = _replay(base, overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testFollowerComesBeforeLaterFields(self):
++    base = config_dict.ConfigDict()
++    base.a_source = 1
++    base.b_plain = 1
++    base.c_follower = base.get_oneway_ref('a_source') * 2
++    target = copy.deepcopy(base)
++    target.a_source = 3
++    target.b_plain = 5
++    target.c_follower = 11
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(
++        _paths(overrides), [('a_source',), ('c_follower',), ('b_plain',)]
++    )
++    replayed = _replay(base, overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testOneWayReferenceKeepsFollowing(self):
++    base = config_dict.ConfigDict()
++    base.lr = 0.1
++    base.head_lr = base.get_oneway_ref('lr')
++    target = copy.deepcopy(base)
++    target.lr = 0.2
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('lr',)])
++    replayed = _replay(base, overrides)
++    replayed.lr = 0.3
++    self.assertEqual(replayed.head_lr, 0.3)
++
++  def testComputedListIsOverriddenWhole(self):
++    base = config_dict.ConfigDict()
++    base.nums = [1]
++    base.padded = base.get_oneway_ref('nums') + [9]
++    target = copy.deepcopy(base)
++    target.nums[0] = 2
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('nums', 0)])
++    self.assertEqual(_replay(base, overrides).padded, [2, 9])
++    target.padded = [0, 0]
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('nums', 0), ('padded',)])
++    replayed = _replay(base, overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testValueComputedFromSeveralFields(self):
++    base = config_dict.ConfigDict()
++    base.x_cost = 2
++    base.y_count = 3
++    base.budget = base.get_ref('x_cost') * base.get_ref('y_count') + 1
++    target = copy.deepcopy(base)
++    target.x_cost = 4
++    target.y_count = 5
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('x_cost',), ('y_count',)])
++    replayed = _replay(base, overrides)
++    self.assertEqual(replayed.budget, 21)
++    replayed.y_count = 1
++    self.assertEqual(replayed.budget, 5)
++
++  def testChainOfFollowers(self):
++    base = config_dict.ConfigDict()
++    base.z_source = 1
++    base.m_middle = base.get_ref('z_source') + 1
++    base.a_top = base.get_ref('m_middle') * 10
++    target = copy.deepcopy(base)
++    target.z_source = 4
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('z_source',)])
++    replayed = _replay(base, overrides)
++    self.assertEqual(replayed.a_top, 50)
++    replayed.z_source = 0
++    self.assertEqual(replayed.a_top, 10)
++
++  def testNestedFollowerOfTopLevelField(self):
++    base = config_dict.ConfigDict()
++    base.size = 16
++    base.a_net = config_dict.ConfigDict()
++    base.a_net.hidden = base.get_ref('size') * 4
++    target = copy.deepcopy(base)
++    target.size = 32
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('size',)])
++    replayed = _replay(base, overrides)
++    self.assertEqual(replayed.a_net.hidden, 128)
++
++  def testSharedNestedConfigIsSetThroughItsFirstPath(self):
++    shared = config_dict.ConfigDict({'x': 1, 'y': 2})
++    base = config_dict.ConfigDict({'encoder': shared, 'decoder': shared})
++    target = copy.deepcopy(base)
++    target.decoder.x = 5
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('decoder', 'x')])
++    replayed = _replay(base, overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testNestedConfigSharedByReference(self):
++    base = config_dict.ConfigDict({'encoder': {'x': 1}})
++    base.decoder = base.get_ref('encoder')
++    target = copy.deepcopy(base)
++    target.encoder.x = 9
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('decoder', 'x')])
++    replayed = _replay(base, overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testContainersSharedByReferenceAreWalkedThroughTheFirstField(self):
++    base = config_dict.ConfigDict({'encoder': _Schedule()})
++    base.decoder = base.get_ref('encoder')
++    target = copy.deepcopy(base)
++    target.encoder.warmup = 3
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('decoder', 'warmup')])
++    replayed = _replay(base, overrides)
++    self.assertEqual(replayed.encoder, _Schedule(warmup=3))
++    self.assertIs(replayed.encoder, replayed.decoder)
++    base = config_dict.ConfigDict({'tags': ['p', 'q']})
++    base.more = base.get_ref('tags')
++    target = copy.deepcopy(base)
++    target.tags[1] = 'z'
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('more', 1)])
++    self.assertEqual(_replay(base, overrides).tags, ['p', 'z'])
++
++  def testSharedPlaceholderDataclassIsBuiltOnce(self):
++    base = config_dict.ConfigDict()
++    base.schedule = config_dict.placeholder(_Schedule)
++    base.warm = base.get_ref('schedule')
++    target = copy.deepcopy(base)
++    target.schedule = _Schedule(warmup=3)
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(
++        overrides, ['--config.schedule=build', '--config.schedule.warmup=3']
++    )
++    replayed = _replay(base, overrides)
++    self.assertEqual(replayed.warm, _Schedule(warmup=3))
++
++  def testSharedReferenceGivenDifferentValuesFails(self):
++    target = config_dict.ConfigDict(
++        {'width': 5, 'area': 10, 'alias': 6, 'depth': 1}
++    )
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_geometry(), target)
++
++  def testSharedNestedConfigGivenDifferentValuesFails(self):
++    shared = config_dict.ConfigDict({'x': 1})
++    base = config_dict.ConfigDict({'encoder': shared, 'decoder': shared})
++    target = config_dict.ConfigDict({'encoder': {'x': 2}, 'decoder': {'x': 3}})
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(base, target)
++
++
++class OverrideModeTest(absltest.TestCase):
++
++  def testOptionalDataclassSetToNoneInAlwaysMode(self):
++    base = config_dict.ConfigDict({'trainer': _Trainer()})
++    target = copy.deepcopy(base)
++    target.trainer.eval_schedule = None
++    self.assertEqual(
++        config_flags.compute_overrides(base, target),
++        ['--config.trainer.eval_schedule=none'],
++    )
++    always = config_flags.OverrideMode.ALWAYS
++    overrides = config_flags.compute_overrides(
++        base, target, override_mode=always
++    )
++    self.assertEqual(overrides, ['--config.trainer.eval_schedule=None'])
++    replayed = _replay(base, overrides, override_mode=always)
++    self.assertIsNone(replayed.trainer.eval_schedule)
++
++  def testDataclassCannotBeOverriddenInAlwaysMode(self):
++    always = config_flags.OverrideMode.ALWAYS
++    self.assertEqual(
++        config_flags.compute_overrides(
++            _Trainer(), _Trainer(), override_mode=always
++        ),
++        [],
++    )
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(
++          _Trainer(), _Trainer(steps=5), override_mode=always
++      )
++    overrides = config_flags.compute_overrides(
++        _Trainer(),
++        _Trainer(steps=5),
++        override_mode=config_flags.OverrideMode.NEW_ONLY,
++    )
++    self.assertEqual(_paths(overrides), [('steps',)])
++
++  def testNestedConfigThatGainedKeysIsReplacedWithoutAMode(self):
++    base = config_dict.ConfigDict({'optimizer': {'kind': 'adam'}, 'steps': 1})
++    target = copy.deepcopy(base)
++    target.optimizer.momentum = 0.8
++    overrides = config_flags.compute_overrides(base, target)
++    self.assertEqual(_paths(overrides), [('optimizer',)])
++    replayed = _replay(base, overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testAlwaysModeAddsFieldsOneByOne(self):
++    base = config_dict.ConfigDict({'optimizer': {'kind': 'adam'}, 'steps': 1})
++    target = copy.deepcopy(base)
++    target.optimizer.momentum = 0.8
++    target.extra = 'x'
++    target.steps = 2
++    overrides = config_flags.compute_overrides(
++        base, target, override_mode=config_flags.OverrideMode.ALWAYS
++    )
++    self.assertEqual(
++        _paths(overrides),
++        [('optimizer', 'momentum'), ('steps',), ('extra',)],
++    )
++    replayed = _replay(
++        base, overrides, override_mode=config_flags.OverrideMode.ALWAYS
++    )
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testExplicitNeverModeMatchesTheDefault(self):
++    target = _model()
++    target.extra = 3
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(
++          _model(), target, override_mode=config_flags.OverrideMode.NEVER
++      )
++    base = config_dict.ConfigDict({'optimizer': {'kind': 'adam'}, 'steps': 1})
++    grown = copy.deepcopy(base)
++    grown.optimizer.momentum = 0.8
++    overrides = config_flags.compute_overrides(
++        base, grown, override_mode=config_flags.OverrideMode.NEVER
++    )
++    self.assertEqual(_paths(overrides), [('optimizer',)])
++
++  def testAddedNestedConfigUnderNewOnlyMode(self):
++    base = config_dict.ConfigDict({'steps': 1})
++    target = copy.deepcopy(base)
++    target.head = config_dict.ConfigDict({'units': 4, 'act': 'relu'})
++    overrides = config_flags.compute_overrides(
++        base, target, override_mode=config_flags.OverrideMode.NEW_ONLY
++    )
++    self.assertEqual(_paths(overrides), [('head',)])
++    replayed = _replay(
++        base, overrides, override_mode=config_flags.OverrideMode.NEW_ONLY
++    )
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testContainerKindChangeUnderAlwaysMode(self):
++    base = config_dict.ConfigDict({'tags': ['a', 'b'], 'steps': 1})
++    target = copy.deepcopy(base)
++    with target.ignore_type():
++      target.tags = config_dict.ConfigDict({'first': 'a'})
++    overrides = config_flags.compute_overrides(
++        base, target, override_mode=config_flags.OverrideMode.ALWAYS
++    )
++    self.assertEqual(_paths(overrides), [('tags',)])
++    replayed = _replay(
++        base, overrides, override_mode=config_flags.OverrideMode.ALWAYS
++    )
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testAddedFieldsNeedAnOverrideMode(self):
++    target = _model()
++    target.extra = 3
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_model(), target)
++
++  def testAddedTopLevelFieldsComeLast(self):
++    base = _model()
++    base.unlock()
++    target = copy.deepcopy(base)
++    target.extra = (1, 2)
++    target.aaa = 'x'
++    target.steps = 3
++    overrides = config_flags.compute_overrides(
++        base, target, override_mode=config_flags.OverrideMode.NEW_ONLY
++    )
++    self.assertEqual(_paths(overrides), [('steps',), ('aaa',), ('extra',)])
++    replayed = _replay(
++        base, overrides, override_mode=config_flags.OverrideMode.NEW_ONLY
++    )
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testAddedNestedFieldsAreAddedOneByOne(self):
++    base = config_dict.ConfigDict({'optimizer': {'kind': 'adam'}, 'steps': 1})
++    target = copy.deepcopy(base)
++    target.optimizer.momentum = 0.8
++    target.optimizer.kind = 'sgd'
++    target.steps = 2
++    overrides = config_flags.compute_overrides(
++        base, target, override_mode=config_flags.OverrideMode.NEW_ONLY
++    )
++    self.assertEqual(
++        _paths(overrides),
++        [('optimizer', 'kind'), ('optimizer', 'momentum'), ('steps',)],
++    )
++    replayed = _replay(
++        base, overrides, override_mode=config_flags.OverrideMode.NEW_ONLY
++    )
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testAlwaysModeReadsTextAsLiterals(self):
++    base = config_dict.ConfigDict({'name': 'resnet', 'steps': 1})
++    target = config_dict.ConfigDict({'name': '12', 'steps': 2})
++    overrides = config_flags.compute_overrides(
++        base, target, override_mode=config_flags.OverrideMode.ALWAYS
++    )
++    self.assertEqual(_paths(overrides), [('name',), ('steps',)])
++    replayed = _replay(
++        base, overrides, override_mode=config_flags.OverrideMode.ALWAYS
++    )
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testRemovedFieldsFail(self):
++    target = _model()
++    del target['tags']
++    for mode in [
++        None,
++        config_flags.OverrideMode.NEW_ONLY,
++        config_flags.OverrideMode.ALWAYS,
++    ]:
++      with self.assertRaises(ValueError):
++        config_flags.compute_overrides(_model(), target, override_mode=mode)
++
++
++class DataclassOverridesTest(absltest.TestCase):
++
++  def assertReplays(self, base, target, overrides):
++    replayed = _replay(base, overrides)
++    self.assertEqual(_typed(replayed), _typed(target))
++
++  def testFieldsInDeclarationOrder(self):
++    target = _Trainer(steps=5, seed=3, sizes=(1, 2), mode=_Mode.EVAL)
++    overrides = config_flags.compute_overrides(_Trainer(), target)
++    self.assertEqual(
++        _paths(overrides), [('steps',), ('seed',), ('mode',), ('sizes',)]
++    )
++    self.assertReplays(_Trainer(), target, overrides)
++
++  def testOptionalDataclassIsBuiltBeforeItsFields(self):
++    target = _Trainer(schedule=_Schedule(warmup=5))
++    overrides = config_flags.compute_overrides(_Trainer(), target)
++    self.assertEqual(_paths(overrides), [('schedule',), ('schedule', 'warmup')])
++    self.assertReplays(_Trainer(), target, overrides)
++
++  def testBuiltDataclassWithDefaultsNeedsNothingElse(self):
++    target = _Trainer(schedule=_Schedule())
++    overrides = config_flags.compute_overrides(_Trainer(), target)
++    self.assertEqual(_paths(overrides), [('schedule',)])
++    self.assertReplays(_Trainer(), target, overrides)
++
++  def testOptionalDataclassSetToNone(self):
++    target = _Trainer(eval_schedule=None)
++    overrides = config_flags.compute_overrides(_Trainer(), target)
++    self.assertEqual(_paths(overrides), [('eval_schedule',)])
++    self.assertReplays(_Trainer(), target, overrides)
++
++  def testOptionalFieldWithARegisteredParser(self):
++    target = _Trainer(span=_Span(3, 4))
++    overrides = config_flags.compute_overrides(_Trainer(), target)
++    self.assertEqual(overrides, ['--config.span=3:4'])
++    self.assertReplays(_Trainer(), target, overrides)
++
++  def testMappingEntries(self):
++    target = _Trainer(weights={'l1': 0.5, 'l2.norm': 2.0})
++    overrides = config_flags.compute_overrides(_Trainer(), target)
++    self.assertEqual(_paths(overrides), [('weights', 'l2.norm')])
++    self.assertReplays(_Trainer(), target, overrides)
++
++  def testMappingEntriesKeepInsertionOrder(self):
++    target = _Trainer()
++    target.ranks = {'zeta': 5, 'alpha': 6, 'mid': 3}
++    target.stages['a'].kind = 'linear'
++    target.stages['b'].warmup = 3
++    overrides = config_flags.compute_overrides(_Trainer(), target)
++    self.assertEqual(
++        _paths(overrides),
++        [
++            ('ranks', 'zeta'),
++            ('ranks', 'alpha'),
++            ('stages', 'b', 'warmup'),
++            ('stages', 'a', 'kind'),
++        ],
++    )
++    self.assertReplays(_Trainer(), target, overrides)
++
++  def testMappingWithARegisteredParserIsReplacedWhole(self):
++    for labels, text in [
++        (_Labels(team='infra'), 'team=infra'),
++        (_Labels(team='core', owner='me'), 'team=core,owner=me'),
++        (_Labels(), ''),
++    ]:
++      target = _Trainer(labels=labels)
++      overrides = config_flags.compute_overrides(_Trainer(), target)
++      self.assertEqual(overrides, ['--config.labels=' + text])
++      self.assertReplays(_Trainer(), target, overrides)
++
++  def testMappingWithOtherKeysFails(self):
++    target = _Trainer(weights={'l1': 0.5})
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_Trainer(), target)
++
++  def testValueTheFieldCannotTakeFails(self):
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_Trainer(seed=3), _Trainer(seed=None))
++
++
++class UnreachableTargetTest(absltest.TestCase):
++
++  def testNoneForATypedFieldFails(self):
++    target = _model()
++    with target.ignore_type():
++      target.steps = None
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_model(), target)
++
++  def testValueOfAnotherTypeFails(self):
++    target = _model()
++    with target.ignore_type():
++      target.steps = 'many'
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_model(), target)
++
++  def testTopLevelKeyThatIsNotAnIdentifier(self):
++    base = config_dict.ConfigDict({'my-key': 1, 'other': 1})
++    same = copy.deepcopy(base)
++    same.other = 2
++    self.assertEqual(
++        _paths(config_flags.compute_overrides(base, same)), [('other',)]
++    )
++    target = copy.deepcopy(base)
++    target['my-key'] = 2
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(base, target)
++
++  def testContainerKindTheParserCannotProduceFails(self):
++    target = _model()
++    with target.ignore_type():
++      target.optimizer = [1, 2]
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_model(), target)
++
++  def testEnumFieldWithANonMemberFails(self):
++    target = _model()
++    with target.ignore_type():
++      target.mode = 'EVAL'
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_model(), target)
++
++  def testConfigDictSubclassTargetFails(self):
++    base = config_dict.ConfigDict({'steps': 1, 'optimizer': {'kind': 'adam'}})
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(base, _Experiment(base))
++    target = copy.deepcopy(base)
++    target.optimizer = _Experiment({'kind': 'adam'})
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(base, target)
++
++  def testAnotherDataclassFails(self):
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_Schedule(), _OtherSchedule())
++
++  def testDifferentKindsOfConfigFail(self):
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_model(), _Trainer())
++    with self.assertRaises(ValueError):
++      config_flags.compute_overrides(_Trainer(), _model())
++
++  def testTargetThatIsNotAConfigFails(self):
++    for base, target in [
++        (_model(), _model().to_dict()),
++        (_model(), 3),
++        (_Trainer(), {'steps': 5}),
++        (_Trainer(), 'trainer'),
++    ]:
++      with self.assertRaises(ValueError):
++        config_flags.compute_overrides(base, target)
++
++
++class GetOverridesTest(absltest.TestCase):
++
++  def testDictFlagReplaysCommandLineAndLaterChanges(self):
++    argv = [
++        'program',
++        '--config.optimizer.kind=sgd',
++        '--config.learning_rate=0.5',
++    ]
++    flag_values = flags.FlagValues()
++    holder = config_flags.DEFINE_config_dict(
++        'config', _model(), flag_values=flag_values, sys_argv=argv
++    )
++    flag_values(argv)
++    holder.value.steps = 7
++    overrides = config_flags.get_overrides(holder)
++    self.assertEqual(
++        _paths(overrides),
++        [('learning_rate',), ('optimizer', 'kind'), ('steps',)],
++    )
++    replayed = _replay(_model(), overrides)
++    self.assertEqual(_typed(replayed), _typed(holder.value))
++
++  def testFileFlagWorksFromTheLoadedFile(self):
++    argv = [
++        'program',
++        '--config={}:small'.format(_CONFIG_FILE),
++        '--config.width=5',
++    ]
++    flag_values = flags.FlagValues()
++    config_flags.DEFINE_config_file(
++        'config', flag_values=flag_values, sys_argv=argv
++    )
++    flag_values(argv)
++    self.assertEqual(
++        _paths(config_flags.get_overrides(flag_values['config'])),
++        [('width',)],
++    )
++    flag_values['config'].value.label = 'tiny'
++    overrides = config_flags.get_overrides(flag_values['config'])
++    self.assertEqual(_paths(overrides), [('label',), ('width',)])
++    replay_argv = [
++        'program',
++        '--config={}:small'.format(_CONFIG_FILE),
++        *overrides,
++    ]
++    replay_values = flags.FlagValues()
++    config_flags.DEFINE_config_file(
++        'config', flag_values=replay_values, sys_argv=replay_argv
++    )
++    replay_values(replay_argv)
++    self.assertEqual(
++        _typed(replay_values['config'].value),
++        _typed(flag_values['config'].value),
++    )
++    self.assertEqual(replay_values['config'].value.area, 10)
++
++  def testExplicitTarget(self):
++    argv = ['program', '--config={}'.format(_CONFIG_FILE)]
++    flag_values = flags.FlagValues()
++    holder = config_flags.DEFINE_config_file(
++        'config', flag_values=flag_values, sys_argv=argv
++    )
++    flag_values(argv)
++    target = copy.deepcopy(holder.value)
++    target.width = 1
++    self.assertEqual(
++        _paths(config_flags.get_overrides(holder, target)), [('width',)]
++    )
++    self.assertEqual(config_flags.get_overrides(holder), [])
++
++  def testDataclassFlag(self):
++    argv = [
++        'program',
++        '--trainer.schedule=build',
++        '--trainer.schedule.warmup=3',
++        '--trainer.steps=12',
++    ]
++    flag_values = flags.FlagValues()
++    holder = config_flags.DEFINE_config_dataclass(
++        'trainer', _Trainer(), flag_values=flag_values, sys_argv=argv
++    )
++    flag_values(argv)
++    overrides = config_flags.get_overrides(holder)
++    self.assertEqual(
++        _paths(overrides, name='trainer'),
++        [('steps',), ('schedule',), ('schedule', 'warmup')],
++    )
++
++  def testDataclassFlagReplaysLaterChanges(self):
++    argv = ['program', '--config.schedule=build', '--config.steps=12']
++    flag_values = flags.FlagValues()
++    holder = config_flags.DEFINE_config_dataclass(
++        'config', _Trainer(), flag_values=flag_values, sys_argv=argv
++    )
++    flag_values(argv)
++    holder.value.seed = 5
++    holder.value.schedule.kind = 'linear'
++    holder.value.eval_schedule.warmup = 4
++    overrides = config_flags.get_overrides(holder)
++    self.assertEqual(
++        _paths(overrides),
++        [
++            ('steps',),
++            ('seed',),
++            ('schedule',),
++            ('schedule', 'kind'),
++            ('eval_schedule', 'warmup'),
++        ],
++    )
++    self.assertEqual(
++        _typed(_replay(_Trainer(), overrides)), _typed(holder.value)
++    )
++
++  def testExplicitDataclassTarget(self):
++    argv = ['program', '--config.steps=12', '--config.mode=EVAL']
++    flag_values = flags.FlagValues()
++    holder = config_flags.DEFINE_config_dataclass(
++        'config', _Trainer(), flag_values=flag_values, sys_argv=argv
++    )
++    flag_values(argv)
++    target = copy.deepcopy(holder.value)
++    target.steps = 100
++    target.eval_schedule.kind = 'linear'
++    target.span = _Span(2, 6)
++    overrides = config_flags.get_overrides(holder, target)
++    self.assertEqual(
++        _paths(overrides), [('eval_schedule', 'kind'), ('mode',), ('span',)]
++    )
++    self.assertEqual(_typed(_replay(_Trainer(), overrides)), _typed(target))
++    self.assertEqual(
++        _paths(config_flags.get_overrides(holder)), [('steps',), ('mode',)]
++    )
++
++  def testFlagAlwaysModeIsUsed(self):
++    argv = ['program', "--experiment.steps='fast'", '--experiment.extra=[1, 2]']
++    flag_values = flags.FlagValues()
++    holder = config_flags.DEFINE_config_dict(
++        'experiment',
++        config_dict.ConfigDict({'steps': 1}),
++        flag_values=flag_values,
++        sys_argv=argv,
++        lock_config=False,
++        override_mode=config_flags.OverrideMode.ALWAYS,
++    )
++    flag_values(argv)
++    holder.value.steps = 'slow'
++    overrides = config_flags.get_overrides(holder)
++    self.assertEqual(
++        _paths(overrides, name='experiment'), [('steps',), ('extra',)]
++    )
++    replay_values = flags.FlagValues()
++    replay_argv = ['program', *overrides]
++    replayed = config_flags.DEFINE_config_dict(
++        'experiment',
++        config_dict.ConfigDict({'steps': 1}),
++        flag_values=replay_values,
++        sys_argv=replay_argv,
++        lock_config=False,
++        override_mode=config_flags.OverrideMode.ALWAYS,
++    )
++    replay_values(replay_argv)
++    self.assertEqual(_typed(replayed.value), _typed(holder.value))
++
++  def testFlagOverrideModeIsUsed(self):
++    argv = ['program', '--experiment.extra=12', '--experiment.steps=2']
++    flag_values = flags.FlagValues()
++    holder = config_flags.DEFINE_config_dict(
++        'experiment',
++        config_dict.ConfigDict({'steps': 1}),
++        flag_values=flag_values,
++        sys_argv=argv,
++        lock_config=False,
++        override_mode=config_flags.OverrideMode.NEW_ONLY,
++    )
++    flag_values(argv)
++    overrides = config_flags.get_overrides(holder)
++    self.assertEqual(
++        _paths(overrides, name='experiment'), [('steps',), ('extra',)]
++    )
++    replay_values = flags.FlagValues()
++    replay_argv = ['program', *overrides]
++    replayed = config_flags.DEFINE_config_dict(
++        'experiment',
++        config_dict.ConfigDict({'steps': 1}),
++        flag_values=replay_values,
++        sys_argv=replay_argv,
++        lock_config=False,
++        override_mode=config_flags.OverrideMode.NEW_ONLY,
++    )
++    replay_values(replay_argv)
++    self.assertEqual(_typed(replayed.value), _typed(holder.value))
++
++
++if __name__ == '__main__':
++  absltest.main()
+diff --git a/ml_collections/config_flags/tests/replay_7ff814_config.py b/ml_collections/config_flags/tests/replay_7ff814_config.py
+new file mode 100644
+index 0000000..945ec38
+--- /dev/null
++++ b/ml_collections/config_flags/tests/replay_7ff814_config.py
+@@ -0,0 +1,25 @@
++# Copyright 2026 The ML Collections Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Parameterised config file with a computed field."""
++
++from ml_collections import config_dict
++
++
++def get_config(size='large'):
++  config = config_dict.ConfigDict()
++  config.width = 8 if size == 'large' else 2
++  config.area = config.get_ref('width') * 2
++  config.label = size
++  return config
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..e0e2531
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,37 @@
++#!/usr/bin/env bash
++set -uo pipefail
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path) OUTPUT_PATH="${2:-}"; shift 2 ;;
++    base|new) MODE="$1"; shift ;;
++    *) shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++OUTPUT_PATH="${OUTPUT_PATH:-results.xml}"
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++
++cd "$(dirname "$0")"
++
++NEW_TESTS=(
++  ml_collections/config_flags/tests/override_replay_7ff814_test.py
++)
++
++if [ "$MODE" = "new" ]; then
++  python -m pytest -p no:cacheprovider -vv "${NEW_TESTS[@]}" \
++    --junitxml="$OUTPUT_PATH"
++else
++  # Both examples/examples_test.py modules define the same absl flags at
++  # import time, so only one of them can be collected per session; the
++  # repository's own CI leaves this one out for the same reason.
++  IGNORES=(--ignore=ml_collections/config_dict/examples/examples_test.py)
++  for test_file in "${NEW_TESTS[@]}"; do
++    IGNORES+=(--ignore="$test_file")
++  done
++  python -m pytest -p no:cacheprovider -vv ml_collections/ "${IGNORES[@]}" \
++    --junitxml="$OUTPUT_PATH"
++fi

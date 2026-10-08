@@ -1,0 +1,1783 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,296 @@
++#!/usr/bin/env bash
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="${2:-}"; shift 2;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++    base|new) MODE="$1"; shift;;
++    *) echo "unknown arg: $1" >&2; exit 2;;
++  esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <p>] base|new" >&2; exit 2; }
++
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++WORKSPACE="$PWD"
++
++FEATURES="grain,internals,metadata,serde,debugging"
++NEW_FILTER="modules_k7pq2v"
++NEW_TARGET_PATH="tests/mod.rs"
++NEW_SOURCES="tests/grain/modules_k7pq2v.rs"
++NEW_CLASSNAME="grain"
++BASE_SOURCES="tests/modules.rs"
++BASE_CLASSNAME="modules"
++
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="$WORKSPACE/report-$MODE.xml"
++mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++
++# The checkout may be read-only to the user running this, in which case the
++# build directory cannot live inside it. Probe rather than assume, and take the
++# plain-runner path when the workspace will not hold a native reporter's store.
++WORKSPACE_WRITABLE=1
++if ! ( : >"$WORKSPACE/.write-probe" ) 2>/dev/null; then
++  WORKSPACE_WRITABLE=0
++else
++  rm -f "$WORKSPACE/.write-probe"
++fi
++
++if [ "$WORKSPACE_WRITABLE" -eq 1 ]; then
++  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE/target}"
++else
++  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(mktemp -d)/target}"
++fi
++mkdir -p "$CARGO_TARGET_DIR" 2>/dev/null
++
++# A package manager takes a lock in its home even with nothing to fetch, so the
++# runtime user needs one it can write. Copied rather than pointed at, because a
++# relocation alone leaves that user a cache owned by someone else.
++CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
++if [ ! -w "$CARGO_HOME" ]; then
++  RELOCATED="$(mktemp -d)/cargo-home"
++  mkdir -p "$RELOCATED"
++  for source in /usr/local/cargo-runtime "$CARGO_HOME"; do
++    [ -d "$source" ] && cp -a "$source/." "$RELOCATED/" 2>/dev/null && break
++  done
++  CARGO_HOME="$RELOCATED"
++fi
++export CARGO_HOME
++export CARGO_NET_OFFLINE=true
++export CARGO_INCREMENTAL=0
++
++CARGO=""
++for candidate in \
++  "${CARGO:-}" /usr/local/bin/cargo /usr/local/cargo-runtime/bin/cargo \
++  /usr/local/cargo/bin/cargo "$HOME/.cargo/bin/cargo" "$(command -v cargo 2>/dev/null)"; do
++  if [ -n "$candidate" ] && [ -x "$candidate" ]; then CARGO="$candidate"; break; fi
++done
++
++# The binary a given integration source compiles to, according to the manifest.
++# Prints nothing when no `[[test]]` entry claims that path, which is cargo's own
++# rule for falling back to the file's own name.
++target_named_for() {
++  awk -v want="$1" '
++    /^[[:space:]]*\[\[test\]\]/ { in_test = 1; name = ""; path = ""; next }
++    /^[[:space:]]*\[/ { in_test = 0; name = ""; path = ""; next }
++    !in_test { next }
++    /^[[:space:]]*name[[:space:]]*=/ {
++      name = $0; sub(/^[^"]*"/, "", name); sub(/".*$/, "", name); next }
++    /^[[:space:]]*path[[:space:]]*=/ {
++      path = $0; sub(/^[^"]*"/, "", path); sub(/".*$/, "", path)
++      if (path == want && name != "") { print name; exit } }
++  ' Cargo.toml 2>/dev/null
++}
++
++xml_escape() {
++  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++# The IDs the real run would emit, read out of the test sources rather than
++# kept by hand: a list that is written down goes stale silently, and it is read
++# only on the run where nothing else produced a report.
++test_ids() {
++  awk '/^#\[test\]/ { want = 1; next }
++       want && /^fn [a-z0-9_]+\(/ {
++         name = $2; sub(/\(.*/, "", name); print name; want = 0; next }
++       want && /^#\[/ { next }
++       want { want = 0 }' "$@"
++}
++
++# A failing report whose cases carry the real IDs and the real diagnostic, so a
++# build failure reads as one rather than as N invented assertion failures.
++write_failing_report() {
++  local cause="$1" detail="$2" sources="$3" classname="$4"
++  local escaped ids count
++  escaped="$(printf '%s' "$detail" | xml_escape)"
++  ids="$(test_ids $sources 2>/dev/null)"
++  count="$(printf '%s\n' "$ids" | grep -c . )"
++  {
++    printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++    printf '<testsuites><testsuite name="%s" tests="%s" failures="0" errors="%s">\n' \
++      "$classname" "${count:-1}" "${count:-1}"
++    if [ -z "$ids" ]; then
++      printf '<testcase name="%s" classname="%s"><error message="%s">%s</error></testcase>\n' \
++        "build" "$classname" "$cause" "$escaped"
++    else
++      printf '%s\n' "$ids" | while IFS= read -r id; do
++        [ -z "$id" ] && continue
++        printf '<testcase name="%s" classname="%s"><error message="%s">%s</error></testcase>\n' \
++          "$id" "$classname" "$cause" "$escaped"
++      done
++    fi
++    printf '</testsuite></testsuites>\n'
++  } >"$OUTPUT_PATH"
++}
++
++# Turn `cargo test`'s text into JUnit, carrying each failure's own stdout block
++# rather than a placeholder. Written in awk so the runner needs nothing the
++# image does not already have.
++synthesize_report() {
++  local log="$1" classname="$2"
++  awk -v classname="$classname" '
++    # Character by character: an "&" in a gsub replacement means the matched
++    # text, and the escape that would make it literal is not portable across
++    # awks - this needs no replacement string at all.
++    function esc(s,   out, i, c) {
++      out = ""
++      for (i = 1; i <= length(s); i++) {
++        c = substr(s, i, 1)
++        if (c == "&") out = out "&amp;"
++        else if (c == "<") out = out "&lt;"
++        else if (c == ">") out = out "&gt;"
++        else if (c == "\"") out = out "&quot;"
++        else out = out c
++      }
++      return out
++    }
++    # Pass one records outcomes, pass two the failure blocks that follow them.
++    #
++    # Split on " ... " rather than counting fields: a `#[should_panic]` test
++    # reads "test NAME - should panic ... ok", so the status is not always the
++    # fourth word and the name is not always followed by the dots. An ignored
++    # test may give its reason after a comma, which is not part of the status.
++    /^test .+ \.\.\. / {
++      cut = index($0, " ... ")
++      if (cut > 0) {
++        name = substr($0, 6, cut - 6)
++        sub(/ - should panic$/, "", name)
++        status = substr($0, cut + 5)
++        sub(/,.*$/, "", status)
++        if (status == "ok" || status == "FAILED" || status == "ignored") {
++          order[++count] = name; result[name] = status
++        }
++      }
++      next
++    }
++    /^---- [^ ]+ stdout ----$/ { capturing = $2; body[capturing] = ""; next }
++    capturing != "" {
++      if ($0 ~ /^----/ || $0 ~ /^failures:$/) { capturing = ""; next }
++      body[capturing] = body[capturing] $0 "\n"
++      next
++    }
++    END {
++      failures = 0
++      for (i = 1; i <= count; i++) if (result[order[i]] == "FAILED") failures++
++      printf "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++      printf "<testsuites><testsuite name=\"%s\" tests=\"%d\" failures=\"%d\" errors=\"0\">\n", \
++        esc(classname), count, failures
++      for (i = 1; i <= count; i++) {
++        full = order[i]
++        short = full
++        while (index(short, "::") > 0) short = substr(short, index(short, "::") + 2)
++        if (result[full] == "FAILED") {
++          text = (full in body) ? body[full] : "no captured output"
++          printf "<testcase name=\"%s\" classname=\"%s\"><failure message=\"assertion failed\">%s</failure></testcase>\n", \
++            esc(short), esc(classname), esc(text)
++        } else if (result[full] == "ignored") {
++          printf "<testcase name=\"%s\" classname=\"%s\"><skipped/></testcase>\n", esc(short), esc(classname)
++        } else {
++          printf "<testcase name=\"%s\" classname=\"%s\"/>\n", esc(short), esc(classname)
++        }
++      }
++      printf "</testsuite></testsuites>\n"
++    }
++  ' "$log" >"$OUTPUT_PATH"
++}
++
++rm -f "$OUTPUT_PATH" "$WORKSPACE/report-base.xml" "$WORKSPACE/report-new.xml" 2>/dev/null
++rm -rf "$CARGO_TARGET_DIR/nextest" 2>/dev/null
++
++if [ "$MODE" = "new" ]; then
++  SOURCES="$NEW_SOURCES"; CLASSNAME="$NEW_CLASSNAME"
++else
++  SOURCES="$BASE_SOURCES"; CLASSNAME="$BASE_CLASSNAME"
++fi
++
++if [ -z "$CARGO" ]; then
++  write_failing_report "toolchain missing" \
++    "no cargo executable found on any probed path" "$SOURCES" "$CLASSNAME"
++  echo "no cargo executable found" >&2
++  exit 127
++fi
++
++# Provenance: which tree produced this report, and whether the feature's own
++# wiring is present in it. Two adjudications have turned on that last line.
++{
++  echo "provenance: mode=$MODE cargo=$CARGO features=$FEATURES"
++  echo "provenance: workspace_writable=$WORKSPACE_WRITABLE target=$CARGO_TARGET_DIR"
++  if command -v git >/dev/null 2>&1; then
++    echo "provenance: head=$(git -C "$WORKSPACE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
++    echo "provenance: dirty=$(git -C "$WORKSPACE" status --porcelain 2>/dev/null | wc -l)"
++  fi
++  echo "provenance: wiring_ops=$(grep -c 'CALL_QUALIFIED\|LOAD_QUALIFIED\|IMPORT_GUARD' \
++    "$WORKSPACE/src/grain/bytecode/code.rs" 2>/dev/null || echo 0)"
++  echo "provenance: wiring_tests=$(grep -c '^#\[test\]' "$WORKSPACE/$NEW_SOURCES" 2>/dev/null || echo 0)"
++} >&2
++
++# Seeded before the runner so a hard crash still leaves parseable failing XML.
++write_failing_report "runner did not report" \
++  "the test binary produced no report; see the runner log" "$SOURCES" "$CLASSNAME"
++
++LOG="$(mktemp)"
++if [ "$MODE" = "base" ]; then
++  # The repository's own pre-existing tests for the area this changes: the
++  # library's inline tests, which are where the compiler, the verifier and the
++  # encoder are covered, and the integration target for module dispatch. Both
++  # unfiltered, and neither contains anything this patch adds.
++  #
++  # Neither target can contain the added tests: those are a module of the
++  # integration crate rooted at tests/mod.rs, which compiles to a different
++  # binary from tests/modules.rs, and none of them is a library test. The skip
++  # is therefore expected to match nothing, and is passed anyway so that the
++  # exclusion is a property of the command rather than of the file layout.
++  "$CARGO" test --features "$FEATURES" --lib -- --skip "$NEW_FILTER" >"$LOG" 2>&1
++  status=$?
++  "$CARGO" test --features "$FEATURES" --test modules -- --skip "$NEW_FILTER" >>"$LOG" 2>&1
++  second=$?
++  [ "$status" -eq 0 ] && status=$second
++else
++  # The new tests are a module of an integration crate, so they live in whatever
++  # binary that crate compiles to. Which binary that is belongs to the manifest,
++  # not to this script: a `[[test]]` entry names its own target, and only the
++  # absence of one would make the file name the target. Read the name back out
++  # rather than hard-coding it, so a rename in the manifest cannot silently turn
++  # this into a run of nothing.
++  #
++  # Two names are worth trying, in the order cargo itself decides between them:
++  # the one a `[[test]]` entry gives the file, and - only where no entry claims
++  # it - the file's own stem. Each is offered to cargo before it is used, so a
++  # name that is not a target is found out rather than run.
++  NEW_TARGET=""
++  for candidate in "$(target_named_for "$NEW_TARGET_PATH")" "$(basename "${NEW_TARGET_PATH%.rs}")"; do
++    if [ -n "$candidate" ] && "$CARGO" test --features "$FEATURES" --test "$candidate" -- --list >/dev/null 2>&1; then
++      NEW_TARGET="$candidate"
++      break
++    fi
++  done
++
++  if [ -n "$NEW_TARGET" ]; then
++    "$CARGO" test --features "$FEATURES" --test "$NEW_TARGET" "$NEW_FILTER" >"$LOG" 2>&1
++  else
++    # Neither name is a target. The filter alone still selects exactly the added
++    # tests wherever they ended up, at the price of building every other target
++    # to run nothing in it - a last resort, and slow, but not a wrong answer.
++    "$CARGO" test --features "$FEATURES" "$NEW_FILTER" >"$LOG" 2>&1
++  fi
++  status=$?
++fi
++
++cat "$LOG"
++
++if grep -qE "^(test result|test [^ ]+ \.\.\.)" "$LOG"; then
++  synthesize_report "$LOG" "$CLASSNAME"
++  if ! grep -q "<testcase" "$OUTPUT_PATH" 2>/dev/null; then
++    write_failing_report "no testcases collected" "$(tail -c 4000 "$LOG")" "$SOURCES" "$CLASSNAME"
++    status=1
++  fi
++else
++  # Nothing ran: a compile or collection failure. Report it as one, with the
++  # compiler's real output, rather than as invented assertion failures.
++  write_failing_report "build failure" "$(tail -c 8000 "$LOG")" "$SOURCES" "$CLASSNAME"
++  [ "$status" -eq 0 ] && status=1
++fi
++
++rm -f "$LOG"
++exit "$status"
+diff --git a/tests/grain/format.rs b/tests/grain/format.rs
+--- a/tests/grain/format.rs
++++ b/tests/grain/format.rs
+@@ -420,33 +420,34 @@ fn the_same_source_compiles_to_the_same_bytes() {
+ 
+     let reparsed = engine.compile(source).expect("must compile");
+     let third = Compiler::new().compile(&reparsed).write().expect("must be writable");
+ 
+     assert_eq!(first, third, "two parses of one source disagree");
+ }
+ 
+ /// A function the compiler cannot lower stays rhai's, and a program that still
+ /// depends on Rhai's copy cannot be written — silently dropping it would
+ /// produce an artifact that loads and then cannot find its own function.
+ #[test]
+ #[cfg(not(feature = "no_module"))]
+ #[cfg(not(feature = "no_function"))]
+ fn a_function_the_compiler_cannot_lower_refuses_to_write() {
+     let engine = corpus::engine();
+-    // `import` declares into the caller's scope, which the slot model cannot
+-    // account for. `this` used to be the example here, and is not one any more.
+-    let ast = engine.compile(r#"fn m() { import "x" as y; 1 } m()"#).expect("must compile");
++    // `eval` runs against the caller's scope and can declare into it, which the
++    // slot model cannot account for. `this` used to be the example here, and
++    // `import` after it; neither is one any more.
++    let ast = engine.compile(r#"fn m() { eval("let q = 1"); 1 } m()"#).expect("must compile");
+     let program = Compiler::new().compile(&ast);
+ 
+     assert!(program.functions().is_empty(), "a body the slot model cannot account for must not become a chunk",);
+     assert!(matches!(program.write(), Err(WriteError::HasScriptFunctions | WriteError::HasResiduals { .. }),), "got {:?}", program.write(),);
+ }
+ 
+ /// The counterpart, and the milestone: a body that uses `this` is a chunk now,
+ /// so a program full of them is an artifact rather than a tree.
+ #[test]
+ #[cfg(not(any(feature = "no_function", feature = "no_object")))]
+ fn a_body_using_this_is_compiled_and_writable() {
+     let engine = corpus::engine();
+     let ast = engine.compile("fn bump(n) { this += n; this } let x = 21; x.bump(21); x").expect("must compile");
+     let program = Compiler::new().compile(&ast);
+ 
+diff --git a/tests/grain/modules_k7pq2v.rs b/tests/grain/modules_k7pq2v.rs
+new file mode 100644
+--- /dev/null
++++ b/tests/grain/modules_k7pq2v.rs
+@@ -0,0 +1,1317 @@
++//! Modules, compiled rather than handed back to the walker.
++//!
++//! `import` declares into the imports stack rather than the scope, which is a
++//! second depth the compiler has to model and every exit has to truncate. The
++//! cases here are grouped by what can go wrong with that: what a qualified name
++//! resolves to, how long an import lasts, and what an artifact carrying one
++//! means when it is read back somewhere else.
++
++use super::corpus;
++
++use rhai::module_resolvers::StaticModuleResolver;
++use rhai::{Dynamic, Engine, EvalAltResult, Module, Scope, INT};
++
++use rhai::grain::{Compiler, Program, Vm};
++
++/// The module every case imports, under whichever name it asks for.
++///
++/// `bump` takes its receiver by reference, which is what makes the argument
++/// rewrite observable; `twice` and `zero` take theirs by value.
++fn kit_source() -> &'static str {
++    "fn twice(x) { x * 2 }\n\
++     fn zero() { 0 }\n\
++     export const LIMIT = 99;\n\
++     const HIDDEN = 7;"
++}
++
++fn engine_with(modules: &[(&str, &str)]) -> Engine {
++    let mut engine = corpus::engine();
++    let mut resolver = StaticModuleResolver::new();
++    for (name, source) in modules {
++        let ast = engine.compile(source).expect("the module source must parse");
++        let module = Module::eval_ast_as_new(Scope::new(), &ast, &engine).expect("the module must build");
++        resolver.insert(*name, module);
++    }
++    engine.set_module_resolver(resolver);
++    engine
++}
++
++fn engine() -> Engine {
++    engine_with(&[("kit", kit_source())])
++}
++
++/// What a run produced, in a form two runs can be compared on.
++///
++/// `Dynamic` and `EvalAltResult` have no `PartialEq`, so this compares their
++/// `Debug` rendering. That is stricter than value equality rather than looser:
++/// it separates `1` from `1.0`, and it carries the error position.
++#[derive(Debug, PartialEq, Eq)]
++struct Outcome {
++    result: Result<String, String>,
++    scope: Vec<(String, String)>,
++}
++
++fn capture(scope: &Scope, result: Result<Dynamic, Box<EvalAltResult>>) -> Outcome {
++    Outcome {
++        result: result.map(|value| format!("{value:?}")).map_err(|err| format!("{err:?}")),
++        scope: scope.iter_raw().map(|(name, _, value)| (name.to_string(), format!("{value:?}"))).collect(),
++    }
++}
++
++/// Run `source` twice against the same engine, once through Rhai and once
++/// through the VM, and require the two agree on the value, on the error
++/// including where it was raised, and on the scope they leave behind.
++///
++/// `lowered` is the other half and not a detail: a case that agrees while
++/// still handing itself to the walker has proved nothing about compiling
++/// modules, because the walker is what it would have run either way.
++#[track_caller]
++fn agree(engine: &Engine, source: &str, lowered: bool) -> Outcome {
++    let ast = engine.compile(source).expect("must compile");
++    let program = Compiler::new().compile(&ast);
++
++    assert_eq!(program.residual_count() == 0, lowered, "{source:?} fragments: {:?}", program.first_unsupported(),);
++
++    let mut walked = Scope::new();
++    let expected = capture(&walked.clone(), engine.eval_ast_with_scope::<Dynamic>(&mut walked, &ast));
++    let expected = Outcome {
++        scope: capture(&walked, Ok(Dynamic::UNIT)).scope,
++        ..expected
++    };
++
++    let mut run = Scope::new();
++    let actual = {
++        let result = Vm::new(engine).eval_with_scope(&mut run, &program);
++        capture(&run, result)
++    };
++
++    assert_eq!(actual, expected, "{source:?}");
++    actual
++}
++
++/// Compile `source` all the way through, refusing anything left for the
++/// walker.
++///
++/// Every case goes through here. A script that still carries a fragment is one
++/// the walker evaluates, so its answer says nothing about what was compiled -
++/// which is the whole subject.
++#[track_caller]
++fn compiled(engine: &Engine, source: &str) -> rhai::grain::Program<'static> {
++    let ast = engine.compile(source).expect("must compile");
++    let program = Compiler::new().compile(&ast);
++    assert_eq!(program.residual_count(), 0, "{source:?} was not compiled whole: {:?}", program.first_unsupported(),);
++    program
++}
++
++/// The error a VM run raised, for the cases that are about the failure itself.
++#[track_caller]
++fn vm_error(engine: &Engine, source: &str) -> Box<EvalAltResult> {
++    let program = compiled(engine, source);
++    Vm::new(engine).eval_with_scope(&mut Scope::new(), &program).expect_err("must fail")
++}
++
++#[track_caller]
++fn vm_value(engine: &Engine, source: &str) -> Dynamic {
++    let program = compiled(engine, source);
++    Vm::new(engine).eval_with_scope(&mut Scope::new(), &program).expect("must run")
++}
++
++/// An artifact the build before this change produced, checked in beside the
++/// source it came from.
++const GOLDEN_ARTIFACT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/grain/fixtures/golden.rgrn");
++
++/// Compile, write, read back and run, so a case proves the artifact rather
++/// than the compiler.
++#[track_caller]
++fn through_artifact(engine: &Engine, source: &str) -> Dynamic {
++    let program = compiled(engine, source);
++    let bytes = program.write().expect("must be writable");
++    let loaded = Program::read(&bytes).expect("must load");
++    Vm::new(engine).eval_with_scope(&mut Scope::new(), &loaded).expect("must run")
++}
++
++// ---------------------------------------------------------------------------
++
++#[test]
++fn a_qualified_call_runs_from_bytecode() {
++    let engine = engine();
++    let outcome = agree(&engine, r#"import "kit" as k; k::twice(21)"#, true);
++    assert_eq!(outcome.result, Ok("42".to_string()));
++}
++
++#[test]
++fn a_qualified_variable_runs_from_bytecode() {
++    let engine = engine();
++    let outcome = agree(&engine, r#"import "kit" as k; k::LIMIT"#, true);
++    assert_eq!(outcome.result, Ok("99".to_string()));
++}
++
++/// One alias imported twice keeps meaning the first of them, which a scheme
++/// that resolves an alias by searching the imports for the newest gets wrong -
++/// and getting it wrong is invisible until a script imports one name twice.
++#[test]
++fn an_alias_imported_twice_keeps_the_first_module() {
++    let engine = engine_with(&[("first", "export const MARK = 1;"), ("second", "export const MARK = 2;")]);
++    let source = r#"import "first" as m; import "second" as m; m::MARK"#;
++    agree(&engine, source, true);
++    assert_eq!(vm_value(&engine, source).as_int().unwrap(), 1);
++
++    // And it survives the trip through an artifact, where the parser is gone.
++    assert_eq!(through_artifact(&engine, source).as_int().unwrap(), 1);
++}
++
++/// `import "x";` loads a module without publishing a name for it, so nothing
++/// can reach it by one - and it still occupies a place on the imports stack.
++#[test]
++fn an_import_without_an_alias_is_not_reachable_by_name() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"import "kit"; kit::twice(1)"#);
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "kit"), "got {err:?}",);
++}
++
++/// The other half of an alias-less import: it really does resolve, and it
++/// really does spend from the budget, even though nothing can name it.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn an_import_without_an_alias_still_loads_and_still_counts() {
++    let mut engine = engine();
++    engine.set_max_modules(2);
++
++    // Two fit and the third does not, which can only be true if the ones
++    // carrying no alias were loaded and counted like any other.
++    let program = compiled(&engine, r#"import "kit"; import "kit"; 1"#);
++    let value = Vm::new(&engine).eval_with_scope(&mut Scope::new(), &program).expect("two fit inside the budget");
++    assert_eq!(value.as_int().unwrap(), 1);
++
++    let err = vm_error(&engine, r#"import "kit"; import "kit"; import "kit"; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorTooManyModules(..)), "got {err:?}",);
++}
++
++// --------------------------------------------------------------- lifetimes --
++
++/// An import made inside a block is gone once the block is left, so a
++/// qualified name after it resolves to nothing.
++#[test]
++fn an_import_in_a_block_does_not_outlive_it() {
++    let engine = engine();
++    agree(&engine, r#"let r = 0; { import "kit" as k; r = k::twice(4); } r"#, true);
++
++    let err = vm_error(&engine, r#"let r = 0; { import "kit" as k; r = k::twice(4); } k::twice(1)"#);
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++/// `break` jumps past the truncation that leaving the block normally runs, so
++/// the loop body's import has to be dropped on that edge too.
++#[test]
++fn an_import_does_not_escape_a_loop_through_break() {
++    let engine = engine();
++    let err = vm_error(
++        &engine,
++        r#"let t = 0;
++           for i in 0..3 {
++               import "kit" as k;
++               t += k::twice(i);
++               if i == 1 { break; }
++           }
++           k::twice(1)"#,
++    );
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++/// The same edge going the other way: `continue` re-enters the loop, so what
++/// the last iteration imported must be gone before the next one imports again.
++///
++/// The alias is deliberately one the top level already bound to a different
++/// module, and the loop runs after it. Anything the body leaves behind sits
++/// above that binding, so the name after the loop stops meaning what it meant
++/// before - three iterations of a body that also imports return the loop's
++/// module rather than the outer one.
++#[test]
++fn an_import_does_not_accumulate_across_iterations() {
++    let engine = engine_with(&[("first", "export const MARK = 1;"), ("second", "export const MARK = 2;")]);
++    let outcome = agree(
++        &engine,
++        r#"import "second" as m;
++           let t = 0;
++           for i in 0..3 {
++               import "first" as m;
++               t += m::MARK;
++               if i < 2 { continue; }
++           }
++           t * 10 + m::MARK"#,
++        true,
++    );
++    // Nothing outlives an iteration, so every read means the outer module: 2
++    // three times over, then 2 again afterwards. An implementation that leaves
++    // the body's imports behind walks down the stack instead and answers 41.
++    assert_eq!(outcome.result, Ok("62".to_string()), "the body imported three times, and none of it outlived the loop",);
++}
++
++/// An error unwinds past a block without running its exit, so the catch has to
++/// put the imports stack back where the `try` found it.
++#[test]
++fn an_import_does_not_survive_the_error_that_left_its_block() {
++    let engine = engine();
++    let err = vm_error(
++        &engine,
++        r#"try { import "kit" as k; throw k::twice(1); } catch (e) { e }
++           k::twice(1)"#,
++    );
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++/// A function body is a block whose state is restored, so what it imported
++/// goes with its scope.
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn an_import_in_a_function_does_not_leak_to_the_caller() {
++    let engine = engine();
++    agree(&engine, r#"fn via() { import "kit" as k; k::twice(3) } via()"#, true);
++
++    let err = vm_error(&engine, r#"fn via() { import "kit" as k; k::twice(3) } via(); k::twice(1)"#);
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++/// The top level is the opposite case and the one a per-frame truncation gets
++/// wrong: what the program body imported is still there for a later call.
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn a_program_body_import_is_still_there_for_a_later_call() {
++    let engine = engine();
++    let program = compiled(&engine, r#"import "kit" as k; fn use_kit(n) { k::twice(n) } 0"#);
++
++    let mut scope = Scope::new();
++    let value: INT = Vm::new(&engine)
++        .call_fn(&mut scope, &program, "use_kit", (4 as INT,))
++        .expect("the call must reach the module the body imported");
++    assert_eq!(value, 8);
++}
++
++// ------------------------------------------------------------- the failures --
++
++#[test]
++fn a_path_that_is_not_a_string_is_a_type_mismatch() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"import 42 as k; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorMismatchDataType(..)), "got {err:?}",);
++}
++
++#[test]
++fn an_unresolvable_path_names_itself() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"import "nope" as k; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "nope"), "got {err:?}",);
++}
++
++#[test]
++fn a_missing_module_variable_names_the_whole_path() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"import "kit" as k; k::NOPE"#);
++    assert!(matches!(*err, EvalAltResult::ErrorVariableNotFound(ref name, ..) if name == "k::NOPE"), "got {err:?}",);
++}
++
++/// A module's *unexported* constant is not one of its variables, so reading it
++/// is the missing-variable case rather than a way in.
++#[test]
++fn an_unexported_module_constant_is_not_reachable() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"import "kit" as k; k::HIDDEN"#);
++    assert!(matches!(*err, EvalAltResult::ErrorVariableNotFound(ref name, ..) if name == "k::HIDDEN"), "got {err:?}",);
++}
++
++#[test]
++fn a_missing_module_function_names_the_whole_path() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"import "kit" as k; k::nope(1)"#);
++    assert!(
++        matches!(*err, EvalAltResult::ErrorFunctionNotFound(ref name, ..)
++            if name.starts_with("k::nope")),
++        "got {err:?}",
++    );
++}
++
++/// The two failures of one call are blamed in different places, and only a
++/// separate lookup can say so: the module against the path, the function
++/// against the call.
++#[test]
++#[cfg(not(feature = "no_position"))]
++fn a_missing_module_and_a_missing_function_are_blamed_separately() {
++    let engine = engine();
++    let source = r#"import "kit" as k;
++                    k::nope(1)"#;
++
++    let missing_fn = vm_error(&engine, source);
++    let missing_module = vm_error(&engine, r#"nokit::nope(1)"#);
++
++    assert!(matches!(*missing_fn, EvalAltResult::ErrorFunctionNotFound(..)), "got {missing_fn:?}",);
++    assert!(
++        matches!(*missing_module, EvalAltResult::ErrorModuleNotFound(ref name, ..)
++            if name == "nokit"),
++        "got {missing_module:?}",
++    );
++
++    // Both against the same script the walker runs, so the positions are
++    // whatever Rhai reports rather than whatever this VM happens to pick.
++    let ast = engine.compile(source).expect("must compile");
++    let walked = engine.eval_ast::<Dynamic>(&ast).expect_err("the walker must fail too");
++    assert_eq!(format!("{missing_fn:?}"), format!("{walked:?}"));
++}
++
++#[test]
++fn exporting_a_name_that_is_not_in_scope_is_refused() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"export nope; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorVariableNotFound(ref name, ..) if name == "nope"), "got {err:?}",);
++}
++
++// ------------------------------------------------------------- the contract --
++
++/// A module's variables are constants wherever they are reached from, so an
++/// assignment through one is refused rather than landing in a copy.
++#[test]
++fn a_module_variable_cannot_be_assigned_to() {
++    let engine = engine();
++    let err = vm_error(&engine, r#"import "kit" as k; k::LIMIT = 1; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorAssignmentToConstant(..)), "got {err:?}",);
++}
++
++/// An engine whose `mut` module writes through its first parameter, which is
++/// the only way either side of the argument rule is observable: a module built
++/// out of a script has script functions, and those copy what they are given
++/// however they were handed it.
++fn engine_with_mutator() -> Engine {
++    let mut engine = engine();
++    let mut module = Module::new();
++    module.set_native_fn("bump", |target: &mut INT| {
++        *target += 1;
++        Ok(())
++    });
++    module.set_var("START", 5 as INT);
++    module.build_index();
++    engine.register_static_module("mut", module.into());
++    engine
++}
++
++/// The rewrite that makes `m::f(x)` write to `x` rather than to a copy of it.
++/// A by-value implementation returns the value untouched, so the two readings
++/// give different numbers rather than the same one twice.
++#[test]
++fn a_qualified_call_writes_through_a_plain_variable() {
++    let engine = engine_with_mutator();
++    let outcome = agree(&engine, "let n = 1; mut::bump(n); n", true);
++    assert_eq!(outcome.result, Ok("2".to_string()), "the callee must have written to the variable itself",);
++}
++
++/// The same call reached through a local the compiler could not give a slot -
++/// one the caller supplied - which is a separate path through the rewrite.
++#[test]
++fn a_qualified_call_writes_through_a_caller_variable() {
++    let engine = engine_with_mutator();
++    let program = compiled(&engine, "mut::bump(supplied); supplied");
++
++    let mut scope = Scope::new();
++    scope.push("supplied", 1 as INT);
++    let value = Vm::new(&engine).eval_with_scope(&mut scope, &program).expect("must run");
++    assert_eq!(value.as_int().unwrap(), 2);
++    assert_eq!(scope.get_value::<INT>("supplied").unwrap(), 2, "the caller's own variable must carry the write",);
++}
++
++#[test]
++#[cfg(not(feature = "no_object"))]
++fn a_chain_can_be_rooted_at_a_module_variable() {
++    let engine = engine_with(&[("kit", "export const CONF = #{ depth: 3 };")]);
++    let outcome = agree(&engine, r#"import "kit" as k; k::CONF.depth"#, true);
++    assert_eq!(outcome.result, Ok("3".to_string()));
++}
++
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn a_top_level_constant_is_reachable_through_global() {
++    let engine = engine();
++    let outcome = agree(&engine, r#"const RATE = 5; fn scaled(n) { n * global::RATE } scaled(4)"#, true);
++    assert_eq!(outcome.result, Ok("20".to_string()));
++}
++
++// ------------------------------------------------------------- the artifact --
++
++#[test]
++fn an_artifact_carries_a_qualified_call() {
++    let engine = engine();
++    let value = through_artifact(&engine, r#"import "kit" as k; k::twice(21)"#);
++    assert_eq!(value.as_int().unwrap(), 42);
++}
++
++#[test]
++fn an_artifact_carries_a_qualified_variable_and_an_export() {
++    let engine = engine();
++    let source = r#"import "kit" as k; let seen = k::LIMIT; export seen as published; seen"#;
++
++    let bytes = compiled(&engine, source).write().expect("must be writable");
++    let loaded = Program::read(&bytes).expect("must load");
++
++    let mut scope = Scope::new();
++    let value = Vm::new(&engine).eval_with_scope(&mut scope, &loaded).expect("must run");
++    assert_eq!(value.as_int().unwrap(), 99);
++
++    let published: Vec<(String, Vec<String>)> = (&scope)
++        .into_iter()
++        .map(|(name, _, aliases)| (name.to_string(), aliases.iter().map(|a| a.to_string()).collect()))
++        .collect();
++    assert_eq!(published, vec![("seen".to_string(), vec!["published".to_string()])], "the alias has to survive the trip through the artifact, not just the compile",);
++}
++
++// ------------------------------------------------------------ the limit ----
++
++/// The module limit is counted before the path is evaluated, so a path that
++/// would have run is not run - and the count is of modules loaded rather than
++/// of imports currently live, so releasing one does not buy another.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn the_module_limit_is_reached_before_the_path_is_evaluated() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    let mut engine = engine();
++    engine.set_max_modules(2);
++
++    let paths = Arc::new(AtomicUsize::new(0));
++    let counted = paths.clone();
++    engine.register_fn("named", move |name: rhai::ImmutableString| {
++        counted.fetch_add(1, Ordering::SeqCst);
++        name
++    });
++
++    // Two imports fit; the third is refused. The refusal happens before
++    // `named` runs, so the counter stops at two.
++    let err = vm_error(
++        &engine,
++        r#"import named("kit") as a;
++           import named("kit") as b;
++           import named("kit") as c;
++           1"#,
++    );
++    assert!(matches!(*err, EvalAltResult::ErrorTooManyModules(..)), "got {err:?}",);
++    assert_eq!(paths.load(Ordering::SeqCst), 2, "the path of the refused import must not have been evaluated",);
++}
++
++/// Blocks release an import but not the count: the limit is a budget for the
++/// run, which is what stops a loop importing without bound.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn leaving_a_block_does_not_return_a_module_to_the_limit() {
++    let mut engine = engine();
++    engine.set_max_modules(2);
++
++    // Each alias is used inside its block, so the optimizer keeps the import
++    // rather than dropping a block that does nothing.
++    let err = vm_error(
++        &engine,
++        r#"let n = 0;
++           { import "kit" as a; n += a::twice(1); }
++           { import "kit" as b; n += b::twice(1); }
++           { import "kit" as c; n += c::twice(1); }
++           n"#,
++    );
++    assert!(matches!(*err, EvalAltResult::ErrorTooManyModules(..)), "got {err:?}",);
++}
++
++// ----------------------------------------------------------- more paths ----
++
++/// `return` is the third way out of a block that skips its exit, after `break`
++/// and an error.
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn an_import_does_not_escape_a_function_through_return() {
++    let engine = engine();
++    agree(&engine, r#"fn early(n) { if n > 0 { import "kit" as k; return k::twice(n); } 0 } early(3)"#, true);
++
++    let err = vm_error(
++        &engine,
++        r#"fn early(n) { if n > 0 { import "kit" as k; return k::twice(n); } 0 }
++           early(3);
++           k::twice(1)"#,
++    );
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++/// A qualified first argument is not a variable the rewrite can reach for: an
++/// implementation that treats every first argument alike looks the bare name up
++/// in the scope and finds nothing there. Reached with the mutator so that the
++/// module's own value is observable afterwards, and it is a constant, so the
++/// call leaves it where it was.
++#[test]
++fn a_qualified_first_argument_resolves_as_a_module_entry() {
++    let engine = engine_with_mutator();
++    let outcome = agree(&engine, "mut::bump(mut::START); mut::START", true);
++    assert_eq!(outcome.result, Ok("5".to_string()), "the module's own value must be what it always was",);
++}
++
++/// The call form of the same rule: the module is still the first segment, and
++/// the segments after it pick which entry inside it rather than another module.
++#[test]
++fn a_nested_path_calls_through_its_first_segment() {
++    let mut engine = engine();
++    let mut outer = Module::new();
++    let mut inner = Module::new();
++    inner.set_native_fn("twice", |x: INT| Ok(x * 2));
++    outer.set_sub_module("inner", inner);
++    outer.build_index();
++    engine.register_static_module("nest", outer.into());
++
++    let outcome = agree(&engine, "nest::inner::twice(21)", true);
++    assert_eq!(outcome.result, Ok("42".to_string()));
++}
++
++/// A module reached through a nested path is found by its first segment and
++/// then asked for one entry, so `a::b::f` is not two lookups.
++#[test]
++fn a_nested_path_resolves_through_its_first_segment() {
++    let mut engine = engine();
++    let mut outer = Module::new();
++    let mut inner = Module::new();
++    inner.set_var("DEPTH", 4 as INT);
++    outer.set_sub_module("inner", inner);
++    outer.build_index();
++    engine.register_static_module("nest", outer.into());
++
++    let outcome = agree(&engine, "nest::inner::DEPTH", true);
++    assert_eq!(outcome.result, Ok("4".to_string()));
++}
++
++/// `export x as y` publishes under the alias and `export x` under the name
++/// itself, which is the same statement with the alias filled in. The aliases
++/// land on the scope entries, which is what a module built out of a run reads.
++#[test]
++fn an_export_publishes_under_its_alias_and_under_a_bare_name() {
++    let engine = engine();
++    let program = compiled(&engine, "let total = 6; let extra = 1; export total as sum; export extra; total");
++
++    let mut scope = Scope::new();
++    let _ran = Vm::new(&engine).eval_with_scope(&mut scope, &program).expect("must run");
++
++    let published: Vec<(String, Vec<String>)> = (&scope)
++        .into_iter()
++        .map(|(name, _, aliases)| (name.to_string(), aliases.iter().map(|a| a.to_string()).collect()))
++        .collect();
++
++    assert_eq!(
++        published,
++        vec![("total".to_string(), vec!["sum".to_string()]), ("extra".to_string(), vec!["extra".to_string()]),],
++        "an alias is published where the script gave one, and the name itself where it did not",
++    );
++}
++
++/// An export names the newest entry of that name, so a shadowed variable
++/// publishes the one in scope rather than the one it hid.
++#[test]
++fn an_export_publishes_the_variable_that_is_in_scope() {
++    let engine = engine();
++    let program = compiled(&engine, "let v = 1; let v = 2; export v as chosen; v");
++
++    let mut scope = Scope::new();
++    let _ran = Vm::new(&engine).eval_with_scope(&mut scope, &program).expect("must run");
++
++    let aliased: Vec<(String, String)> = (&scope)
++        .into_iter()
++        .filter(|(.., aliases)| !aliases.is_empty())
++        .map(|(_, value, aliases)| (format!("{value:?}"), aliases[0].to_string()))
++        .collect();
++    assert_eq!(aliased, vec![("2".to_string(), "chosen".to_string())]);
++}
++
++/// Two independent runs of one `Vm` must not see each other's imports.
++#[test]
++fn a_reused_vm_does_not_carry_imports_between_runs() {
++    let engine = engine();
++    let first = compiled(&engine, r#"import "kit" as k; k::twice(1)"#);
++    let second = compiled(&engine, r#"k::twice(1)"#);
++
++    let mut vm = Vm::new(&engine);
++    let _first_ran = vm.eval_with_scope(&mut Scope::new(), &first).expect("the first run must succeed");
++    let err = vm.eval_with_scope(&mut Scope::new(), &second).expect_err("the second run must not see the first run's import");
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++// -------------------------------------------------- artifacts and their kin --
++
++/// The interaction the shared chain code makes possible: a qualified call in
++/// the middle of a chain, and a chain rooted at what one returned.
++#[test]
++#[cfg(not(feature = "no_index"))]
++fn a_qualified_call_composes_with_a_chain() {
++    let engine = engine_with(&[("kit", "fn pair(a, b) { [a, b] }\nexport const LIMIT = 99;")]);
++    let outcome = agree(&engine, r#"import "kit" as k; let a = [1, 2]; k::pair(a[0], k::LIMIT)[1]"#, true);
++    assert_eq!(outcome.result, Ok("99".to_string()));
++}
++
++/// An import inside one arm of a branch is live for that arm and gone after
++/// it, which is the block rule reached through a different statement.
++#[test]
++fn an_import_inside_a_branch_lasts_for_that_branch() {
++    let engine = engine();
++    let outcome = agree(
++        &engine,
++        r#"let n = 0;
++           if true { import "kit" as k; n = k::twice(5); } else { n = 1; }
++           n"#,
++        true,
++    );
++    assert_eq!(outcome.result, Ok("10".to_string()));
++
++    let err = vm_error(
++        &engine,
++        r#"let n = 0;
++           if true { import "kit" as k; n = k::twice(5); } else { n = 1; }
++           k::twice(1)"#,
++    );
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++/// A program that mentions no module is the file it always was: nothing is
++/// appended to it, so it still loads and still runs.
++///
++/// Paired with a program that does mention one, because "unchanged" is a claim
++/// a build that compiles no modules at all satisfies trivially - the second
++/// half is what only a build that compiles them can pass.
++#[test]
++fn an_artifact_that_mentions_no_module_is_unchanged() {
++    let engine = engine();
++
++    // The checked-in artifact was written by the build before this change and
++    // mentions no module. Reading it and writing it straight back out is what
++    // pins "unchanged" exactly: every byte comes from the file rather than from
++    // this process, so the per-run names and hashes that make two encodings of
++    // one source differ cannot vary here, and no normalising is needed. A
++    // module-free artifact that gained so much as a byte fails on the length.
++    let golden = std::fs::read(GOLDEN_ARTIFACT).expect("the golden artifact is checked in");
++    match Program::read(&golden) {
++        Ok(older) => {
++            let again = older.write().expect("an artifact that loaded must be writable");
++            assert_eq!(again, golden, "a module-free artifact has to be written exactly as it was before",);
++        }
++        // The header records the value representation it was written under, and
++        // a build with different widths refuses it by design. That refusal is
++        // what the ABI guard is for and is not this test's subject, so it is
++        // recognised by which refusal it is rather than by how it reads.
++        Err(err) => assert!(matches!(err, rhai::grain::format::ReadError::Abi(..)), "the older artifact stopped loading for a reason of its own: {err}",),
++    }
++
++    let plain = compiled(&engine, "let x = 6; x * 7").write().expect("must be writable");
++    let loaded = Program::read(&plain).expect("must load");
++    assert_eq!(Vm::new(&engine).eval_with_scope(&mut Scope::new(), &loaded).expect("must run").as_int().unwrap(), 42,);
++
++    // The other half, because "unchanged" is a claim a build that compiles no
++    // module at all satisfies trivially. Which field of the header declares the
++    // section is not something to assert: what the prose asks for is that a
++    // reader never has to infer it from whether bytes are left over, and the
++    // two cases that would go wrong if it did - a truncated artifact and one
++    // with a payload behind it - have tests of their own.
++    let with_module = compiled(&engine, r#"import "kit" as k; k::twice(21)"#).write().expect("must be writable");
++    let loaded = Program::read(&with_module).expect("must load");
++    assert_eq!(Vm::new(&engine).eval_with_scope(&mut Scope::new(), &loaded).expect("must run").as_int().unwrap(), 42,);
++}
++
++/// Every prefix of an artifact carrying module paths has to stay invalid. The
++/// section is at the end, so a reader that decided it was there by looking for
++/// leftover bytes would read a truncated file as a shorter program.
++#[test]
++fn no_prefix_of_a_module_artifact_loads() {
++    let engine = engine();
++    let program = compiled(&engine, r#"import "kit" as k; k::twice(21)"#);
++
++    let bytes = program.write().expect("must be writable");
++    for cut in 0..bytes.len() {
++        assert!(Program::read(&bytes[..cut]).is_err(), "a {cut}-byte prefix of a {}-byte artifact loaded", bytes.len(),);
++    }
++    assert!(Program::read(&bytes).is_ok(), "the whole thing must load");
++}
++
++/// Trailing bytes are still refused on an artifact that has the section, so a
++/// valid one cannot be made to carry a payload behind it.
++#[test]
++fn trailing_bytes_after_a_module_path_section_are_refused() {
++    let engine = engine();
++    let mut bytes = compiled(&engine, r#"import "kit" as k; k::twice(21)"#).write().expect("must be writable");
++    bytes.push(0);
++    assert!(Program::read(&bytes).is_err(), "a byte behind the paths must be refused");
++}
++
++/// `export let x = ..` declares and publishes in one statement, under the
++/// variable's own name. It used to cost the whole body its lowering.
++#[test]
++fn an_exported_declaration_publishes_as_it_declares() {
++    let engine = engine();
++    let program = compiled(&engine, "export let total = 6; let plain = 1; total");
++
++    let mut scope = Scope::new();
++    let value = Vm::new(&engine).eval_with_scope(&mut scope, &program).expect("must run");
++    assert_eq!(value.as_int().unwrap(), 6);
++
++    let published: Vec<(String, Vec<String>)> = (&scope)
++        .into_iter()
++        .map(|(name, _, aliases)| (name.to_string(), aliases.iter().map(|a| a.to_string()).collect()))
++        .collect();
++    assert_eq!(published, vec![("total".to_string(), vec!["total".to_string()]), ("plain".to_string(), Vec::new())], "only the exported declaration publishes, and under its own name",);
++}
++
++/// The same for a constant, which is also the one a function reaches through
++/// the global namespace - so both halves of that statement have to happen.
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn an_exported_constant_publishes_and_stays_global() {
++    let engine = engine();
++    let program = compiled(&engine, "export const RATE = 5; fn scaled(n) { n * global::RATE } scaled(4)");
++
++    let mut scope = Scope::new();
++    let value = Vm::new(&engine).eval_with_scope(&mut scope, &program).expect("must run");
++    assert_eq!(value.as_int().unwrap(), 20);
++
++    let aliases: Vec<String> = (&scope).into_iter().flat_map(|(.., aliases)| aliases.iter().map(|a| a.to_string()).collect::<Vec<_>>()).collect();
++    assert_eq!(aliases, vec!["RATE".to_string()]);
++}
++
++/// Every failure the prose names has to arrive where the walker puts it, not
++/// only the one a separate lookup made interesting. Compared through `Debug`,
++/// which carries the variant, the name and the position together.
++#[test]
++#[cfg(not(feature = "no_position"))]
++fn every_module_failure_lands_where_the_walker_puts_it() {
++    let engine = engine();
++
++    for source in [
++        r#"import 42 as k; 1"#,
++        r#"import "nope" as k; 1"#,
++        r#"import "kit" as k;
++           k::NOPE"#,
++        r#"import "kit" as k;
++           k::nope(1)"#,
++        r#"import "kit" as k;
++           k::LIMIT = 1;
++           1"#,
++        r#"export nope; 1"#,
++        r#"nokit::twice(1)"#,
++        r#"nokit::LIMIT"#,
++    ] {
++        let ast = engine.compile(source).expect("must compile");
++        let program = Compiler::new().compile(&ast);
++        assert_eq!(program.residual_count(), 0, "{source:?} was not compiled whole");
++
++        let walked = engine.eval_ast::<Dynamic>(&ast).expect_err("the walker must fail");
++        let ran = Vm::new(&engine).eval_with_scope(&mut Scope::new(), &program).expect_err("the VM must fail too");
++
++        assert_eq!(format!("{ran:?}"), format!("{walked:?}"), "{source:?}");
++    }
++}
++
++/// An import path is an expression like any other, so one that is computed is
++/// evaluated and then resolved. The counter is what separates "evaluated" from
++/// "constant-folded away", and one is what evaluating an expression once means.
++#[test]
++fn a_computed_import_path_is_evaluated_and_then_resolved() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    let mut engine = engine();
++    let seen = Arc::new(AtomicUsize::new(0));
++    let counted = seen.clone();
++    engine.register_fn("named", move |name: rhai::ImmutableString| {
++        counted.fetch_add(1, Ordering::SeqCst);
++        name
++    });
++
++    let value = vm_value(&engine, r#"import named("kit") as k; k::twice(21)"#);
++    assert_eq!(value.as_int().unwrap(), 42, "the computed path must have resolved to the module");
++    assert_eq!(seen.load(Ordering::SeqCst), 1, "the path expression runs once");
++}
++
++/// The boundary of "walked into": reading through a module variable works, and
++/// writing through one is refused wherever the write lands - a nested member is
++/// still part of a constant. Both halves go through the walker comparison, so
++/// the refusal is the one Rhai raises and lands where Rhai puts it.
++#[test]
++#[cfg(not(any(feature = "no_object", feature = "no_index")))]
++fn a_module_variable_is_read_through_but_never_written_through() {
++    let engine = engine_with(&[("kit", "export const CONF = #{ depth: 3, tags: [1, 2] };")]);
++
++    let read = agree(&engine, r#"import "kit" as k; k::CONF.depth"#, true);
++    assert_eq!(read.result, Ok("3".to_string()), "reading through the constant is what walking into it means",);
++
++    // A nested member, an indexed element, and the root itself: all three are
++    // parts of a constant, and the position each is blamed at is the walker's.
++    for source in [r#"import "kit" as k; k::CONF.depth = 9; 1"#, r#"import "kit" as k; k::CONF.tags[0] = 9; 1"#, r#"import "kit" as k; k::CONF = #{}; 1"#] {
++        let ast = engine.compile(source).expect("must compile");
++        let program = Compiler::new().compile(&ast);
++        assert_eq!(program.residual_count(), 0, "{source:?} was not compiled whole");
++
++        let walked = engine.eval_ast::<Dynamic>(&ast).expect_err("the walker must refuse");
++        let ran = Vm::new(&engine).eval_with_scope(&mut Scope::new(), &program).expect_err("the VM must refuse too");
++
++        assert!(matches!(*ran, EvalAltResult::ErrorAssignmentToConstant(..)), "{source:?} got {ran:?}",);
++        assert_eq!(format!("{ran:?}"), format!("{walked:?}"), "{source:?}");
++    }
++}
++
++/// The reuse rule has to hold on the path that skips every normal exit: a run
++/// that throws leaves its imports behind unless something puts them back.
++#[test]
++fn a_failed_run_leaves_no_imports_for_the_next_one() {
++    let engine = engine();
++    let failing = compiled(&engine, r#"import "kit" as k; throw k::twice(1)"#);
++    let after = compiled(&engine, r#"k::twice(1)"#);
++
++    let mut vm = Vm::new(&engine);
++    let thrown = vm.eval_with_scope(&mut Scope::new(), &failing).expect_err("the first run must throw");
++    assert!(matches!(*thrown, EvalAltResult::ErrorRuntime(..)), "got {thrown:?}",);
++
++    let err = vm.eval_with_scope(&mut Scope::new(), &after).expect_err("the second run must not see the first run's import");
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "got {err:?}",);
++}
++
++/// The budget is per run, not per machine. Rhai hands every evaluation a fresh
++/// runtime state, so a second run starts with as much of it as the first did -
++/// which a `Vm` that keeps one state for its lifetime has to arrange.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn each_run_of_one_vm_gets_the_module_budget_again() {
++    let mut engine = engine();
++    engine.set_max_modules(2);
++
++    let spend_it_all = compiled(&engine, r#"import "kit" as a; import "kit" as b; 1"#);
++    let one_more = compiled(&engine, r#"import "kit" as c; 2"#);
++
++    let mut vm = Vm::new(&engine);
++    let first = vm.eval_with_scope(&mut Scope::new(), &spend_it_all).expect("two modules fit");
++    assert_eq!(first.as_int().unwrap(), 1);
++
++    let second = vm.eval_with_scope(&mut Scope::new(), &one_more).expect("a later run starts with the budget the first one started with");
++    assert_eq!(second.as_int().unwrap(), 2);
++
++    // And the budget is still a budget: the same run cannot exceed it.
++    let over = vm.eval_with_scope(&mut Scope::new(), &compiled(&engine, r#"import "kit" as a; import "kit" as b; import "kit" as c; 3"#));
++    assert!(matches!(over, Err(ref err) if matches!(**err, EvalAltResult::ErrorTooManyModules(..))), "got {over:?}",);
++}
++
++/// The seam between the two halves: a program body's import outlives the body,
++/// and an artifact carries what the call needs to find it again. Tested
++/// together because each half passing alone says nothing about the wiring.
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn a_reloaded_artifact_still_reaches_what_its_body_imported() {
++    let engine = engine();
++    let program = compiled(&engine, r#"import "kit" as k; fn use_kit(n) { k::twice(n) } 0"#);
++
++    let bytes = program.write().expect("must be writable");
++    let loaded = Program::read(&bytes).expect("must load");
++
++    let mut scope = Scope::new();
++    let value: INT = Vm::new(&engine)
++        .call_fn(&mut scope, &loaded, "use_kit", (4 as INT,))
++        .expect("the reloaded call must reach the module the reloaded body imported");
++    assert_eq!(value, 8);
++}
++
++/// One path proves indexing works only in the way one element proves ordering.
++/// Two modules, four qualified accesses across them, and a path written twice:
++/// every value is distinguishable, so a pool entry read back against the wrong
++/// index gives a different number rather than the same one.
++#[test]
++fn an_artifact_carries_every_path_its_program_mentions() {
++    let engine = engine_with(&[
++        (
++            "kit",
++            "fn twice(x) { x * 2 }
++export const LIMIT = 99;",
++        ),
++        (
++            "other",
++            "fn thrice(x) { x * 3 }
++export const MARK = 7;",
++        ),
++    ]);
++
++    // The alias-less import is here because it loads a module without adding a
++    // path - nothing can name it - so it is the case an encoder that counted
++    // imports instead of qualified names would get wrong.
++    let source = r#"import "kit";
++                    import "kit" as k;
++                    import "other" as o;
++                    k::twice(1) + o::thrice(1) + k::LIMIT + o::MARK"#;
++    let program = compiled(&engine, source);
++    let bytes = program.write().expect("must be writable");
++    let loaded = Program::read(&bytes).expect("must load");
++
++    // Every path is checked by what it resolves to rather than by counting the
++    // pool: the four accesses give four different numbers, so one read back
++    // against the wrong entry changes the total.
++    let value = Vm::new(&engine).eval_with_scope(&mut Scope::new(), &loaded).expect("must run");
++    assert_eq!(value.as_int().unwrap(), 111, "2 + 3 + 99 + 7, so any path read back against the wrong index shows up",);
++}
++
++/// The two run-scoped things a reused machine has to put back, together: the
++/// first run spends the budget and then throws, and the second still gets all
++/// of it. Each half is covered alone, and neither says anything about the
++/// error path restoring the counter.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn a_failed_run_gives_the_module_budget_back_too() {
++    let mut engine = engine();
++    engine.set_max_modules(2);
++
++    let spend_then_throw = compiled(&engine, r#"import "kit" as a; import "kit" as b; throw 1"#);
++    let spend_it_again = compiled(&engine, r#"import "kit" as c; import "kit" as d; 5"#);
++
++    let mut vm = Vm::new(&engine);
++    let thrown = vm.eval_with_scope(&mut Scope::new(), &spend_then_throw).expect_err("the first run must throw");
++    assert!(matches!(*thrown, EvalAltResult::ErrorRuntime(..)), "got {thrown:?}",);
++
++    let value = vm.eval_with_scope(&mut Scope::new(), &spend_it_again).expect("a run after a failed one starts with the whole budget");
++    assert_eq!(value.as_int().unwrap(), 5);
++}
++
++/// A computed path that resolves to nothing still ran, and what the failure
++/// names is the string it produced rather than the expression that produced it.
++#[test]
++fn a_computed_path_that_resolves_to_nothing_still_ran_once() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    let mut engine = engine();
++    let seen = Arc::new(AtomicUsize::new(0));
++    let counted = seen.clone();
++    engine.register_fn("named", move |name: rhai::ImmutableString| {
++        counted.fetch_add(1, Ordering::SeqCst);
++        name
++    });
++
++    let err = vm_error(&engine, r#"import named("nope") as k; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "nope"), "the failure names what the path evaluated to, got {err:?}",);
++    assert_eq!(seen.load(Ordering::SeqCst), 1, "the path ran once before anything tried to resolve it",);
++}
++
++/// A frame left by a throw rather than by returning, with the run carrying on
++/// afterwards. The catch is in the caller, so the callee's frame unwinds
++/// without ever reaching its own exit - and what it imported still has to be
++/// gone by the time the caller names the alias.
++#[test]
++#[cfg(not(feature = "no_function"))]
++fn an_import_does_not_outlive_a_frame_that_threw() {
++    let engine = engine();
++    let source = r#"fn boom() { import "kit" as k; throw k::twice(1) }
++                    let caught = 0;
++                    try { boom(); } catch (e) { caught = e; }
++                    caught + k::twice(1)"#;
++
++    let err = vm_error(&engine, source);
++    assert!(matches!(*err, EvalAltResult::ErrorModuleNotFound(ref name, ..) if name == "k"), "the caller must not inherit what the frame that threw imported, got {err:?}",);
++
++    // The catch ran and the run continued, so the failure is the one after it
++    // rather than the throw itself - and it lands where the walker puts it.
++    let ast = engine.compile(source).expect("must compile");
++    let walked = engine.eval_ast::<Dynamic>(&ast).expect_err("the walker must fail too");
++    assert_eq!(format!("{err:?}"), format!("{walked:?}"));
++}
++
++/// The path expression runs before anything looks at what it produced, so a
++/// path of the wrong type has already been evaluated once by the time the
++/// mismatch is raised.
++#[test]
++fn a_computed_path_of_the_wrong_type_still_ran_once() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    let mut engine = engine();
++    let seen = Arc::new(AtomicUsize::new(0));
++    let counted = seen.clone();
++    engine.register_fn("numbered", move || {
++        counted.fetch_add(1, Ordering::SeqCst);
++        42 as INT
++    });
++
++    let err = vm_error(&engine, r#"import numbered() as k; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorMismatchDataType(..)), "got {err:?}",);
++    assert_eq!(seen.load(Ordering::SeqCst), 1, "the path ran once before its type was looked at",);
++}
++
++/// A resolver which fails for a reason of its own rather than by finding
++/// nothing, so that the two can be told apart.
++#[derive(Debug)]
++struct RefusingResolver;
++
++impl rhai::ModuleResolver for RefusingResolver {
++    fn resolve(&self, _: &Engine, _: Option<&str>, path: &str, pos: rhai::Position) -> Result<rhai::Shared<Module>, Box<EvalAltResult>> {
++        Err(Box::new(EvalAltResult::ErrorRuntime(format!("resolver refused {path}").into(), pos)))
++    }
++}
++
++/// A resolver has two ways to fail and they are not the same: not finding
++/// anything is what makes the search move on, and anything else is the
++/// resolver's own answer and belongs to the script.
++///
++/// An implementation that treats every resolver failure as "not found" turns
++/// this into a module-not-found, which is both the wrong error and one that
++/// hides whatever the host was trying to say.
++#[test]
++fn a_resolver_failure_of_its_own_is_not_turned_into_a_missing_module() {
++    let mut engine = corpus::engine();
++    engine.set_module_resolver(RefusingResolver);
++
++    let source = r#"import "anything" as k; 1"#;
++    let err = vm_error(&engine, source);
++
++    assert!(matches!(*err, EvalAltResult::ErrorRuntime(ref value, ..) if value.to_string().contains("resolver refused")), "the resolver's own failure has to survive, got {err:?}",);
++
++    let ast = engine.compile(source).expect("must compile");
++    let walked = engine.eval_ast::<Dynamic>(&ast).expect_err("the walker must fail too");
++    assert_eq!(format!("{err:?}"), format!("{walked:?}"));
++}
++
++/// The budget counts modules loaded, and an import which failed loaded none.
++/// Both ways one can fail are here, because they give up at different points -
++/// one before the path resolves and one before it is even a path - and an
++/// implementation which counted on the way in rather than on the way out would
++/// spend for either.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn a_failed_import_spends_nothing_from_the_budget() {
++    let mut engine = engine();
++    engine.set_max_modules(2);
++
++    // A path nothing answers to, caught so the run carries on. The alias is
++    // read inside the block so the import survives: one whose name is never
++    // used is removed before the compiler ever sees it, and the case would
++    // then be about an empty block.
++    let unresolved = agree(
++        &engine,
++        r#"try { import "nope" as x; let _u = x::ANY; } catch (e) { }
++           import "kit" as a;
++           import "kit" as b;
++           5"#,
++        true,
++    );
++    assert_eq!(unresolved.result, Ok("5".to_string()), "a failed import must leave the whole budget for the two that follow",);
++
++    // A path that was never a string, the same way.
++    let mistyped = agree(
++        &engine,
++        r#"try { import 42 as x; let _u = x::ANY; } catch (e) { }
++           import "kit" as a;
++           import "kit" as b;
++           6"#,
++        true,
++    );
++    assert_eq!(mistyped.result, Ok("6".to_string()));
++}
++
++/// A resolver that answers for what it knows, and fails on its own terms for
++/// one path it could perfectly well have answered for.
++struct PickyResolver {
++    known: StaticModuleResolver,
++    refuse: &'static str,
++}
++
++impl rhai::ModuleResolver for PickyResolver {
++    fn resolve(&self, engine: &Engine, source: Option<&str>, path: &str, pos: rhai::Position) -> Result<rhai::Shared<Module>, Box<EvalAltResult>> {
++        if path == self.refuse {
++            return Err(Box::new(EvalAltResult::ErrorRuntime(format!("resolver refused {path}").into(), pos)));
++        }
++        self.known.resolve(engine, source, path, pos)
++    }
++}
++
++/// The resolver `engine` uses, on its own, so a wrapper can defer to it.
++fn kit_resolver() -> StaticModuleResolver {
++    let engine = corpus::engine();
++    let ast = engine.compile(kit_source()).expect("the module source must parse");
++    let module = Module::eval_ast_as_new(Scope::new(), &ast, &engine).expect("the module must build");
++    let mut resolver = StaticModuleResolver::new();
++    resolver.insert("kit", module);
++    resolver
++}
++
++/// The budget once more, for the failure hardest to tell from a success: the
++/// resolver was reached, it did its work, and it came back with an error of its
++/// own making. The two already covered give up earlier - one before the path is
++/// a path, one when nothing answers to it - and this one gets all the way to
++/// the resolver and still loads nothing, so it still owes nothing.
++///
++/// An implementation that charges on the way in rather than on the way out
++/// leaves room for only one of the two imports that follow.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn a_resolver_failure_of_its_own_spends_nothing_from_the_budget() {
++    let mut engine = engine();
++    engine.set_module_resolver(PickyResolver { known: kit_resolver(), refuse: "boom" });
++    engine.set_max_modules(2);
++
++    // Uncaught first, so the failure under test is on the record as the
++    // resolver's own rather than as a module nothing could find.
++    let err = vm_error(&engine, r#"import "boom" as x; let _u = x::ANY; 1"#);
++    assert!(matches!(*err, EvalAltResult::ErrorRuntime(ref value, ..) if value.to_string().contains("resolver refused")), "got {err:?}",);
++
++    // Then caught, with the whole budget still to spend afterwards. The alias
++    // is read inside the block so the import survives the optimizer.
++    let outcome = agree(
++        &engine,
++        r#"try { import "boom" as x; let _u = x::ANY; } catch (e) { }
++           import "kit" as a;
++           import "kit" as b;
++           a::LIMIT + b::LIMIT"#,
++        true,
++    );
++    assert_eq!(outcome.result, Ok("198".to_string()), "a resolver's own failure must leave the whole budget for the two that follow",);
++}
++
++/// An engine with a module inside a module, and an entry of each kind in the
++/// inner one.
++fn engine_with_nested() -> Engine {
++    let mut engine = engine();
++    let mut outer = Module::new();
++    let mut inner = Module::new();
++    inner.set_var("DEPTH", 4 as INT);
++    inner.set_native_fn("deep", |x: INT| Ok(x + 1));
++    outer.set_sub_module("inner", inner);
++    outer.build_index();
++    engine.register_static_module("nest", outer.into());
++    engine
++}
++
++/// What is missing on a deep path is named by the whole of it. An
++/// implementation which resolved through the first segment and then reported
++/// only that segment names `nest::NOPE`, which is a module entry that was never
++/// asked for.
++#[test]
++#[cfg(not(feature = "no_position"))]
++fn a_missing_entry_on_a_deep_path_is_named_in_full() {
++    let engine = engine_with_nested();
++
++    let missing_var = vm_error(&engine, "nest::inner::NOPE");
++    assert!(matches!(*missing_var, EvalAltResult::ErrorVariableNotFound(ref name, ..) if name == "nest::inner::NOPE"), "got {missing_var:?}",);
++
++    let missing_fn = vm_error(&engine, "nest::inner::nope(1)");
++    assert!(
++        matches!(*missing_fn, EvalAltResult::ErrorFunctionNotFound(ref name, ..)
++            if name.starts_with("nest::inner::nope")),
++        "got {missing_fn:?}",
++    );
++
++    // And they are blamed in the two different places the shallow cases are:
++    // the read against the path, the call against the call. Compared to the
++    // walker rather than to a line and column written down here.
++    for (source, failure) in [("nest::inner::NOPE", &missing_var), ("nest::inner::nope(1)", &missing_fn)] {
++        let ast = engine.compile(source).expect("must compile");
++        let walked = engine.eval_ast::<Dynamic>(&ast).expect_err("the walker must fail too");
++        assert_eq!(format!("{failure:?}"), format!("{walked:?}"), "{source:?}");
++    }
++}
++
++/// The entries that are there, so the pair above is not a suite which only
++/// knows how to fail on a deep path.
++#[test]
++fn a_deep_path_reaches_both_kinds_of_entry() {
++    let engine = engine_with_nested();
++
++    let read = agree(&engine, "nest::inner::DEPTH", true);
++    assert_eq!(read.result, Ok("4".to_string()));
++
++    let called = agree(&engine, "nest::inner::deep(1)", true);
++    assert_eq!(called.result, Ok("2".to_string()));
++}
++
++/// The bottom of the budget, where the check has nothing left to allow. A
++/// limit of none is a real limit rather than a way of saying "no limit": the
++/// default is the largest a count can be, so zero is the far end of the same
++/// scale, and the first import a script reaches is refused before its path is
++/// so much as evaluated.
++#[test]
++#[cfg(not(feature = "unchecked"))]
++fn a_budget_of_no_modules_refuses_before_the_path_runs() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    let mut engine = engine();
++    engine.set_max_modules(0);
++
++    let seen = Arc::new(AtomicUsize::new(0));
++    let counted = seen.clone();
++    engine.register_fn("named", move |name: rhai::ImmutableString| {
++        counted.fetch_add(1, Ordering::SeqCst);
++        name
++    });
++
++    let source = r#"import named("kit") as k; 1"#;
++    let err = vm_error(&engine, source);
++
++    assert!(matches!(*err, EvalAltResult::ErrorTooManyModules(..)), "got {err:?}",);
++    assert_eq!(seen.load(Ordering::SeqCst), 0, "the path must not have run at all",);
++
++    let ast = engine.compile(source).expect("must compile");
++    let walked = engine.eval_ast::<Dynamic>(&ast).expect_err("the walker must refuse too");
++    assert_eq!(format!("{err:?}"), format!("{walked:?}"));
++    assert_eq!(seen.load(Ordering::SeqCst), 0, "and it must not have run for the walker either",);
++}
++
++/// One variable can be published more than once, and each export adds the name
++/// it was given rather than replacing what was there. The bare form adds the
++/// variable's own name as one more, so all three arrive in the order the script
++/// wrote them - compared against the walker rather than asserted from nowhere.
++#[test]
++fn a_variable_can_be_exported_under_several_names() {
++    let engine = engine();
++    let source = "let v = 6; export v as first; export v as second; export v; v";
++
++    let program = compiled(&engine, source);
++    let mut scope = Scope::new();
++    let value = Vm::new(&engine).eval_with_scope(&mut scope, &program).expect("must run");
++    assert_eq!(value.as_int().unwrap(), 6);
++
++    let published = aliases_of(&scope);
++    assert_eq!(published, vec![("v".to_string(), vec!["first".to_string(), "second".to_string(), "v".to_string()])], "every export adds a name rather than replacing the one before it",);
++
++    let mut walked = Scope::new();
++    engine
++        .eval_ast_with_scope::<Dynamic>(&mut walked, &engine.compile(source).expect("must compile"))
++        .expect("the walker must run");
++    assert_eq!(published, aliases_of(&walked));
++}
++
++/// The names each scope entry has been published under, in the order they were
++/// added.
++fn aliases_of(scope: &Scope) -> Vec<(String, Vec<String>)> {
++    scope
++        .into_iter()
++        .map(|(name, _, aliases)| (name.to_string(), aliases.iter().map(|a| a.to_string()).collect()))
++        .collect()
++}
++
++/// Where a `const` publishes to is settled by where it is written, and a block
++/// that came earlier is not where it is written. An empty one has to be as
++/// invisible to the constant after it as a missing one is: it declares nothing,
++/// so it takes nothing away, and `global::RATE` goes on naming the constant.
++///
++/// Folding is turned off because that is what lets an empty block reach the
++/// compiler at all - with it on the optimizer drops the block first, and the
++/// case never arises. The bodies below are the shapes that survive as empty.
++///
++/// Checked against the walker rather than a fixed number, since the claim is
++/// not that the answer is 20 but that both halves give the same one.
++#[test]
++#[cfg(not(feature = "no_optimize"))]
++#[cfg(not(feature = "no_function"))]
++fn a_block_before_a_constant_does_not_take_its_global_name_away() {
++    let mut engine = corpus::engine();
++    engine.set_optimization_level(rhai::OptimizationLevel::None);
++
++    let tail = "const RATE = 5; fn scaled(n) { n * global::RATE } scaled(4)";
++    for lead in ["", "{ } ", "{ { } } ", "if false { } ", "while false { } "] {
++        let source = format!("{lead}{tail}");
++
++        let program = compiled(&engine, &source);
++        let value = Vm::new(&engine)
++            .eval_with_scope(&mut Scope::new(), &program)
++            .unwrap_or_else(|err| panic!("`{source}` must run, and did not: {err}"));
++
++        let ast = engine.compile(&source).expect("must compile");
++        let walked = engine.eval_ast::<INT>(&ast).expect("the walker must run");
++        assert_eq!(value.as_int().unwrap(), walked, "`{source}`");
++    }
++}
+diff --git a/tests/grain/scope.rs b/tests/grain/scope.rs
+--- a/tests/grain/scope.rs
++++ b/tests/grain/scope.rs
+@@ -403,68 +403,60 @@ fn a_global_module_constant_resolves() {
+ 
+     let ast = engine.compile("CHANNELS / 2").expect("must compile");
+     let program = Compiler::new().compile(&ast);
+     assert_eq!(program.residual_count(), 0);
+ 
+     let value = Vm::new(&engine).eval_with_scope(&mut Scope::new(), &program).expect("a module constant must resolve");
+     assert_eq!(value.as_int().unwrap(), 256);
+ 
+     // And writing to one is refused, because it is a value and not a place.
+     let ast = engine.compile("CHANNELS = 1").expect("must compile");
+     let program = Compiler::new().compile(&ast);
+     let err = Vm::new(&engine).eval_with_scope(&mut Scope::new(), &program).expect_err("a module constant is not assignable");
+     assert!(matches!(*err, rhai::EvalAltResult::ErrorAssignmentToConstant(..)), "got {err:?}",);
+ }
+ 
+-/// A script `import` costs the whole body its lowering, and must.
++/// A script `import` gives the imports stack a depth of its own, which the
++/// compiler models beside the slot model.
+ ///
+-/// `import` declares into the imports stack, not the scope. A per-statement
+-/// fragment rewinds that stack on the way out (`eval/stmt.rs:55`), so the alias
+-/// would be dropped before the qualified call — itself a separate fragment —
+-/// could name it, and the VM answered `Module not found` where the walker
+-/// answered. That is a wrong result rather than a missing feature, which is the
+-/// one thing the fragment fallback is not allowed to produce.
+-///
+-/// So the compiler refuses the lowering instead, and the walker takes the body
+-/// as one block. These cases are here to keep it refusing: an `import` that
+-/// started lowering again would put the divergence straight back.
++/// `import` declares into that stack rather than into the scope, and the two
++/// are truncated independently. These cases are here for what that has to
++/// preserve: a qualified name after an import in the same block, one made
++/// inside a nested block, one made in a loop body, and one made in a function
++/// whose frame drops it again.
+ #[test]
+ #[cfg(not(feature = "no_module"))]
+ // The module the `import` resolves to is itself a script function.
+ #[cfg(not(feature = "no_function"))]
+ fn an_import_keeps_the_walkers_answer() {
+     let mut engine = corpus::engine();
+ 
+     let mut resolver = rhai::module_resolvers::StaticModuleResolver::new();
+     let module_ast = engine.compile("fn double(x) { x * 2 } export const LIMIT = 99;").expect("the module source must parse");
+     let module = Module::eval_ast_as_new(Scope::new(), &module_ast, &engine).expect("the module must build");
+     resolver.insert("kit", module);
+     engine.set_module_resolver(resolver);
+ 
+-    // An `import` in the body costs the body its lowering, so the program is a
+-    // fragment Rhai's walker has to evaluate and cannot become an artifact.
+     for source in [
+         r#"import "kit" as k; k::double(21)"#,
+         r#"import "kit" as k; k::LIMIT"#,
+         r#"let r = 0; { import "kit" as k; r = k::double(4); } r"#,
+         r#"import "kit" as k; let t = 0; for i in 0..3 { t += k::double(i); } t"#,
+     ] {
+-        agree_with(&engine, source, |_| {}, false);
++        agree_with(&engine, source, |_| {}, true);
+     }
+ 
+-    // In a function body the fallback is per-function: that body stays an AST
+-    // in the library and the top level still lowers whole.
+     agree_with(&engine, r#"fn via_kit() { import "kit" as k; k::double(3) } via_kit()"#, |_| {}, true);
+ }
+ 
+ /// `eval` costs the body its lowering, and must.
+ ///
+ /// It runs against the caller's scope and can declare into it, and the AST
+ /// does not say so. The slot model resolves indices against the scope shape it
+ /// can see, so a read after one looks in the wrong place —
+ /// `eval("let x = 40"); x + 2` found no `x` where the walker found 40.
+ ///
+ /// Written as a divergence rather than a missing feature, which is what makes
+ /// it worth a test: it used to become an ordinary fragment and answer wrongly.
+ #[test]
+ fn eval_keeps_the_walkers_answer() {
+     let engine = corpus::engine();
+diff --git a/tests/mod.rs b/tests/mod.rs
+--- a/tests/mod.rs
++++ b/tests/mod.rs
+@@ -5,31 +5,35 @@ mod grain {
+     mod corpus;
+ 
+     // `allocation` is deliberately absent: it owns a counting global allocator
+     // and is its own binary, declared in Cargo.toml.
+     // Every one of these calls a script function by name against a map
+     // receiver, which is the whole subject; `no_function` leaves nothing to
+     // call and `no_object` nothing to bind it to.
+     #[cfg(not(any(feature = "no_function", feature = "no_object")))]
+     mod call_fn;
+     // Every case here hands a function pointer or a closure to a native, which
+     // takes a script function to make, an array for the native to walk, and
+     // method-call syntax to reach the native by.
+     #[cfg(not(any(feature = "no_function", feature = "no_index", feature = "no_object")))]
+     mod callback;
+     mod differential;
++    // Modules are only a language feature where they are compiled in, and every
++    // case here imports one.
+     mod format;
++    #[cfg(not(feature = "no_module"))]
++    mod modules_k7pq2v;
+     // Both are about execution staying inside a bound, which `unchecked`
+     // removes outright — and the artifact fuzzer needs `max_operations` to stop
+     // a corrupted chunk looping forever rather than failing.
+     #[cfg(not(feature = "unchecked"))]
+     mod fuzz;
+     #[cfg(not(feature = "unchecked"))]
+     mod limits;
+     // Prices Rhai's own AST nodes, which are exported under `internals` only,
+     // against `follow.rhai` — a checked-in fixture, so a build without the
+     // syntax it is written in has nothing to price.
+     #[cfg(feature = "internals")]
+     #[cfg(not(any(feature = "no_float", feature = "no_function", feature = "no_index", feature = "no_object")))]
+     mod projection;
+     mod scope;
+ }

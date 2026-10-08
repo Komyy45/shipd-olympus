@@ -1,0 +1,2215 @@
+diff --git a/table/test/data_pipeline_test.ts b/table/test/data_pipeline_test.ts
+new file mode 100644
+index 0000000..42c03c3
+--- /dev/null
++++ b/table/test/data_pipeline_test.ts
+@@ -0,0 +1,2171 @@
++import { test } from "@cliffy/internal/testing/test";
++import { assertEquals, assertThrows } from "@std/assert";
++import { Table } from "../table.ts";
++import { Cell } from "../cell.ts";
++import { TableError } from "../mod.ts";
++
++test("sortBy single column ascending by index", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([
++      ["Charlie", "30"],
++      ["Alice", "25"],
++      ["Bob", "28"],
++    ]);
++
++  const sorted = table.sortBy(0);
++  const body = sorted.getBody();
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Bob");
++  assertEquals(body[2][0], "Charlie");
++});
++
++test("sortBy single column descending", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([
++      ["Alice", "80"],
++      ["Bob", "95"],
++      ["Charlie", "70"],
++    ]);
++
++  const sorted = table.sortBy(1, "desc");
++  const body = sorted.getBody();
++  assertEquals(body[0][1], "95");
++  assertEquals(body[1][1], "80");
++  assertEquals(body[2][1], "70");
++});
++
++test("sortBy header name", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Zara", "Berlin"],
++      ["Alice", "Amsterdam"],
++      ["Mike", "Copenhagen"],
++    ]);
++
++  const sorted = table.sortBy("City");
++  const body = sorted.getBody();
++  assertEquals(body[0][1], "Amsterdam");
++  assertEquals(body[1][1], "Berlin");
++  assertEquals(body[2][1], "Copenhagen");
++});
++
++test("sortBy multi-column with tiebreakers", () => {
++  const table = new Table()
++    .header(["City", "Name"])
++    .body([
++      ["Berlin", "Zara"],
++      ["Berlin", "Alice"],
++      ["Amsterdam", "Bob"],
++    ]);
++
++  const sorted = table.sortBy([
++    { column: 0, order: "asc" },
++    { column: 1, order: "asc" },
++  ]);
++  const body = sorted.getBody();
++  assertEquals(body[0][0], "Amsterdam");
++  assertEquals(body[1][0], "Berlin");
++  assertEquals(body[1][1], "Alice");
++  assertEquals(body[2][0], "Berlin");
++  assertEquals(body[2][1], "Zara");
++});
++
++test("sortBy stable sort preserves insertion order for equal values", () => {
++  const table = new Table()
++    .header(["Group", "Name"])
++    .body([
++      ["A", "First"],
++      ["A", "Second"],
++      ["A", "Third"],
++      ["B", "Fourth"],
++    ]);
++
++  const sorted = table.sortBy(0);
++  const body = sorted.getBody();
++  assertEquals(body[0][1], "First");
++  assertEquals(body[1][1], "Second");
++  assertEquals(body[2][1], "Third");
++  assertEquals(body[3][1], "Fourth");
++});
++
++test("sortBy with custom comparator", () => {
++  const table = new Table()
++    .header(["Name", "Value"])
++    .body([
++      ["A", "10"],
++      ["B", "2"],
++      ["C", "100"],
++    ]);
++
++  const sorted = table.sortBy([{
++    column: 1,
++    comparator: (a, b) => Number(a) - Number(b),
++  }]);
++  const body = sorted.getBody();
++  assertEquals(body[0][1], "2");
++  assertEquals(body[1][1], "10");
++  assertEquals(body[2][1], "100");
++});
++
++test("sortBy returns new table and preserves original", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Charlie"],
++      ["Alice"],
++      ["Bob"],
++    ]);
++
++  const sorted = table.sortBy(0);
++  const originalBody = table.getBody();
++  assertEquals(originalBody[0][0], "Charlie");
++  assertEquals(originalBody[1][0], "Alice");
++  assertEquals(originalBody[2][0], "Bob");
++
++  const sortedBody = sorted.getBody();
++  assertEquals(sortedBody[0][0], "Alice");
++});
++
++test("sortBy preserves header and all display options", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([
++      ["Bob", "30"],
++      ["Alice", "25"],
++    ])
++    .border()
++    .padding(2)
++    .indent(4)
++    .align("center")
++    .minColWidth(5)
++    .maxColWidth(20);
++
++  const sorted = table.sortBy(0);
++  assertEquals(sorted.getHeader()?.length, 2);
++  assertEquals(sorted.getBorder(), true);
++  assertEquals(sorted.getPadding(), 2);
++  assertEquals(sorted.getIndent(), 4);
++  assertEquals(sorted.getAlign(), "center");
++  assertEquals(sorted.getMinColWidth(), 5);
++  assertEquals(sorted.getMaxColWidth(), 20);
++});
++
++test("filterRows preserves header and all display options", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Alice", "Berlin"],
++      ["Bob", "London"],
++    ])
++    .border()
++    .padding(3)
++    .indent(2)
++    .align("right")
++    .minColWidth(5)
++    .maxColWidth(20);
++
++  const filtered = table.filterRows("City", "Berlin");
++  assertEquals(filtered.getHeader()?.length, 2);
++  assertEquals(filtered.getBorder(), true);
++  assertEquals(filtered.getPadding(), 3);
++  assertEquals(filtered.getIndent(), 2);
++  assertEquals(filtered.getAlign(), "right");
++  assertEquals(filtered.getMinColWidth(), 5);
++  assertEquals(filtered.getMaxColWidth(), 20);
++});
++
++test("filterRows with predicate function receives rowIndex and table", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([
++      ["Alice", "25"],
++      ["Bob", "30"],
++      ["Charlie", "25"],
++    ]);
++
++  const receivedIndices: number[] = [];
++  let receivedTable: Table | undefined;
++  const filtered = table.filterRows((row, rowIndex, tbl) => {
++    receivedIndices.push(rowIndex);
++    receivedTable = tbl;
++    return row[1] === "25";
++  });
++  const body = filtered.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Charlie");
++  assertEquals(receivedIndices, [0, 1, 2]);
++  assertEquals(receivedTable, table);
++});
++
++test("filterRows by column value match using index", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Alice", "Berlin"],
++      ["Bob", "London"],
++      ["Charlie", "Berlin"],
++    ]);
++
++  const filtered = table.filterRows(1, "Berlin");
++  const body = filtered.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Charlie");
++});
++
++test("filterRows by column using header name", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Alice", "Berlin"],
++      ["Bob", "London"],
++      ["Charlie", "Berlin"],
++    ]);
++
++  const filtered = table.filterRows("City", "Berlin");
++  const body = filtered.getBody();
++  assertEquals(body.length, 2);
++});
++
++test("filterRows by regexp pattern", () => {
++  const table = new Table()
++    .header(["Name", "Email"])
++    .body([
++      ["Alice", "alice@test.com"],
++      ["Bob", "bob@example.org"],
++      ["Charlie", "charlie@test.com"],
++    ]);
++
++  const filtered = table.filterRows(1, /@test\.com$/);
++  const body = filtered.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Charlie");
++});
++
++test("filterRows returns new table with original unchanged", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++    ]);
++
++  const filtered = table.filterRows(0, "Alice");
++  assertEquals(table.getBody().length, 2);
++  assertEquals(filtered.getBody().length, 1);
++});
++
++test("filterRows empty result returns table with zero rows", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++    ]);
++
++  const filtered = table.filterRows(0, "Nobody");
++  assertEquals(filtered.getBody().length, 0);
++  assertEquals(filtered.getHeader()?.length, 1);
++});
++
++test("filterRows with Cell objects compares by getValue", () => {
++  const table = new Table()
++    .header(["Name", "Status"])
++    .body([
++      ["Alice", new Cell("active")],
++      ["Bob", new Cell("inactive")],
++      ["Charlie", new Cell("active")],
++    ]);
++
++  const filtered = table.filterRows(1, "active");
++  const body = filtered.getBody();
++  assertEquals(body.length, 2);
++});
++
++test("paginate basic first and last page", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++      ["Charlie"],
++      ["Diana"],
++      ["Eve"],
++    ]);
++
++  const paginator = table.paginate(2);
++  const page1 = paginator.getPage(1);
++  assertEquals(page1.rows.length, 2);
++  assertEquals(page1.page, 1);
++  assertEquals(page1.totalPages, 3);
++  assertEquals(page1.totalRows, 5);
++  assertEquals(page1.hasNext, true);
++  assertEquals(page1.hasPrev, false);
++
++  const page3 = paginator.getPage(3);
++  assertEquals(page3.rows.length, 1);
++  assertEquals(page3.hasNext, false);
++  assertEquals(page3.hasPrev, true);
++});
++
++test("paginate pageSize counts only data rows not header", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([
++      ["Alice", "25"],
++      ["Bob", "30"],
++      ["Charlie", "35"],
++    ]);
++
++  const paginator = table.paginate(2);
++  assertEquals(paginator.getTotalRows(), 3);
++  assertEquals(paginator.getTotalPages(), 2);
++
++  const page1 = paginator.getPage(1);
++  assertEquals(page1.rows.length, 2);
++  assertEquals(page1.pageSize, 2);
++});
++
++test("paginate pages are 1-indexed", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"], ["Bob"]]);
++
++  const paginator = table.paginate(1);
++  assertThrows(
++    () => paginator.getPage(0),
++    RangeError,
++  );
++  const page = paginator.getPage(1);
++  assertEquals(page.page, 1);
++});
++
++test("paginate snapshot semantics - changes after paginate do not affect paginator", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++    ]);
++
++  const paginator = table.paginate(10);
++  table.body([["Alice"], ["Bob"], ["Charlie"], ["Diana"]]);
++
++  assertEquals(paginator.getTotalRows(), 2);
++  const page1 = paginator.getPage(1);
++  assertEquals(page1.rows.length, 2);
++});
++
++test("paginate out of bounds page throws RangeError", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"], ["Bob"]]);
++
++  const paginator = table.paginate(2);
++  assertThrows(
++    () => paginator.getPage(2),
++    RangeError,
++  );
++  assertThrows(
++    () => paginator.getPage(-1),
++    RangeError,
++  );
++});
++
++test("paginate empty table has zero totalPages", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([]);
++
++  const paginator = table.paginate(5);
++  assertEquals(paginator.getTotalPages(), 0);
++  assertEquals(paginator.getTotalRows(), 0);
++  assertThrows(
++    () => paginator.getPage(1),
++    RangeError,
++  );
++});
++
++test("paginate pageSize less than 1 throws RangeError", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"]]);
++
++  assertThrows(
++    () => table.paginate(0),
++    RangeError,
++  );
++  assertThrows(
++    () => table.paginate(-1),
++    RangeError,
++  );
++});
++
++test("paginate pageSize non-integer throws RangeError", () => {
++  const table = new Table()
++    .body([["Alice"]]);
++
++  assertThrows(
++    () => table.paginate(2.5),
++    RangeError,
++  );
++});
++
++test("dataview pipeline execution order is filter then sort then paginate", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Charlie", "Berlin"],
++      ["Alice", "London"],
++      ["Bob", "Berlin"],
++      ["Diana", "London"],
++    ]);
++
++  const result = table.view()
++    .sortBy(0)
++    .filterRows("City", "Berlin")
++    .paginate(10)
++    .execute();
++
++  const body = result.table.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Bob");
++  assertEquals(body[1][0], "Charlie");
++});
++
++test("dataview pipeline order is fixed regardless of method call order", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Charlie", "Berlin"],
++      ["Alice", "London"],
++      ["Bob", "Berlin"],
++      ["Diana", "London"],
++    ]);
++
++  const result1 = table.view()
++    .filterRows("City", "Berlin")
++    .sortBy(0)
++    .paginate(10)
++    .execute();
++
++  const result2 = table.view()
++    .paginate(10)
++    .sortBy(0)
++    .filterRows("City", "Berlin")
++    .execute();
++
++  const body1 = result1.table.getBody();
++  const body2 = result2.table.getBody();
++  assertEquals(body1.length, body2.length);
++  assertEquals(body1[0][0], body2[0][0]);
++  assertEquals(body1[1][0], body2[1][0]);
++});
++
++test("dataview onPage callback receives page and 0-based index", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++      ["Charlie"],
++      ["Diana"],
++    ]);
++
++  const pages: Array<{ page: number; index: number }> = [];
++  table.view()
++    .paginate(2)
++    .onPage((page, index) => {
++      pages.push({ page: page.page, index });
++    })
++    .execute();
++
++  assertEquals(pages.length, 2);
++  assertEquals(pages[0].page, 1);
++  assertEquals(pages[0].index, 0);
++  assertEquals(pages[1].page, 2);
++  assertEquals(pages[1].index, 1);
++});
++
++test("dataview execute without pagination returns table only", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Bob"],
++      ["Alice"],
++    ]);
++
++  const result = table.view()
++    .sortBy(0)
++    .execute();
++
++  assertEquals(result.pages, undefined);
++  assertEquals(result.table.getBody()[0][0], "Alice");
++});
++
++test("dataview with all three operations composed", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([
++      ["Alice", "80"],
++      ["Bob", "95"],
++      ["Charlie", "70"],
++      ["Diana", "85"],
++      ["Eve", "90"],
++      ["Frank", "60"],
++    ]);
++
++  const result = table.view()
++    .filterRows((row) => Number(row[1]) >= 80)
++    .sortBy([{ column: 1, comparator: (a, b) => Number(a) - Number(b), order: "desc" }])
++    .paginate(2)
++    .execute();
++
++  assertEquals(result.pages!.length, 2);
++  assertEquals(result.pages![0].rows.length, 2);
++  const firstPage = result.pages![0].rows;
++  assertEquals(firstPage[0][1], "95");
++  assertEquals(firstPage[1][1], "90");
++});
++
++test("sortBy with string column on headerless table throws TableError", () => {
++  const table = new Table()
++    .body([["Alice", "25"]]);
++
++  assertThrows(
++    () => table.sortBy("Name"),
++    TableError,
++  );
++});
++
++test("sortBy with unknown column name throws TableError", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([["Alice", "25"]]);
++
++  assertThrows(
++    () => table.sortBy("Unknown"),
++    TableError,
++  );
++});
++
++test("filterRows with duplicate header names resolves first match", () => {
++  const table = new Table()
++    .header(["Name", "Name", "Age"])
++    .body([
++      ["Alice", "B", "25"],
++      ["Charlie", "D", "30"],
++    ]);
++
++  const filtered = table.filterRows("Name", "Alice");
++  const body = filtered.getBody();
++  assertEquals(body.length, 1);
++  assertEquals(body[0][0], "Alice");
++});
++
++test("filterRows with string column on headerless table throws TableError", () => {
++  const table = new Table()
++    .body([["Alice", "25"]]);
++
++  assertThrows(
++    () => table.filterRows("Name", "Alice"),
++    TableError,
++  );
++});
++
++test("filterRows with unknown column name throws TableError", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([["Alice", "25"]]);
++
++  assertThrows(
++    () => table.filterRows("Unknown", "Alice"),
++    TableError,
++  );
++});
++
++test("paginator getPageSize returns configured page size", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++      ["Charlie"],
++    ]);
++
++  const paginator = table.paginate(2);
++  assertEquals(paginator.getPageSize(), 2);
++});
++
++test("sortBy with duplicate header names resolves first match", () => {
++  const table = new Table()
++    .header(["Score", "Score", "Name"])
++    .body([
++      ["30", "ZZZ", "Charlie"],
++      ["10", "AAA", "Alice"],
++      ["20", "MMM", "Bob"],
++    ]);
++
++  const sorted = table.sortBy("Score");
++  const body = sorted.getBody();
++  assertEquals(body[0][2], "Alice");
++  assertEquals(body[1][2], "Bob");
++  assertEquals(body[2][2], "Charlie");
++});
++
++test("sortBy with Cell instances confirms comparator receives raw CellValue", () => {
++  const table = new Table()
++    .header(["Name", "Priority"])
++    .body([
++      ["Alice", new Cell("3")],
++      ["Bob", new Cell("1")],
++      ["Charlie", new Cell("2")],
++    ]);
++
++  const sorted = table.sortBy([{
++    column: 1,
++    comparator: (a, b) => Number(a) - Number(b),
++  }]);
++  const body = sorted.getBody();
++  assertEquals(body[0][0], "Bob");
++  assertEquals(body[1][0], "Charlie");
++  assertEquals(body[2][0], "Alice");
++});
++
++test("paginator header is preserved", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Alice", "Berlin"],
++      ["Bob", "London"],
++    ]);
++
++  const paginator = table.paginate(1);
++  const header = paginator.getHeader();
++  assertEquals(header?.length, 2);
++});
++
++test("paginator getAllPages returns all pages in order", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++      ["Charlie"],
++    ]);
++
++  const paginator = table.paginate(2);
++  const pages = paginator.getAllPages();
++  assertEquals(pages.length, 2);
++  assertEquals(pages[0].page, 1);
++  assertEquals(pages[0].rows.length, 2);
++  assertEquals(pages[1].page, 2);
++  assertEquals(pages[1].rows.length, 1);
++});
++
++test("sort then filter produces sorted filtered results", () => {
++  const table = new Table()
++    .header(["Name", "City", "Score"])
++    .body([
++      ["Charlie", "Berlin", "70"],
++      ["Alice", "London", "90"],
++      ["Bob", "Berlin", "85"],
++      ["Diana", "London", "60"],
++      ["Eve", "Berlin", "95"],
++    ]);
++
++  const sorted = table.sortBy(0);
++  const filtered = sorted.filterRows("City", "Berlin");
++  const body = filtered.getBody();
++  assertEquals(body.length, 3);
++  assertEquals(body[0][0], "Bob");
++  assertEquals(body[1][0], "Charlie");
++  assertEquals(body[2][0], "Eve");
++});
++
++test("filter then paginate applies pagination to filtered subset", () => {
++  const table = new Table()
++    .header(["Name", "Status"])
++    .body([
++      ["Alice", "active"],
++      ["Bob", "inactive"],
++      ["Charlie", "active"],
++      ["Diana", "inactive"],
++      ["Eve", "active"],
++      ["Frank", "active"],
++      ["Grace", "inactive"],
++    ]);
++
++  const filtered = table.filterRows("Status", "active");
++  const paginator = filtered.paginate(2);
++  assertEquals(paginator.getTotalRows(), 4);
++  assertEquals(paginator.getTotalPages(), 2);
++
++  const page1 = paginator.getPage(1);
++  assertEquals(page1.rows.length, 2);
++  assertEquals(page1.rows[0][0], "Alice");
++  assertEquals(page1.rows[1][0], "Charlie");
++
++  const page2 = paginator.getPage(2);
++  assertEquals(page2.rows.length, 2);
++  assertEquals(page2.rows[0][0], "Eve");
++  assertEquals(page2.rows[1][0], "Frank");
++});
++
++test("sorted result chained to paginator preserves sort order across pages", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Eve"],
++      ["Charlie"],
++      ["Alice"],
++      ["Diana"],
++      ["Bob"],
++    ]);
++
++  const sorted = table.sortBy(0);
++  const paginator = sorted.paginate(2);
++  const page1 = paginator.getPage(1);
++  const page2 = paginator.getPage(2);
++  const page3 = paginator.getPage(3);
++
++  assertEquals(page1.rows[0][0], "Alice");
++  assertEquals(page1.rows[1][0], "Bob");
++  assertEquals(page2.rows[0][0], "Charlie");
++  assertEquals(page2.rows[1][0], "Diana");
++  assertEquals(page3.rows[0][0], "Eve");
++});
++
++test("pipeline onPage tracks filtered and sorted state correctly", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([
++      ["Alice", "80"],
++      ["Bob", "40"],
++      ["Charlie", "90"],
++      ["Diana", "30"],
++      ["Eve", "70"],
++      ["Frank", "50"],
++    ]);
++
++  const collected: Array<{ index: number; totalRows: number; firstRow: string }> = [];
++  table.view()
++    .filterRows((row) => Number(row[1]) >= 70)
++    .sortBy([{ column: 1, comparator: (a, b) => Number(a) - Number(b), order: "desc" }])
++    .paginate(2)
++    .onPage((page, index) => {
++      collected.push({
++        index,
++        totalRows: page.totalRows,
++        firstRow: page.rows[0][0] as string,
++      });
++    })
++    .execute();
++
++  assertEquals(collected.length, 2);
++  assertEquals(collected[0].index, 0);
++  assertEquals(collected[0].totalRows, 3);
++  assertEquals(collected[0].firstRow, "Charlie");
++  assertEquals(collected[1].index, 1);
++  assertEquals(collected[1].firstRow, "Eve");
++});
++
++test("stable sort preserved after filter reduces rows", () => {
++  const table = new Table()
++    .header(["Group", "Name", "City"])
++    .body([
++      ["X", "First", "Berlin"],
++      ["X", "Second", "Berlin"],
++      ["Y", "Third", "London"],
++      ["X", "Fourth", "Berlin"],
++      ["Y", "Fifth", "London"],
++    ]);
++
++  const filtered = table.filterRows("City", "Berlin");
++  const sorted = filtered.sortBy(0);
++  const body = sorted.getBody();
++  assertEquals(body.length, 3);
++  assertEquals(body[0][1], "First");
++  assertEquals(body[1][1], "Second");
++  assertEquals(body[2][1], "Fourth");
++});
++
++test("paginator snapshot captures state after sort and filter", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([
++      ["Charlie", "70"],
++      ["Alice", "90"],
++      ["Bob", "85"],
++    ]);
++
++  const processed = table
++    .filterRows((row) => Number(row[1]) >= 80)
++    .sortBy(0);
++
++  const paginator = processed.paginate(10);
++
++  table.body([
++    ["Charlie", "70"],
++    ["Alice", "90"],
++    ["Bob", "85"],
++    ["Diana", "95"],
++    ["Eve", "88"],
++  ]);
++
++  assertEquals(paginator.getTotalRows(), 2);
++  const page = paginator.getPage(1);
++  assertEquals(page.rows[0][0], "Alice");
++  assertEquals(page.rows[1][0], "Bob");
++});
++
++test("sort by header name on previously filtered table", () => {
++  const table = new Table()
++    .header(["Name", "Department", "Salary"])
++    .body([
++      ["Alice", "Engineering", "120"],
++      ["Bob", "Marketing", "90"],
++      ["Charlie", "Engineering", "110"],
++      ["Diana", "Marketing", "95"],
++      ["Eve", "Engineering", "130"],
++    ]);
++
++  const engineers = table.filterRows("Department", "Engineering");
++  const sorted = engineers.sortBy("Salary", "desc");
++  const body = sorted.getBody();
++  assertEquals(body.length, 3);
++  assertEquals(body[0][0], "Eve");
++  assertEquals(body[1][0], "Alice");
++  assertEquals(body[2][0], "Charlie");
++});
++
++test("pipeline with regexp filter and numeric sort interaction", () => {
++  const table = new Table()
++    .header(["Product", "Price"])
++    .body([
++      ["Apple Juice", "3"],
++      ["Orange Soda", "2"],
++      ["Apple Cider", "5"],
++      ["Grape Juice", "4"],
++      ["Apple Sauce", "1"],
++    ]);
++
++  const result = table.view()
++    .filterRows(0, /^Apple/)
++    .sortBy([{ column: 1, comparator: (a, b) => Number(a) - Number(b) }])
++    .execute();
++
++  const body = result.table.getBody();
++  assertEquals(body.length, 3);
++  assertEquals(body[0][0], "Apple Sauce");
++  assertEquals(body[0][1], "1");
++  assertEquals(body[1][0], "Apple Juice");
++  assertEquals(body[2][0], "Apple Cider");
++});
++
++test("filter to empty then paginate produces zero pages", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Alice", "Berlin"],
++      ["Bob", "London"],
++    ]);
++
++  const result = table.view()
++    .filterRows("City", "Tokyo")
++    .paginate(5)
++    .execute();
++
++  assertEquals(result.pages!.length, 0);
++  assertEquals(result.table.getBody().length, 0);
++});
++
++test("multi-column sort interacts correctly with filter", () => {
++  const table = new Table()
++    .header(["City", "Name", "Active"])
++    .body([
++      ["Berlin", "Zara", "yes"],
++      ["Berlin", "Alice", "no"],
++      ["London", "Bob", "yes"],
++      ["Berlin", "Mike", "yes"],
++      ["London", "Charlie", "no"],
++      ["Berlin", "Eve", "yes"],
++    ]);
++
++  const filtered = table.filterRows("Active", "yes");
++  const sorted = filtered.sortBy([
++    { column: "City", order: "asc" },
++    { column: "Name", order: "asc" },
++  ]);
++  const body = sorted.getBody();
++  assertEquals(body.length, 4);
++  assertEquals(body[0][0], "Berlin");
++  assertEquals(body[0][1], "Eve");
++  assertEquals(body[1][1], "Mike");
++  assertEquals(body[2][1], "Zara");
++  assertEquals(body[3][0], "London");
++  assertEquals(body[3][1], "Bob");
++});
++
++test("onPage callback totalRows reflects post-filter count not original", () => {
++  const table = new Table()
++    .header(["Name", "Type"])
++    .body([
++      ["A", "x"],
++      ["B", "y"],
++      ["C", "x"],
++      ["D", "y"],
++      ["E", "x"],
++      ["F", "y"],
++      ["G", "x"],
++      ["H", "y"],
++    ]);
++
++  let capturedTotalRows = 0;
++  table.view()
++    .filterRows("Type", "x")
++    .paginate(2)
++    .onPage((page, _index) => {
++      capturedTotalRows = page.totalRows;
++    })
++    .execute();
++
++  assertEquals(capturedTotalRows, 4);
++});
++
++test("sorted table and filtered table both leave original unmodified", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([
++      ["Charlie", "30"],
++      ["Alice", "25"],
++      ["Bob", "28"],
++    ]);
++
++  const sorted = table.sortBy(0);
++  const filtered = table.filterRows((row) => Number(row[1]) > 26);
++
++  assertEquals(table.getBody().length, 3);
++  assertEquals(table.getBody()[0][0], "Charlie");
++
++  assertEquals(sorted.getBody()[0][0], "Alice");
++  assertEquals(filtered.getBody().length, 2);
++});
++
++test("dataview filter plus custom comparator sort plus paginate end-to-end", () => {
++  const table = new Table()
++    .header(["Student", "Grade", "Subject"])
++    .body([
++      ["Alice", "85", "Math"],
++      ["Bob", "92", "Science"],
++      ["Charlie", "78", "Math"],
++      ["Diana", "95", "Math"],
++      ["Eve", "88", "Science"],
++      ["Frank", "72", "Math"],
++      ["Grace", "91", "Science"],
++    ]);
++
++  const pages: Array<{ pageNum: number; names: string[] }> = [];
++
++  table.view()
++    .filterRows("Subject", "Math")
++    .sortBy([{
++      column: "Grade",
++      comparator: (a, b) => Number(a) - Number(b),
++      order: "desc",
++    }])
++    .paginate(2)
++    .onPage((page, _index) => {
++      pages.push({
++        pageNum: page.page,
++        names: page.rows.map((r) => r[0] as string),
++      });
++    })
++    .execute();
++
++  assertEquals(pages.length, 2);
++  assertEquals(pages[0].pageNum, 1);
++  assertEquals(pages[0].names, ["Diana", "Alice"]);
++  assertEquals(pages[1].pageNum, 2);
++  assertEquals(pages[1].names, ["Charlie", "Frank"]);
++});
++
++test("chained operations each step output feeds next", () => {
++  const table = new Table()
++    .header(["Name", "Score", "Level"])
++    .body([
++      ["Alice", "80", "senior"],
++      ["Bob", "95", "junior"],
++      ["Charlie", "70", "senior"],
++      ["Diana", "85", "junior"],
++      ["Eve", "90", "senior"],
++      ["Frank", "60", "senior"],
++    ]);
++
++  const seniors = table.filterRows("Level", "senior");
++  assertEquals(seniors.getBody().length, 4);
++
++  const topSeniors = seniors.filterRows((row) => Number(row[1]) >= 75);
++  assertEquals(topSeniors.getBody().length, 2);
++
++  const sorted = topSeniors.sortBy([{
++    column: "Score",
++    comparator: (a, b) => Number(a) - Number(b),
++    order: "desc",
++  }]);
++  const body = sorted.getBody();
++  assertEquals(body[0][0], "Eve");
++  assertEquals(body[0][1], "90");
++  assertEquals(body[1][0], "Alice");
++  assertEquals(body[1][1], "80");
++});
++
++test("dataview sortBy with column index 0 is not skipped by truthy check", () => {
++  const table = new Table()
++    .body([["B", "1"], ["A", "2"], ["C", "0"]]);
++
++  const result = table.view().sortBy(0).execute();
++  const body = result.table.getBody();
++  assertEquals(body[0][0], "A");
++  assertEquals(body[1][0], "B");
++  assertEquals(body[2][0], "C");
++});
++
++test("sortBy comparator direction is reversed by desc order", () => {
++  const table = new Table()
++    .header(["Label", "Value"])
++    .body([
++      ["a", "1"],
++      ["b", "3"],
++      ["c", "2"],
++    ]);
++
++  const ascResult = table.sortBy([{
++    column: 1,
++    comparator: (a, b) => Number(a) - Number(b),
++  }]);
++  assertEquals(ascResult.getBody()[0][0], "a");
++  assertEquals(ascResult.getBody()[1][0], "c");
++  assertEquals(ascResult.getBody()[2][0], "b");
++
++  const descResult = table.sortBy([{
++    column: 1,
++    comparator: (a, b) => Number(a) - Number(b),
++    order: "desc",
++  }]);
++  assertEquals(descResult.getBody()[0][0], "b");
++  assertEquals(descResult.getBody()[1][0], "c");
++  assertEquals(descResult.getBody()[2][0], "a");
++});
++
++test("filterRows regexp on Cell values matches via string representation of getValue", () => {
++  const table = new Table()
++    .header(["Name", "Code"])
++    .body([
++      ["Alice", new Cell("ABC-123")],
++      ["Bob", new Cell("DEF-456")],
++      ["Charlie", new Cell("ABC-789")],
++    ]);
++
++  const filtered = table.filterRows(1, /^ABC/);
++  const body = filtered.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Charlie");
++});
++
++test("paginator getAllPages on empty table returns empty array", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([]);
++
++  const paginator = table.paginate(5);
++  const pages = paginator.getAllPages();
++  assertEquals(pages.length, 0);
++  assertEquals(Array.isArray(pages), true);
++});
++
++test("dataview stable sort preserves original order for tied keys after filter", () => {
++  const table = new Table()
++    .header(["Category", "Name", "Active"])
++    .body([
++      ["A", "First", "yes"],
++      ["B", "Removed", "no"],
++      ["A", "Second", "yes"],
++      ["A", "Third", "yes"],
++      ["B", "AlsoRemoved", "no"],
++    ]);
++
++  const result = table.view()
++    .filterRows("Active", "yes")
++    .sortBy(0)
++    .execute();
++
++  const body = result.table.getBody();
++  assertEquals(body.length, 3);
++  assertEquals(body[0][1], "First");
++  assertEquals(body[1][1], "Second");
++  assertEquals(body[2][1], "Third");
++});
++
++test("dataview filterRows by column index 0 works correctly", () => {
++  const table = new Table()
++    .body([
++      ["active", "Alice"],
++      ["inactive", "Bob"],
++      ["active", "Charlie"],
++    ]);
++
++  const result = table.view()
++    .filterRows(0, "active")
++    .execute();
++
++  const body = result.table.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][1], "Alice");
++  assertEquals(body[1][1], "Charlie");
++});
++
++test("sortBy with all equal values preserves exact original order", () => {
++  const table = new Table()
++    .header(["Group", "Sequence"])
++    .body([
++      ["same", "1st"],
++      ["same", "2nd"],
++      ["same", "3rd"],
++      ["same", "4th"],
++      ["same", "5th"],
++    ]);
++
++  const sorted = table.sortBy(0);
++  const body = sorted.getBody();
++  assertEquals(body[0][1], "1st");
++  assertEquals(body[1][1], "2nd");
++  assertEquals(body[2][1], "3rd");
++  assertEquals(body[3][1], "4th");
++  assertEquals(body[4][1], "5th");
++});
++
++test("dataview multiple filterRows calls accumulate with AND semantics", () => {
++  const table = new Table()
++    .header(["Name", "City", "Status"])
++    .body([
++      ["Alice", "Berlin", "active"],
++      ["Bob", "London", "active"],
++      ["Charlie", "Berlin", "inactive"],
++      ["Diana", "Berlin", "active"],
++      ["Eve", "London", "inactive"],
++    ]);
++
++  const result = table.view()
++    .filterRows("City", "Berlin")
++    .filterRows("Status", "active")
++    .execute();
++
++  const body = result.table.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Diana");
++});
++
++test("dataview multiple sortBy calls replaces previous sort", () => {
++  const table = new Table()
++    .header(["Name", "Age", "Score"])
++    .body([
++      ["Alice", "30", "80"],
++      ["Bob", "25", "95"],
++      ["Charlie", "35", "70"],
++    ]);
++
++  const result = table.view()
++    .sortBy(0)
++    .sortBy([{ column: 2, comparator: (a, b) => Number(a) - Number(b) }])
++    .execute();
++
++  const body = result.table.getBody();
++  assertEquals(body[0][2], "70");
++  assertEquals(body[1][2], "80");
++  assertEquals(body[2][2], "95");
++});
++
++test("sortBy with negative column index throws RangeError", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"]]);
++
++  assertThrows(
++    () => table.sortBy(-1),
++    RangeError,
++  );
++});
++
++test("filterRows with negative column index throws RangeError", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"]]);
++
++  assertThrows(
++    () => table.filterRows(-1, "Alice"),
++    RangeError,
++  );
++});
++
++test("dataview combined column filter and predicate filter both apply", () => {
++  const table = new Table()
++    .header(["Name", "City", "Score"])
++    .body([
++      ["Alice", "Berlin", "80"],
++      ["Bob", "Berlin", "40"],
++      ["Charlie", "London", "90"],
++      ["Diana", "Berlin", "95"],
++      ["Eve", "London", "30"],
++    ]);
++
++  const result = table.view()
++    .filterRows("City", "Berlin")
++    .filterRows((row) => Number(row[2]) >= 70)
++    .execute();
++
++  const body = result.table.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Diana");
++});
++
++test("dataview execute result table is independent from source", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++    ]);
++
++  const result = table.view().execute();
++
++  table.body([["Alice"], ["Bob"], ["Charlie"]]);
++
++  assertEquals(result.table.getBody().length, 2);
++  assertEquals(table.getBody().length, 3);
++});
++
++test("dataview onPage without paginate does not invoke callback", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"], ["Bob"]]);
++
++  let callCount = 0;
++  const result = table.view()
++    .sortBy(0)
++    .onPage(() => {
++      callCount++;
++    })
++    .execute();
++
++  assertEquals(callCount, 0);
++  assertEquals(result.pages, undefined);
++  assertEquals(result.table.getBody().length, 2);
++});
++
++test("dataview reads live source data not snapshot at view creation", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++    ]);
++
++  const dv = table.view().sortBy(0);
++
++  table.body([["Zara"], ["Alice"], ["Bob"]]);
++
++  const result = dv.execute();
++  const body = result.table.getBody();
++  assertEquals(body.length, 3);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Bob");
++  assertEquals(body[2][0], "Zara");
++});
++
++test("dataview multiple execute calls return independent results", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Bob"],
++      ["Alice"],
++    ]);
++
++  const dv = table.view().sortBy(0);
++  const result1 = dv.execute();
++  const result2 = dv.execute();
++
++  assertEquals(result1.table.getBody()[0][0], "Alice");
++  assertEquals(result2.table.getBody()[0][0], "Alice");
++
++  result1.table.body([["Charlie"]]);
++
++  assertEquals(result1.table.getBody().length, 1);
++  assertEquals(result2.table.getBody().length, 2);
++  assertEquals(result2.table.getBody()[0][0], "Alice");
++});
++
++test("sortBy on rows shorter than column index treats missing cells as undefined", () => {
++  const table = new Table()
++    .header(["A", "B", "C"])
++    .body([
++      ["x", "2", "middle"],
++      ["y", "1"],
++      ["z", "3", "last"],
++    ]);
++
++  const sorted = table.sortBy(2);
++  const body = sorted.getBody();
++  assertEquals(body[0][0], "y");
++  assertEquals(body[1][0], "z");
++  assertEquals(body[2][0], "x");
++});
++
++test("dataview accumulated predicate filters receive re-indexed rowIndex", () => {
++  const table = new Table()
++    .header(["Name", "Score", "Level"])
++    .body([
++      ["Alice", "80", "A"],
++      ["Bob", "40", "B"],
++      ["Charlie", "90", "A"],
++      ["Diana", "30", "B"],
++      ["Eve", "70", "A"],
++    ]);
++
++  const receivedIndices: number[] = [];
++  const result = table.view()
++    .filterRows("Level", "A")
++    .filterRows((_row, rowIndex) => {
++      receivedIndices.push(rowIndex);
++      return rowIndex < 2;
++    })
++    .execute();
++
++  assertEquals(receivedIndices, [0, 1, 2]);
++  const body = result.table.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Alice");
++  assertEquals(body[1][0], "Charlie");
++});
++
++test("filterRows column index 0 with value zero string matches correctly", () => {
++  const table = new Table()
++    .header(["Code", "Name"])
++    .body([
++      ["0", "Zero"],
++      ["1", "One"],
++      ["0", "Another Zero"],
++      ["2", "Two"],
++    ]);
++
++  const filtered = table.filterRows(0, "0");
++  const body = filtered.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][1], "Zero");
++  assertEquals(body[1][1], "Another Zero");
++});
++
++test("dataview multiple paginate calls replace previous page size", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++      ["Charlie"],
++      ["Diana"],
++      ["Eve"],
++      ["Frank"],
++    ]);
++
++  const result = table.view()
++    .paginate(2)
++    .paginate(3)
++    .execute();
++
++  assertEquals(result.pages!.length, 2);
++  assertEquals(result.pages![0].rows.length, 3);
++  assertEquals(result.pages![0].pageSize, 3);
++  assertEquals(result.pages![1].rows.length, 3);
++});
++
++test("dataview with sort only returns independent result table", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Bob"],
++      ["Alice"],
++    ]);
++
++  const result = table.view()
++    .sortBy(0)
++    .execute();
++
++  table.body([["Bob"], ["Alice"], ["Charlie"]]);
++
++  assertEquals(result.table.getBody().length, 2);
++  assertEquals(result.table.getBody()[0][0], "Alice");
++  assertEquals(table.getBody().length, 3);
++});
++
++test("dataview sortBy with unknown column throws at configuration time", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([["Alice", "30"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.sortBy("NonExistent"),
++    TableError,
++  );
++});
++
++test("dataview sortBy on headerless table throws at configuration time", () => {
++  const table = new Table()
++    .body([["Alice", "30"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.sortBy("Name"),
++    TableError,
++  );
++});
++
++test("dataview filterRows with unknown column throws at configuration time", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([["Alice", "30"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.filterRows("NonExistent", "Alice"),
++    TableError,
++  );
++});
++
++test("dataview filterRows with negative index throws at configuration time", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([["Alice", "30"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.filterRows(-1, "Alice"),
++    RangeError,
++  );
++});
++
++test("dataview onPage returning false stops after that page", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++      ["Charlie"],
++      ["Diana"],
++      ["Eve"],
++      ["Frank"],
++    ]);
++
++  const visited: number[] = [];
++  const result = table.view()
++    .paginate(2)
++    .onPage((_page, index) => {
++      visited.push(index);
++      if (index === 1) return false;
++    })
++    .execute();
++
++  assertEquals(visited, [0, 1]);
++  assertEquals(result.pages!.length, 2);
++  assertEquals(result.pages![0].rows[0][0], "Alice");
++  assertEquals(result.pages![1].rows[0][0], "Charlie");
++});
++
++test("dataview onPage returning undefined continues normally", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["Alice"],
++      ["Bob"],
++      ["Charlie"],
++      ["Diana"],
++    ]);
++
++  const visited: number[] = [];
++  const result = table.view()
++    .paginate(2)
++    .onPage((_page, index) => {
++      visited.push(index);
++    })
++    .execute();
++
++  assertEquals(visited, [0, 1]);
++  assertEquals(result.pages!.length, 2);
++});
++
++test("dataview paginate with non-positive size throws immediately", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.paginate(0),
++    RangeError,
++  );
++  assertThrows(
++    () => dv.paginate(-1),
++    RangeError,
++  );
++});
++
++test("dataview paginate with non-integer throws immediately", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.paginate(1.5),
++    RangeError,
++  );
++});
++
++test("dataview sortBy with negative column index throws at configuration time", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.sortBy(-1),
++    RangeError,
++  );
++});
++
++test("dataview filterRows with string column on headerless table throws at configuration time", () => {
++  const table = new Table()
++    .body([["Alice", "25"]]);
++
++  const dv = table.view();
++  assertThrows(
++    () => dv.filterRows("Name", "Alice"),
++    TableError,
++  );
++});
++
++test("table filterRows returning stop halts filtering immediately", () => {
++  const table = new Table()
++    .body([["A"], ["B"], ["C"], ["D"]]);
++  const result = table.filterRows((row) => {
++    if (row[0] === "C") return "stop";
++    return true;
++  });
++  assertEquals(result.getBody().length, 2);
++  assertEquals(result.getBody()[0][0], "A");
++  assertEquals(result.getBody()[1][0], "B");
++});
++
++test("dataview filterRows returning stop halts filtering immediately", () => {
++  const table = new Table().body([["A"], ["B"], ["C"], ["D"]]);
++  const dv = table.view().filterRows((row) => {
++    if (row[0] === "C") return "stop";
++    return true;
++  });
++  const res = dv.execute().table;
++  assertEquals(res.getBody().length, 2);
++  assertEquals(res.getBody()[0][0], "A");
++  assertEquals(res.getBody()[1][0], "B");
++});
++
++test("paginate overlaps rows when pageSize limit reached", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"]]);
++  const paginator = table.paginate({ pageSize: 3, overlap: 1 });
++  const p1 = paginator.getPage(1).rows;
++  const p2 = paginator.getPage(2).rows;
++
++  assertEquals(paginator.getTotalPages(), 2);
++  assertEquals(p1.map(r => r[0]), ["1", "2", "3"]);
++  assertEquals(p2.map(r => r[0]), ["3", "4"]);
++});
++
++test("paginate overlap at exact end of data does not spawn empty trailing page", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"]]);
++  const paginator = table.paginate({ pageSize: 2, overlap: 1 });
++  assertEquals(paginator.getTotalPages(), 3);
++  assertEquals(paginator.getPage(3).rows.map(r => r[0]), ["3", "4"]);
++  assertThrows(() => paginator.getPage(4), RangeError);
++});
++
++test("paginate pageBreaks forces a break ignoring overlap, and first row breaks are ignored", () => {
++  const table = new Table().body([["A"], ["B-break"], ["C"], ["D-break"], ["E"]]);
++  const paginator = table.paginate({
++    pageSize: 3,
++    overlap: 1,
++    pageBreaks: [
++      (row) => String(row[0]).includes("-break")
++    ]
++  });
++  assertEquals(paginator.getTotalPages(), 3);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["A"]);
++  assertEquals(paginator.getAllPages()[1].rows.map(r => r[0]), ["B-break", "C"]);
++  assertEquals(paginator.getAllPages()[2].rows.map(r => r[0]), ["D-break", "E"]);
++});
++
++test("paginate pageBreaks returning stop halts pagination completely", () => {
++  const table = new Table().body([["1"], ["2"], ["stop"], ["4"], ["5"]]);
++  const paginator = table.paginate({
++    pageSize: 2,
++    pageBreaks: [
++      (row) => row[0] === "stop" ? "stop" : false
++    ]
++  });
++  assertEquals(paginator.getTotalPages(), 1);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["1", "2"]);
++  assertEquals(paginator.getTotalRows(), 2);
++});
++
++test("paginate pageBreak after overlap carry is ignored when hasAdded is false", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["break"], ["4"], ["5"]]);
++  const paginator = table.paginate({
++    pageSize: 3,
++    overlap: 1,
++    pageBreaks: [
++      (row) => String(row[0]) === "break"
++    ]
++  });
++  assertEquals(paginator.getTotalPages(), 3);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["1", "2", "3"]);
++  assertEquals(paginator.getAllPages()[1].rows.map(r => r[0]), ["3", "break", "4"]);
++  assertEquals(paginator.getAllPages()[2].rows.map(r => r[0]), ["4", "5"]);
++});
++
++test("paginate consecutive pageBreaks each force a new page", () => {
++  const table = new Table().body([["A"], ["B-break"], ["C-break"], ["D"]]);
++  const paginator = table.paginate({
++    pageSize: 5,
++    pageBreaks: [
++      (row) => String(row[0]).includes("-break")
++    ]
++  });
++  assertEquals(paginator.getTotalPages(), 3);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["A"]);
++  assertEquals(paginator.getAllPages()[1].rows.map(r => r[0]), ["B-break"]);
++  assertEquals(paginator.getAllPages()[2].rows.map(r => r[0]), ["C-break", "D"]);
++});
++
++test("table filterRows stop on first row returns empty result", () => {
++  const table = new Table().body([["A"], ["B"], ["C"]]);
++  const result = table.filterRows(() => "stop");
++  assertEquals(result.getBody().length, 0);
++});
++
++test("dataview paginate with overlap options passes through correctly", () => {
++  const table = new Table()
++    .header(["Val"])
++    .body([["1"], ["2"], ["3"], ["4"], ["5"]]);
++  const result = table.view()
++    .filterRows((row) => Number(row[0]) % 2 === 1)
++    .paginate({ pageSize: 2, overlap: 1 })
++    .execute();
++  assertEquals(result.pages!.length, 2);
++  assertEquals(result.pages![0].rows.map(r => r[0]), ["1", "3"]);
++  assertEquals(result.pages![1].rows.map(r => r[0]), ["3", "5"]);
++  assertEquals(result.pages![0].totalRows, 3);
++});
++
++test("paginate overlap zero behaves same as no overlap", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"]]);
++  const withZero = table.paginate({ pageSize: 2, overlap: 0 });
++  const without = table.paginate(2);
++  assertEquals(withZero.getTotalPages(), without.getTotalPages());
++  assertEquals(withZero.getPage(1).rows.map(r => r[0]), without.getPage(1).rows.map(r => r[0]));
++  assertEquals(withZero.getPage(2).rows.map(r => r[0]), without.getPage(2).rows.map(r => r[0]));
++});
++
++test("paginate pageBreaks stop on very first row produces zero pages", () => {
++  const table = new Table().body([["stop"], ["1"], ["2"], ["3"]]);
++  const paginator = table.paginate({
++    pageSize: 2,
++    pageBreaks: [
++      (row) => row[0] === "stop" ? "stop" : false
++    ]
++  });
++  assertEquals(paginator.getTotalPages(), 0);
++  assertEquals(paginator.getTotalRows(), 0);
++  assertThrows(() => paginator.getPage(1), RangeError);
++});
++
++test("paginate max overlap produces nearly full page overlap", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"], ["5"]]);
++  const paginator = table.paginate({ pageSize: 3, overlap: 2 });
++  assertEquals(paginator.getTotalPages(), 3);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["1", "2", "3"]);
++  assertEquals(paginator.getAllPages()[1].rows.map(r => r[0]), ["2", "3", "4"]);
++  assertEquals(paginator.getAllPages()[2].rows.map(r => r[0]), ["3", "4", "5"]);
++  assertEquals(paginator.getTotalRows(), 5);
++});
++
++test("dataview onPage with overlap pages stops collecting after false", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"], ["5"], ["6"]]);
++  const visited: number[] = [];
++  const result = table.view()
++    .paginate({ pageSize: 2, overlap: 1 })
++    .onPage((_page, index) => {
++      visited.push(index);
++      if (index === 1) return false;
++    })
++    .execute();
++  assertEquals(visited, [0, 1]);
++  assertEquals(result.pages!.length, 2);
++  assertEquals(result.pages![0].rows.map(r => r[0]), ["1", "2"]);
++  assertEquals(result.pages![1].rows.map(r => r[0]), ["2", "3"]);
++});
++
++test("filterRows stop reduces rows then paginate with overlap works on reduced set", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["stop"], ["4"], ["5"], ["6"]]);
++  const filtered = table.filterRows((row) => {
++    if (row[0] === "stop") return "stop";
++    return true;
++  });
++  assertEquals(filtered.getBody().length, 3);
++  const paginator = filtered.paginate({ pageSize: 2, overlap: 1 });
++  assertEquals(paginator.getTotalPages(), 2);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["1", "2"]);
++  assertEquals(paginator.getAllPages()[1].rows.map(r => r[0]), ["2", "3"]);
++  assertEquals(paginator.getTotalRows(), 3);
++});
++
++test("dataview full pipeline: stop filter then sort then paginate with overlap and pageBreaks", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([
++      ["Eve", "90"],
++      ["Alice", "80"],
++      ["HALT", "0"],
++      ["Bob", "70"],
++      ["Charlie", "60"],
++    ]);
++  const result = table.view()
++    .filterRows((row) => {
++      if (row[0] === "HALT") return "stop";
++      return true;
++    })
++    .sortBy([{ column: "Score", comparator: (a, b) => Number(a) - Number(b), order: "desc" }])
++    .paginate({ pageSize: 3, overlap: 1 })
++    .execute();
++  const body = result.table.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][0], "Eve");
++  assertEquals(body[1][0], "Alice");
++  assertEquals(result.pages!.length, 1);
++  assertEquals(result.pages![0].rows.map(r => r[0]), ["Eve", "Alice"]);
++  assertEquals(result.pages![0].totalRows, 2);
++});
++
++test("paginate multiple pageBreaks predicates where different predicates fire on different rows", () => {
++  const table = new Table().body([["A"], ["typeX"], ["B"], ["typeY"], ["C"]]);
++  const paginator = table.paginate({
++    pageSize: 10,
++    pageBreaks: [
++      (row) => String(row[0]) === "typeX",
++      (row) => String(row[0]) === "typeY",
++    ]
++  });
++  assertEquals(paginator.getTotalPages(), 3);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["A"]);
++  assertEquals(paginator.getAllPages()[1].rows.map(r => r[0]), ["typeX", "B"]);
++  assertEquals(paginator.getAllPages()[2].rows.map(r => r[0]), ["typeY", "C"]);
++});
++
++test("paginate pageBreak at exact pageSize boundary fires break not size limit", () => {
++  const table = new Table().body([["1"], ["2"], ["break"], ["3"], ["4"]]);
++  const paginator = table.paginate({
++    pageSize: 3,
++    overlap: 1,
++    pageBreaks: [
++      (row) => String(row[0]) === "break"
++    ]
++  });
++  assertEquals(paginator.getTotalPages(), 2);
++  assertEquals(paginator.getAllPages()[0].rows.map(r => r[0]), ["1", "2"]);
++  assertEquals(paginator.getAllPages()[1].rows.map(r => r[0]), ["break", "3", "4"]);
++});
++
++test("dataview filterRows stop combined with column filter then paginate", () => {
++  const table = new Table()
++    .header(["Type", "Name"])
++    .body([
++      ["A", "First"],
++      ["B", "Second"],
++      ["A", "Third"],
++      ["A", "Fourth"],
++      ["B", "Fifth"],
++    ]);
++  const result = table.view()
++    .filterRows("Type", "A")
++    .filterRows((_row, rowIndex) => {
++      if (rowIndex >= 2) return "stop";
++      return true;
++    })
++    .execute();
++  const body = result.table.getBody();
++  assertEquals(body.length, 2);
++  assertEquals(body[0][1], "First");
++  assertEquals(body[1][1], "Third");
++});
++
++test("dataview overlap plus pageBreaks plus onPage all interact correctly", () => {
++  const table = new Table().body([
++    ["1"], ["2"], ["3"], ["BREAK"], ["4"], ["5"], ["6"], ["7"],
++  ]);
++  const visited: string[][] = [];
++  const result = table.view()
++    .paginate({
++      pageSize: 3,
++      overlap: 1,
++      pageBreaks: [(row) => String(row[0]) === "BREAK"],
++    })
++    .onPage((page, _index) => {
++      visited.push(page.rows.map(r => r[0] as string));
++    })
++    .execute();
++  assertEquals(visited.length, 4);
++  assertEquals(visited[0], ["1", "2", "3"]);
++  assertEquals(visited[1], ["3", "BREAK", "4"]);
++  assertEquals(visited[2], ["4", "5", "6"]);
++  assertEquals(visited[3], ["6", "7"]);
++  assertEquals(result.pages!.length, 4);
++  assertEquals(result.pages![0].totalRows, 8);
++});
++
++test("paginate options overlap equal or greater than pageSize throws RangeError", () => {
++  const table = new Table().body([["1"], ["2"], ["3"]]);
++  assertThrows(() => table.paginate({ pageSize: 3, overlap: 3 }), RangeError);
++  assertThrows(() => table.paginate({ pageSize: 3, overlap: 4 }), RangeError);
++});
++
++test("paginate options overlap negative skips explicit number of rows between pages, counted in totalRows", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"], ["5"], ["6"], ["7"], ["8"], ["9"], ["10"]]);
++  const paginator = table.paginate({ pageSize: 3, overlap: -2 });
++  const pages = paginator.getAllPages();
++  assertEquals(pages.length, 2);
++  assertEquals(pages[0].rows.map(r => r[0]), ["1", "2", "3"]);
++  assertEquals(pages[1].rows.map(r => r[0]), ["6", "7", "8"]);
++  assertEquals(paginator.getTotalRows(), 10);
++});
++
++test("paginate options object with non-positive or non-integer pageSize throws RangeError", () => {
++  const table = new Table().body([["1"], ["2"]]);
++  assertThrows(() => table.paginate({ pageSize: 0 }), RangeError);
++  assertThrows(() => table.paginate({ pageSize: -1 }), RangeError);
++  assertThrows(() => table.paginate({ pageSize: 2.5 }), RangeError);
++});
++
++test("paginate pageBreaks predicate receives row, index, and table", () => {
++  const table = new Table().body([["1"], ["2"]]);
++  const receivedArgs: any[] = [];
++  table.paginate({
++    pageSize: 2,
++    pageBreaks: [(row, i, tbl) => {
++      receivedArgs.push([row, i, tbl]);
++      return false;
++    }]
++  }).getAllPages();
++  assertEquals(receivedArgs.length, 2);
++  assertEquals(receivedArgs[0][1], 0);
++  assertEquals(receivedArgs[0][2], table);
++});
++
++test("paginate negative overlap gap rows do not trigger pageBreaks", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"]]);
++  const evaledRows: string[] = [];
++  const paginator = table.paginate({
++    pageSize: 2,
++    overlap: -1,
++    pageBreaks: [(row) => {
++      evaledRows.push(String(row[0]));
++      return false;
++    }]
++  });
++  paginator.getAllPages();
++  assertEquals(evaledRows.includes("3"), false);
++});
++
++test("paginator toTable creates Table from page with rows and header", () => {
++  const table = new Table()
++    .header(["Name", "Age"])
++    .body([
++      ["Alice", "25"],
++      ["Bob", "30"],
++      ["Charlie", "35"],
++      ["Diana", "40"],
++    ]);
++
++  const paginator = table.paginate(2);
++  const page1Table = paginator.toTable(1);
++  assertEquals(page1Table.getBody().length, 2);
++  assertEquals(page1Table.getBody()[0][0], "Alice");
++  assertEquals(page1Table.getBody()[1][0], "Bob");
++  assertEquals(page1Table.getHeader()?.length, 2);
++
++  const page2Table = paginator.toTable(2);
++  assertEquals(page2Table.getBody().length, 2);
++  assertEquals(page2Table.getBody()[0][0], "Charlie");
++});
++
++test("paginator toTable preserves source display options", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"], ["Bob"], ["Charlie"]])
++    .border()
++    .padding(2)
++    .indent(4)
++    .align("center")
++    .minColWidth(5)
++    .maxColWidth(20);
++
++  const paginator = table.paginate(2);
++  const pageTable = paginator.toTable(1);
++  assertEquals(pageTable.getBorder(), true);
++  assertEquals(pageTable.getPadding(), 2);
++  assertEquals(pageTable.getIndent(), 4);
++  assertEquals(pageTable.getAlign(), "center");
++  assertEquals(pageTable.getMinColWidth(), 5);
++  assertEquals(pageTable.getMaxColWidth(), 20);
++});
++
++test("paginator toTable returns independent Table instances", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"], ["Bob"], ["Charlie"]]);
++
++  const paginator = table.paginate(2);
++  const pageTable = paginator.toTable(1);
++  pageTable.body([["Modified"]]);
++
++  const anotherPageTable = paginator.toTable(1);
++  assertEquals(anotherPageTable.getBody()[0][0], "Alice");
++  assertEquals(pageTable.getBody()[0][0], "Modified");
++});
++
++test("paginator toTable with out-of-range page throws RangeError", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"], ["Bob"]]);
++
++  const paginator = table.paginate(2);
++  assertThrows(
++    () => paginator.toTable(0),
++    RangeError,
++  );
++  assertThrows(
++    () => paginator.toTable(2),
++    RangeError,
++  );
++});
++
++test("paginator toTable on empty table throws RangeError", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([]);
++
++  const paginator = table.paginate(5);
++  assertThrows(
++    () => paginator.toTable(1),
++    RangeError,
++  );
++});
++
++test("paginator toTable with overlap includes carried rows", () => {
++  const table = new Table().body([["1"], ["2"], ["3"], ["4"]]);
++  const paginator = table.paginate({ pageSize: 3, overlap: 1 });
++  const page2Table = paginator.toTable(2);
++  const body = page2Table.getBody();
++  assertEquals(body.map(r => r[0]), ["3", "4"]);
++});
++
++test("paginator toTable result supports further sorting and filtering", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([
++      ["Charlie", "70"],
++      ["Alice", "90"],
++      ["Bob", "80"],
++      ["Diana", "60"],
++    ]);
++
++  const paginator = table.paginate(3);
++  const pageTable = paginator.toTable(1);
++  const sorted = pageTable.sortBy([{
++    column: 1,
++    comparator: (a, b) => Number(a) - Number(b),
++    order: "desc",
++  }]);
++  assertEquals(sorted.getBody()[0][0], "Alice");
++  assertEquals(sorted.getBody()[1][0], "Bob");
++  assertEquals(sorted.getBody()[2][0], "Charlie");
++});
++
++test("paginator toTable result can be paginated again", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([
++      ["A"], ["B"], ["C"], ["D"], ["E"], ["F"],
++    ]);
++
++  const paginator = table.paginate(4);
++  const pageTable = paginator.toTable(1);
++  const subPaginator = pageTable.paginate(2);
++  assertEquals(subPaginator.getTotalPages(), 2);
++  assertEquals(subPaginator.getPage(1).rows[0][0], "A");
++  assertEquals(subPaginator.getPage(1).rows[1][0], "B");
++  assertEquals(subPaginator.getPage(2).rows[0][0], "C");
++  assertEquals(subPaginator.getPage(2).rows[1][0], "D");
++});
++
++test("toSummary returns empty string for unpipelined table", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"]]);
++
++  assertEquals(table.toSummary(), "");
++});
++
++test("sortBy result toSummary shows column and order", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([["Alice", "90"], ["Bob", "80"]]);
++
++  const sorted = table.sortBy("Name");
++  assertEquals(sorted.toSummary(), "Sorted by Name (asc)");
++});
++
++test("sortBy with desc order toSummary shows desc", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([["Alice", "90"], ["Bob", "80"]]);
++
++  const sorted = table.sortBy("Score", "desc");
++  assertEquals(sorted.toSummary(), "Sorted by Score (desc)");
++});
++
++test("sortBy with column index toSummary shows header name", () => {
++  const table = new Table()
++    .header(["Name", "Score"])
++    .body([["Alice", "90"], ["Bob", "80"]]);
++
++  const sorted = table.sortBy(0);
++  assertEquals(sorted.toSummary(), "Sorted by Name (asc)");
++});
++
++test("sortBy on headerless table toSummary shows column index", () => {
++  const table = new Table()
++    .body([["Alice", "90"], ["Bob", "80"]]);
++
++  const sorted = table.sortBy(0);
++  assertEquals(sorted.toSummary(), "Sorted by 0 (asc)");
++});
++
++test("filterRows result toSummary shows counts", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Alice", "Berlin"],
++      ["Bob", "London"],
++      ["Charlie", "Berlin"],
++    ]);
++
++  const filtered = table.filterRows("City", "Berlin");
++  assertEquals(filtered.toSummary(), "Filtered: 2 of 3 rows");
++});
++
++test("sortBy then filterRows pipeline toSummary composes both", () => {
++  const table = new Table()
++    .header(["Name", "City"])
++    .body([
++      ["Alice", "Berlin"],
++      ["Bob", "London"],
++      ["Charlie", "Berlin"],
++    ]);
++
++  const result = table.sortBy("Name").filterRows("City", "Berlin");
++  assertEquals(result.toSummary(), "Sorted by Name (asc) | Filtered: 2 of 3 rows");
++});
++
++test("dataview execute toSummary composes filter and sort", () => {
++  const table = new Table()
++    .header(["Name", "City", "Score"])
++    .body([
++      ["Alice", "Berlin", "90"],
++      ["Bob", "London", "80"],
++      ["Charlie", "Berlin", "70"],
++    ]);
++
++  const result = table.view()
++    .filterRows("City", "Berlin")
++    .sortBy("Score", "desc")
++    .execute();
++
++  assertEquals(
++    result.table.toSummary(),
++    "Filtered: 2 of 3 rows | Sorted by Score (desc)",
++  );
++});
++
++test("paginator toTable toSummary shows page info", () => {
++  const table = new Table()
++    .header(["Name"])
++    .body([["Alice"], ["Bob"], ["Charlie"], ["Diana"]]);
++
++  const paginator = table.paginate(2);
++  const page1 = paginator.toTable(1);
++  const page2 = paginator.toTable(2);
++
++  assertEquals(page1.toSummary(), "Page 1 of 2");
++  assertEquals(page2.toSummary(), "Page 2 of 2");
++});
++
++test("filterRows then paginator toTable toSummary chains metadata", () => {
++  const table = new Table()
++    .header(["Name", "Status"])
++    .body([
++      ["Alice", "active"],
++      ["Bob", "inactive"],
++      ["Charlie", "active"],
++      ["Diana", "active"],
++    ]);
++
++  const filtered = table.filterRows("Status", "active");
++  const paginator = filtered.paginate(2);
++  const page1 = paginator.toTable(1);
++
++  assertEquals(
++    page1.toSummary(),
++    "Filtered: 3 of 4 rows | Page 1 of 2",
++  );
++});
++
++test("multi-criteria sortBy toSummary shows all criteria", () => {
++  const table = new Table()
++    .header(["City", "Name", "Score"])
++    .body([
++      ["Berlin", "Alice", "90"],
++      ["Berlin", "Bob", "80"],
++      ["London", "Charlie", "70"],
++    ]);
++
++  const sorted = table.sortBy([
++    { column: "City", order: "asc" },
++    { column: "Score", order: "desc" },
++  ]);
++  assertEquals(sorted.toSummary(), "Sorted by City (asc), Score (desc)");
++});
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..63a4460
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,32 @@
++#!/bin/sh
++set -e
++cd "$(dirname "$0")"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++DENO_FLAGS="--allow-run=deno --allow-env --allow-read --allow-write=./ --cached-only"
++
++if [ "$MODE" = "base" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    deno test --junit-path="$OUTPUT_PATH" $DENO_FLAGS --ignore=table/test/data_pipeline_test.ts table/
++  else
++    deno test $DENO_FLAGS --ignore=table/test/data_pipeline_test.ts table/
++  fi
++elif [ "$MODE" = "new" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    deno test --junit-path="$OUTPUT_PATH" $DENO_FLAGS table/test/data_pipeline_test.ts
++  else
++    deno test $DENO_FLAGS table/test/data_pipeline_test.ts
++  fi
++fi

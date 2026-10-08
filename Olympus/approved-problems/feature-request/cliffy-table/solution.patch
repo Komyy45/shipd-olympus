@@ -1,0 +1,681 @@
+diff --git a/table/_errors.ts b/table/_errors.ts
+new file mode 100644
+index 0000000..99e02bd
+--- /dev/null
++++ b/table/_errors.ts
+@@ -0,0 +1,7 @@
++export class TableError extends Error {
++  constructor(message: string) {
++    super(message);
++    Object.setPrototypeOf(this, TableError.prototype);
++    this.name = "TableError";
++  }
++}
+diff --git a/table/column_resolver.ts b/table/column_resolver.ts
+new file mode 100644
+index 0000000..28a95b9
+--- /dev/null
++++ b/table/column_resolver.ts
+@@ -0,0 +1,73 @@
++import { Cell, type CellType, type CellValue } from "./cell.ts";
++import { type Row, type RowType } from "./row.ts";
++import type { Table } from "./table.ts";
++import { TableError } from "./_errors.ts";
++
++export function resolveColumnIndex(
++  table: Table,
++  column: number | string,
++): number {
++  if (typeof column === "number") {
++    if (column < 0) {
++      throw new RangeError(
++        `Column index ${column} is out of bounds`,
++      );
++    }
++    return column;
++  }
++
++  const header = table.getHeader();
++  if (!header) {
++    throw new TableError(
++      `Cannot resolve column "${column}": table has no header row`,
++    );
++  }
++
++  for (let i = 0; i < header.length; i++) {
++    const cell = header[i];
++    const value = cell instanceof Cell ? cell.toString() : String(cell ?? "");
++    if (value === column) {
++      return i;
++    }
++  }
++
++  throw new TableError(
++    `Column "${column}" not found in header`,
++  );
++}
++
++export function getCellValue(
++  row: RowType,
++  columnIndex: number,
++): CellValue | undefined {
++  if (columnIndex < 0 || columnIndex >= (row as Array<CellType>).length) {
++    return undefined;
++  }
++  const cell = (row as Array<CellType>)[columnIndex];
++  if (cell === undefined || cell === null) {
++    return undefined;
++  }
++  if (cell instanceof Cell) {
++    return cell.getValue();
++  }
++  return cell;
++}
++
++export function compareCellValues(
++  a: CellValue | undefined,
++  b: CellValue | undefined,
++): number {
++  if (a === undefined && b === undefined) return 0;
++  if (a === undefined) return -1;
++  if (b === undefined) return 1;
++
++  if (typeof a === "number" && typeof b === "number") {
++    return a - b;
++  }
++
++  const strA = String(a);
++  const strB = String(b);
++  if (strA < strB) return -1;
++  if (strA > strB) return 1;
++  return 0;
++}
+diff --git a/table/data_view.ts b/table/data_view.ts
+new file mode 100644
+index 0000000..ca80a5c
+--- /dev/null
++++ b/table/data_view.ts
+@@ -0,0 +1,276 @@
++import type { CellValue } from "./cell.ts";
++import { Row, type RowType } from "./row.ts";
++import type { Table } from "./table.ts";
++import {
++  compareCellValues,
++  getCellValue,
++  resolveColumnIndex,
++} from "./column_resolver.ts";
++import { type PageResult, type PaginateOptions, Paginator } from "./pagination.ts";
++
++export type SortOrder = "asc" | "desc";
++
++export interface SortCriteria {
++  column: number | string;
++  order?: SortOrder;
++  comparator?: (a: CellValue, b: CellValue) => number;
++}
++
++export type FilterPredicate = (
++  row: RowType,
++  rowIndex: number,
++  table: Table,
++) => boolean | "stop";
++
++export type OnPageCallback = (page: PageResult, index: number) => void | boolean;
++
++export interface DataViewResult {
++  table: Table;
++  pages?: Array<PageResult>;
++}
++
++export class DataView {
++  private readonly sourceTable: Table;
++  private resolvedSortCriteria: Array<{
++    colIndex: number;
++    order: SortOrder;
++    comparator?: (a: CellValue, b: CellValue) => number;
++  }> = [];
++  private filterPredicates: Array<FilterPredicate> = [];
++  private resolvedFilterSpecs: Array<{
++    colIndex: number;
++    value: string | RegExp;
++  }> = [];
++  private paginateOptions: number | PaginateOptions | undefined;
++  private pageCallback: OnPageCallback | undefined;
++
++  constructor(table: Table) {
++    this.sourceTable = table;
++  }
++
++  sortBy(
++    columnOrCriteria: number | string | Array<SortCriteria>,
++    order?: SortOrder,
++  ): this {
++    if (Array.isArray(columnOrCriteria)) {
++      this.resolvedSortCriteria = columnOrCriteria.map((criterion) => ({
++        colIndex: resolveColumnIndex(this.sourceTable, criterion.column),
++        order: criterion.order ?? "asc",
++        comparator: criterion.comparator,
++      }));
++    } else {
++      this.resolvedSortCriteria = [{
++        colIndex: resolveColumnIndex(this.sourceTable, columnOrCriteria),
++        order: order ?? "asc",
++      }];
++    }
++    return this;
++  }
++
++  filterRows(
++    predicateOrColumn: FilterPredicate | number | string,
++    value?: string | RegExp,
++  ): this {
++    if (typeof predicateOrColumn === "function") {
++      this.filterPredicates.push(predicateOrColumn);
++    } else {
++      if (value === undefined) {
++        throw new TypeError(
++          "Value is required when filtering by column",
++        );
++      }
++      const colIndex = resolveColumnIndex(this.sourceTable, predicateOrColumn);
++      this.resolvedFilterSpecs.push({
++        colIndex,
++        value: value,
++      });
++    }
++    return this;
++  }
++
++  paginate(options: number | PaginateOptions): this {
++    if (typeof options === "number") {
++      if (options < 1 || !Number.isInteger(options)) {
++        throw new RangeError(
++          `pageSize must be a positive integer, got ${options}`,
++        );
++      }
++    } else {
++      if (options.pageSize < 1 || !Number.isInteger(options.pageSize)) {
++        throw new RangeError(
++          `pageSize must be a positive integer, got ${options.pageSize}`,
++        );
++      }
++      if (options.overlap !== undefined) {
++         if (options.overlap >= options.pageSize) {
++            throw new RangeError("Overlap must be >= 0 and < pageSize.");
++         }
++      }
++    }
++    this.paginateOptions = options;
++    return this;
++  }
++
++  onPage(callback: OnPageCallback): this {
++    this.pageCallback = callback;
++    return this;
++  }
++
++  execute(): DataViewResult {
++    const sourceCount = this.sourceTable.getBody().length;
++    let rows = this.sourceTable.getBody();
++
++    rows = this.applyFilters(rows);
++
++    rows = this.applySorting(rows);
++
++    const resultTable = this.buildResultTable(rows);
++
++    const meta = [...this.sourceTable.getPipelineMeta()];
++
++    if (this.resolvedFilterSpecs.length > 0 || this.filterPredicates.length > 0) {
++      meta.push(`Filtered: ${rows.length} of ${sourceCount} rows`);
++    }
++
++    if (this.resolvedSortCriteria.length > 0) {
++      const header = this.sourceTable.getHeader();
++      const parts = this.resolvedSortCriteria.map((c) => {
++        let colName: string;
++        if (header) {
++          const cell = header[c.colIndex];
++          colName = cell ? String(typeof cell === "object" && "getValue" in cell ? cell.getValue() : cell) : String(c.colIndex);
++        } else {
++          colName = String(c.colIndex);
++        }
++        return `${colName} (${c.order})`;
++      });
++      meta.push(`Sorted by ${parts.join(", ")}`);
++    }
++
++    resultTable.setPipelineMeta(meta);
++
++    if (this.paginateOptions !== undefined) {
++      const paginator = new Paginator(resultTable, this.paginateOptions);
++      const pages = paginator.getAllPages();
++
++      if (this.pageCallback) {
++        const collectedPages: Array<PageResult> = [];
++        for (let i = 0; i < pages.length; i++) {
++          collectedPages.push(pages[i]);
++          const result = this.pageCallback(pages[i], i);
++          if (result === false) {
++            break;
++          }
++        }
++        return { table: resultTable, pages: collectedPages };
++      }
++
++      return { table: resultTable, pages };
++    }
++
++    return { table: resultTable };
++  }
++
++  private applyFilters(rows: Array<RowType>): Array<RowType> {
++    let filtered = [...rows];
++
++    for (const spec of this.resolvedFilterSpecs) {
++      filtered = filtered.filter((row) => {
++        const cellVal = getCellValue(row, spec.colIndex);
++        if (cellVal === undefined) return false;
++        if (spec.value instanceof RegExp) {
++          return spec.value.test(String(cellVal));
++        }
++        return String(cellVal) === spec.value;
++      });
++    }
++
++    for (const predicate of this.filterPredicates) {
++      const nextFiltered = [];
++      for (let i = 0; i < filtered.length; i++) {
++        const res = predicate(filtered[i], i, this.sourceTable);
++        if (res === "stop") {
++           break;
++        }
++        if (res) {
++           nextFiltered.push(filtered[i]);
++        }
++      }
++      filtered = nextFiltered;
++    }
++
++    return filtered;
++  }
++
++  private applySorting(rows: Array<RowType>): Array<RowType> {
++    if (this.resolvedSortCriteria.length === 0) {
++      return rows;
++    }
++
++    const resolvedCriteria = this.resolvedSortCriteria;
++
++    const indexed: Array<{ row: RowType; originalIndex: number }> = rows.map(
++      (row, i) => ({ row, originalIndex: i }),
++    );
++
++    indexed.sort((a, b) => {
++      for (const criterion of resolvedCriteria) {
++        const valA = getCellValue(a.row, criterion.colIndex);
++        const valB = getCellValue(b.row, criterion.colIndex);
++
++        let cmp: number;
++        if (criterion.comparator) {
++          cmp = criterion.comparator(
++            valA ?? ("" as CellValue),
++            valB ?? ("" as CellValue),
++          );
++        } else {
++          cmp = compareCellValues(valA, valB);
++        }
++
++        if (criterion.order === "desc") {
++          cmp = -cmp;
++        }
++
++        if (cmp !== 0) return cmp;
++      }
++
++      return a.originalIndex - b.originalIndex;
++    });
++
++    return indexed.map((item) => item.row);
++  }
++
++  private buildResultTable(rows: Array<RowType>): Table {
++    const header = this.sourceTable.getHeader();
++    const bodyRows = rows.map((row) =>
++      row instanceof Row ? Row.from(row) : row
++    );
++
++    const Ctor = this.sourceTable.constructor as unknown as {
++      from(rows: Array<RowType>): Table;
++    };
++    const resultTable = Ctor.from(bodyRows as Array<RowType>);
++
++    if (header) {
++      resultTable.header(Row.from(header));
++    }
++
++    if (this.sourceTable.getBorder()) {
++      resultTable.border(true);
++    }
++
++    resultTable.padding(this.sourceTable.getPadding());
++    resultTable.indent(this.sourceTable.getIndent());
++    resultTable.maxColWidth(this.sourceTable.getMaxColWidth());
++    resultTable.minColWidth(this.sourceTable.getMinColWidth());
++    resultTable.align(this.sourceTable.getAlign());
++
++    const columns = this.sourceTable.getColumns();
++    if (columns.length > 0) {
++      resultTable.columns(columns);
++    }
++
++    return resultTable;
++  }
++}
+diff --git a/table/pagination.ts b/table/pagination.ts
+new file mode 100644
+index 0000000..8f5e271
+--- /dev/null
++++ b/table/pagination.ts
+@@ -0,0 +1,204 @@
++import { Row, type RowType } from "./row.ts";
++import type { Table } from "./table.ts";
++import type { FilterPredicate } from "./data_view.ts";
++
++export interface PaginateOptions {
++  pageSize: number;
++  overlap?: number;
++  pageBreaks?: Array<FilterPredicate>;
++}
++
++export interface PageResult {
++  rows: Array<RowType>;
++  page: number;
++  totalPages: number;
++  totalRows: number;
++  pageSize: number;
++  hasNext: boolean;
++  hasPrev: boolean;
++}
++
++export class Paginator {
++  private readonly sourceTable: Table;
++  private readonly snapshotHeader: Row | undefined;
++  private readonly cachedTotalPages: number;
++  private readonly cachedTotalRows: number;
++  private readonly cachedPageSize: number;
++  private readonly pages: Array<Array<RowType>> = [];
++
++  constructor(table: Table, options: number | PaginateOptions) {
++    const opts = typeof options === "number" ? { pageSize: options } : options;
++    const pageSize = opts.pageSize;
++    if (pageSize < 1 || !Number.isInteger(pageSize)) {
++      throw new RangeError(
++        `pageSize must be a positive integer, got ${pageSize}`
++      );
++    }
++    const overlap = opts.overlap ?? 0;
++    if (overlap !== undefined && overlap >= pageSize) {
++      throw new RangeError("Overlap must be >= 0 and < pageSize.");
++    }
++    const pageBreaks = opts.pageBreaks ?? [];
++
++    this.sourceTable = table;
++    this.snapshotHeader = table.getHeader()
++      ? Row.from(table.getHeader()!)
++      : undefined;
++    this.cachedPageSize = pageSize;
++
++    const sourceRows = table.getBody();
++    let gapRemaining = 0;
++    let totalUniqueProcessed = 0;
++    let currentPage: Array<RowType> = [];
++    let hasAddedNewRows = false;
++    let halt = false;
++
++    for (let i = 0; i < sourceRows.length; i++) {
++        if (halt) break;
++        const row = sourceRows[i];
++
++        if (gapRemaining > 0) {
++            gapRemaining--;
++            totalUniqueProcessed++;
++            continue;
++        }
++
++        let forcesBreak = false;
++        for (const pb of pageBreaks) {
++            const res = pb(row, i, table);
++            if (res === "stop") {
++                halt = true;
++                forcesBreak = true;
++                break;
++            }
++            if (res === true) {
++                forcesBreak = true;
++            }
++        }
++
++        if (halt) {
++            break;
++        }
++
++        if (forcesBreak && !hasAddedNewRows) {
++            forcesBreak = false;
++        }
++
++        if (forcesBreak) {
++            this.pages.push(currentPage);
++            currentPage = [];
++            hasAddedNewRows = false;
++        }
++
++        currentPage.push(row instanceof Row ? Row.from(row) : [...row]);
++        totalUniqueProcessed++;
++        hasAddedNewRows = true;
++
++        if (currentPage.length === pageSize) {
++            this.pages.push(currentPage);
++            if (overlap < 0) {
++                gapRemaining = Math.abs(overlap);
++                currentPage = [];
++                hasAddedNewRows = false;
++            } else if (overlap > 0) {
++                currentPage = currentPage.slice(-overlap);
++                hasAddedNewRows = false;
++            } else {
++                currentPage = [];
++                hasAddedNewRows = false;
++            }
++        }
++    }
++
++    if (currentPage.length > 0 && hasAddedNewRows) {
++        this.pages.push(currentPage);
++    }
++
++    this.cachedTotalRows = totalUniqueProcessed;
++    this.cachedTotalPages = this.cachedTotalRows === 0 ? 0 : this.pages.length;
++  }
++
++  getPage(page: number): PageResult {
++    if (this.cachedTotalPages === 0) {
++      throw new RangeError(
++        `Cannot get page ${page}: table has no data rows`
++      );
++    }
++
++    if (page < 1 || page > this.cachedTotalPages || !Number.isInteger(page)) {
++      throw new RangeError(
++        `Page ${page} is out of bounds (1-${this.cachedTotalPages})`
++      );
++    }
++
++    return {
++      rows: this.pages[page - 1],
++      page: page,
++      totalPages: this.cachedTotalPages,
++      totalRows: this.cachedTotalRows,
++      pageSize: this.cachedPageSize,
++      hasNext: page < this.cachedTotalPages,
++      hasPrev: page > 1,
++    };
++  }
++
++  getTotalPages(): number {
++    return this.cachedTotalPages;
++  }
++
++  getTotalRows(): number {
++    return this.cachedTotalRows;
++  }
++
++  getPageSize(): number {
++    return this.cachedPageSize;
++  }
++
++  getHeader(): Row | undefined {
++    return this.snapshotHeader;
++  }
++
++  getAllPages(): Array<PageResult> {
++    const pages: Array<PageResult> = [];
++    for (let i = 1; i <= this.cachedTotalPages; i++) {
++      pages.push(this.getPage(i));
++    }
++    return pages;
++  }
++
++  toTable(page: number): Table {
++    const pageResult = this.getPage(page);
++    const Ctor = this.sourceTable.constructor as unknown as {
++      from(rows: Array<RowType>): Table;
++    };
++    const result = Ctor.from(
++      pageResult.rows.map((r) =>
++        r instanceof Row ? Row.from(r) : [...r]
++      ) as Array<RowType>,
++    );
++
++    if (this.snapshotHeader) {
++      result.header(Row.from(this.snapshotHeader));
++    }
++
++    if (this.sourceTable.getBorder()) {
++      result.border(true);
++    }
++    result.padding(this.sourceTable.getPadding());
++    result.indent(this.sourceTable.getIndent());
++    result.align(this.sourceTable.getAlign());
++    result.minColWidth(this.sourceTable.getMinColWidth());
++    result.maxColWidth(this.sourceTable.getMaxColWidth());
++
++    const columns = this.sourceTable.getColumns();
++    if (columns.length > 0) {
++      result.columns(columns);
++    }
++
++    const meta = [...this.sourceTable.getPipelineMeta()];
++    meta.push(`Page ${page} of ${this.cachedTotalPages}`);
++    result.setPipelineMeta(meta);
++
++    return result;
++  }
++}
+diff --git a/table/mod.ts b/table/mod.ts
+index 0eef465..8742ad1 100644
+--- a/table/mod.ts
++++ b/table/mod.ts
+@@ -41,3 +41,6 @@ export { Column, type ColumnOptions } from "./column.ts";
+ export { consumeWords } from "./consume_words.ts";
+ export { type DataRow, Row, type RowType } from "./row.ts";
+ export { type BorderOptions, Table, type TableType } from "./table.ts";
++export { TableError } from "./_errors.ts";
++export * from "./data_view.ts";
++export * from "./pagination.ts";
+diff --git a/table/table.ts b/table/table.ts
+index 7baee3e..7eba742 100644
+--- a/table/table.ts
++++ b/table/table.ts
+@@ -3,7 +3,8 @@ import { Cell, type Direction } from "./cell.ts";
+ import { Column, type ColumnOptions } from "./column.ts";
+ import { TableLayout } from "./_layout.ts";
+ import { type DataRow, Row, type RowType } from "./row.ts";
+-
++import { DataView, type SortCriteria, type SortOrder, type FilterPredicate } from "./data_view.ts";
++import { type PaginateOptions, Paginator } from "./pagination.ts";
+ /** Border characters settings. */
+ export type BorderOptions = Partial<Border>;
+ 
+@@ -61,6 +62,7 @@ export class Table<TRow extends RowType = RowType> extends Array<TRow> {
+     columns: [],
+   };
+   private headerRow?: Row;
++  private pipelineMeta: Array<string> = [];
+ 
+   /**
+    * Create a new table. If rows is a table, all rows and options of the table
+@@ -294,6 +296,19 @@ export class Table<TRow extends RowType = RowType> extends Array<TRow> {
+     return [...this];
+   }
+ 
++  public toSummary(): string {
++    return this.pipelineMeta.join(" | ");
++  }
++
++  public setPipelineMeta(meta: Array<string>): this {
++    this.pipelineMeta = [...meta];
++    return this;
++  }
++
++  public getPipelineMeta(): Array<string> {
++    return [...this.pipelineMeta];
++  }
++
+   /** Get max column width. */
+   public getMaxColWidth(): number | Array<number> {
+     return this.options.maxColWidth;
+@@ -355,4 +370,43 @@ export class Table<TRow extends RowType = RowType> extends Array<TRow> {
+   public getColumn(index: number): Column {
+     return this.options.columns[index] ??= new Column();
+   }
++
++  public sortBy(columnOrCriteria: number | string | Array<SortCriteria>, order?: SortOrder): Table<TRow> {
++    const result = new DataView(this).sortBy(columnOrCriteria, order as any).execute().table as Table<TRow>;
++    const meta = [...this.pipelineMeta];
++    const criteria = Array.isArray(columnOrCriteria) ? columnOrCriteria : [{ column: columnOrCriteria, order: order ?? "asc" }];
++    const header = this.getHeader();
++    const parts = criteria.map((c) => {
++      let colName: string;
++      if (typeof c.column === "string") {
++        colName = c.column;
++      } else if (header) {
++        const cell = header[c.column];
++        colName = cell instanceof Cell ? String(cell.getValue()) : String(cell ?? c.column);
++      } else {
++        colName = String(c.column);
++      }
++      return `${colName} (${c.order ?? "asc"})`;
++    });
++    meta.push(`Sorted by ${parts.join(", ")}`);
++    result.setPipelineMeta(meta);
++    return result;
++  }
++
++  public filterRows(predicateOrColumn: FilterPredicate | number | string, value?: string | RegExp): Table<TRow> {
++    const sourceCount = this.length;
++    const result = new DataView(this).filterRows(predicateOrColumn as any, value as any).execute().table as Table<TRow>;
++    const meta = [...this.pipelineMeta];
++    meta.push(`Filtered: ${result.length} of ${sourceCount} rows`);
++    result.setPipelineMeta(meta);
++    return result;
++  }
++
++  public paginate(options: number | PaginateOptions): Paginator {
++    return new Paginator(this, options as any);
++  }
++
++  public view(): DataView {
++    return new DataView(this);
++  }
+ }

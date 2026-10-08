@@ -1,0 +1,3189 @@
+diff --git a/crates/rune/tests/cache_zr4mfx9.rs b/crates/rune/tests/cache_zr4mfx9.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/rune/tests/cache_zr4mfx9.rs
+@@ -0,0 +1,2883 @@
++#![cfg(all(feature = "byte-code", not(miri)))]
++
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc as StdArc, Barrier};
++use std::thread;
++
++use rune::alloc::prelude::TryClone;
++use rune::ast::Spanned;
++use rune::cache::Cache;
++use rune::compile::{self, CompileVisitor, FileSourceLoader, MetaError, MetaRef, SourceLoader};
++use rune::diagnostics::Diagnostic;
++use rune::runtime::Unit;
++use rune::sync::Arc;
++use rune::termcolor;
++use rune::{
++    from_value, Context, Diagnostics, Item, Module, Options, Source, SourceId, Sources, Statics, Vm,
++};
++
++const MAIN: &str = "mod util;\npub fn main() { util::value() }\n";
++const UTIL: &str = "pub fn value() { 7 }\n";
++
++/// A directory which is emptied when the test which made it is done with it.
++struct Dir {
++    path: PathBuf,
++}
++
++impl Dir {
++    fn new(name: &str) -> Self {
++        let mut path = std::env::temp_dir();
++        path.push(format!("rune-cache-{}-{name}", std::process::id()));
++        let _ = fs::remove_dir_all(&path);
++        fs::create_dir_all(&path).expect("Failed to create working directory");
++        Self { path }
++    }
++
++    fn join(&self, name: &str) -> PathBuf {
++        self.path.join(name)
++    }
++
++    fn write(&self, name: &str, content: &str) -> PathBuf {
++        let path = self.join(name);
++
++        if let Some(parent) = path.parent() {
++            fs::create_dir_all(parent).expect("Failed to create parent directory");
++        }
++
++        fs::write(&path, content).expect("Failed to write file");
++        path
++    }
++}
++
++impl Drop for Dir {
++    fn drop(&mut self) {
++        let _ = fs::remove_dir_all(&self.path);
++    }
++}
++
++/// Counts the items compilation registered, which is zero when nothing was
++/// compiled.
++#[derive(Default)]
++struct Registered {
++    count: usize,
++}
++
++impl CompileVisitor for Registered {
++    fn register_meta(&mut self, _: MetaRef<'_>) -> Result<(), MetaError> {
++        self.count += 1;
++        Ok(())
++    }
++}
++
++/// Counts the modules the build asked the loader for.
++#[derive(Default)]
++struct Loads {
++    inner: FileSourceLoader,
++    count: usize,
++}
++
++impl SourceLoader for Loads {
++    fn load(
++        &mut self,
++        sources: &Sources,
++        id: SourceId,
++        item: &Item,
++        span: &dyn Spanned,
++    ) -> compile::Result<Source> {
++        self.count += 1;
++        self.inner.load(sources, id, item, span)
++    }
++}
++
++/// Hands back a source which never came from a file.
++#[derive(Default)]
++struct Memory;
++
++impl SourceLoader for Memory {
++    fn load(
++        &mut self,
++        _: &Sources,
++        _: SourceId,
++        _: &Item,
++        _: &dyn Spanned,
++    ) -> compile::Result<Source> {
++        Ok(Source::memory(UTIL).expect("Failed to build source"))
++    }
++}
++
++/// What one build did.
++struct Built {
++    unit: Unit,
++    sources: Sources,
++    registered: usize,
++    loads: usize,
++    warnings: usize,
++    reported: String,
++}
++
++impl Built {
++    /// Call `main` and hand back what it returned.
++    fn call(&self, context: &Context) -> i64 {
++        let runtime = Arc::try_new(context.runtime().expect("Failed to build runtime"))
++            .expect("Failed to allocate runtime");
++        let unit = Arc::try_new(self.unit.try_clone().expect("Failed to clone unit"))
++            .expect("Failed to allocate unit");
++        let mut vm = Vm::new(runtime, unit);
++        let output = vm.call(["main"], ()).expect("Failed to call main");
++        from_value(output).expect("Failed to convert output")
++    }
++}
++
++/// Build the given roots, optionally through a cache.
++fn build_at(context: &Context, options: &Options, cache: Option<&Cache>, roots: &[&Path]) -> Built {
++    build_full(context, options, cache, roots, &Statics::new(), &[], false)
++}
++
++/// Build with every knob the fingerprint is supposed to cover exposed.
++fn build_full(
++    context: &Context,
++    options: &Options,
++    cache: Option<&Cache>,
++    roots: &[&Path],
++    statics: &Statics,
++    args: &[&str],
++    memory_modules: bool,
++) -> Built {
++    let mut sources = Sources::new();
++
++    for root in roots {
++        sources
++            .insert(Source::from_path(root).expect("Failed to read root"))
++            .expect("Failed to insert root");
++    }
++
++    let mut registered = Registered::default();
++    let mut loads = Loads::default();
++    let mut memory = Memory;
++    let mut diagnostics = Diagnostics::new();
++
++    let unit = {
++        let mut build = rune::prepare(&mut sources)
++            .with_context(context)
++            .with_options(options)
++            .with_diagnostics(&mut diagnostics)
++            .with_statics(statics)
++            .with_args(args)
++            .expect("Failed to set arguments")
++            .with_visitor(&mut registered)
++            .expect("Failed to set visitor");
++
++        build = if memory_modules {
++            build.with_source_loader(&mut memory)
++        } else {
++            build.with_source_loader(&mut loads)
++        };
++
++        if let Some(cache) = cache {
++            build = build.with_cache(cache);
++        }
++
++        match build.build() {
++            Ok(unit) => unit,
++            Err(error) => {
++                let mut buffer = termcolor::Buffer::no_color();
++                diagnostics
++                    .emit(&mut buffer, &sources)
++                    .expect("Failed to emit diagnostics");
++                panic!(
++                    "{error}: {}",
++                    String::from_utf8(buffer.into_inner()).expect("Non utf-8 diagnostics")
++                );
++            }
++        }
++    };
++
++    let mut buffer = termcolor::Buffer::no_color();
++    diagnostics
++        .emit(&mut buffer, &sources)
++        .expect("Failed to emit diagnostics");
++
++    Built {
++        unit,
++        sources,
++        registered: registered.count,
++        loads: loads.count,
++        warnings: diagnostics
++            .diagnostics()
++            .iter()
++            .filter(|d| matches!(d, Diagnostic::Warning(..)))
++            .count(),
++        reported: String::from_utf8(buffer.into_inner()).expect("Non utf-8 diagnostics"),
++    }
++}
++
++/// Build sources which were never on disk, through a cache.
++fn build_memory(
++    context: &Context,
++    options: &Options,
++    cache: &Cache,
++    roots: &[(&str, String)],
++) -> Built {
++    let mut sources = Sources::new();
++
++    for (name, text) in roots {
++        sources
++            .insert(Source::new(name, text).expect("Failed to build source"))
++            .expect("Failed to insert source");
++    }
++
++    let mut registered = Registered::default();
++    let mut diagnostics = Diagnostics::new();
++
++    let unit = rune::prepare(&mut sources)
++        .with_context(context)
++        .with_options(options)
++        .with_diagnostics(&mut diagnostics)
++        .with_visitor(&mut registered)
++        .expect("Failed to set visitor")
++        .with_cache(cache)
++        .build()
++        .expect("Failed to build");
++
++    Built {
++        unit,
++        sources,
++        registered: registered.count,
++        loads: 0,
++        warnings: 0,
++        reported: String::new(),
++    }
++}
++
++/// Which of the given files a report pins something on, in the order it first
++/// pins one on each.
++///
++/// This is the part of a report the cache is answerable for: which source a
++/// diagnostic belongs to and what order they come back in. How a report is laid
++/// out is the renderer's business and no concern of an entry.
++fn files_in_order(report: &str, names: &[&str]) -> Vec<String> {
++    let mut found: Vec<(usize, &str)> = names
++        .iter()
++        .filter_map(|name| report.find(name).map(|at| (at, *name)))
++        .collect();
++
++    found.sort_unstable_by_key(|(at, _)| *at);
++    found.into_iter().map(|(_, name)| name.to_owned()).collect()
++}
++
++/// Every entry sitting in a cache directory, sorted by name.
++fn entries(root: &Path) -> Vec<String> {
++    let mut out: Vec<String> = everything(root)
++        .into_iter()
++        .filter(|name| is_entry_name(name))
++        .collect();
++
++    out.sort_unstable();
++    out
++}
++
++/// Everything in the cache directory, whatever it is.
++///
++/// Only for the two places where the question is what a build left behind
++/// rather than which entries exist. Counting entries goes through [`entries`],
++/// which knows what an entry is named and so does not mind a cache keeping
++/// something of its own beside them.
++fn everything(root: &Path) -> Vec<String> {
++    let mut out = Vec::new();
++
++    for e in fs::read_dir(root).expect("Failed to read cache directory") {
++        let name = e
++            .expect("Failed to read directory entry")
++            .file_name()
++            .into_string()
++            .expect("Non utf-8 file name");
++
++        out.push(name);
++    }
++
++    out.sort_unstable();
++    out
++}
++
++/// The single entry in a cache directory.
++fn only_entry(root: &Path) -> String {
++    let entries = entries(root);
++    assert_eq!(entries.len(), 1, "expected one entry, found {entries:?}");
++    entries.into_iter().next().unwrap()
++}
++
++/// Test that a name is a fingerprint written as 32 lowercase hexadecimal
++/// characters followed by the entry extension.
++fn is_entry_name(name: &str) -> bool {
++    let Some(stem) = name.strip_suffix(".rnc") else {
++        return false;
++    };
++
++    stem.len() == 32
++        && stem
++            .bytes()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++/// A way of leaving a file in the cache directory that cannot be used.
++type Damage = (&'static str, fn(&Path));
++
++/// Assert what a cache reports having done.
++/// Open a cache, or say why it could not be opened.
++///
++/// `expect` would want the error to be Debug, and nothing promises that it is.
++/// What is promised is an error which says what is wrong with the path.
++fn open(path: impl AsRef<Path>) -> Cache {
++    match Cache::open(path) {
++        Ok(cache) => cache,
++        Err(error) => panic!("Failed to open cache: {error}"),
++    }
++}
++
++/// Prune a cache, or fail if it could not be pruned.
++///
++/// The error is not looked at, so that nothing here rests on what it can be
++/// printed or formatted as. The one place an error matters is the message
++/// `Cache::open` gives for a path which is not a directory.
++fn prune(cache: &Cache) -> usize {
++    match cache.prune() {
++        Ok(removed) => removed,
++        Err(..) => panic!("Failed to prune the cache"),
++    }
++}
++
++fn assert_stats(cache: &Cache, hits: u64, misses: u64, stores: u64) {
++    let stats = cache.stats();
++    assert_eq!(
++        (stats.hits, stats.misses, stats.stores),
++        (hits, misses, stores),
++        "unexpected hits, misses and stores"
++    );
++
++    // A cache which was never given a capacity has no reason to drop anything.
++    assert_eq!(stats.evictions, 0, "an unbounded cache dropped an entry");
++}
++
++/// A program which is its own build, and whose main gives back `n`.
++fn program(dir: &Dir, n: i64) -> PathBuf {
++    dir.write(
++        &format!("main{n}.rn"),
++        &format!("pub fn main() {{ {n} }}\n"),
++    )
++}
++
++/// Open a cache which holds at most `capacity` entries.
++fn bounded(path: impl AsRef<Path>, capacity: usize) -> Cache {
++    match Cache::with_capacity(path, capacity) {
++        Ok(cache) => cache,
++        Err(error) => panic!("Failed to open cache: {error}"),
++    }
++}
++
++fn context() -> Context {
++    Context::with_default_modules().expect("Failed to build context")
++}
++
++#[test]
++fn open_creates_the_directory_and_refuses_a_file() {
++    let dir = Dir::new("open");
++
++    let root = dir.join("made/up/path");
++    assert!(!root.exists());
++
++    let cache = open(&root);
++    assert!(root.is_dir());
++    assert_eq!(cache.root(), root);
++    assert_eq!(entries(&root), Vec::<String>::new());
++
++    // A path which is already taken by something that is not a directory is
++    // turned down, with an error which says that much.
++    let taken = dir.write("taken", "occupied");
++    let error = match Cache::open(&taken) {
++        Ok(..) => panic!("Opening a file must fail"),
++        Err(error) => error,
++    };
++
++    assert!(
++        error.to_string().to_lowercase().contains("not a directory"),
++        "the error does not say what is wrong: {error}"
++    );
++}
++
++#[test]
++fn a_first_build_stores_one_entry_named_by_its_fingerprint() {
++    let dir = Dir::new("store");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    let built = build_at(&context, &options, Some(&cache), &[&main]);
++
++    assert_eq!(built.call(&context), 7);
++    assert!(built.registered > 0, "the first build has to compile");
++    assert_stats(&cache, 0, 1, 1);
++
++    let name = only_entry(cache.root());
++    assert!(is_entry_name(&name), "unexpected entry name: {name}");
++}
++
++#[test]
++fn a_second_build_is_served_without_compiling() {
++    let dir = Dir::new("serve");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&context, &options, Some(&cache), &[&main]);
++    assert!(first.loads > 0, "the first build has to load the module");
++
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++
++    // The point of a hit is the work it does not do, so this is asserted by
++    // counting the work rather than by the unit coming out right.
++    assert_eq!(second.registered, 0);
++    assert_eq!(second.loads, 0);
++    assert_eq!(second.call(&context), 7);
++
++    assert_stats(&cache, 1, 1, 1);
++    assert_eq!(entries(cache.root()).len(), 1);
++}
++
++#[test]
++fn a_restored_build_reports_errors_against_the_module_it_came_from() {
++    let dir = Dir::new("restore");
++    let context = context();
++    let options = Options::default();
++
++    // Two modules, so that putting them back in the wrong order sends the
++    // failure's source and line to the other one.
++    let main = dir.write(
++        "main.rn",
++        "mod alpha;\nmod beta;\npub fn main() { alpha::go() + beta::go() }\n",
++    );
++    dir.write("alpha.rn", "pub fn go() { 1 }\n");
++    dir.write("beta.rn", "pub fn go() { None.expect(\"nothing here\") }\n");
++
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&context, &options, Some(&cache), &[&main]);
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(second.registered, 0);
++
++    let rendered = |built: &Built| {
++        let runtime = Arc::try_new(context.runtime().expect("Failed to build runtime"))
++            .expect("Failed to allocate runtime");
++        let unit = Arc::try_new(built.unit.try_clone().expect("Failed to clone unit"))
++            .expect("Failed to allocate unit");
++        let mut vm = Vm::new(runtime, unit);
++        let error = vm.call(["main"], ()).expect_err("main has to fail");
++        let mut buffer = termcolor::Buffer::no_color();
++        error
++            .emit(&mut buffer, &built.sources)
++            .expect("Failed to emit error");
++        String::from_utf8(buffer.into_inner()).expect("Non utf-8 output")
++    };
++
++    // Restoring the modules is what lets the unit's debug information still
++    // name a file and quote the line it came from.
++    let compiled = rendered(&first);
++    let restored = rendered(&second);
++
++    assert!(
++        restored.contains("beta.rn"),
++        "the failing module was not named: {restored}"
++    );
++    assert!(
++        !restored.contains("alpha.rn"),
++        "the failure was pinned on the wrong module: {restored}"
++    );
++    assert!(
++        restored.contains("nothing here"),
++        "the failing module's own line was not quoted: {restored}"
++    );
++    // What the restored build says about the failure is what the compiled one
++    // said: the same modules, pinned in the same order, quoting their own
++    // lines. The words around them are the renderer's.
++    assert_eq!(
++        files_in_order(&restored, &["alpha.rn", "beta.rn"]),
++        files_in_order(&compiled, &["alpha.rn", "beta.rn"])
++    );
++}
++
++#[test]
++fn editing_a_root_source_is_a_different_build() {
++    let dir = Dir::new("root-edit");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", "pub fn main() { 1 }\n");
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(first.call(&context), 1);
++
++    dir.write("main.rn", "pub fn main() { 2 }\n");
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++
++    assert!(second.registered > 0, "an edited root has to be compiled");
++    assert_eq!(second.call(&context), 2);
++    assert_eq!(entries(cache.root()).len(), 2);
++    assert_stats(&cache, 0, 2, 2);
++}
++
++#[test]
++fn two_sources_are_not_the_same_as_one_holding_both() {
++    let dir = Dir::new("split-roots");
++    let context = context();
++    let options = Options::default();
++
++    let first = "pub fn main() { 1 }\n";
++    let second = "pub fn other() { 2 }\n";
++
++    let cache = open(dir.join("cache"));
++
++    // Both builds hand over the same number of sources under the same names,
++    // and the two runs of text are the same run of text either way. They differ
++    // only in where the first source stops and the second starts, which is what
++    // a fingerprint that ran its inputs together would lose.
++    let split = [("", first.to_string()), ("", second.to_string())];
++    let joined = [("", format!("{first}{second}")), ("", String::new())];
++
++    build_memory(&context, &options, &cache, &split);
++    let together = build_memory(&context, &options, &cache, &joined);
++
++    assert!(
++        together.registered > 0,
++        "the two splits are different builds"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn a_run_of_arguments_is_not_one_argument() {
++    let dir = Dir::new("split-args");
++    let context = context();
++
++    let mut options = Options::default();
++    options.script(true);
++
++    let main = dir.write("main.rn", "1\n");
++    let cache = open(dir.join("cache"));
++
++    let with = |args: &[&str]| {
++        build_full(
++            &context,
++            &options,
++            Some(&cache),
++            &[&main],
++            &Statics::new(),
++            args,
++            false,
++        )
++    };
++
++    // One argument called `ab` and two called `a` and `b` give the entry point
++    // different parameters, and are told apart only by a fingerprint which
++    // keeps the arguments separate from one another.
++    with(&["ab"]);
++    let split = with(&["a", "b"]);
++
++    assert!(split.registered > 0, "the arguments differ");
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn a_module_rewritten_with_the_same_text_is_still_served() {
++    let dir = Dir::new("rewritten");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++
++    // Written again, so everything about the file except what is in it has
++    // moved on.
++    dir.write("util.rn", UTIL);
++
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(
++        second.registered, 0,
++        "a module whose text is unchanged is still the module which was recorded"
++    );
++    assert_eq!(second.call(&context), 7);
++    assert_eq!(entries(cache.root()).len(), 1);
++}
++
++#[test]
++fn every_compiler_option_is_part_of_the_fingerprint() {
++    let dir = Dir::new("options");
++    let context = context();
++
++    let main = dir.write("main.rn", "pub fn main() { 1 }\n");
++
++    // Every option the compiler's own parser accepts, each moved off the
++    // setting it has by default.
++    let flip: [&str; 14] = [
++        "memoize-instance-fn=false",
++        "debug-info=false",
++        "link-checks=false",
++        "macros=false",
++        "bytecode=true",
++        "function-body=true",
++        "test-std=true",
++        "lowering=1",
++        "print-tree=true",
++        "v2=true",
++        "max-macro-depth=32",
++        "fmt.error-recovery=true",
++        "fmt.force-newline=false",
++        "fmt.indent=tab",
++    ];
++
++    for option in flip {
++        let name = option.split('=').next().unwrap();
++        let cache = open(dir.join(&format!("cache-{}", name.replace('.', "-"))));
++
++        let base = Options::default();
++        build_at(&context, &base, Some(&cache), &[&main]);
++
++        let mut changed = Options::default();
++        changed.parse_option(option).expect("known compiler option");
++        build_at(&context, &changed, Some(&cache), &[&main]);
++
++        assert_eq!(
++            entries(cache.root()).len(),
++            2,
++            "`{name}` did not change the fingerprint"
++        );
++
++        // And the option's original setting still finds the entry it stored.
++        let again = build_at(&context, &base, Some(&cache), &[&main]);
++        assert_eq!(again.registered, 0, "`{name}` lost its own entry");
++    }
++}
++
++#[test]
++fn the_order_definitions_were_installed_in_does_not_matter() {
++    let dir = Dir::new("context-order");
++    let main = dir.write("main.rn", "pub fn main() { 1 }\n");
++    let options = Options::default();
++
++    fn alpha() -> Module {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.function("one", || 1i64).build().expect("Failed to add");
++        m
++    }
++
++    fn beta() -> Module {
++        let mut m = Module::with_crate("beta").expect("Failed to build module");
++        m.function("two", || 2i64).build().expect("Failed to add");
++        m
++    }
++
++    let forwards = {
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(alpha()).expect("Failed to install");
++        cx.install(beta()).expect("Failed to install");
++        cx
++    };
++
++    let backwards = {
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(beta()).expect("Failed to install");
++        cx.install(alpha()).expect("Failed to install");
++        cx
++    };
++
++    let cache = open(dir.join("cache"));
++
++    build_at(&forwards, &options, Some(&cache), &[&main]);
++    let second = build_at(&backwards, &options, Some(&cache), &[&main]);
++
++    assert_eq!(
++        second.registered, 0,
++        "the same definitions in another order have to find the same entry"
++    );
++    assert_eq!(entries(cache.root()).len(), 1);
++
++    // A context which is genuinely missing one of them is a different build.
++    let short = {
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(alpha()).expect("Failed to install");
++        cx
++    };
++
++    let third = build_at(&short, &options, Some(&cache), &[&main]);
++    assert!(third.registered > 0, "a smaller context has to be compiled");
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn statics_and_arguments_are_part_of_the_fingerprint() {
++    let dir = Dir::new("statics");
++    let context = context();
++
++    let mut options = Options::default();
++    options.script(true);
++
++    let main = dir.write("main.rn", "LIMIT\n");
++
++    let with = |statics: &Statics, args: &[&str], cache: &Cache| {
++        build_full(
++            &context,
++            &options,
++            Some(cache),
++            &[&main],
++            statics,
++            args,
++            false,
++        )
++    };
++
++    let mut one = Statics::new();
++    one.insert(["LIMIT"]).expect("Failed to declare static");
++
++    let mut two = Statics::new();
++    two.insert(["LIMIT"]).expect("Failed to declare static");
++    two.insert(["OTHER"]).expect("Failed to declare static");
++
++    let cache = open(dir.join("statics"));
++    with(&one, &[], &cache);
++    let second = with(&two, &[], &cache);
++    assert!(
++        second.registered > 0,
++        "another static has to be compiled again"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    let args = dir.write("args.rn", "a\n");
++    let cache = open(dir.join("args"));
++    build_full(
++        &context,
++        &options,
++        Some(&cache),
++        &[&args],
++        &Statics::new(),
++        &["a"],
++        false,
++    );
++    let second = build_full(
++        &context,
++        &options,
++        Some(&cache),
++        &[&args],
++        &Statics::new(),
++        &["a", "b"],
++        false,
++    );
++    assert!(
++        second.registered > 0,
++        "another argument has to be compiled again"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn editing_a_module_is_not_served_the_stored_unit() {
++    let dir = Dir::new("module-edit");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    let first = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(first.call(&context), 7);
++
++    // The root is untouched, so only the recorded module tells the entry apart
++    // from what is now on disk.
++    dir.write("util.rn", "pub fn value() { 9 }\n");
++
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++    assert!(second.registered > 0, "an edited module has to be compiled");
++    assert_eq!(second.call(&context), 9);
++
++    // The fingerprint did not change, so the fresh unit takes the same place.
++    assert_eq!(entries(cache.root()).len(), 1);
++    assert_stats(&cache, 0, 2, 2);
++
++    let third = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(third.registered, 0);
++    assert_eq!(third.call(&context), 9);
++}
++
++#[test]
++fn a_module_which_gains_a_directory_form_is_not_served() {
++    let dir = Dir::new("shadow");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    let first = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(first.call(&context), 7);
++
++    // `util/mod.rn` is what `mod util;` resolves to before `util.rn` is
++    // considered, so the module now means a different file even though the
++    // file the entry recorded is untouched.
++    dir.write("util/mod.rn", "pub fn value() { 11 }\n");
++
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++    assert!(
++        second.registered > 0,
++        "a shadowed module has to be compiled"
++    );
++    assert_eq!(second.call(&context), 11);
++    assert_eq!(second.loads, 1);
++}
++
++#[test]
++fn a_module_which_is_gone_is_not_served() {
++    let dir = Dir::new("module-gone");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    let util = dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++
++    fs::remove_file(&util).expect("Failed to remove module");
++
++    let mut sources = Sources::new();
++    sources
++        .insert(Source::from_path(&main).expect("Failed to read root"))
++        .expect("Failed to insert root");
++
++    let mut diagnostics = Diagnostics::new();
++
++    // The entry cannot stand in for a module which is not there, so this has to
++    // fail the way a build of a missing module fails.
++    let result = rune::prepare(&mut sources)
++        .with_context(&context)
++        .with_options(&options)
++        .with_diagnostics(&mut diagnostics)
++        .with_cache(&cache)
++        .build();
++
++    assert!(result.is_err(), "a missing module has to fail the build");
++
++    // A build which got as far as compiling and then failed was not served,
++    // and produced no unit to write.
++    assert_stats(&cache, 0, 2, 1);
++
++    let mut buffer = termcolor::Buffer::no_color();
++    diagnostics
++        .emit(&mut buffer, &sources)
++        .expect("Failed to emit diagnostics");
++    let rendered = String::from_utf8(buffer.into_inner()).expect("Non utf-8 output");
++    assert!(
++        rendered.contains("util"),
++        "the missing module was not named: {rendered}"
++    );
++}
++
++#[test]
++fn a_damaged_entry_is_thrown_away_and_replaced() {
++    let context = context();
++    let options = Options::default();
++
++    // Each of these leaves a file which is not a usable entry, for a different
++    // reason: nothing was ever written past the start, the file is something
++    // else entirely, and the file is an entry which did not survive intact.
++    let damage: [Damage; 3] = [
++        ("truncated", |path| {
++            let bytes = fs::read(path).expect("Failed to read entry");
++            fs::write(path, &bytes[..bytes.len() / 2]).expect("Failed to truncate entry");
++        }),
++        ("foreign", |path| {
++            // Long enough that it is turned away for what it holds rather than
++            // for stopping short.
++            fs::write(path, "this file belongs to something else entirely, and holds none of what an entry holds").expect("Failed to write");
++        }),
++        ("corrupt", |path| {
++            let mut bytes = fs::read(path).expect("Failed to read entry");
++            let last = bytes.len() - 1;
++            bytes[last] ^= 0xff;
++            fs::write(path, bytes).expect("Failed to write");
++        }),
++    ];
++
++    for (name, apply) in damage {
++        let dir = Dir::new(&format!("damaged-{name}"));
++        let main = dir.write("main.rn", MAIN);
++        dir.write("util.rn", UTIL);
++
++        let cache = open(dir.join("cache"));
++        build_at(&context, &options, Some(&cache), &[&main]);
++
++        let entry = cache.root().join(only_entry(cache.root()));
++        apply(&entry);
++
++        let second = build_at(&context, &options, Some(&cache), &[&main]);
++        assert!(
++            second.registered > 0,
++            "a {name} entry has to be compiled again"
++        );
++        assert_eq!(second.call(&context), 7);
++
++        // The damaged file is gone rather than read again on every build, and
++        // what replaced it works.
++        assert_eq!(entries(cache.root()).len(), 1, "{name}");
++        let third = build_at(&context, &options, Some(&cache), &[&main]);
++        assert_eq!(third.registered, 0, "{name} was not replaced");
++        assert_eq!(third.call(&context), 7);
++    }
++}
++
++#[test]
++fn an_entry_for_another_build_is_not_used() {
++    let dir = Dir::new("mismatch");
++    let context = context();
++    let options = Options::default();
++
++    let one = dir.write("one.rn", "pub fn main() { 1 }\n");
++    let two = dir.write("two.rn", "pub fn main() { 2 }\n");
++
++    let mine = open(dir.join("mine"));
++    let theirs = open(dir.join("theirs"));
++
++    build_at(&context, &options, Some(&mine), &[&one]);
++    build_at(&context, &options, Some(&theirs), &[&two]);
++
++    // A well formed entry, under the name this build looks for, describing a
++    // different build entirely.
++    let name = only_entry(mine.root());
++    let other = theirs.root().join(only_entry(theirs.root()));
++    fs::copy(other, mine.root().join(&name)).expect("Failed to plant entry");
++
++    let built = build_at(&context, &options, Some(&mine), &[&one]);
++    assert!(built.registered > 0, "the planted entry must not be used");
++    assert_eq!(built.call(&context), 1);
++
++    // Being compiled past is half of it. The other half is that what was in the
++    // way is gone, so this does not happen again on every build from here on.
++    let served = build_at(&context, &options, Some(&mine), &[&one]);
++    assert_eq!(served.registered, 0, "the planted entry was not replaced");
++    assert_eq!(served.call(&context), 1);
++    assert_eq!(entries(mine.root()), vec![name]);
++}
++
++#[test]
++fn builds_racing_on_one_cache_leave_a_single_entry() {
++    let dir = Dir::new("race");
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = StdArc::new(open(dir.join("cache")));
++
++    const N: usize = 8;
++
++    // Held until every build is ready, so they are all inside the same window
++    // rather than taking turns.
++    let barrier = StdArc::new(Barrier::new(N));
++    let mut handles = Vec::new();
++
++    for _ in 0..N {
++        let cache = cache.clone();
++        let barrier = barrier.clone();
++        let main = main.clone();
++
++        handles.push(thread::spawn(move || {
++            let context = Context::with_default_modules().expect("Failed to build context");
++            let options = Options::default();
++            barrier.wait();
++            let built = build_at(&context, &options, Some(&cache), &[&main]);
++            built.call(&context)
++        }));
++    }
++
++    for handle in handles {
++        assert_eq!(handle.join().expect("A build panicked"), 7);
++    }
++
++    // Whatever order they finished in, one name was written and nothing was
++    // left behind half written.
++    let entries = entries(cache.root());
++    assert_eq!(entries.len(), 1, "unexpected leftovers: {entries:?}");
++    assert!(is_entry_name(&entries[0]), "unexpected name: {entries:?}");
++
++    let stats = cache.stats();
++    assert_eq!(stats.hits + stats.misses, N as u64);
++    assert!(stats.stores >= 1);
++
++    // A cache is free to keep whatever bookkeeping it likes beside its entries,
++    // so what is checked is not that the directory holds nothing else: it is
++    // that nothing unreadable was left under an entry name by builds writing at
++    // the same time, which is what prune would find.
++    assert_eq!(prune(&cache), 0);
++
++    // What the race left behind is a whole entry rather than the remains of
++    // several builds writing over each other.
++    let context = Context::with_default_modules().expect("Failed to build context");
++    let after = build_at(&context, &Options::default(), Some(&cache), &[&main]);
++    assert_eq!(after.registered, 0);
++    assert_eq!(after.call(&context), 7);
++}
++
++#[test]
++fn a_store_which_cannot_be_completed_leaves_the_build_alone() {
++    let dir = Dir::new("blocked");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    // Learn the name this build stores under, then block that name with a
++    // directory so the entry cannot be put in place.
++    let probe = open(dir.join("probe"));
++    build_at(&context, &options, Some(&probe), &[&main]);
++    let name = only_entry(probe.root());
++
++    let cache = open(dir.join("blocked"));
++
++    // A directory with something of its own inside it. An empty one could be
++    // swept aside and the store tried again, which would be a fair way to go
++    // about it; this one cannot be got out of the way without destroying a file
++    // the cache never put there, so the store really has nowhere to go.
++    let blocker = cache.root().join(&name);
++    fs::create_dir(&blocker).expect("Failed to block the entry");
++    fs::write(blocker.join("inside"), "in the way").expect("Failed to write file");
++
++    let before = everything(cache.root());
++
++    let built = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(built.call(&context), 7);
++    assert_stats(&cache, 0, 1, 0);
++
++    // Whatever was in the way is the cache's business, so it may clear it; what
++    // the failed store may not do is leave anything of its own behind.
++    for name in everything(cache.root()) {
++        assert!(
++            before.contains(&name),
++            "the failed store left `{name}` behind"
++        );
++    }
++}
++
++#[test]
++fn a_module_which_did_not_come_from_a_file_is_not_stored() {
++    let dir = Dir::new("memory-module");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++
++    let built = build_full(
++        &context,
++        &options,
++        Some(&cache),
++        &[&main],
++        &Statics::new(),
++        &[],
++        true,
++    );
++
++    assert_eq!(built.call(&context), 7);
++    assert_stats(&cache, 0, 1, 0);
++    assert_eq!(entries(cache.root()), Vec::<String>::new());
++}
++
++#[test]
++fn prune_removes_what_cannot_be_used_and_keeps_what_can() {
++    let dir = Dir::new("prune");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++
++    let good = only_entry(cache.root());
++
++    // Something which is not an entry at all, under a name which looks like
++    // one, and something a build was interrupted while writing.
++    fs::write(
++        cache.root().join("0123456789abcdef0123456789abcdef.rnc"),
++        "junk",
++    )
++    .expect("Failed to write");
++    fs::write(
++        cache.root().join("fedcba9876543210fedcba9876543210.rnc"),
++        "also junk",
++    )
++    .expect("Failed to write");
++
++    assert_eq!(prune(&cache), 2);
++    assert_eq!(entries(cache.root()), vec![good]);
++
++    // The entry which survived is still the one a build is handed.
++    let built = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(built.registered, 0);
++    assert_eq!(built.call(&context), 7);
++
++    assert_eq!(prune(&cache), 0);
++}
++
++#[test]
++fn a_build_without_a_cache_writes_nothing() {
++    let dir = Dir::new("no-cache");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&context, &options, None, &[&main]);
++    let second = build_at(&context, &options, None, &[&main]);
++
++    assert_eq!(first.call(&context), 7);
++    assert!(second.registered > 0, "nothing may be reused");
++    assert_eq!(second.loads, 1);
++    assert_eq!(entries(cache.root()), Vec::<String>::new());
++    assert_stats(&cache, 0, 0, 0);
++}
++
++#[test]
++fn a_reused_build_reports_the_warnings_it_stands_in_for() {
++    let dir = Dir::new("warnings");
++    let context = context();
++    let options = Options::default();
++
++    // One warning in the root and one in a module, so which source each is
++    // pinned on, and the order they come back in, both have to survive.
++    let main = dir.write(
++        "main.rn",
++        "mod util;\npub fn main() { let _ = `nothing to expand`; util::go() }\n",
++    );
++    dir.write("util.rn", "pub fn go() { let _ = `none here either`; 1 }\n");
++
++    let cache = open(dir.join("cache"));
++
++    let compiled = build_at(&context, &options, Some(&cache), &[&main]);
++    let reused = build_at(&context, &options, Some(&cache), &[&main]);
++
++    assert_eq!(reused.registered, 0, "the second build must not compile");
++    assert!(
++        compiled.warnings >= 2,
++        "expected a warning from each file, got {}: {}",
++        compiled.warnings,
++        compiled.reported
++    );
++    assert_eq!(reused.warnings, compiled.warnings);
++    assert!(
++        reused.reported.contains("main.rn") && reused.reported.contains("util.rn"),
++        "a warning lost the file it belongs to: {}",
++        reused.reported
++    );
++    assert_eq!(
++        files_in_order(&reused.reported, &["main.rn", "util.rn"]),
++        files_in_order(&compiled.reported, &["main.rn", "util.rn"]),
++        "the warnings came back against other files or in another order"
++    );
++    assert!(
++        reused.reported.contains("nothing to expand")
++            && reused.reported.contains("none here either"),
++        "a warning lost the line it belongs to: {}",
++        reused.reported
++    );
++}
++
++#[test]
++fn an_entry_outlives_the_cache_that_wrote_it() {
++    let dir = Dir::new("reopen");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++    let root = dir.join("cache");
++
++    {
++        let cache = open(&root);
++        build_at(&context, &options, Some(&cache), &[&main]);
++        assert_stats(&cache, 0, 1, 1);
++    }
++
++    // A different cache over the same directory. What carries an entry from one
++    // build to the next is the file, not anything the cache that wrote it held
++    // on to.
++    let cache = open(&root);
++    let built = build_at(&context, &options, Some(&cache), &[&main]);
++
++    assert_eq!(built.registered, 0, "the entry did not survive");
++    assert_eq!(built.loads, 0);
++    assert_eq!(built.call(&context), 7);
++    assert_stats(&cache, 1, 0, 0);
++}
++
++#[test]
++fn a_build_without_a_cache_reads_nothing() {
++    let dir = Dir::new("no-cache-read");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(entries(cache.root()).len(), 1);
++
++    // There is now an entry for exactly this build sitting in that directory,
++    // and a build which picks no cache up must not reach for it.
++    let built = build_at(&context, &options, None, &[&main]);
++
++    assert!(built.registered > 0, "nothing may be reused");
++    assert_eq!(built.loads, 1);
++    assert_eq!(built.call(&context), 7);
++    assert_stats(&cache, 0, 1, 1);
++}
++
++#[test]
++fn prune_reports_a_directory_it_cannot_read() {
++    let dir = Dir::new("prune-gone");
++    let root = dir.join("cache");
++    let cache = open(&root);
++
++    assert_eq!(prune(&cache), 0);
++
++    // Taking the directory away is a read failure on every platform, unlike
++    // taking permissions away, which does nothing for a sufficiently
++    // privileged user.
++    fs::remove_dir_all(&root).expect("Failed to remove the cache directory");
++
++    cache
++        .prune()
++        .expect_err("Pruning a missing directory fails");
++}
++
++#[test]
++fn caches_opened_apart_do_not_write_over_each_other() {
++    let dir = Dir::new("race-apart");
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++    let root = dir.join("cache");
++
++    open(&root);
++
++    const N: usize = 8;
++
++    let barrier = StdArc::new(Barrier::new(N));
++    let mut handles = Vec::new();
++
++    for _ in 0..N {
++        let barrier = barrier.clone();
++        let main = main.clone();
++        let root = root.clone();
++
++        handles.push(thread::spawn(move || {
++            // Each build opens the directory for itself, so what keeps two of
++            // them from colliding has to live on disk rather than in one shared
++            // cache.
++            let cache = open(&root);
++            let context = Context::with_default_modules().expect("Failed to build context");
++            let options = Options::default();
++            barrier.wait();
++            let built = build_at(&context, &options, Some(&cache), &[&main]);
++            built.call(&context)
++        }));
++    }
++
++    for handle in handles {
++        assert_eq!(handle.join().expect("A build panicked"), 7);
++    }
++
++    let entries = entries(&root);
++    assert_eq!(entries.len(), 1, "unexpected leftovers: {entries:?}");
++    assert!(is_entry_name(&entries[0]), "unexpected name: {entries:?}");
++
++    let cache = open(&root);
++    let context = context();
++    let after = build_at(&context, &Options::default(), Some(&cache), &[&main]);
++    assert_eq!(after.registered, 0, "the race left no usable entry");
++    assert_eq!(after.call(&context), 7);
++}
++
++#[test]
++fn renaming_or_reordering_the_sources_is_a_different_build() {
++    let dir = Dir::new("source-identity");
++    let context = context();
++    let options = Options::default();
++
++    let first = "pub fn main() { 1 }\n";
++    let second = "pub fn other() { 2 }\n";
++
++    let cache = open(dir.join("names"));
++    build_memory(&context, &options, &cache, &[("a", first.to_string())]);
++    let renamed = build_memory(&context, &options, &cache, &[("b", first.to_string())]);
++    assert!(
++        renamed.registered > 0,
++        "a source under another name is another source"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    // The same two sources the other way round. Which source is which decides
++    // the ids a diagnostic is reported against, so the order is part of what a
++    // build is.
++    let cache = open(dir.join("order"));
++    let forwards = [("a", first.to_string()), ("b", second.to_string())];
++    let backwards = [("b", second.to_string()), ("a", first.to_string())];
++
++    build_memory(&context, &options, &cache, &forwards);
++    let swapped = build_memory(&context, &options, &cache, &backwards);
++    assert!(
++        swapped.registered > 0,
++        "the sources arrived in another order"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn a_module_shadowed_by_the_same_text_is_not_served() {
++    let dir = Dir::new("shadow-same-text");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++
++    // Same text, different file. What the module resolves to has moved even
++    // though nothing that was recorded reads differently, so an entry kept on
++    // content alone would still be handed over.
++    dir.write("util/mod.rn", UTIL);
++
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++    assert!(
++        second.registered > 0,
++        "the module now resolves to another file"
++    );
++    assert_eq!(second.call(&context), 7);
++    assert_eq!(second.loads, 1);
++}
++
++#[test]
++fn builds_of_different_programs_racing_leave_both_entries() {
++    let dir = Dir::new("race-distinct");
++    let one = dir.write("one.rn", "pub fn main() { 1 }\n");
++    let two = dir.write("two.rn", "pub fn main() { 2 }\n");
++    let root = dir.join("cache");
++
++    let cache = StdArc::new(open(&root));
++    let barrier = StdArc::new(Barrier::new(2));
++    let mut handles = Vec::new();
++
++    for (root_path, expected) in [(one.clone(), 1i64), (two.clone(), 2i64)] {
++        let cache = cache.clone();
++        let barrier = barrier.clone();
++
++        handles.push(thread::spawn(move || {
++            let context = Context::with_default_modules().expect("Failed to build context");
++            let options = Options::default();
++            barrier.wait();
++            let built = build_at(&context, &options, Some(&cache), &[&root_path]);
++            assert_eq!(built.call(&context), expected);
++        }));
++    }
++
++    for handle in handles {
++        handle.join().expect("A build panicked");
++    }
++
++    // Two fingerprints, so two entries: neither writer may take the other's
++    // place, and neither may leave anything behind.
++    let entries = entries(&root);
++    assert_eq!(entries.len(), 2, "unexpected contents: {entries:?}");
++    assert!(entries.iter().all(|name| is_entry_name(name)));
++
++    let context = context();
++    let options = Options::default();
++    for (root_path, expected) in [(one, 1i64), (two, 2i64)] {
++        let built = build_at(&context, &options, Some(&cache), &[&root_path]);
++        assert_eq!(built.registered, 0, "an entry did not survive the race");
++        assert_eq!(built.call(&context), expected);
++    }
++}
++
++#[test]
++fn sources_which_were_never_on_disk_are_served_again() {
++    let dir = Dir::new("memory-hit");
++    let context = context();
++    let options = Options::default();
++    let cache = open(dir.join("cache"));
++
++    let roots = [("main", "pub fn main() { 3 }\n".to_string())];
++
++    let first = build_memory(&context, &options, &cache, &roots);
++    assert!(first.registered > 0, "the first build has to compile");
++
++    // A source with no file behind it is still a source the fingerprint covers,
++    // so the same one twice is the same build.
++    let second = build_memory(&context, &options, &cache, &roots);
++    assert_eq!(second.registered, 0);
++    assert_eq!(second.call(&context), 3);
++    assert_stats(&cache, 1, 1, 1);
++    assert_eq!(entries(cache.root()).len(), 1);
++}
++
++/// Two definitions of one rune item, differing in the fields a pattern is
++/// lowered against.
++mod point_with_x {
++    #[derive(rune::Any)]
++    #[rune(item = ::alpha)]
++    pub struct Point {
++        #[rune(get)]
++        pub x: i64,
++    }
++}
++
++mod point_with_y {
++    #[derive(rune::Any)]
++    #[rune(item = ::alpha)]
++    pub struct Point {
++        #[rune(get)]
++        pub y: i64,
++    }
++}
++
++#[test]
++fn a_definition_which_changed_under_its_own_name_is_a_different_context() {
++    let dir = Dir::new("context-changed");
++    let options = Options::default();
++
++    // The program is beside the point: what is being told apart is the pair of
++    // contexts, one of which describes `alpha::Point` differently from the
++    // other under the same name.
++    let main = dir.write(
++        "main.rn",
++        "pub fn main() { 1 }
++",
++    );
++
++    let with_x = {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.ty::<point_with_x::Point>().expect("Failed to add type");
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let with_y = {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.ty::<point_with_y::Point>().expect("Failed to add type");
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let cache = open(dir.join("cache"));
++
++    build_at(&with_x, &options, Some(&cache), &[&main]);
++    let second = build_at(&with_y, &options, Some(&cache), &[&main]);
++
++    assert!(
++        second.registered > 0,
++        "a changed definition is a different context"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn a_run_of_statics_is_not_one_static() {
++    let dir = Dir::new("split-statics");
++    let context = context();
++
++    let mut options = Options::default();
++    options.script(true);
++
++    let main = dir.write("main.rn", "1\n");
++    let cache = open(dir.join("cache"));
++
++    let with = |statics: &Statics| {
++        build_full(
++            &context,
++            &options,
++            Some(&cache),
++            &[&main],
++            statics,
++            &[],
++            false,
++        )
++    };
++
++    // One static named `A::B` against two named `A` and `B`. The names run
++    // together the same way, and only a fingerprint that keeps each static
++    // apart from the next can tell the two declarations apart.
++    let mut nested = Statics::new();
++    nested.insert(["A", "B"]).expect("Failed to declare static");
++
++    let mut apart = Statics::new();
++    apart.insert(["A"]).expect("Failed to declare static");
++    apart.insert(["B"]).expect("Failed to declare static");
++
++    with(&nested);
++    let second = with(&apart);
++
++    assert!(second.registered > 0, "the statics differ");
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn a_build_which_fails_to_compile_stores_nothing() {
++    let dir = Dir::new("compile-failure");
++    let context = context();
++    let options = Options::default();
++
++    // A failure inside the source itself, rather than one reaching for a file
++    // that is not there.
++    let main = dir.write("main.rn", "pub fn main() { 1 +\n");
++    let cache = open(dir.join("cache"));
++
++    let mut sources = Sources::new();
++    sources
++        .insert(Source::from_path(&main).expect("Failed to read root"))
++        .expect("Failed to insert root");
++
++    let mut diagnostics = Diagnostics::new();
++    let result = rune::prepare(&mut sources)
++        .with_context(&context)
++        .with_options(&options)
++        .with_diagnostics(&mut diagnostics)
++        .with_cache(&cache)
++        .build();
++
++    assert!(result.is_err(), "the source does not compile");
++
++    // Nothing was served and no unit came out to write, so the directory is as
++    // empty as it was opened.
++    assert_stats(&cache, 0, 1, 0);
++    assert_eq!(entries(cache.root()), Vec::<String>::new());
++}
++
++#[test]
++fn pruning_is_not_a_build_and_counts_as_none() {
++    let dir = Dir::new("prune-stats");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++    build_at(&context, &options, Some(&cache), &[&main]);
++    assert_stats(&cache, 1, 1, 1);
++
++    fs::write(
++        cache.root().join("0123456789abcdef0123456789abcdef.rnc"),
++        "junk",
++    )
++    .expect("Failed to write");
++    assert_eq!(prune(&cache), 1);
++
++    // The counts are about builds and the units they wrote. Pruning is neither
++    // of those, and what it throws away was not dropped to make room.
++    assert_stats(&cache, 1, 1, 1);
++}
++
++#[test]
++fn the_same_statics_and_arguments_are_served_again() {
++    let dir = Dir::new("statics-args-hit");
++    let context = context();
++
++    let mut options = Options::default();
++    options.script(true);
++
++    let main = dir.write("main.rn", "1\n");
++    let cache = open(dir.join("cache"));
++
++    let mut statics = Statics::new();
++    statics.insert(["LIMIT"]).expect("Failed to declare static");
++
++    let with = || {
++        build_full(
++            &context,
++            &options,
++            Some(&cache),
++            &[&main],
++            &statics,
++            &["a"],
++            false,
++        )
++    };
++
++    // Declaring the same statics and the same arguments twice is the same
++    // build, which the tests either side of this one do not say: they only say
++    // that declaring different ones is not.
++    let first = with();
++    assert!(first.registered > 0, "the first build has to compile");
++
++    let second = with();
++    assert_eq!(second.registered, 0);
++    assert_stats(&cache, 1, 1, 1);
++    assert_eq!(entries(cache.root()).len(), 1);
++}
++
++#[test]
++fn prune_removes_the_damage_a_build_would_refuse() {
++    let context = context();
++    let options = Options::default();
++
++    // The same damage the lookup turns away, put in front of prune instead, so
++    // that the two agree about what cannot be read.
++    let damage: [Damage; 2] = [
++        ("truncated", |path| {
++            let bytes = fs::read(path).expect("Failed to read entry");
++            fs::write(path, &bytes[..bytes.len() / 2]).expect("Failed to truncate entry");
++        }),
++        ("corrupt", |path| {
++            let mut bytes = fs::read(path).expect("Failed to read entry");
++            let last = bytes.len() - 1;
++            bytes[last] ^= 0xff;
++            fs::write(path, bytes).expect("Failed to write");
++        }),
++    ];
++
++    for (name, apply) in damage {
++        let dir = Dir::new(&format!("prune-{name}"));
++        let main = dir.write("main.rn", MAIN);
++        dir.write("util.rn", UTIL);
++
++        let cache = open(dir.join("cache"));
++        build_at(&context, &options, Some(&cache), &[&main]);
++
++        let entry = cache.root().join(only_entry(cache.root()));
++        apply(&entry);
++
++        assert_eq!(prune(&cache), 1, "{name}");
++        assert_eq!(entries(cache.root()), Vec::<String>::new(), "{name}");
++
++        // And the cache still works once the damage is gone.
++        let built = build_at(&context, &options, Some(&cache), &[&main]);
++        assert!(built.registered > 0, "{name}");
++        assert_eq!(built.call(&context), 7, "{name}");
++        assert_eq!(entries(cache.root()).len(), 1, "{name}");
++    }
++}
++
++#[test]
++fn one_source_is_not_two_sources_holding_the_same_text() {
++    let dir = Dir::new("source-count");
++    let context = context();
++    let options = Options::default();
++
++    let first = "pub fn main() { 1 }\n";
++    let second = "pub fn other() { 2 }\n";
++
++    let cache = open(dir.join("cache"));
++
++    // Handing over the same text as one source rather than as two is a
++    // different build, even though nothing else about it moved. The test above
++    // holds the count still on purpose to get at the delimiters; this one is
++    // the plain case where the count is what changed.
++    let two = [("first", first.to_string()), ("second", second.to_string())];
++    let one = [("first", format!("{first}{second}"))];
++
++    build_memory(&context, &options, &cache, &two);
++    assert_eq!(entries(cache.root()).len(), 1);
++
++    let single = build_memory(&context, &options, &cache, &one);
++    assert!(single.registered > 0, "one source is not the same as two");
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    // And each of them is still found again on its own terms.
++    assert_eq!(build_memory(&context, &options, &cache, &two).registered, 0);
++    assert_eq!(build_memory(&context, &options, &cache, &one).registered, 0);
++    assert_stats(&cache, 2, 2, 2);
++}
++
++#[test]
++fn how_definitions_are_grouped_into_modules_does_not_matter() {
++    let dir = Dir::new("context-grouping");
++    let main = dir.write("main.rn", "pub fn main() { 1 }\n");
++    let options = Options::default();
++
++    // The same two functions under the same two names, reached the same way
++    // from a script, carried in one module rather than in two. Grouping is a
++    // detail of how the host was written, not something a compiled unit can
++    // tell apart, so it must not send the build to a different entry.
++    let together = {
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.function("one", || 1i64).build().expect("Failed to add");
++        m.function("two", || 2i64).build().expect("Failed to add");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let apart = {
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        let mut a = Module::with_crate("alpha").expect("Failed to build module");
++        a.function("one", || 1i64).build().expect("Failed to add");
++        cx.install(a).expect("Failed to install");
++        let mut b = Module::with_crate("alpha").expect("Failed to build module");
++        b.function("two", || 2i64).build().expect("Failed to add");
++        cx.install(b).expect("Failed to install");
++        cx
++    };
++
++    // And one which really is missing a definition, so that a build which
++    // ignored the context entirely could not pass this by accident.
++    let fewer = {
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.function("one", || 1i64).build().expect("Failed to add");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let cache = open(dir.join("cache"));
++
++    build_at(&together, &options, Some(&cache), &[&main]);
++
++    let regrouped = build_at(&apart, &options, Some(&cache), &[&main]);
++    assert_eq!(
++        regrouped.registered, 0,
++        "the same definitions grouped another way have to find the same entry"
++    );
++    assert_eq!(entries(cache.root()).len(), 1);
++
++    let missing = build_at(&fewer, &options, Some(&cache), &[&main]);
++    assert!(
++        missing.registered > 0,
++        "a context holding fewer definitions is a different build"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn rewriting_a_root_with_the_same_text_is_the_same_build() {
++    let dir = Dir::new("root-rewrite");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&context, &options, Some(&cache), &[&main]);
++    assert!(first.registered > 0, "the first build has to compile");
++
++    // The root written out again, byte for byte. What the file says has not
++    // moved, so neither has the build, whatever the filesystem now thinks about
++    // when it was last touched. The modules are checked this way already; this
++    // is the same question asked about the file the caller handed over.
++    dir.write("main.rn", MAIN);
++
++    let second = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(second.registered, 0, "the same text is the same build");
++    assert_eq!(second.call(&context), 7);
++    assert_stats(&cache, 1, 1, 1);
++    assert_eq!(entries(cache.root()).len(), 1);
++}
++
++#[test]
++fn prune_keeps_an_entry_which_is_only_out_of_date() {
++    let dir = Dir::new("prune-stale");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++    let stored = only_entry(cache.root());
++
++    // The module the entry recorded still resolves, it just says something else
++    // now. The entry is as readable as it ever was, and deciding it is out of
++    // date is the build's job rather than prune's, so prune leaves it alone.
++    dir.write("util.rn", "pub fn value() { 9 }\n");
++
++    assert_eq!(prune(&cache), 0);
++    assert_eq!(entries(cache.root()), vec![stored.clone()]);
++
++    // The build does turn it down. Nothing about the roots moved, so what it
++    // compiles is stored under the same name, over the entry which went stale.
++    let rebuilt = build_at(&context, &options, Some(&cache), &[&main]);
++    assert!(rebuilt.registered > 0, "a stale entry cannot be used");
++    assert_eq!(rebuilt.call(&context), 9);
++    assert_eq!(entries(cache.root()), vec![stored.clone()]);
++
++    let again = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(again.registered, 0, "the replacement is usable");
++
++    // Losing the module altogether does not change prune's mind either.
++    fs::remove_file(dir.join("util.rn")).expect("Failed to remove module");
++    assert_eq!(prune(&cache), 0);
++    assert_eq!(entries(cache.root()), vec![stored]);
++}
++
++#[test]
++fn prune_leaves_alone_what_is_not_an_entry() {
++    let dir = Dir::new("prune-others");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++    let stored = only_entry(cache.root());
++
++    // Something which is not named like an entry is not an entry which cannot
++    // be read; it is nothing to do with the cache at all. Prune keeps the rest,
++    // so it counts none of this and removes none of it, whether the rest is a
++    // file or a directory.
++    fs::write(cache.root().join("notes.txt"), "kept").expect("Failed to write file");
++    fs::create_dir(cache.root().join("subdir")).expect("Failed to create directory");
++    fs::write(cache.root().join("subdir").join("inner"), "kept").expect("Failed to write file");
++
++    assert_eq!(prune(&cache), 0);
++    assert_eq!(entries(cache.root()), vec![stored]);
++
++    assert_eq!(
++        fs::read_to_string(cache.root().join("notes.txt")).expect("Failed to read file"),
++        "kept"
++    );
++    assert!(cache.root().join("subdir").join("inner").is_file());
++
++    // And the entry beside them is still the entry it was.
++    let served = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(served.registered, 0);
++    assert_eq!(served.call(&context), 7);
++}
++
++#[test]
++fn warnings_come_back_from_the_entry_rather_than_from_memory() {
++    let dir = Dir::new("warnings-reopen");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write(
++        "main.rn",
++        "mod util;\npub fn main() { let _ = `nothing to expand`; util::go() }\n",
++    );
++    dir.write("util.rn", "pub fn go() { let _ = `none here either`; 1 }\n");
++    let root = dir.join("cache");
++
++    // The build which compiles and the build which is served share nothing but
++    // the directory, so what the second one reports has to have come off the
++    // disk. Anything a cache remembered in itself is gone by then.
++    let compiled = {
++        let cache = open(&root);
++        build_at(&context, &options, Some(&cache), &[&main])
++    };
++
++    assert!(
++        compiled.warnings >= 2,
++        "expected a warning from each file, got {}: {}",
++        compiled.warnings,
++        compiled.reported
++    );
++
++    let cache = open(&root);
++    let reused = build_at(&context, &options, Some(&cache), &[&main]);
++
++    assert_eq!(reused.registered, 0, "the second build must not compile");
++    assert_eq!(reused.warnings, compiled.warnings);
++    assert_eq!(
++        files_in_order(&reused.reported, &["main.rn", "util.rn"]),
++        files_in_order(&compiled.reported, &["main.rn", "util.rn"]),
++        "the warnings came back against other files or in another order"
++    );
++    assert!(
++        reused.reported.contains("nothing to expand")
++            && reused.reported.contains("none here either"),
++        "a warning lost the line it belongs to: {}",
++        reused.reported
++    );
++    assert_stats(&cache, 1, 0, 0);
++}
++
++#[test]
++fn prune_is_consistent_about_an_entry_name_it_cannot_read() {
++    let dir = Dir::new("prune-shaped");
++    let context = context();
++    let options = Options::default();
++
++    let main = dir.write("main.rn", MAIN);
++    dir.write("util.rn", UTIL);
++
++    let cache = open(dir.join("cache"));
++    build_at(&context, &options, Some(&cache), &[&main]);
++    let stored = only_entry(cache.root());
++
++    // A directory wearing an entry's name cannot be read as an entry, and
++    // whether a cache can get rid of one is its own business: removing it and
++    // leaving it are both defensible. What is not negotiable is that prune
++    // survives meeting one, that the count it gives back is the number of
++    // entry names which actually went away, and that a real entry beside it is
++    // not caught up in whatever it decides.
++    let shaped = cache.root().join("0123456789abcdef0123456789abcdef.rnc");
++    fs::create_dir(&shaped).expect("Failed to create directory");
++    fs::write(shaped.join("inside"), "not an entry").expect("Failed to write file");
++
++    let junk = cache.root().join("ffffffffffffffffffffffffffffffff.rnc");
++    fs::write(&junk, "neither is this").expect("Failed to write file");
++
++    let before = entries(cache.root());
++    assert_eq!(before.len(), 3);
++
++    let removed = prune(&cache);
++    let after = entries(cache.root());
++
++    assert_eq!(
++        removed,
++        before.len() - after.len(),
++        "prune counted {removed} but {} names went away",
++        before.len() - after.len()
++    );
++    assert!(!after.contains(&junk_name()), "unreadable entry kept");
++    assert!(after.contains(&stored), "a good entry was pruned");
++
++    let served = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(served.registered, 0);
++    assert_eq!(served.call(&context), 7);
++}
++
++/// The name given to the file which is shaped like an entry but is not one.
++fn junk_name() -> String {
++    String::from("ffffffffffffffffffffffffffffffff.rnc")
++}
++
++#[test]
++fn the_order_of_the_arguments_is_part_of_the_fingerprint() {
++    let dir = Dir::new("arg-order");
++    let context = context();
++
++    let mut options = Options::default();
++    options.script(true);
++
++    let main = dir.write("main.rn", "1\n");
++    let cache = open(dir.join("cache"));
++    let statics = Statics::new();
++
++    let with = |args: &[&str]| {
++        build_full(
++            &context,
++            &options,
++            Some(&cache),
++            &[&main],
++            &statics,
++            args,
++            false,
++        )
++    };
++
++    // The same arguments handed over the other way round. Nothing was added or
++    // taken away and the run of characters is the same length, so what is left
++    // to tell the two apart is the order they arrived in.
++    with(&["a", "b"]);
++    let swapped = with(&["b", "a"]);
++
++    assert!(
++        swapped.registered > 0,
++        "arguments in another order are another build"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    // And each order still finds the one that belongs to it.
++    assert_eq!(with(&["a", "b"]).registered, 0);
++    assert_eq!(with(&["b", "a"]).registered, 0);
++    assert_stats(&cache, 2, 2, 2);
++}
++
++#[test]
++fn a_module_reached_through_another_module_is_checked_too() {
++    let dir = Dir::new("nested");
++    let context = context();
++    let options = Options::default();
++
++    // main pulls in util, and util pulls in deep. Only the innermost one is
++    // touched later, so an entry which recorded what it was handed directly
++    // and stopped there would be served when it must not be.
++    let main = dir.write("main.rn", "mod util;\npub fn main() { util::go() }\n");
++    dir.write("util.rn", "mod deep;\npub fn go() { deep::value() }\n");
++    let deep = dir.join("util").join("deep.rn");
++    fs::create_dir_all(deep.parent().expect("no parent")).expect("Failed to create directory");
++    fs::write(&deep, "pub fn value() { 7 }\n").expect("Failed to write file");
++
++    let cache = open(dir.join("cache"));
++
++    let compiled = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(compiled.call(&context), 7);
++    assert_eq!(compiled.loads, 2, "both modules have to be loaded");
++
++    let served = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(served.registered, 0, "nothing moved, so nothing to compile");
++    assert_eq!(served.loads, 0, "a served build loads no modules");
++    assert_eq!(served.call(&context), 7);
++
++    // Only the innermost file changes.
++    fs::write(&deep, "pub fn value() { 9 }\n").expect("Failed to write file");
++
++    let again = build_at(&context, &options, Some(&cache), &[&main]);
++    assert!(again.registered > 0, "the nested module moved under it");
++    assert_eq!(again.call(&context), 9);
++    assert_eq!(again.loads, 2);
++    assert_eq!(entries(cache.root()).len(), 1);
++
++    // The replacement is the one that gets used from now on.
++    let after = build_at(&context, &options, Some(&cache), &[&main]);
++    assert_eq!(after.registered, 0);
++    assert_eq!(after.loads, 0);
++    assert_eq!(after.call(&context), 9);
++}
++
++#[test]
++fn the_order_statics_were_declared_in_is_part_of_the_fingerprint() {
++    let dir = Dir::new("static-order");
++    let context = context();
++
++    let mut options = Options::default();
++    options.script(true);
++
++    let main = dir.write(
++        "main.rn", "1
++",
++    );
++    let cache = open(dir.join("cache"));
++
++    let statics_of = |names: [&str; 2]| {
++        let mut statics = Statics::new();
++
++        for name in names {
++            statics.insert([name]).expect("Failed to declare static");
++        }
++
++        statics
++    };
++
++    let forwards = statics_of(["ALPHA", "BETA"]);
++    let backwards = statics_of(["BETA", "ALPHA"]);
++
++    let with = |statics: &Statics| {
++        build_full(
++            &context,
++            &options,
++            Some(&cache),
++            &[&main],
++            statics,
++            &[],
++            false,
++        )
++    };
++
++    let first = with(&forwards);
++    assert!(first.registered > 0, "the first build has to compile");
++
++    // Declaring the same two the other way round is not a presentation detail:
++    // a unit hands out a place to each static as it is declared, so the two do
++    // not mean the same thing by the same name.
++    let second = with(&backwards);
++
++    assert!(
++        second.registered > 0,
++        "statics in another order are another build"
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    // And each order still finds the one which belongs to it.
++    assert_eq!(with(&forwards).registered, 0);
++    assert_eq!(with(&backwards).registered, 0);
++    assert_stats(&cache, 2, 2, 2);
++}
++
++/// Build sources the caller put together itself, through a cache.
++fn build_made(context: &Context, options: &Options, cache: &Cache, made: Vec<Source>) -> Built {
++    let mut sources = Sources::new();
++
++    for source in made {
++        sources.insert(source).expect("Failed to insert source");
++    }
++
++    let mut registered = Registered::default();
++    let mut loads = Loads::default();
++    let mut diagnostics = Diagnostics::new();
++
++    let unit = rune::prepare(&mut sources)
++        .with_context(context)
++        .with_options(options)
++        .with_diagnostics(&mut diagnostics)
++        .with_visitor(&mut registered)
++        .expect("Failed to set visitor")
++        .with_source_loader(&mut loads)
++        .with_cache(cache)
++        .build()
++        .expect("Failed to build");
++
++    Built {
++        unit,
++        sources,
++        registered: registered.count,
++        loads: loads.count,
++        warnings: 0,
++        reported: String::new(),
++    }
++}
++
++#[test]
++fn the_same_root_in_two_places_does_not_share_an_entry() {
++    let dir = Dir::new("root-place");
++    let context = context();
++    let options = Options::default();
++
++    // Two directories, each holding a root of the same name with the same text
++    // in it. The name a source carries is not where it is: what `mod util;`
++    // reaches is worked out from the path, and that reaches a different file in
++    // each place, so a unit built in one would be the wrong unit in the other.
++    dir.write("here/main.rn", MAIN);
++    dir.write("here/util.rn", UTIL);
++    dir.write("there/main.rn", MAIN);
++    dir.write(
++        "there/util.rn",
++        "pub fn value() { 9 }
++",
++    );
++
++    let at = |where_: &str| {
++        Source::with_path("main.rn", MAIN, dir.join(where_).join("main.rn"))
++            .expect("Failed to build source")
++    };
++
++    let cache = open(dir.join("cache"));
++
++    let here = build_made(&context, &options, &cache, vec![at("here")]);
++    assert_eq!(here.call(&context), 7);
++
++    let there = build_made(&context, &options, &cache, vec![at("there")]);
++    assert!(
++        there.registered > 0,
++        "the same name and text somewhere else is another build"
++    );
++    assert_eq!(there.call(&context), 9);
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    // Both stay usable and stay apart.
++    assert_eq!(
++        build_made(&context, &options, &cache, vec![at("here")]).registered,
++        0
++    );
++    assert_eq!(
++        build_made(&context, &options, &cache, vec![at("there")]).registered,
++        0
++    );
++    assert_stats(&cache, 2, 2, 2);
++}
++
++#[test]
++fn a_cache_full_of_good_entries_is_left_as_it_is() {
++    let dir = Dir::new("many");
++    let context = context();
++    let options = Options::default();
++
++    let roots: Vec<PathBuf> = (1..=3)
++        .map(|n| {
++            dir.write(
++                &format!("main{n}.rn"),
++                &format!("pub fn main() {{ {n} }}\n"),
++            )
++        })
++        .collect();
++
++    let root = dir.join("cache");
++
++    {
++        let cache = open(&root);
++
++        for (n, path) in roots.iter().enumerate() {
++            let built = build_at(&context, &options, Some(&cache), &[path.as_path()]);
++            assert_eq!(built.call(&context), n as i64 + 1);
++        }
++
++        assert_eq!(entries(&root).len(), 3, "three builds, three entries");
++    }
++
++    let stored = entries(&root);
++
++    // Opening a directory which already holds entries is not a chance to tidy
++    // up after whoever filled it: nothing is served, nothing is written, and
++    // none of what is there is disturbed.
++    let cache = open(&root);
++    assert_eq!(entries(cache.root()), stored);
++    assert_stats(&cache, 0, 0, 0);
++
++    // Neither is pruning, when every entry in the directory is one it can read.
++    assert_eq!(prune(&cache), 0);
++    assert_eq!(entries(cache.root()), stored);
++
++    // And all three are still the entries they were, each for its own build.
++    for (n, path) in roots.iter().enumerate() {
++        let built = build_at(&context, &options, Some(&cache), &[path.as_path()]);
++        assert_eq!(built.registered, 0, "entry {n} was not served");
++        assert_eq!(built.call(&context), n as i64 + 1);
++    }
++
++    assert_stats(&cache, 3, 0, 0);
++}
++
++#[test]
++fn a_cache_which_is_full_drops_the_entry_used_longest_ago() {
++    let dir = Dir::new("capacity");
++    let context = context();
++    let options = Options::default();
++
++    let one = program(&dir, 1);
++    let two = program(&dir, 2);
++    let three = program(&dir, 3);
++
++    let cache = bounded(dir.join("cache"), 2);
++
++    build_at(&context, &options, Some(&cache), &[&one]);
++    build_at(&context, &options, Some(&cache), &[&two]);
++    assert_eq!(entries(cache.root()).len(), 2);
++    assert_eq!(cache.stats().evictions, 0, "nothing was over the top yet");
++
++    // A third will not fit beside the other two, so the one which has gone
++    // longest without being used goes.
++    build_at(&context, &options, Some(&cache), &[&three]);
++    assert_eq!(entries(cache.root()).len(), 2);
++    assert_eq!(cache.stats().evictions, 1);
++
++    assert_eq!(
++        build_at(&context, &options, Some(&cache), &[&two]).registered,
++        0,
++        "the second was used more recently than the first"
++    );
++    assert_eq!(
++        build_at(&context, &options, Some(&cache), &[&three]).registered,
++        0
++    );
++    assert!(
++        build_at(&context, &options, Some(&cache), &[&one]).registered > 0,
++        "the first should have been dropped"
++    );
++}
++
++#[test]
++fn being_served_saves_an_entry_from_being_dropped() {
++    let dir = Dir::new("capacity-touch");
++    let context = context();
++    let options = Options::default();
++
++    let one = program(&dir, 1);
++    let two = program(&dir, 2);
++    let three = program(&dir, 3);
++
++    let cache = bounded(dir.join("cache"), 2);
++
++    build_at(&context, &options, Some(&cache), &[&one]);
++    build_at(&context, &options, Some(&cache), &[&two]);
++
++    // Asking for the first one again puts it back at the front of the queue,
++    // which is the whole difference between least recently used and oldest.
++    assert_eq!(
++        build_at(&context, &options, Some(&cache), &[&one]).registered,
++        0
++    );
++
++    build_at(&context, &options, Some(&cache), &[&three]);
++    assert_eq!(entries(cache.root()).len(), 2);
++    assert_eq!(cache.stats().evictions, 1);
++
++    assert_eq!(
++        build_at(&context, &options, Some(&cache), &[&one]).registered,
++        0,
++        "the one which was served again should have stayed"
++    );
++    assert!(
++        build_at(&context, &options, Some(&cache), &[&two]).registered > 0,
++        "the one which was not asked for again should have gone"
++    );
++}
++
++#[test]
++fn a_capacity_of_zero_stores_nothing() {
++    let dir = Dir::new("capacity-zero");
++    let context = context();
++    let options = Options::default();
++
++    let one = program(&dir, 1);
++    let cache = bounded(dir.join("cache"), 0);
++
++    let first = build_at(&context, &options, Some(&cache), &[&one]);
++    assert_eq!(first.call(&context), 1, "the build itself still works");
++
++    let second = build_at(&context, &options, Some(&cache), &[&one]);
++    assert!(second.registered > 0, "there is nothing to be served from");
++
++    assert_eq!(entries(cache.root()), Vec::<String>::new());
++
++    let stats = cache.stats();
++    assert_eq!(
++        (stats.hits, stats.misses, stats.stores, stats.evictions),
++        (0, 2, 0, 0),
++        "nothing was stored, so nothing was dropped either"
++    );
++}
++
++#[test]
++fn how_recently_an_entry_was_used_outlives_the_handle_which_used_it() {
++    let dir = Dir::new("capacity-handles");
++    let context = context();
++    let options = Options::default();
++
++    let one = program(&dir, 1);
++    let two = program(&dir, 2);
++    let three = program(&dir, 3);
++    let root = dir.join("cache");
++
++    {
++        let cache = bounded(&root, 2);
++        build_at(&context, &options, Some(&cache), &[&one]);
++        build_at(&context, &options, Some(&cache), &[&two]);
++    }
++
++    // A handle which knows nothing of the two builds above asks for the first
++    // one. None of that is in memory to be remembered, so if it counts at all
++    // it counts because it was written down.
++    {
++        let cache = bounded(&root, 2);
++        assert_eq!(
++            build_at(&context, &options, Some(&cache), &[&one]).registered,
++            0
++        );
++    }
++
++    // A third handle now has to make room, and has to reach the same conclusion
++    // about which entry has gone longest unused as the two before it.
++    let cache = bounded(&root, 2);
++    build_at(&context, &options, Some(&cache), &[&three]);
++    assert_eq!(cache.stats().evictions, 1);
++
++    assert_eq!(
++        build_at(&context, &options, Some(&cache), &[&one]).registered,
++        0,
++        "the entry the middle handle asked for should have stayed"
++    );
++    assert!(
++        build_at(&context, &options, Some(&cache), &[&two]).registered > 0,
++        "the entry nobody asked for again should have gone"
++    );
++}
++
++#[test]
++fn writing_over_an_entry_which_is_already_there_makes_no_room() {
++    let dir = Dir::new("capacity-replace");
++    let context = context();
++    let options = Options::default();
++
++    let one = program(&dir, 1);
++    let module = dir.write("shared.rn", "pub fn value() { 1 }\n");
++    let uses = dir.write(
++        "uses.rn",
++        "mod shared;\npub fn main() { shared::value() }\n",
++    );
++
++    let cache = bounded(dir.join("cache"), 2);
++
++    build_at(&context, &options, Some(&cache), &[&one]);
++    build_at(&context, &options, Some(&cache), &[&uses]);
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    // Changing the module makes the stored entry stale without changing the
++    // roots, so what is stored next goes over the top of it. That is not one
++    // more entry, so nothing has to be dropped to fit it.
++    fs::write(&module, "pub fn value() { 9 }\n").expect("Failed to write file");
++
++    let rebuilt = build_at(&context, &options, Some(&cache), &[&uses]);
++    assert!(rebuilt.registered > 0);
++    assert_eq!(rebuilt.call(&context), 9);
++
++    assert_eq!(entries(cache.root()).len(), 2);
++    assert_eq!(
++        cache.stats().evictions,
++        0,
++        "replacing an entry is not making room for a new one"
++    );
++
++    assert_eq!(
++        build_at(&context, &options, Some(&cache), &[&one]).registered,
++        0,
++        "the other entry was never in danger"
++    );
++}
++
++/// Build one root through a cache, reporting into diagnostics the caller
++/// already has, and give back what compilation registered along with the
++/// sources the build ended up with.
++fn build_into(
++    context: &Context,
++    options: &Options,
++    cache: Option<&Cache>,
++    root: &Path,
++    diagnostics: &mut Diagnostics,
++) -> (usize, Sources) {
++    let mut sources = Sources::new();
++
++    sources
++        .insert(Source::from_path(root).expect("Failed to read root"))
++        .expect("Failed to insert root");
++
++    let mut registered = Registered::default();
++
++    {
++        let mut build = rune::prepare(&mut sources)
++            .with_context(context)
++            .with_options(options)
++            .with_diagnostics(diagnostics)
++            .with_visitor(&mut registered)
++            .expect("Failed to set visitor");
++
++        if let Some(cache) = cache {
++            build = build.with_cache(cache);
++        }
++
++        build.build().expect("Failed to build");
++    }
++
++    (registered.count, sources)
++}
++
++/// How many warnings are sitting in a diagnostics.
++fn warning_count(diagnostics: &Diagnostics) -> usize {
++    diagnostics
++        .diagnostics()
++        .iter()
++        .filter(|d| matches!(d, Diagnostic::Warning(..)))
++        .count()
++}
++
++/// What a diagnostics reads as against the sources it belongs to.
++fn rendered(diagnostics: &Diagnostics, sources: &Sources) -> String {
++    let mut buffer = termcolor::Buffer::no_color();
++    diagnostics
++        .emit(&mut buffer, sources)
++        .expect("Failed to emit diagnostics");
++    String::from_utf8(buffer.into_inner()).expect("Non utf-8 diagnostics")
++}
++
++#[test]
++fn what_a_definition_is_documented_as_is_not_part_of_the_build() {
++    let dir = Dir::new("context-docs");
++    let options = Options::default();
++    let main = dir.write("main.rn", "pub fn main() { alpha::one() }\n");
++
++    // The same function, reachable the same way, saying the same thing when it
++    // is called, and compiling to the same warnings. One of the two carries
++    // documentation, which is something a reader of the host is told and a
++    // compiled unit never is.
++    let plain = {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.function("one", || 1i64).build().expect("Failed to add");
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let documented = {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.function("one", || 1i64)
++            .build()
++            .expect("Failed to add")
++            .docs(["Gives back one.", "Which is all it does."])
++            .expect("Failed to document");
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&plain, &options, Some(&cache), &[&main]);
++    assert_eq!(first.call(&plain), 1);
++    assert_eq!(first.warnings, 0, "nothing here should warn");
++
++    let second = build_at(&documented, &options, Some(&cache), &[&main]);
++    assert_eq!(
++        second.registered, 0,
++        "what a definition is documented as cannot make it a different build"
++    );
++    assert_eq!(second.call(&documented), 1);
++    assert_eq!(entries(cache.root()).len(), 1);
++    assert_stats(&cache, 1, 1, 1);
++}
++
++// Marking something deprecated only records anything when rune is built with
++// `doc`; without it the notice is dropped on the floor, nothing warns, and the
++// two contexts below really are the same context.
++#[test]
++#[cfg(feature = "doc")]
++fn a_deprecation_notice_is_not_documentation() {
++    let dir = Dir::new("context-deprecated");
++    let options = Options::default();
++    let main = dir.write("main.rn", "pub fn main() { alpha::one() }\n");
++
++    // Unlike documentation, a deprecation notice reaches the compiler: calling
++    // something which carries one warns about it. Two contexts which differ
++    // only there do not report the same thing, so neither build can be handed
++    // the other's entry without the warning going missing.
++    let plain = {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.function("one", || 1i64).build().expect("Failed to add");
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let deprecated = {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.function("one", || 1i64)
++            .build()
++            .expect("Failed to add")
++            .deprecated("Ask for two instead.")
++            .expect("Failed to deprecate");
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&plain, &options, Some(&cache), &[&main]);
++    assert_eq!(first.warnings, 0, "nothing is deprecated in this one");
++
++    let second = build_at(&deprecated, &options, Some(&cache), &[&main]);
++    assert!(
++        second.registered > 0,
++        "a context which deprecates something is a different context"
++    );
++    assert_eq!(second.warnings, 1, "the deprecation went unreported");
++    assert!(
++        second.reported.contains("Ask for two instead."),
++        "the notice itself went missing: {}",
++        second.reported
++    );
++    assert_eq!(entries(cache.root()).len(), 2);
++
++    // And each context keeps finding its own entry, warning and all.
++    let again = build_at(&deprecated, &options, Some(&cache), &[&main]);
++    assert_eq!(again.registered, 0);
++    assert_eq!(again.warnings, 1, "a served build still reports it");
++    assert_eq!(
++        build_at(&plain, &options, Some(&cache), &[&main]).warnings,
++        0
++    );
++}
++#[test]
++fn only_this_builds_warnings_are_kept_beside_the_unit() {
++    let dir = Dir::new("shared-diagnostics");
++    let context = context();
++    let options = Options::default();
++
++    let earlier = dir.write("earlier.rn", "pub fn main() { let _ = `earlier one`; 1 }\n");
++    let ours = dir.write("ours.rn", "pub fn main() { let _ = `ours alone`; 2 }\n");
++
++    let cache = open(dir.join("cache"));
++
++    // One diagnostics handed to both builds, which nothing forbids. By the time
++    // the second is stored the first one's warning is already sitting in there,
++    // and it was never this build's to carry.
++    let mut shared = Diagnostics::new();
++    build_into(&context, &options, Some(&cache), &earlier, &mut shared);
++    build_into(&context, &options, Some(&cache), &ours, &mut shared);
++
++    assert_eq!(
++        warning_count(&shared),
++        2,
++        "both builds should have warned into the same place"
++    );
++
++    // Served now into a diagnostics of its own, so what turns up in it is
++    // exactly what the entry was carrying.
++    let mut fresh = Diagnostics::new();
++    let (registered, sources) = build_into(&context, &options, Some(&cache), &ours, &mut fresh);
++    assert_eq!(registered, 0, "the second build has to be served");
++
++    let reported = rendered(&fresh, &sources);
++    assert_eq!(
++        warning_count(&fresh),
++        1,
++        "a warning from another build was replayed: {reported}"
++    );
++    assert!(
++        reported.contains("ours alone"),
++        "the build's own warning went missing: {reported}"
++    );
++    assert!(
++        !reported.contains("earlier one"),
++        "another build's warning came back: {reported}"
++    );
++}
++
++#[test]
++fn a_bounded_cache_is_opened_the_same_way_as_any_other() {
++    let dir = Dir::new("capacity-open");
++
++    // Whatever a capacity does later, getting there is the same: a directory
++    // which is not there yet is made, and a path with something else on it is
++    // turned down the same way.
++    let root = dir.join("made/up/bounded");
++    assert!(!root.exists());
++
++    let cache = bounded(&root, 2);
++    assert!(root.is_dir());
++    assert_eq!(cache.root(), root);
++    assert_eq!(entries(&root), Vec::<String>::new());
++    assert_stats(&cache, 0, 0, 0);
++
++    let taken = dir.write("taken", "occupied");
++    let error = match Cache::with_capacity(&taken, 2) {
++        Ok(..) => panic!("Opening a file must fail"),
++        Err(error) => error,
++    };
++
++    assert!(
++        error.to_string().to_lowercase().contains("not a directory"),
++        "the error does not say what is wrong: {error}"
++    );
++}
++
++#[test]
++fn builds_racing_on_a_bounded_cache_never_leave_more_than_it_holds() {
++    const N: i64 = 6;
++    const CAPACITY: usize = 3;
++
++    let dir = Dir::new("capacity-race");
++    let root = StdArc::new(dir.join("cache"));
++
++    let roots: Vec<PathBuf> = (1..=N).map(|n| program(&dir, n)).collect();
++
++    // Six different builds against a cache which holds three, each through a
++    // handle of its own, all inside the same window. Which three survive is
++    // whatever the scheduling makes of it; that the directory is left holding
++    // three readable entries is not.
++    let barrier = StdArc::new(Barrier::new(roots.len()));
++    let mut handles = Vec::new();
++
++    for (n, path) in roots.iter().enumerate() {
++        let root = root.clone();
++        let barrier = barrier.clone();
++        let path = path.clone();
++
++        handles.push(thread::spawn(move || {
++            let context = Context::with_default_modules().expect("Failed to build context");
++            let options = Options::default();
++            let cache = bounded(&*root, CAPACITY);
++            barrier.wait();
++            let built = build_at(&context, &options, Some(&cache), &[path.as_path()]);
++            assert_eq!(
++                built.call(&context),
++                n as i64 + 1,
++                "a racing build went wrong"
++            );
++        }));
++    }
++
++    for handle in handles {
++        handle.join().expect("A build panicked");
++    }
++
++    let left = entries(&root);
++    assert!(
++        left.len() <= CAPACITY,
++        "the cache was left holding {} of {CAPACITY}: {left:?}",
++        left.len()
++    );
++
++    for name in &left {
++        assert!(is_entry_name(name), "unexpected name: {name}");
++    }
++
++    // Nothing half written or unreadable was left among them.
++    let cache = bounded(&*root, CAPACITY);
++    assert_eq!(prune(&cache), 0, "the race left something unreadable");
++    assert_eq!(entries(&root), left, "pruning changed what survived");
++
++    // And every one of the six still builds, whether it kept its entry or not.
++    let context = context();
++    let options = Options::default();
++
++    for (n, path) in roots.iter().enumerate() {
++        let built = build_at(&context, &options, Some(&cache), &[path.as_path()]);
++        assert_eq!(built.call(&context), n as i64 + 1);
++    }
++
++    let after = entries(&root);
++    assert!(
++        after.len() <= CAPACITY,
++        "the cache grew past what it holds: {after:?}"
++    );
++}
++
++#[test]
++fn what_a_handle_has_done_is_its_own() {
++    let dir = Dir::new("stats-apart");
++    let context = context();
++    let options = Options::default();
++
++    let one = program(&dir, 1);
++    let root = dir.join("cache");
++
++    // Two handles over one directory. They share the entries; what they have
++    // each been asked to do is not shared, because the counts are since each of
++    // them was opened.
++    let mine = open(&root);
++    let theirs = open(&root);
++
++    assert_stats(&mine, 0, 0, 0);
++    assert_stats(&theirs, 0, 0, 0);
++
++    build_at(&context, &options, Some(&mine), &[&one]);
++    assert_stats(&mine, 0, 1, 1);
++    assert_stats(&theirs, 0, 0, 0);
++
++    // The entry the first one wrote serves the second one, and only the second
++    // one has been served.
++    let served = build_at(&context, &options, Some(&theirs), &[&one]);
++    assert_eq!(served.registered, 0);
++    assert_stats(&theirs, 1, 0, 0);
++    assert_stats(&mine, 0, 1, 1);
++
++    build_at(&context, &options, Some(&mine), &[&one]);
++    assert_stats(&mine, 1, 1, 1);
++    assert_stats(&theirs, 1, 0, 0);
++
++    drop(mine);
++    drop(theirs);
++
++    // The same again with the two of them running at once. Which of them ends
++    // up compiling and which is served is the scheduling's business, but each
++    // was asked for the same four builds and neither can have been credited
++    // with the other's.
++    let programs: Vec<PathBuf> = (2..=5).map(|n| program(&dir, n)).collect();
++    let barrier = StdArc::new(Barrier::new(2));
++    let mut handles = Vec::new();
++
++    for _ in 0..2 {
++        let root = root.clone();
++        let barrier = barrier.clone();
++        let programs = programs.clone();
++
++        handles.push(thread::spawn(move || {
++            let context = Context::with_default_modules().expect("Failed to build context");
++            let options = Options::default();
++            let cache = open(&root);
++            barrier.wait();
++
++            for (n, path) in programs.iter().enumerate() {
++                let built = build_at(&context, &options, Some(&cache), &[path.as_path()]);
++                assert_eq!(built.call(&context), n as i64 + 2);
++            }
++
++            cache.stats()
++        }));
++    }
++
++    for handle in handles {
++        let stats = handle.join().expect("A build panicked");
++
++        assert_eq!(
++            stats.hits + stats.misses,
++            programs.len() as u64,
++            "a handle counted builds which were not its own"
++        );
++        assert!(stats.stores <= stats.misses, "stored without missing");
++        assert_eq!(stats.evictions, 0);
++    }
++}
++
++#[test]
++fn a_constant_which_changed_its_value_is_a_different_context() {
++    let dir = Dir::new("context-const");
++    let options = Options::default();
++    let main = dir.write("main.rn", "pub fn main() { alpha::LIMIT }\n");
++
++    let holding = |value: i64| {
++        let mut m = Module::with_crate("alpha").expect("Failed to build module");
++        m.constant("LIMIT", value)
++            .build()
++            .expect("Failed to add constant");
++        let mut cx = Context::with_default_modules().expect("Failed to build context");
++        cx.install(m).expect("Failed to install");
++        cx
++    };
++
++    let one = holding(1);
++    let two = holding(2);
++
++    let cache = open(dir.join("cache"));
++
++    let first = build_at(&one, &options, Some(&cache), &[&main]);
++    assert_eq!(first.call(&one), 1);
++
++    // The name is the same and so is the kind of thing it names. What moved is
++    // what it stands for, which is worked into the unit rather than looked up
++    // when it runs.
++    let second = build_at(&two, &options, Some(&cache), &[&main]);
++    assert!(
++        second.registered > 0,
++        "a constant worth something else is another context"
++    );
++    assert_eq!(second.call(&two), 2, "the wrong constant was compiled in");
++    assert_eq!(entries(cache.root()).len(), 2);
++}
++
++#[test]
++fn a_root_which_cannot_be_made_is_an_error_either_way() {
++    let dir = Dir::new("open-blocked");
++
++    // A file sitting where a directory would have to go for the root to be
++    // made at all. Nothing can be created underneath it, so opening has
++    // nowhere to put the cache and says so instead of carrying on.
++    let blocker = dir.write("blocked", "in the way");
++    let root = blocker.join("under").join("here");
++
++    assert!(Cache::open(&root).is_err(), "opening had nowhere to go");
++    assert!(
++        Cache::with_capacity(&root, 2).is_err(),
++        "a capacity does not make room where there is none"
++    );
++
++    // What was in the way is still what it was, and nothing was made below it.
++    assert!(blocker.is_file());
++    assert_eq!(
++        fs::read_to_string(&blocker).expect("Failed to read file"),
++        "in the way"
++    );
++    assert!(!root.exists());
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,296 @@
++#!/usr/bin/env bash
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="$2"; shift 2;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++    base|new) MODE="$1"; shift;;
++    *) echo "unknown arg: $1" >&2; exit 2;;
++  esac
++done
++
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <p>] base|new" >&2; exit 2; }
++
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++ROOT="$(pwd)"
++
++PACKAGE="rune"
++NEW_TARGET="cache_zr4mfx9"
++NEW_SOURCE="crates/rune/tests/${NEW_TARGET}.rs"
++FEATURES="--all-features"
++
++# The pre-existing targets of the package the solution patch changes. `rune`
++# splits its tests into the library's own inline tests and separate integration
++# targets, and a package-level selection would pick up only some of them, so
++# each kind is named. The `ui` target is left out on purpose: it is a trybuild
++# compile-fail harness which starts a nested cargo build of its own, which has
++# no cache warmed for it and no network to fetch one.
++BASE_SELECT=(--lib --test derive_from_value)
++NEW_SELECT=(--test "$NEW_TARGET")
++
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="$ROOT/report.xml"
++case "$OUTPUT_PATH" in
++  /*) ;;
++  *) OUTPUT_PATH="$ROOT/$OUTPUT_PATH";;
++esac
++
++log() { echo "[test.sh] $*" >&2; }
++
++xml_escape() {
++  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++# ---------------------------------------------------------------- toolchain --
++CARGO=""
++for candidate in \
++  "${CARGO_HOME:-}/bin/cargo" \
++  /usr/local/cargo-runtime/bin/cargo \
++  /usr/local/cargo/bin/cargo \
++  /usr/local/bin/cargo \
++  "$HOME/.cargo/bin/cargo" \
++  "$(command -v cargo 2>/dev/null || true)"
++do
++  [ -n "$candidate" ] && [ -x "$candidate" ] && { CARGO="$candidate"; break; }
++done
++
++if [ -z "$CARGO" ]; then
++  log "no cargo found"
++  mkdir -p "$(dirname "$OUTPUT_PATH")"
++  cat > "$OUTPUT_PATH" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites><testsuite name="$MODE" tests="1" failures="0" errors="1">
++<testcase name="toolchain" classname="test.sh"><error message="cargo not found">Probed CARGO_HOME, /usr/local/cargo-runtime/bin, /usr/local/cargo/bin, /usr/local/bin, ~/.cargo/bin and PATH.</error></testcase>
++</testsuite></testsuites>
++EOF
++  exit 127
++fi
++
++export PATH="$(dirname "$CARGO"):$PATH"
++
++# ---------------------------------------------------------- writable output --
++# The checkout may be read only to the user running this, in which case the
++# build directory has to move somewhere writable.
++if [ -n "${CARGO_TARGET_DIR:-}" ]; then
++  :
++elif mkdir -p "$ROOT/target" 2>/dev/null && [ -w "$ROOT/target" ]; then
++  export CARGO_TARGET_DIR="$ROOT/target"
++else
++  export CARGO_TARGET_DIR="${TMPDIR:-/tmp}/rune-target-$$"
++  mkdir -p "$CARGO_TARGET_DIR" || exit 2
++  log "checkout is not writable, building in $CARGO_TARGET_DIR"
++fi
++
++WORKSPACE_WRITABLE=1
++if ! ( : > "$ROOT/.write-probe" ) 2>/dev/null; then
++  WORKSPACE_WRITABLE=0
++else
++  rm -f "$ROOT/.write-probe"
++fi
++
++if [ -z "${CARGO_HOME:-}" ] || [ ! -w "${CARGO_HOME:-/nonexistent}" ]; then
++  export CARGO_HOME="${TMPDIR:-/tmp}/rune-cargo-home-$$"
++  mkdir -p "$CARGO_HOME"
++fi
++
++export CARGO_NET_OFFLINE=true
++export CARGO_INCREMENTAL=0
++export CARGO_TERM_COLOR=never
++export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
++export RUST_MIN_STACK="${RUST_MIN_STACK:-33554432}"
++
++# -------------------------------------------------------------- provenance --
++log "mode=$MODE output=$OUTPUT_PATH cargo=$CARGO target=$CARGO_TARGET_DIR"
++PROVENANCE="$(
++  {
++    echo "tree fingerprint:"
++    # The cache may be laid out as a directory or as a single file; either is
++    # the same feature, so both are looked for and neither is required.
++    for f in crates/rune/src/build.rs crates/rune/src/cache/mod.rs crates/rune/src/cache.rs "$NEW_SOURCE"; do
++      if [ -f "$f" ]; then
++        echo "  $(cksum < "$f" 2>/dev/null | awk '{print $1, $2}') $f"
++      fi
++    done
++    echo "working tree changes:"
++    git -C "$ROOT" status --porcelain 2>/dev/null | head -40 || echo "  (not a git checkout)"
++    echo "wiring probe:"
++    if grep -q "with_cache" crates/rune/src/build.rs 2>/dev/null; then
++      echo "  build.rs mentions with_cache"
++    else
++      echo "  build.rs does NOT mention with_cache"
++    fi
++  } 2>&1
++)"
++echo "$PROVENANCE" >&2
++
++# ------------------------------------------------------------ scrub reports --
++rm -f "$OUTPUT_PATH" "$ROOT/report.xml" 2>/dev/null
++rm -f "$CARGO_TARGET_DIR/nextest/default/junit.xml" 2>/dev/null
++rm -f "$CARGO_TARGET_DIR/nextest/rune-ci/junit.xml" 2>/dev/null
++mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++
++# The expected case list is generated from the test sources every run, so it
++# cannot drift away from what the binary would report.
++expected_cases() {
++  if [ "$MODE" = "new" ] && [ -f "$NEW_SOURCE" ]; then
++    awk '/^#\[test\]/ { want = 1; next }
++         want && /^fn / { sub(/^fn /, ""); sub(/\(.*$/, ""); print; want = 0 }' "$NEW_SOURCE"
++  fi
++}
++
++CLASSNAME="rune::$NEW_TARGET"
++
++# Write a report whose cases carry the ids a real run would emit, with the
++# captured build or run output as the body, named for what actually happened.
++synthesize_failure() {
++  local reason="$1" body_file="$2" out="$3"
++  local body
++  body="$( { echo "$PROVENANCE"; echo; cat "$body_file" 2>/dev/null; } | tail -c 60000 | xml_escape )"
++
++  local cases="" n=0
++  while IFS= read -r case_name; do
++    [ -z "$case_name" ] && continue
++    n=$((n + 1))
++    cases="$cases
++<testcase name=\"$case_name\" classname=\"$CLASSNAME\"><error message=\"$reason\">$body</error></testcase>"
++  done <<< "$(expected_cases)"
++
++  if [ "$n" -eq 0 ]; then
++    n=1
++    cases="
++<testcase name=\"$MODE\" classname=\"test.sh\"><error message=\"$reason\">$body</error></testcase>"
++  fi
++
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites><testsuite name=\"$MODE\" tests=\"$n\" failures=\"0\" errors=\"$n\">"
++    echo "$cases"
++    echo '</testsuite></testsuites>'
++  } > "$out"
++}
++
++# A crash before anything reports must still leave parseable failing xml.
++: > "$CARGO_TARGET_DIR/pre-seed.log"
++echo "the runner did not report; nothing was captured before it stopped" > "$CARGO_TARGET_DIR/pre-seed.log"
++synthesize_failure "runner produced no report" "$CARGO_TARGET_DIR/pre-seed.log" "$OUTPUT_PATH"
++
++# ---------------------------------------------------------------- selection --
++if [ "$MODE" = "base" ]; then
++  SELECT=("${BASE_SELECT[@]}")
++else
++  SELECT=("${NEW_SELECT[@]}")
++fi
++
++RUN_LOG="$CARGO_TARGET_DIR/run-$MODE.log"
++
++# nextest writes JUnit itself, which keeps each case's real failure text. Its
++# report store is resolved against the workspace, so when the workspace is not
++# writable the plain runner path is taken instead.
++USE_NEXTEST=0
++if [ "$WORKSPACE_WRITABLE" -eq 1 ] && "$CARGO" nextest --version >/dev/null 2>&1; then
++  USE_NEXTEST=1
++fi
++
++STATUS=0
++
++if [ "$USE_NEXTEST" -eq 1 ]; then
++  NEXTEST_CONFIG="$CARGO_TARGET_DIR/nextest.toml"
++  cat > "$NEXTEST_CONFIG" <<'EOF'
++[profile.rune-ci]
++fail-fast = false
++
++[profile.rune-ci.junit]
++path = "junit.xml"
++EOF
++
++  log "running: cargo nextest run -p $PACKAGE ${SELECT[*]} $FEATURES"
++  "$CARGO" nextest run \
++    --config-file "$NEXTEST_CONFIG" \
++    --profile rune-ci \
++    --offline \
++    -p "$PACKAGE" \
++    "${SELECT[@]}" \
++    $FEATURES \
++    --no-fail-fast > "$RUN_LOG" 2>&1
++  STATUS=$?
++  cat "$RUN_LOG" >&2
++
++  JUNIT="$CARGO_TARGET_DIR/nextest/rune-ci/junit.xml"
++
++  if [ -s "$JUNIT" ] && grep -q "<testcase" "$JUNIT"; then
++    cp "$JUNIT" "$OUTPUT_PATH"
++  else
++    log "nextest produced no usable report"
++    synthesize_failure "build or collection failure: no test ran" "$RUN_LOG" "$OUTPUT_PATH"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  fi
++else
++  log "running: cargo test -p $PACKAGE ${SELECT[*]} $FEATURES"
++  "$CARGO" test \
++    --offline \
++    -p "$PACKAGE" \
++    "${SELECT[@]}" \
++    $FEATURES \
++    --no-fail-fast > "$RUN_LOG" 2>&1
++  STATUS=$?
++  cat "$RUN_LOG" >&2
++
++  if grep -q "^test result: " "$RUN_LOG"; then
++    # Build one case per test, carrying the runner's own failure block.
++    python3 - "$RUN_LOG" "$OUTPUT_PATH" "$CLASSNAME" <<'PY'
++import re, sys, html
++
++log_path, out_path, classname = sys.argv[1], sys.argv[2], sys.argv[3]
++text = open(log_path, encoding="utf-8", errors="replace").read()
++
++results = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", text, re.M)
++
++blocks = {}
++for m in re.finditer(r"^---- (\S+) stdout ----\n(.*?)(?=\n----|\nfailures:|\Z)", text, re.M | re.S):
++    blocks[m.group(1)] = m.group(2)
++
++cases = []
++failures = 0
++for name, status in results:
++    body = html.escape(blocks.get(name, ""))
++    if status == "FAILED":
++        failures += 1
++        cases.append(
++            f'<testcase name="{html.escape(name)}" classname="{html.escape(classname)}">'
++            f'<failure message="test failure">{body}</failure>'
++            f'<system-out>{body}</system-out></testcase>'
++        )
++    elif status == "ignored":
++        cases.append(
++            f'<testcase name="{html.escape(name)}" classname="{html.escape(classname)}"><skipped/></testcase>'
++        )
++    else:
++        cases.append(
++            f'<testcase name="{html.escape(name)}" classname="{html.escape(classname)}"/>'
++        )
++
++with open(out_path, "w", encoding="utf-8") as f:
++    f.write('<?xml version="1.0" encoding="UTF-8"?>\n')
++    f.write(f'<testsuites><testsuite name="{html.escape(classname)}" '
++            f'tests="{len(cases)}" failures="{failures}" errors="0">\n')
++    f.write("\n".join(cases))
++    f.write('\n</testsuite></testsuites>\n')
++PY
++    [ $? -ne 0 ] && synthesize_failure "could not build a report from the runner output" "$RUN_LOG" "$OUTPUT_PATH"
++  else
++    log "the runner reported no results"
++    synthesize_failure "build or collection failure: no test ran" "$RUN_LOG" "$OUTPUT_PATH"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  fi
++fi
++
++if ! grep -q "<testcase" "$OUTPUT_PATH" 2>/dev/null; then
++  synthesize_failure "report held no test case" "$RUN_LOG" "$OUTPUT_PATH"
++  [ "$STATUS" -eq 0 ] && STATUS=1
++fi
++
++log "exit=$STATUS"
++exit "$STATUS"

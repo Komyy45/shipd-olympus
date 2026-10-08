@@ -1,0 +1,1587 @@
+diff --git a/crates/rust-analyzer/Cargo.toml b/crates/rust-analyzer/Cargo.toml
+index 5ec0a89663..b8f78cd63a 100644
+--- a/crates/rust-analyzer/Cargo.toml
++++ b/crates/rust-analyzer/Cargo.toml
+@@ -97,6 +97,8 @@ syntax-bridge.workspace = true
+ intern = { path = "../intern", features = ["prevent-gc"] }
+ 
+ [features]
++# Compiles the test module the SCIP relationship work added; see the gate in cli/scip.rs.
++relations_k7v2qm = []
+ jemalloc = ["jemallocator", "profile/jemalloc"]
+ force-always-assert = ["stdx/force-always-assert"]
+ in-rust-tree = [
+diff --git a/crates/rust-analyzer/src/cli.rs b/crates/rust-analyzer/src/cli.rs
+index 0355ade41b..e6e50f0165 100644
+--- a/crates/rust-analyzer/src/cli.rs
++++ b/crates/rust-analyzer/src/cli.rs
+@@ -9,6 +9,8 @@ mod highlight;
+ mod lsif;
+ mod parse;
+ mod prime_caches;
++#[cfg(all(test, feature = "relations_k7v2qm"))]
++mod relations_k7v2qm;
+ mod run_tests;
+ mod rustc_tests;
+ mod scip;
+diff --git a/crates/rust-analyzer/src/cli/relations_k7v2qm.rs b/crates/rust-analyzer/src/cli/relations_k7v2qm.rs
+new file mode 100644
+index 0000000000..29ce7f783c
+--- /dev/null
++++ b/crates/rust-analyzer/src/cli/relations_k7v2qm.rs
+@@ -0,0 +1,1288 @@
++//! The tests for the SCIP relationship and occurrence-role work. A sibling of the exporter
++//! rather than inline in it, so that applying these tests never has to touch a line an
++//! implementation would edit.
++
++use ide::{AnalysisHost, StaticIndex, VendoredLibrariesConfig};
++use ide_db::base_db::{SourceDatabase, VfsPath};
++use scip::types::{self as scip_types, SymbolInformation};
++use test_fixture::ChangeFixture;
++
++    const WORKSPACE: &str = "/workspace";
++    const MAIN: &str = "lib.rs";
++
++    fn scip_index(ra_fixture: &str) -> scip_types::Index {
++        scip_index_with(ra_fixture, true)
++    }
++
++    fn scip_index_with(ra_fixture: &str, include_vendored: bool) -> scip_types::Index {
++        let mut host = AnalysisHost::default();
++        let change_fixture = ChangeFixture::parse(ra_fixture);
++        host.raw_database_mut().apply_change(change_fixture.change);
++        let analysis = host.analysis();
++        let db = host.raw_database();
++        let workspace_root = VfsPath::new_virtual_path(WORKSPACE.to_owned());
++        let vendored = if include_vendored {
++            VendoredLibrariesConfig::Included { workspace_root: &workspace_root }
++        } else {
++            VendoredLibrariesConfig::Excluded
++        };
++        let si = StaticIndex::compute(&analysis, vendored);
++        let metadata = scip_types::Metadata {
++            project_root: format!("file://{WORKSPACE}"),
++            ..Default::default()
++        };
++        super::scip::build_index(db, si, metadata, &|file_id| relative_path(db, file_id))
++    }
++
++    /// As above, but the mapping has no path for any file whose name is `omit`.
++    fn scip_index_omitting(ra_fixture: &str, omit: &str) -> scip_types::Index {
++        let mut host = AnalysisHost::default();
++        let change_fixture = ChangeFixture::parse(ra_fixture);
++        host.raw_database_mut().apply_change(change_fixture.change);
++        let analysis = host.analysis();
++        let db = host.raw_database();
++        let workspace_root = VfsPath::new_virtual_path(WORKSPACE.to_owned());
++        let si = StaticIndex::compute(
++            &analysis,
++            VendoredLibrariesConfig::Included { workspace_root: &workspace_root },
++        );
++        let metadata =
++            scip_types::Metadata { project_root: format!("file://{WORKSPACE}"), ..Default::default() };
++        // Stored as the trait object first, so the entry point provably takes `&dyn Fn` rather
++        // than happening to accept a closure through a generic parameter.
++        let mapping: &dyn Fn(vfs::FileId) -> Option<String> =
++            &|file_id| relative_path(db, file_id).filter(|it| it != omit);
++        super::scip::build_index(db, si, metadata, mapping)
++    }
++
++    /// What the real exporter hands `build_index`: the file's path relative to the project root,
++    /// and nothing for a file that lies outside it.
++    fn relative_path(db: &ide::RootDatabase, file_id: vfs::FileId) -> Option<String> {
++        let source_root = db.file_source_root(file_id).source_root_id(db);
++        let source_root = db.source_root(source_root).source_root(db);
++        let path = source_root.path_for_file(&file_id)?.to_string();
++        Some(path.strip_prefix(&format!("{WORKSPACE}/"))?.to_owned())
++    }
++
++    /// Every symbol the index describes, wherever it chose to describe it.
++    fn described(index: &scip_types::Index) -> impl Iterator<Item = &SymbolInformation> {
++        index.documents.iter().flat_map(|it| it.symbols.iter()).chain(index.external_symbols.iter())
++    }
++
++    /// Every symbol the index describes is described once. Locals are excluded: their names are
++    /// only meaningful within a document, so the same one may appear in several.
++    #[track_caller]
++    fn each_symbol_is_described_once(index: &scip_types::Index) {
++        let mut seen = std::collections::BTreeMap::new();
++        for symbol_info in described(index) {
++            if symbol_info.symbol.starts_with("local ") {
++                continue;
++            }
++            *seen.entry(symbol_info.symbol.as_str()).or_insert(0usize) += 1;
++        }
++        let twice: Vec<_> = seen.iter().filter(|(_, n)| **n > 1).collect();
++        assert!(twice.is_empty(), "described in more than one place: {twice:?}");
++    }
++
++    /// Where the index chose to describe a symbol: the path of the document it is filed under, or
++    /// `"external"`. Panics unless it is described exactly once.
++    fn described_in(index: &scip_types::Index, symbol_name: &str) -> String {
++        let mut found: Vec<String> = index
++            .documents
++            .iter()
++            .filter(|doc| doc.symbols.iter().any(|it| it.symbol == symbol_name))
++            .map(|doc| doc.relative_path.clone())
++            .collect();
++        if index.external_symbols.iter().any(|it| it.symbol == symbol_name) {
++            found.push("external".to_owned());
++        }
++        assert_eq!(found.len(), 1, "{symbol_name} is described in {found:?}, expected one place");
++        found.pop().unwrap()
++    }
++
++    #[track_caller]
++    fn symbol<'a>(index: &'a scip_types::Index, symbol: &str) -> &'a SymbolInformation {
++        let mut found = described(index).filter(|it| it.symbol == symbol);
++        let first = found.next().unwrap_or_else(|| {
++            panic!(
++                "no symbol {symbol:?}; the index describes {:#?}",
++                described(index).map(|it| &it.symbol).collect::<Vec<_>>()
++            )
++        });
++        assert!(found.next().is_none(), "symbol {symbol:?} is described more than once");
++        first
++    }
++
++    /// The relationships of `symbol`, rendered as `<target> <flags>` in the order the index emits them.
++    #[track_caller]
++    fn relations(index: &scip_types::Index, symbol_name: &str) -> Vec<String> {
++        symbol(index, symbol_name)
++            .relationships
++            .iter()
++            .map(|it| {
++                let mut flags = Vec::new();
++                if it.is_implementation {
++                    flags.push("implementation");
++                }
++                if it.is_definition {
++                    flags.push("definition");
++                }
++                if it.is_reference {
++                    flags.push("reference");
++                }
++                if it.is_type_definition {
++                    flags.push("type");
++                }
++                format!("{} {}", it.symbol, flags.join("+"))
++            })
++            .collect()
++    }
++
++
++
++
++    // A trait in a second crate, so that relationships have to cross a crate boundary to be right.
++    const SPEAK_DEP: &str = r#"
++    //- /workspace/vendor/lib.rs new_source_root:library crate:dep@0.1.0,https://a.b/dep.git library
++    pub trait Speak {
++        fn talk(&self);
++    }
++    "#;
++
++    #[test]
++    fn impl_item_implements_the_trait_item_it_fills_in() {
++        let index = scip_index(&format!(
++            r#"
++    //- /workspace/lib.rs crate:main deps:dep
++    use dep::Speak;
++    struct Dog;
++    impl Speak for Dog {{
++        fn talk(&self) {{}}
++    }}
++    {SPEAK_DEP}"#
++        ));
++
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[Dog][Speak]talk()."),
++            [
++                "rust-analyzer cargo dep 0.1.0 Speak#talk(). implementation",
++            ]
++        );
++    }
++
++    #[test]
++    fn a_trait_reaches_its_direct_supertraits_only() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Base {}
++    trait Middle: Base {}
++    trait Top: Middle {}
++    trait Multi: Base + Middle {}
++    trait Clause where Self: Base {}
++    trait Mixed: Middle where Self: Base {}
++    "#,
++        );
++
++        // A trait may sit on more than one supertrait, and reaches all of them rather than
++        // whichever is written first.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Multi#"),
++            [
++                "rust-analyzer cargo main . Base# reference",
++                "rust-analyzer cargo main . Middle# reference",
++            ]
++        );
++        // A supertrait spelled as a bound on `Self` in a where clause is the same supertrait, and
++        // a trait may spell one of each.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Clause#"),
++            ["rust-analyzer cargo main . Base# reference"]
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Mixed#"),
++            [
++                "rust-analyzer cargo main . Base# reference",
++                "rust-analyzer cargo main . Middle# reference",
++            ]
++        );
++
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Top#"),
++            ["rust-analyzer cargo main . Middle# reference"]
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Middle#"),
++            ["rust-analyzer cargo main . Base# reference"]
++        );
++        assert_eq!(relations(&index, "rust-analyzer cargo main . Base#"), Vec::<String>::new());
++    }
++
++    #[test]
++    fn supertraits_that_refer_to_each_other_settle() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Left: Right {}
++    trait Right: Left {}
++    "#,
++        );
++
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Left#"),
++            ["rust-analyzer cargo main . Right# reference"]
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Right#"),
++            ["rust-analyzer cargo main . Left# reference"]
++        );
++    }
++
++    #[test]
++    fn a_bound_is_only_a_reference() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Bound {}
++    trait Other {}
++    fn constrained<T: Bound>() {}
++    fn in_a_where_clause<T>() where T: Bound {}
++    fn several<T: Bound + Other>() {}
++    struct Holder<T: Bound> { held: T }
++    enum Choice<T: Bound> { One(T) }
++    union Pair<T: Bound> { flat: u32 }
++    trait Wants<T: Bound> {}
++    type Aliased<T: Bound> = Choice<T>;
++    impl<T: Bound> Wants<T> for Holder<T> {}
++    "#,
++        );
++
++        // Naming a trait in a bound is not implementing it, and not having it as a type.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . constrained()."),
++            ["rust-analyzer cargo main . Bound# reference"]
++        );
++        // Where the bound is written does not change what it is, and a parameter may carry more
++        // than one.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . in_a_where_clause()."),
++            ["rust-analyzer cargo main . Bound# reference"]
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . several()."),
++            [
++                "rust-analyzer cargo main . Bound# reference",
++                "rust-analyzer cargo main . Other# reference",
++            ]
++        );
++        // A function is not the only thing that carries parameters to be bounded.
++        for owner in ["Holder#", "Choice#", "Pair#"] {
++            assert_eq!(
++                relations(&index, &format!("rust-analyzer cargo main . {owner}")),
++                ["rust-analyzer cargo main . Bound# reference"],
++                "{owner} did not reach its bound"
++            );
++        }
++        // A trait and an alias carry parameters too, alongside the other edges they have;
++        // those are checked elsewhere, so here only the bound has to be reached.
++        assert!(
++            relations(&index, "rust-analyzer cargo main . Wants#")
++                .contains(&"rust-analyzer cargo main . Bound# reference".to_owned()),
++            "the trait did not reach its bound"
++        );
++        assert!(
++            relations(&index, "rust-analyzer cargo main . Aliased#")
++                .contains(&"rust-analyzer cargo main . Bound# reference".to_owned()),
++            "the alias did not reach its bound"
++        );
++    }
++
++    #[test]
++    fn an_impl_that_overrides_a_default_implements_it_like_a_required_item() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Greet {
++        fn hi(&self) {}
++        fn required(&self);
++        const OVER: u32 = 1;
++        type Over = u32;
++    }
++    struct Person;
++    impl Greet for Person {
++        fn hi(&self) {}
++        fn required(&self) {}
++        const OVER: u32 = 2;
++        type Over = u64;
++    }
++    "#,
++        );
++
++        // Having a default is not what decides this; being written in the impl is. Each of the
++        // three overridden items implements what it overrides, exactly as the item the trait left
++        // required does.
++        for (trait_item, impl_item) in [
++            ("Greet#hi().", "impl#[Person][Greet]hi()."),
++            ("Greet#required().", "impl#[Person][Greet]required()."),
++            ("Greet#OVER.", "impl#[Person][Greet]OVER."),
++            ("Greet#Over#", "impl#[Person][Greet]Over#"),
++        ] {
++            assert_eq!(
++                relations(&index, &format!("rust-analyzer cargo main . {impl_item}")),
++                [format!("rust-analyzer cargo main . {trait_item} implementation")],
++                "{impl_item} does not implement what it overrides"
++            );
++        }
++    }
++
++    #[test]
++    fn relationships_survive_source_that_does_not_parse() {
++        let index = scip_index(
++            "
++    //- /workspace/lib.rs crate:main
++    trait Speak {
++        fn talk(&self);
++    }
++    struct Dog;
++    impl Speak for Dog {
++        fn talk(&self) {}
++    }
++    fn constrained<T: Speak>() {}
++    fn broken( {
++        let x = ;
++    ",
++        );
++
++        // The file never parses, but what did resolve is related all the same: an impl item
++        // points at the trait item it fills in, and a bound is still a reference.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[Dog][Speak]talk()."),
++            ["rust-analyzer cargo main . Speak#talk(). implementation"]
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . constrained()."),
++            ["rust-analyzer cargo main . Speak# reference"]
++        );
++    }
++
++    #[test]
++    fn an_impl_item_the_trait_never_declared_implements_nothing() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Speak {
++        fn talk(&self);
++    }
++    struct Dog;
++    impl Speak for Dog {
++        fn talk(&self) {}
++        fn extra(&self) {}
++        const EXTRA: u32 = 1;
++        type Extra = u32;
++    }
++    "#,
++        );
++
++        // The impl fills in the one item the trait declared, so the fixture is one that produces
++        // an edge and the emptiness below is a decision rather than an accident.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[Dog][Speak]talk()."),
++            ["rust-analyzer cargo main . Speak#talk(). implementation"]
++        );
++
++        // The others answer to nothing in the trait. Belonging to a trait impl is not by itself
++        // filling something in, so each is described where it is written and implements nothing:
++        // no nearest item is guessed at for it.
++        for extra in ["impl#[Dog][Speak]extra().", "impl#[Dog][Speak]EXTRA.", "impl#[Dog][Speak]Extra#"] {
++            let symbol = format!("rust-analyzer cargo main . {extra}");
++            assert_eq!(described_in(&index, &symbol), MAIN, "{extra} went undescribed");
++            assert_eq!(
++                relations(&index, &symbol),
++                Vec::<String>::new(),
++                "{extra} was given an implementation the trait never declared"
++            );
++        }
++    }
++
++    #[test]
++    fn a_local_is_described_in_its_own_document_and_never_outside_it() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    mod other;
++    pub fn here() {
++        let shared = 1;
++        let _ = shared;
++    }
++    //- /workspace/other.rs
++    pub fn there() {
++        let shared = 2;
++        let _ = shared;
++    }
++    "#,
++        );
++
++        // A local's name means something only inside the document that holds it, so each document
++        // describes its own and the same spelling may stand for a different local in each. That is
++        // why describing a symbol once is a rule about symbols that carry across documents.
++        let locals_of = |path: &str| -> Vec<String> {
++            index
++                .documents
++                .iter()
++                .find(|it| it.relative_path == path)
++                .unwrap_or_else(|| panic!("no document {path}"))
++                .symbols
++                .iter()
++                .map(|it| it.symbol.clone())
++                .filter(|it| it.starts_with("local "))
++                .collect()
++        };
++        let here = locals_of(MAIN);
++        let there = locals_of("other.rs");
++        assert!(!here.is_empty(), "the locals of {MAIN} went undescribed");
++        assert!(!there.is_empty(), "the locals of other.rs went undescribed");
++        assert!(
++            here.iter().any(|it| there.contains(it)),
++            "no spelling was shared, so document scoping went untested: {here:?} vs {there:?}"
++        );
++
++        // And a local is never described outside a document, where nothing could say which one it
++        // belonged to.
++        assert!(
++            !index.external_symbols.iter().any(|it| it.symbol.starts_with("local ")),
++            "a local was promoted to an external symbol"
++        );
++    }
++
++    #[test]
++    fn naming_a_symbol_is_not_by_itself_relating_to_it() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    struct S;
++    trait Marker {}
++    impl S {
++        const INHERENT: u32 = 1;
++        fn inherent(&self, other: S) -> S {
++            other
++        }
++    }
++    fn plain(x: S) -> S { x }
++    const TOP: u32 = 1;
++    static STAT: u32 = 1;
++    "#,
++        );
++
++        each_symbol_is_described_once(&index);
++
++        // None of these fills in a trait item, sits under a supertrait, or carries a parameter to
++        // be bounded. They name other symbols freely - a receiver, an argument, a return type -
++        // and naming is not relating: an inherent impl is not a trait impl, and a signature is not
++        // a bound. Every one of them is described, and every one of them relates to nothing.
++        for named in [
++            "impl#[S]inherent().",
++            "impl#[S]INHERENT.",
++            "plain().",
++            "TOP.",
++            "STAT.",
++            "S#",
++            "Marker#",
++        ] {
++            let symbol = format!("rust-analyzer cargo main . {named}");
++            assert_eq!(
++                relations(&index, &symbol),
++                Vec::<String>::new(),
++                "{named} picked up a relationship it was never given"
++            );
++        }
++    }
++
++    #[test]
++    fn an_associated_type_and_function_sharing_a_name_pair_by_kind() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    #![allow(non_snake_case)]
++    trait Both {
++        type Item;
++        fn Item(&self);
++    }
++    struct S;
++    impl Both for S {
++        type Item = u32;
++        fn Item(&self) {}
++    }
++    "#,
++        );
++
++        // A type and a function may share an identifier, living in different namespaces. Which
++        // item of the trait an impl item fills in is decided by kind as well as by name, so the
++        // two pair off with their own counterparts rather than with each other.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[S][Both]Item#"),
++            ["rust-analyzer cargo main . Both#Item# implementation"]
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[S][Both]Item()."),
++            ["rust-analyzer cargo main . Both#Item(). implementation"]
++        );
++    }
++
++    #[test]
++    fn associated_constants_and_types_relate_the_same_way_functions_do() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    struct Sides;
++    trait Shape {
++        const SIDES: Sides;
++        type Unit;
++        fn area(&self) -> Sides;
++    }
++    struct Square;
++    impl Shape for Square {
++        const SIDES: Sides = Sides;
++        type Unit = Sides;
++        fn area(&self) -> Sides {
++            Sides
++        }
++    }
++    "#,
++        );
++
++        for (impl_item, trait_item) in [
++            ("impl#[Square][Shape]SIDES.", "Shape#SIDES."),
++            ("impl#[Square][Shape]Unit#", "Shape#Unit#"),
++            ("impl#[Square][Shape]area().", "Shape#area()."),
++        ] {
++            let impl_item = format!("rust-analyzer cargo main . {impl_item}");
++            let trait_item = format!("rust-analyzer cargo main . {trait_item}");
++            assert!(
++                relations(&index, &impl_item).contains(&format!("{trait_item} implementation")),
++                "{impl_item} does not implement {trait_item}: {:?}",
++                relations(&index, &impl_item)
++            );
++        }
++    }
++
++    #[test]
++    fn relationships_are_deduplicated_and_ordered_by_symbol() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Beta {}
++    trait Alpha {}
++    fn twice<A: Beta, B: Beta>() {}
++    fn both<T: Beta + Alpha>() {}
++    trait Spelled: Beta where Self: Beta {}
++    "#,
++        );
++
++        // `Beta` bounds both parameters, and is reported once rather than once per parameter.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . twice()."),
++            ["rust-analyzer cargo main . Beta# reference"]
++        );
++        // Naming one supertrait twice, once in the list and once in a where clause, is still one
++        // way of being related to it: two discovery paths fold together as readily as two bounds
++        // that were written the same way.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Spelled#"),
++            ["rust-analyzer cargo main . Beta# reference"]
++        );
++        // And the two targets come out in symbol order rather than the order they are written in.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . both()."),
++            [
++                "rust-analyzer cargo main . Alpha# reference",
++                "rust-analyzer cargo main . Beta# reference",
++            ]
++        );
++    }
++
++    #[test]
++    fn every_related_symbol_is_described_by_the_index() {
++        for include_vendored in [true, false] {
++            let index = scip_index_with(
++                &format!(
++                    r#"
++    //- /workspace/lib.rs crate:main deps:dep
++    use dep::Speak;
++    struct Dog;
++    impl Speak for Dog {{
++        fn talk(&self) {{}}
++    }}
++    {SPEAK_DEP}"#
++                ),
++                include_vendored,
++            );
++
++            each_symbol_is_described_once(&index);
++            let known: Vec<&str> = described(&index).map(|it| it.symbol.as_str()).collect();
++            for symbol_info in described(&index) {
++                for relationship in &symbol_info.relationships {
++                    assert!(
++                        known.contains(&relationship.symbol.as_str()),
++                        "{} relates to {}, which the index never describes (vendored: {include_vendored})",
++                        symbol_info.symbol,
++                        relationship.symbol,
++                    );
++                }
++            }
++            // The trait item is only ever named by a relationship, never by an occurrence, so it is the
++            // one the index has to have gone out of its way to describe. Where it says so depends on
++            // whether the file defining it was indexed at all.
++            let talk = "rust-analyzer cargo dep 0.1.0 Speak#talk().";
++            symbol(&index, talk);
++            let in_a_document =
++                index.documents.iter().any(|it| it.symbols.iter().any(|it| it.symbol == talk));
++            let external = index.external_symbols.iter().any(|it| it.symbol == talk);
++            assert_eq!(in_a_document, include_vendored);
++            assert_eq!(external, !include_vendored);
++            // External symbols are symbols too, so they come out in the same order.
++            let external: Vec<&str> =
++                index.external_symbols.iter().map(|it| it.symbol.as_str()).collect();
++            let mut sorted = external.clone();
++            sorted.sort_unstable();
++            assert_eq!(external, sorted, "external symbols are out of order");
++        }
++    }
++
++    #[test]
++    fn an_index_of_nothing_is_still_an_index() {
++        // The mapping has a path for no file at all, so nothing qualifies for the index.
++        let index = scip_index_omitting(
++            r#"
++    //- /workspace/lib.rs crate:main
++    pub struct Only;
++    pub fn takes(_: Only) {}
++    "#,
++            "lib.rs",
++        );
++
++        assert_eq!(index.documents.len(), 0, "a pathless file produced a document");
++        assert_eq!(index.external_symbols.len(), 0, "omitted definitions were promoted");
++        // What the caller supplied still comes back.
++        assert_eq!(
++            index.metadata.as_ref().expect("no metadata").project_root,
++            format!("file://{WORKSPACE}")
++        );
++    }
++
++    #[test]
++    fn a_file_the_mapping_has_no_path_for_stays_out() {
++        let fixture = r#"
++    //- /workspace/lib.rs crate:main
++    mod other;
++    pub struct Here;
++    pub fn takes(_: other::Gone) {}
++    //- /workspace/other.rs
++    pub struct Gone;
++    "#;
++
++        let kept = scip_index_omitting(fixture, "nothing.rs");
++        let paths: Vec<&str> = kept.documents.iter().map(|it| it.relative_path.as_str()).collect();
++        assert_eq!(paths, ["lib.rs", "other.rs"]);
++        assert_eq!(described_in(&kept, "rust-analyzer cargo main . other/Gone#"), "other.rs");
++
++        // Dropping one file's path leaves that document out while the mapped one stays.
++        let dropped = scip_index_omitting(fixture, "other.rs");
++        let paths: Vec<&str> =
++            dropped.documents.iter().map(|it| it.relative_path.as_str()).collect();
++        assert_eq!(paths, ["lib.rs"]);
++        assert!(described(&dropped).any(|it| it.symbol.ends_with("Here#")));
++
++        // The symbol defined in the file that went is still named by the file that stayed, so it
++        // is still described; with no document of its own to hold it, that description is an
++        // external one, and the occurrence naming it is untouched.
++        assert_eq!(described_in(&dropped, "rust-analyzer cargo main . other/Gone#"), "external");
++        let lib = dropped.documents.iter().find(|it| it.relative_path == "lib.rs").unwrap();
++        assert!(
++            lib.occurrences.iter().any(|it| it.symbol == "rust-analyzer cargo main . other/Gone#"),
++            "the occurrence naming it went missing too"
++        );
++    }
++
++    #[test]
++    fn an_external_symbol_an_occurrence_named_relates_to_nothing_either() {
++        let index = scip_index_with(
++            r#"
++    //- /workspace/lib.rs crate:main deps:dep
++    use dep::Speak;
++    struct Dog;
++    impl Speak for Dog {
++        fn talk(&self) {}
++    }
++    //- /workspace/vendor/lib.rs new_source_root:library crate:dep@0.1.0,https://a.b/dep.git library
++    pub trait Deeper {}
++    pub trait Base: Deeper {}
++    pub trait Speak: Base {
++        fn talk(&self);
++    }
++    "#,
++            false,
++        );
++
++        // `Speak` is named by an occurrence in the indexed file, unlike a symbol only a
++        // relationship reaches, but the file defining it was not indexed, so it is described among
++        // the external symbols all the same - and that is what decides it carries no edges. It has
++        // a supertrait to reach, and does not reach it.
++        assert_eq!(described_in(&index, "rust-analyzer cargo dep 0.1.0 Speak#"), "external");
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo dep 0.1.0 Speak#"),
++            Vec::<String>::new()
++        );
++
++        // Which is what keeps the index whole: were that edge drawn, `Base` would be named without
++        // being described, and `Deeper` behind it. No relationship anywhere names a symbol the
++        // index does not describe.
++        let known: Vec<&str> = described(&index).map(|it| it.symbol.as_str()).collect();
++        for symbol_info in described(&index) {
++            for relationship in &symbol_info.relationships {
++                assert!(
++                    known.contains(&relationship.symbol.as_str()),
++                    "{} relates to {}, which the index never describes",
++                    symbol_info.symbol,
++                    relationship.symbol
++                );
++            }
++        }
++        assert!(
++            !known.contains(&"rust-analyzer cargo dep 0.1.0 Base#"),
++            "a supertrait of an external symbol was pulled into the index"
++        );
++        each_symbol_is_described_once(&index);
++    }
++
++    #[test]
++    fn a_symbol_only_a_relationship_names_is_external_and_relates_to_nothing() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    macro_rules! make_trait {
++        () => {
++            trait Generated: Bound {
++                fn f<T: Bound>();
++            }
++        };
++    }
++    trait Bound {}
++    make_trait!();
++    struct S;
++    impl Generated for S {
++        fn f<T: Bound>() {}
++    }
++    "#,
++        );
++
++        let generated = "rust-analyzer cargo main . Generated#f().";
++        let lib = index.documents.iter().find(|it| it.relative_path == MAIN).unwrap();
++
++        // The trait item exists only after expansion, so no occurrence in the file names it: the
++        // impl item's edge is the only thing that reaches it.
++        assert!(
++            !lib.occurrences.iter().any(|it| it.symbol == generated),
++            "the trait item has an occurrence, so it is not reached by relating alone"
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[S][Generated]f()."),
++            [
++                "rust-analyzer cargo main . Bound# reference".to_owned(),
++                format!("{generated} implementation"),
++            ]
++        );
++
++        // Reached that way and no other, it is described among the external symbols however its
++        // own file was treated, and the description is all it gets. It is written with a bound of
++        // its own, so there is an edge to be had here and it is still not drawn.
++        assert_eq!(described_in(&index, generated), "external");
++        assert_eq!(relations(&index, generated), Vec::<String>::new());
++
++        // The trait itself is named by the impl, so it is described where it is defined, and the
++        // supertrait it names is an edge like any other.
++        assert_eq!(described_in(&index, "rust-analyzer cargo main . Generated#"), MAIN);
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Generated#"),
++            ["rust-analyzer cargo main . Bound# reference"]
++        );
++        each_symbol_is_described_once(&index);
++    }
++
++    #[test]
++    fn a_symbol_used_but_never_related_to_is_still_described() {
++        let index = scip_index_with(
++            r#"
++    //- /workspace/lib.rs crate:main deps:dep
++    fn go() -> u32 { dep::helper() }
++    //- /workspace/vendor/lib.rs new_source_root:library crate:dep@0.1.0,https://a.b/dep.git library
++    pub fn helper() -> u32 { 0 }
++    "#,
++            false,
++        );
++
++        // Nothing relates to `helper`: the call names it, and that alone earns it a description.
++        // Its file was not indexed, so the description is among the external symbols.
++        let helper = "rust-analyzer cargo dep 0.1.0 helper().";
++        assert_eq!(described_in(&index, helper), "external");
++        assert_eq!(relations(&index, helper), Vec::<String>::new());
++    }
++
++    #[test]
++    fn the_metadata_it_was_given_is_the_metadata_it_returns() {
++        let mut host = AnalysisHost::default();
++        let change_fixture = ChangeFixture::parse(
++            r#"
++    //- /workspace/lib.rs crate:main
++    pub struct Only;
++    "#,
++        );
++        host.raw_database_mut().apply_change(change_fixture.change);
++        let analysis = host.analysis();
++        let db = host.raw_database();
++        let workspace_root = VfsPath::new_virtual_path(WORKSPACE.to_owned());
++        let si = StaticIndex::compute(
++            &analysis,
++            VendoredLibrariesConfig::Included { workspace_root: &workspace_root },
++        );
++        // Nothing here is the exporter's to choose, so all of it has to come back untouched.
++        let metadata = scip_types::Metadata {
++            version: scip_types::ProtocolVersion::UnspecifiedProtocolVersion.into(),
++            tool_info: Some(scip_types::ToolInfo {
++                name: "some-other-tool".to_owned(),
++                version: "9.9.9".to_owned(),
++                arguments: vec!["--flag".to_owned()],
++                special_fields: Default::default(),
++            })
++            .into(),
++            project_root: "file:///somewhere/else".to_owned(),
++            // Not the encoding the exporter itself would pick, so echoing it back cannot be
++            // confused with hardcoding it.
++            text_document_encoding: scip_types::TextEncoding::UTF16.into(),
++            special_fields: Default::default(),
++        };
++        // Kept to compare against, so "unchanged" can mean the whole value rather than whichever
++        // fields the comparison happens to enumerate.
++        let handed_over = metadata.clone();
++        let index =
++            super::scip::build_index(db, si, metadata, &|file_id| relative_path(db, file_id));
++
++        let got = index.metadata.as_ref().expect("the index carries no metadata");
++        assert_eq!(*got, handed_over);
++        // And it is metadata of an index that was actually built.
++        assert!(described(&index).any(|it| it.symbol.ends_with("Only#")));
++    }
++
++    #[test]
++    fn positions_are_counted_the_way_the_index_says_they_are() {
++        // The index declares UTF-8, so a column is a count of bytes rather than of characters.
++        // Everything after the string on this line lands somewhere the two disagree about.
++        const LINE: &str = "fn f() { let _ = \"caf\u{e9}\u{2014}\u{1d11e}\"; let _: Inner = loop {}; }";
++        let index = scip_index(&format!(
++            r#"
++    //- /workspace/lib.rs crate:main
++    struct Inner;
++    {LINE}
++    "#
++        ));
++
++        let byte_col = LINE.rfind("Inner").expect("the fixture line names the type");
++        let char_col = LINE[..byte_col].chars().count();
++        let utf16_col = LINE[..byte_col].encode_utf16().count();
++        assert!(
++            byte_col != char_col && byte_col != utf16_col && char_col != utf16_col,
++            "the fixture line does not tell the unit systems apart"
++        );
++
++        let document =
++            index.documents.iter().find(|it| it.relative_path == MAIN).expect("no such document");
++        // Which unit system to count in is the document's own declaration to make; that the
++        // columns then honor whatever it declared is not.
++        let expected_col = match document.position_encoding.enum_value() {
++            Ok(scip_types::PositionEncoding::UTF8CodeUnitOffsetFromLineStart) => byte_col,
++            Ok(scip_types::PositionEncoding::UTF16CodeUnitOffsetFromLineStart) => utf16_col,
++            Ok(scip_types::PositionEncoding::UTF32CodeUnitOffsetFromLineStart) => char_col,
++            other => panic!("the document declares no usable position encoding: {other:?}"),
++        };
++        let used = document
++            .occurrences
++            .iter()
++            .find(|it| it.range[0] == 1 && it.symbol.ends_with("Inner#"))
++            .expect("the type is not named on that line");
++        assert_eq!(used.range[1], expected_col as i32);
++    }
++
++    #[test]
++    fn the_same_source_yields_the_same_index() {
++        let fixture = format!(
++            r#"
++    //- /workspace/b.rs crate:main deps:dep
++    use dep::Speak;
++    mod a;
++    struct Dog;
++    impl Speak for Dog {{
++        fn talk(&self) {{}}
++    }}
++    struct Pair {{ shared: u32 }}
++    fn tie(shared: u32) -> Pair {{
++        // `shared` names the field and the local at one and the same range, so the document
++        // holds two occurrences that no ordering by position can tell apart.
++        Pair {{ shared }}
++    }}
++    //- /workspace/a.rs
++    pub struct Other;
++    {SPEAK_DEP}"#
++        );
++
++        let first = scip_index(&fixture);
++        let second = scip_index(&fixture);
++        assert_eq!(format!("{first:?}"), format!("{second:?}"));
++
++        // An index of nothing is also ordered and also reproducible, so pin that there is something
++        // here to be ordered: all three of what this adds, over more than one file.
++        assert!(first.documents.len() > 1, "expected several documents");
++        assert!(
++            described(&first).any(|it| !it.relationships.is_empty()),
++            "no symbol carries a relationship"
++        );
++
++        // And it comes out in an order the source fixes rather than in whatever order it was built.
++        // Set below if any document holds two occurrences at one and the same position, so the
++        // equality above is known to have covered how such a pair gets ordered.
++        let mut ties = false;
++        let paths: Vec<&str> = first.documents.iter().map(|it| it.relative_path.as_str()).collect();
++        let mut sorted = paths.clone();
++        sorted.sort();
++        assert_eq!(paths, sorted);
++        for document in &first.documents {
++            let symbols: Vec<&str> = document.symbols.iter().map(|it| it.symbol.as_str()).collect();
++            let mut sorted = symbols.clone();
++            sorted.sort();
++            assert_eq!(symbols, sorted, "symbols of {} are out of order", document.relative_path);
++            // By full position, not just by line: a line carrying several occurrences has to come
++            // out left to right as well.
++            let starts: Vec<(i32, i32)> =
++                document.occurrences.iter().map(|it| (it.range[0], it.range[1])).collect();
++            let mut sorted = starts.clone();
++            sorted.sort();
++            assert_eq!(
++                starts, sorted,
++                "occurrences of {} are out of order",
++                document.relative_path
++            );
++            assert!(
++                starts.windows(2).any(|w| w[0].0 == w[1].0),
++                "{} has no line with two occurrences, so ordering within a line went untested",
++                document.relative_path
++            );
++            ties |= starts.windows(2).any(|w| w[0] == w[1]);
++        }
++        assert!(ties, "no two occurrences shared a position, so tie order went untested");
++    }
++
++    #[test]
++    fn an_unresolved_name_in_sound_source_is_given_nothing() {
++        // The file parses fine; only the one name resolves to nothing. Nothing about parser
++        // recovery is in play, so what the unresolved name is denied, resolution denied it.
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    struct Inner;
++    fn f(it: Inner) {
++        undefined_name;
++        let _ = it;
++    }
++    "#,
++        );
++
++        let doc = index.documents.iter().find(|it| it.relative_path == MAIN).unwrap();
++        assert!(
++            doc.occurrences.iter().any(|it| it.symbol.ends_with("f().")),
++            "the sound parts of the file went missing"
++        );
++        assert!(
++            doc.occurrences.iter().all(|it| it.range[0] != 2),
++            "the unresolved name produced an occurrence"
++        );
++        assert!(described(&index).all(|it| !it.symbol.contains("undefined")));
++        assert!(
++            described(&index)
++                .all(|it| it.relationships.iter().all(|r| !r.symbol.contains("undefined"))),
++            "a relationship was invented for the unresolved name"
++        );
++    }
++
++    #[test]
++    fn an_unresolved_name_in_relationship_syntax_invents_nothing() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    struct S;
++    trait Real {
++        fn m(&self);
++    }
++    impl Missing for S {}
++    trait Sub: Absent {}
++    fn bound<T: Nowhere>() {}
++    impl Real for S {
++        fn m(&self) {}
++    }
++    "#,
++        );
++
++        // The resolved impl draws its edge, so the fixture is one that produces relationships and
++        // the emptiness below is a decision rather than an accident of the source.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[S][Real]m()."),
++            ["rust-analyzer cargo main . Real#m(). implementation"]
++        );
++
++        // Each of the three ways a name can ask for a relationship, given a name that resolves to
++        // nothing: the trait of an impl, a supertrait, and a bound. The owners are real symbols
++        // and are described, so they had every chance to carry an edge, and carry none.
++        assert_eq!(relations(&index, "rust-analyzer cargo main . Sub#"), Vec::<String>::new());
++        assert_eq!(relations(&index, "rust-analyzer cargo main . bound()."), Vec::<String>::new());
++
++        // Nor is a target conjured for any of them, as a symbol or as the far end of an edge.
++        for missing in ["Missing", "Absent", "Nowhere"] {
++            assert!(
++                !described(&index).any(|it| it.symbol.contains(missing)),
++                "{missing} resolves to nothing but was described anyway"
++            );
++            assert!(
++                described(&index)
++                    .all(|it| it.relationships.iter().all(|r| !r.symbol.contains(missing))),
++                "a relationship was invented for {missing}"
++            );
++        }
++
++        // An impl whose trait resolves to nothing is not half an impl: the only impl item the
++        // index describes is the one whose trait resolved.
++        let impls: Vec<&str> = described(&index)
++            .map(|it| it.symbol.as_str())
++            .filter(|it| it.contains("impl#"))
++            .collect();
++        assert_eq!(impls, ["rust-analyzer cargo main . impl#[S][Real]m()."]);
++    }
++
++    #[test]
++    fn source_that_does_not_parse_is_still_an_index() {
++        // An unclosed function, a missing initializer, a name that resolves to nothing.
++        let index = scip_index(
++            "
++    //- /workspace/lib.rs crate:main
++    fn broken( {
++        let x = ;
++        mystery_name
++    ",
++        );
++
++        // The name that resolves to nothing is given nothing: no occurrence, no symbol, and no
++        // relationship is invented for it. What the parser makes of the rest is its own business;
++        // that an index comes out at all, with something in it, is not.
++        let doc = index.documents.iter().find(|it| it.relative_path == MAIN).unwrap();
++        assert!(
++            doc.occurrences.iter().any(|it| !it.symbol.is_empty()),
++            "nothing in the file resolved at all"
++        );
++        assert!(
++            doc.occurrences.iter().all(|it| it.range[0] != 2),
++            "the unresolved name produced an occurrence"
++        );
++        assert!(described(&index).all(|it| !it.symbol.contains("mystery")));
++        assert!(
++            described(&index)
++                .all(|it| it.relationships.iter().all(|r| !r.symbol.contains("mystery"))),
++            "a relationship was invented for the unresolved name"
++        );
++    }
++
++    #[test]
++    fn a_definition_a_macro_made_carries_its_bounds_like_any_other() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    macro_rules! bounded {
++        ($name:ident) => {
++            fn $name<T: Bound>() {}
++        };
++    }
++    trait Bound {}
++    bounded!(generated);
++    "#,
++        );
++
++        // The index descends into macros, so a definition that only exists after expansion is a
++        // definition like any other: it is described in the file the expansion belongs to, under
++        // the same kind of name a hand-written one would get, and it reaches its bound.
++        assert_eq!(described_in(&index, "rust-analyzer cargo main . generated()."), MAIN);
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . generated()."),
++            ["rust-analyzer cargo main . Bound# reference"]
++        );
++        // And the far end of that edge is a described symbol, not a dangling name.
++        assert_eq!(described_in(&index, "rust-analyzer cargo main . Bound#"), MAIN);
++        each_symbol_is_described_once(&index);
++    }
++
++    #[test]
++    fn an_associated_item_carries_its_own_bounds() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Bound {}
++    trait H {
++        fn m<T: Bound>(&self);
++    }
++    struct S;
++    impl H for S {
++        fn m<T: Bound>(&self) {}
++    }
++    "#,
++        );
++
++        // "Anything generic" is not only the top-level items: a method's own parameter carries its
++        // bound wherever the method is written, in the trait and in the impl filling it in.
++        for item in ["H#m().", "impl#[S][H]m()."] {
++            assert!(
++                relations(&index, &format!("rust-analyzer cargo main . {item}"))
++                    .contains(&"rust-analyzer cargo main . Bound# reference".to_owned()),
++                "{item} did not reach its bound"
++            );
++        }
++    }
++
++    #[test]
++    fn a_generic_associated_type_carries_its_bounds_like_a_function_does() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    trait Bound {}
++    trait Holder {
++        type Item<T: Bound>;
++    }
++    struct S;
++    impl Holder for S {
++        type Item<T: Bound> = u32;
++    }
++    type Free<T: Bound> = (T, u32);
++    "#,
++        );
++
++        // "Anything generic" is not a rule about functions. An associated type that takes its own
++        // parameter reaches that parameter's bound in the trait and in the impl alike, and so does
++        // a type alias that belongs to no trait at all.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Free#"),
++            ["rust-analyzer cargo main . Bound# reference"]
++        );
++        // These two also pin what merging does to order: the owner reaches two targets, one of
++        // them a plain bound reference and the other reached twice over and folded into one
++        // relationship carrying both flags. Folding the pair does not move it out of symbol order,
++        // which here is not the order either target was found in.
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . Holder#Item#"),
++            ["rust-analyzer cargo main . Bound# reference"]
++        );
++        assert_eq!(
++            relations(&index, "rust-analyzer cargo main . impl#[S][Holder]Item#"),
++            [
++                "rust-analyzer cargo main . Bound# reference",
++                "rust-analyzer cargo main . Holder#Item# implementation",
++            ]
++        );
++    }
++
++    #[test]
++    fn the_path_the_mapping_returns_is_the_path_used() {
++        let mut host = AnalysisHost::default();
++        let change_fixture = ChangeFixture::parse(
++            r#"
++    //- /workspace/lib.rs crate:main
++    mod other;
++    mod third;
++    pub struct Here;
++    //- /workspace/other.rs
++    pub struct There;
++    //- /workspace/third.rs
++    pub struct Gone;
++    "#,
++        );
++        host.raw_database_mut().apply_change(change_fixture.change);
++        let analysis = host.analysis();
++        let db = host.raw_database();
++        let workspace_root = VfsPath::new_virtual_path(WORKSPACE.to_owned());
++        let si = StaticIndex::compute(
++            &analysis,
++            VendoredLibrariesConfig::Included { workspace_root: &workspace_root },
++        );
++        let metadata = scip_types::Metadata {
++            project_root: format!("file://{WORKSPACE}"),
++            ..Default::default()
++        };
++        // The mapping is free to call the files whatever it likes, including names that sort the
++        // other way round from the real ones, and to drop one entirely.
++        let index = super::scip::build_index(db, si, metadata, &|file_id| {
++            match relative_path(db, file_id)?.as_str() {
++                "lib.rs" => Some("z/root.rs".to_owned()),
++                "other.rs" => Some("a/nested.rs".to_owned()),
++                _ => None,
++            }
++        });
++
++        // Used verbatim, and sorted as returned rather than as the files were really called.
++        let paths: Vec<&str> = index.documents.iter().map(|it| it.relative_path.as_str()).collect();
++        assert_eq!(paths, ["a/nested.rs", "z/root.rs"]);
++        assert!(!described(&index).any(|it| it.symbol.ends_with("Gone#")));
++    }
++
++    #[test]
++    fn a_spelled_out_self_fills_in_its_trait_item_like_the_shorthand_does() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    struct S;
++    trait H {
++        fn shorthand(&self);
++        fn spelled(self: &Self);
++    }
++    impl H for S {
++        fn shorthand(&self) {}
++        fn spelled(self: &Self) {}
++    }
++    "#,
++        );
++
++        // `self: &Self` is the same parameter `&self` abbreviates. How the receiver is written
++        // is not part of what makes a method the one filling in a trait item, so both spellings
++        // reach the item they fill in, and reach it the same way.
++        for item in ["shorthand", "spelled"] {
++            assert_eq!(
++                relations(&index, &format!("rust-analyzer cargo main . impl#[S][H]{item}().")),
++                [
++                    format!("rust-analyzer cargo main . H#{item}(). implementation"),
++                ],
++                "{item} did not fill in its trait item"
++            );
++        }
++    }
++
++    #[test]
++    fn a_generic_supertrait_is_still_a_supertrait() {
++        let index = scip_index(
++            r#"
++    //- /workspace/lib.rs crate:main
++    struct Inner;
++    trait Parent<T> {}
++    trait Top: Parent<Inner> {}
++    "#,
++        );
++
++        // Written with an argument or without, the direct supertrait is reached as a reference.
++        // What the argument contributes of its own is left open.
++        assert!(
++            relations(&index, "rust-analyzer cargo main . Top#")
++                .contains(&"rust-analyzer cargo main . Parent# reference".to_owned()),
++            "the generic supertrait went missing"
++        );
++    }
++
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000000..4c95c66565
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,261 @@
++#!/usr/bin/env bash
++# Runs the graded test selections and writes a JUnit report.
++#
++#   test.sh [--output_path <path>] base|new
++#
++# base runs the pre-existing tests of the packages the change touches; new runs the tests added for
++# it. Everything is offline: the image warms the dependency cache and vendors the sources.
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="${2:-}"; shift 2 ;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift ;;
++    base|new) MODE="$1"; shift ;;
++    *) echo "unknown arg: $1" >&2; exit 2 ;;
++  esac
++done
++if [ -z "$MODE" ]; then
++  echo "usage: $0 [--output_path <path>] base|new" >&2
++  exit 2
++fi
++
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++WORKSPACE="$PWD"
++[ -n "$OUTPUT_PATH" ] || OUTPUT_PATH="$WORKSPACE/report-$MODE.xml"
++mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++
++NEW_TEST_FILTER="relations_k7v2qm"
++NEW_TEST_FILE="crates/rust-analyzer/src/cli/relations_k7v2qm.rs"
++
++# One <testcase> per id, all failing, carrying `reason` as the diagnostic. Used when the runner
++# produced no report at all, which in this workspace means the build did not get far enough to run
++# anything. The ids come from the test sources so a verifier can still map them.
++write_failing_report() {
++  local reason_file="$1"; shift
++  local classname="$1"; shift
++  local ids=("$@")
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites><testsuite name=\"$classname\" tests=\"${#ids[@]}\" failures=\"0\" errors=\"${#ids[@]}\">"
++    for id in "${ids[@]}"; do
++      echo "  <testcase classname=\"$classname\" name=\"$id\">"
++      echo "    <error message=\"build failure: the test binary was not produced\" type=\"BuildError\"><![CDATA["
++      cat "$reason_file"
++      echo "]]></error>"
++      echo "  </testcase>"
++    done
++    echo '</testsuite></testsuites>'
++  } > "$OUTPUT_PATH"
++}
++
++# Generated from the test source on every run, never kept by hand: this list is only read when the
++# binary produced no report, so a stale one would agree with every green run.
++new_test_ids() {
++  if [ -f "$NEW_TEST_FILE" ]; then
++    # Only an attribute alone on its own line at the file's item indentation, with the function on
++    # the next line, is a graded test: the same spelling further indented inside a fixture string
++    # belongs to the fixture.
++    grep -A 1 '^    #\[test\]$' "$NEW_TEST_FILE" \
++      | sed -n 's|^    fn \([a-zA-Z0-9_]*\)().*|cli::relations_k7v2qm::\1|p' \
++      | sort -u
++  fi
++}
++
++# --- toolchain -------------------------------------------------------------------------------
++for candidate in "$(command -v cargo 2>/dev/null)" /usr/local/cargo/bin/cargo /usr/local/bin/cargo "$HOME/.cargo/bin/cargo"; do
++  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
++    CARGO="$candidate"
++    break
++  fi
++done
++if [ -z "${CARGO:-}" ]; then
++  printf 'cargo was not found on PATH or in any of the usual locations\n' > /tmp/toolchain.$$
++  write_failing_report /tmp/toolchain.$$ "toolchain" "toolchain-missing"
++  rm -f /tmp/toolchain.$$
++  echo "no cargo toolchain found" >&2
++  exit 127
++fi
++export PATH="$(dirname "$CARGO"):$PATH"
++
++# --- build directory -------------------------------------------------------------------------
++# The checkout may be read-only to the user running this, in which case cargo cannot create its
++# target directory inside it.
++if touch "$WORKSPACE/.write-probe.$$" 2>/dev/null; then
++  rm -f "$WORKSPACE/.write-probe.$$"
++  WORKSPACE_WRITABLE=1
++else
++  WORKSPACE_WRITABLE=0
++  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$(mktemp -d)/target}"
++  echo "workspace is read-only; building in $CARGO_TARGET_DIR" >&2
++fi
++TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSPACE/target}"
++export CARGO_INCREMENTAL=0
++export CARGO_NET_OFFLINE=true
++
++# --- provenance ------------------------------------------------------------------------------
++# So that a run against a tree that is not the one under review is diagnosable as that, rather than
++# as a weak test.
++{
++  echo "mode: $MODE"
++  echo "workspace: $WORKSPACE (writable: $WORKSPACE_WRITABLE)"
++  echo "target dir: $TARGET_DIR"
++  echo "cargo: $CARGO ($("$CARGO" --version 2>&1))"
++  for f in crates/ide/src/static_index.rs crates/ide-db/src/search.rs \
++           crates/ide-db/src/traits.rs crates/rust-analyzer/src/cli/scip.rs \
++           crates/rust-analyzer/src/cli/lsif.rs; do
++    if [ -f "$f" ]; then
++      echo "source: $f $(wc -l < "$f" | tr -d ' ') lines"
++    else
++      echo "source: $f MISSING"
++    fi
++  done
++  # A one-line probe that the wiring under test is present at all.
++  if grep -q 'fn build_index' crates/rust-analyzer/src/cli/scip.rs 2>/dev/null; then
++    echo "wiring: build_index present"
++  else
++    echo "wiring: build_index ABSENT"
++  fi
++} >&2
++
++# --- report handling ---------------------------------------------------------------------------
++NEXTEST_JUNIT="$TARGET_DIR/nextest/ci/junit.xml"
++rm -f "$OUTPUT_PATH" "$NEXTEST_JUNIT" 2>/dev/null
++
++RAW_LOG="$(mktemp)"
++trap 'rm -f "$RAW_LOG"' EXIT
++
++# Pre-seed a failing report so that a hard crash still leaves parseable XML behind.
++printf 'the runner did not get far enough to report anything\n' > "$RAW_LOG"
++if [ "$MODE" = "new" ]; then
++  mapfile -t SEED_IDS < <(new_test_ids)
++  [ "${#SEED_IDS[@]}" -gt 0 ] || SEED_IDS=("$NEW_TEST_FILTER")
++  write_failing_report "$RAW_LOG" "new" "${SEED_IDS[@]}"
++else
++  write_failing_report "$RAW_LOG" "base" "ide-lib" "ide-db-lib" "rust-analyzer-lib"
++fi
++
++# --- selections --------------------------------------------------------------------------------
++# base is the pre-existing suites of the three library packages the change touches, unfiltered.
++# The tests the test patch adds are behind the relations_k7v2qm feature, which base leaves off, so
++# base collects none of them and stays green on a tree that has the tests but no implementation.
++run_with_nextest() {
++  if ! command -v cargo-nextest >/dev/null 2>&1; then
++    return 1
++  fi
++  if ! grep -q '^\[profile\.ci\]' "$WORKSPACE/.config/nextest.toml" 2>/dev/null; then
++    return 1
++  fi
++  case "$MODE" in
++    base) "$CARGO" nextest run --profile ci --offline -p ide -p ide-db -p rust-analyzer --lib ;;
++    new)
++      "$CARGO" nextest run --profile ci --offline -p rust-analyzer --lib         --features relations_k7v2qm "$NEW_TEST_FILTER"
++      ;;
++  esac
++}
++
++run_with_cargo_test() {
++  case "$MODE" in
++    base)
++      # Every suite runs even when an earlier one fails, so one red package cannot hide another.
++      local status=0
++      for pkg in ide ide-db rust-analyzer; do
++        "$CARGO" test --offline -p "$pkg" --lib -- --test-threads=4 || status=$?
++      done
++      return "$status"
++      ;;
++    new)
++      "$CARGO" test --offline -p rust-analyzer --lib --features relations_k7v2qm         "$NEW_TEST_FILTER" -- --test-threads=4
++      ;;
++  esac
++}
++
++# Turns `cargo test`'s own output into JUnit, keeping each failure's panic block as the body.
++synthesize_from_cargo_test() {
++  awk -v out="$OUTPUT_PATH" '
++    function esc(s) {
++      gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s)
++      gsub(/>/, "\\&gt;", s); gsub(/"/, "\\&quot;", s)
++      return s
++    }
++    /^test [^ ]+ \.\.\. / {
++      name = $2
++      status = $NF
++      if (status == "ok" || status == "FAILED" || status == "ignored") {
++        order[++n] = name
++        outcome[n] = status
++      }
++      next
++    }
++    /^---- .* stdout ----$/ { capture = $2; next }
++    capture != "" {
++      if ($0 ~ /^$/ && detail[capture] != "") { capture = ""; next }
++      detail[capture] = detail[capture] $0 "\n"
++      next
++    }
++    END {
++      failures = 0
++      for (i = 1; i <= n; i++) if (outcome[i] == "FAILED") failures++
++      printf("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") > out
++      printf("<testsuites><testsuite name=\"%s\" tests=\"%d\" failures=\"%d\" errors=\"0\">\n", suite, n, failures) > out
++      for (i = 1; i <= n; i++) {
++        name = order[i]
++        printf("  <testcase classname=\"%s\" name=\"%s\">\n", suite, esc(name)) > out
++        if (outcome[i] == "FAILED") {
++          printf("    <failure message=\"%s failed\"><![CDATA[\n%s]]></failure>\n", esc(name), detail[name]) > out
++          printf("    <system-out><![CDATA[\n%s]]></system-out>\n", detail[name]) > out
++        } else if (outcome[i] == "ignored") {
++          printf("    <skipped/>\n") > out
++        }
++        printf("  </testcase>\n") > out
++      }
++      printf("</testsuite></testsuites>\n") > out
++    }
++  ' suite="$1" "$RAW_LOG"
++}
++
++# --- run ---------------------------------------------------------------------------------------
++STATUS=0
++if run_with_nextest > "$RAW_LOG" 2>&1; then
++  STATUS=0
++else
++  STATUS=$?
++  if [ "$STATUS" -eq 1 ] && [ ! -s "$NEXTEST_JUNIT" ]; then
++    # nextest is unavailable or has no ci profile; fall back to the plain runner.
++    STATUS=0
++  fi
++fi
++cat "$RAW_LOG"
++
++if [ -s "$NEXTEST_JUNIT" ]; then
++  # nextest's `ci` profile also emits a setup-script pseudo case; drop it so base and new stay
++  # disjoint sets of real tests.
++  grep -v '@setup-script' "$NEXTEST_JUNIT" > "$OUTPUT_PATH"
++else
++  run_with_cargo_test > "$RAW_LOG" 2>&1
++  STATUS=$?
++  cat "$RAW_LOG"
++  if grep -q '^test [^ ]* \.\.\. ' "$RAW_LOG"; then
++    synthesize_from_cargo_test "$MODE"
++  else
++    # Nothing ran. Report it as what it is, with the compiler's own output attached.
++    if [ "$MODE" = "new" ]; then
++      mapfile -t IDS < <(new_test_ids)
++      [ "${#IDS[@]}" -gt 0 ] || IDS=("$NEW_TEST_FILTER")
++      write_failing_report "$RAW_LOG" "new" "${IDS[@]}"
++    else
++      write_failing_report "$RAW_LOG" "base" "ide-lib" "ide-db-lib" "rust-analyzer-lib"
++    fi
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  fi
++fi
++
++if ! grep -q '<testcase' "$OUTPUT_PATH" 2>/dev/null; then
++  printf 'the runner produced a report with no test cases\n' > "$RAW_LOG"
++  write_failing_report "$RAW_LOG" "$MODE" "$MODE-produced-no-testcases"
++  [ "$STATUS" -eq 0 ] && STATUS=1
++fi
++
++exit "$STATUS"

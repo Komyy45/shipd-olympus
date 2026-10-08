@@ -1,0 +1,1075 @@
+diff --git a/src/query/containment/containment.rs b/src/query/containment/containment.rs
+new file mode 100644
+index 0000000..ada42ff
+--- /dev/null
++++ b/src/query/containment/containment.rs
+@@ -0,0 +1,187 @@
++use crate::math::{Pose, Real, Vector};
++use crate::query::{DefaultQueryDispatcher, QueryDispatcher, Unsupported};
++use crate::shape::Shape;
++
++/// The result of a containment query between a container shape and a contained shape.
++///
++/// Both shapes are treated as closed regions, so shapes that only graze each other still
++/// share the boundary points they touch at.
++#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(
++    feature = "rkyv",
++    derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)
++)]
++pub enum Containment {
++    /// Every point of the contained shape lies inside or on the boundary of the container.
++    Inside,
++    /// The two regions share at least one point but the contained shape is not entirely inside.
++    Crossing,
++    /// The two regions share no point at all.
++    Outside,
++}
++
++/// Determines how the shape `g2` sits relative to the region enclosed by the container `g1`.
++///
++/// The query is not symmetric: `g1` is always the container and `g2` the contained shape.
++///
++/// # Arguments
++///
++/// * `pos1` - Position and orientation of the container
++/// * `g1` - The container shape
++/// * `pos2` - Position and orientation of the contained shape
++/// * `g2` - The contained shape
++///
++/// # Returns
++///
++/// * `Ok(Containment::Inside)` - `g2` lies entirely within `g1`
++/// * `Ok(Containment::Crossing)` - the shapes overlap but `g2` is not entirely within `g1`
++/// * `Ok(Containment::Outside)` - the shapes have no point in common
++/// * `Err(Unsupported)` - `g1` encloses no region, or `g2` has no supported decomposition
++///
++/// # Example
++///
++/// ```
++/// # #[cfg(all(feature = "dim3", feature = "f32"))] {
++/// use parry3d::math::{Pose, Vector};
++/// use parry3d::query::{containment, Containment};
++/// use parry3d::shape::{Ball, Cuboid};
++///
++/// let container = Cuboid::new(Vector::new(2.0, 2.0, 2.0));
++/// let ball = Ball::new(0.5);
++///
++/// let at_origin = Pose::IDENTITY;
++/// let far_away = Pose::from_translation(Vector::new(10.0, 0.0, 0.0));
++///
++/// assert_eq!(
++///     containment(&at_origin, &container, &at_origin, &ball).unwrap(),
++///     Containment::Inside
++/// );
++/// assert_eq!(
++///     containment(&at_origin, &container, &far_away, &ball).unwrap(),
++///     Containment::Outside
++/// );
++/// # }
++/// ```
++pub fn containment(
++    pos1: &Pose,
++    g1: &dyn Shape,
++    pos2: &Pose,
++    g2: &dyn Shape,
++) -> Result<Containment, Unsupported> {
++    let pos12 = pos1.inv_mul(pos2);
++    DefaultQueryDispatcher.containment(&pos12, g1, g2)
++}
++
++/// Tests whether the shape `g2` lies entirely within the region enclosed by the container `g1`.
++///
++/// This is a shorthand for comparing the result of [`containment`] against
++/// [`Containment::Inside`], and shares its argument order and its error cases.
++pub fn contains_shape(
++    pos1: &Pose,
++    g1: &dyn Shape,
++    pos2: &Pose,
++    g2: &dyn Shape,
++) -> Result<bool, Unsupported> {
++    containment(pos1, g1, pos2, g2).map(|result| result == Containment::Inside)
++}
++
++/// Tests whether the shape `g2` could be brought entirely inside the container `g1` by moving it
++/// without turning it.
++///
++/// The orientation `g2` already has is kept, and every translation of it is considered, so a
++/// `true` result means some placement exists even when the current one is not contained.
++///
++/// # Returns
++///
++/// * `Ok(true)` - some translation of `g2` lies entirely within `g1`
++/// * `Ok(false)` - no translation of `g2` can fit
++/// * `Err(Unsupported)` - `g1` is not bounded by planes, or `g2` has no supported decomposition
++///
++/// # Example
++///
++/// ```
++/// # #[cfg(all(feature = "dim3", feature = "f32"))] {
++/// use parry3d::math::{Pose, Vector};
++/// use parry3d::query::fits_inside;
++/// use parry3d::shape::{Ball, Cuboid};
++///
++/// let container = Cuboid::new(Vector::new(2.0, 2.0, 2.0));
++/// let far_away = Pose::from_translation(Vector::new(50.0, 0.0, 0.0));
++///
++/// assert!(fits_inside(&Pose::IDENTITY, &container, &far_away, &Ball::new(1.0)).unwrap());
++/// assert!(!fits_inside(&Pose::IDENTITY, &container, &far_away, &Ball::new(3.0)).unwrap());
++/// # }
++/// ```
++#[cfg(feature = "alloc")]
++pub fn fits_inside(
++    pos1: &Pose,
++    g1: &dyn Shape,
++    pos2: &Pose,
++    g2: &dyn Shape,
++) -> Result<bool, Unsupported> {
++    let pos12 = pos1.inv_mul(pos2);
++    super::containment_fit::fits_inside_shape(&pos12, g1, g2)
++}
++
++/// The shortest translation that would bring `g2` entirely inside the container `g1`.
++///
++/// The orientation `g2` already has is kept, and the translation is expressed in the same frame
++/// as the two poses. A shape that is already inside needs no move, so the answer is then a zero
++/// translation rather than nothing.
++///
++/// # Returns
++///
++/// * `Ok(Some(t))` - moving `g2` by `t` places it entirely within `g1`, and no shorter move does
++/// * `Ok(None)` - no translation of `g2` can fit
++/// * `Err(Unsupported)` - `g1` is not bounded by planes, or `g2` has no supported decomposition
++///
++/// # Example
++///
++/// ```
++/// # #[cfg(all(feature = "dim3", feature = "f32"))] {
++/// use parry3d::math::{Pose, Vector};
++/// use parry3d::query::fitting_translation;
++/// use parry3d::shape::{Ball, Cuboid};
++///
++/// let container = Cuboid::new(Vector::new(2.0, 2.0, 2.0));
++/// let outside = Pose::from_translation(Vector::new(5.0, 0.0, 0.0));
++///
++/// let shift = fitting_translation(&Pose::IDENTITY, &container, &outside, &Ball::new(1.0))
++///     .unwrap()
++///     .unwrap();
++/// assert!((shift.x + 4.0).abs() < 1.0e-4);
++/// # }
++/// ```
++#[cfg(feature = "alloc")]
++pub fn fitting_translation(
++    pos1: &Pose,
++    g1: &dyn Shape,
++    pos2: &Pose,
++    g2: &dyn Shape,
++) -> Result<Option<Vector>, Unsupported> {
++    let pos12 = pos1.inv_mul(pos2);
++    let local = super::containment_fit::fitting_translation_shape(&pos12, g1, g2)?;
++    Ok(local.map(|translation| pos1.rotation * translation))
++}
++
++/// The room left between the shape `g2` and the boundary of the container `g1`.
++///
++/// A positive result is the distance `g2` could still travel towards the nearest wall of `g1`
++/// before touching it, zero means it is already touching, and a negative result is how far the
++/// furthest-reaching point of `g2` lies past the wall it overshoots most.
++///
++/// # Returns
++///
++/// * `Ok(clearance)` - the signed room described above
++/// * `Err(Unsupported)` - `g1` is not bounded by planes, or `g2` has no supported decomposition
++#[cfg(feature = "alloc")]
++pub fn containment_clearance(
++    pos1: &Pose,
++    g1: &dyn Shape,
++    pos2: &Pose,
++    g2: &dyn Shape,
++) -> Result<Real, Unsupported> {
++    let pos12 = pos1.inv_mul(pos2);
++    super::containment_fit::containment_clearance_shape(&pos12, g1, g2)
++}
+diff --git a/src/query/containment/containment_composite_inner.rs b/src/query/containment/containment_composite_inner.rs
+new file mode 100644
+index 0000000..be8efd3
+--- /dev/null
++++ b/src/query/containment/containment_composite_inner.rs
+@@ -0,0 +1,105 @@
++use crate::math::Pose;
++use crate::query::{Containment, Unsupported};
++use crate::shape::Shape;
++
++/// Accumulates the verdicts obtained for the parts a contained shape decomposes into.
++///
++/// A union sits inside a container when every part does, and misses it when every part does,
++/// so any disagreement between parts leaves the union straddling the container's boundary.
++#[derive(Copy, Clone, Debug)]
++pub struct UnionFold {
++    all_inside: bool,
++    all_outside: bool,
++}
++
++impl Default for UnionFold {
++    fn default() -> Self {
++        Self {
++            all_inside: true,
++            all_outside: true,
++        }
++    }
++}
++
++impl UnionFold {
++    /// Accumulates the verdict obtained for one part.
++    pub fn push(&mut self, part: Containment) {
++        match part {
++            Containment::Inside => self.all_outside = false,
++            Containment::Outside => self.all_inside = false,
++            Containment::Crossing => {
++                self.all_inside = false;
++                self.all_outside = false;
++            }
++        }
++    }
++
++    /// The verdict covering every part accumulated so far.
++    ///
++    /// A fold that received no part at all reports [`Containment::Inside`].
++    pub fn verdict(self) -> Containment {
++        if self.all_inside {
++            Containment::Inside
++        } else if self.all_outside {
++            Containment::Outside
++        } else {
++            Containment::Crossing
++        }
++    }
++}
++
++/// Folds `f` over the parts of a contained shape that stands for the union of its parts.
++///
++/// Returns `None` when `g2` is not made of parts, leaving it to be handled as a single convex
++/// shape. `pos12` maps the local frame of `g2` into the frame of the container.
++pub fn containment_union<F>(
++    pos12: &Pose,
++    g2: &dyn Shape,
++    f: &mut F,
++) -> Option<Result<Containment, Unsupported>>
++where
++    F: FnMut(&Pose, &dyn Shape) -> Result<Containment, Unsupported>,
++{
++    if let Some(compound) = g2.as_compound() {
++        let mut fold = UnionFold::default();
++
++        for (part_pos, part) in compound.shapes() {
++            let part_pos12 = *pos12 * *part_pos;
++
++            match f(&part_pos12, &**part) {
++                Ok(verdict) => fold.push(verdict),
++                Err(err) => return Some(Err(err)),
++            }
++        }
++
++        return Some(Ok(fold.verdict()));
++    }
++
++    if let Some(trimesh) = g2.as_trimesh() {
++        let mut fold = UnionFold::default();
++
++        for i in 0..trimesh.num_triangles() as u32 {
++            match f(pos12, &trimesh.triangle(i)) {
++                Ok(verdict) => fold.push(verdict),
++                Err(err) => return Some(Err(err)),
++            }
++        }
++
++        return Some(Ok(fold.verdict()));
++    }
++
++    if let Some(polyline) = g2.as_polyline() {
++        let mut fold = UnionFold::default();
++
++        for i in 0..polyline.num_segments() as u32 {
++            match f(pos12, &polyline.segment(i)) {
++                Ok(verdict) => fold.push(verdict),
++                Err(err) => return Some(Err(err)),
++            }
++        }
++
++        return Some(Ok(fold.verdict()));
++    }
++
++    None
++}
+diff --git a/src/query/containment/containment_convex_shape.rs b/src/query/containment/containment_convex_shape.rs
+new file mode 100644
+index 0000000..a248d0e
+--- /dev/null
++++ b/src/query/containment/containment_convex_shape.rs
+@@ -0,0 +1,100 @@
++use crate::math::{Pose, Real, Vector};
++use crate::query::{Containment, DefaultQueryDispatcher, QueryDispatcher, Unsupported};
++use crate::shape::{Shape, SupportMap};
++
++/// The unit axes of the ambient space.
++#[cfg(feature = "dim2")]
++pub const AXES: [Vector; 2] = [Vector::X, Vector::Y];
++/// The unit axes of the ambient space.
++#[cfg(feature = "dim3")]
++pub const AXES: [Vector; 3] = [Vector::X, Vector::Y, Vector::Z];
++
++/// Calls `f` with the outward normal and offset of every plane bounding the region of `shape`.
++///
++/// A point `p` given in the local frame of `shape` belongs to that region if and only if
++/// `normal.dot(p) <= offset` holds for every plane reported here. Returns `false` when `shape`
++/// is not bounded by finitely many planes, in which case `f` may have been called already.
++pub fn for_each_container_plane(shape: &dyn Shape, mut f: impl FnMut(Vector, Real)) -> bool {
++    if let Some(halfspace) = shape.as_halfspace() {
++        f(halfspace.normal, 0.0);
++        return true;
++    }
++
++    if let Some(cuboid) = shape.as_cuboid() {
++        for axis in AXES {
++            let half_extent = cuboid.half_extents.dot(axis);
++            f(axis, half_extent);
++            f(-axis, half_extent);
++        }
++        return true;
++    }
++
++    #[cfg(all(feature = "dim2", feature = "alloc"))]
++    if let Some(polygon) = shape.as_convex_polygon() {
++        for (normal, vertex) in polygon.normals().iter().zip(polygon.points()) {
++            f(*normal, normal.dot(*vertex));
++        }
++        return true;
++    }
++
++    #[cfg(all(feature = "dim3", feature = "alloc"))]
++    if let Some(polyhedron) = shape.as_convex_polyhedron() {
++        let vertices = polyhedron.points();
++        let vertices_adj_to_face = polyhedron.vertices_adj_to_face();
++        for face in polyhedron.faces() {
++            let vertex =
++                vertices[vertices_adj_to_face[face.first_vertex_or_edge as usize] as usize];
++            f(face.normal, face.normal.dot(vertex));
++        }
++        return true;
++    }
++
++    false
++}
++
++/// Whether `shape` encloses a region bounded by finitely many planes.
++pub fn is_planar_container(shape: &dyn Shape) -> bool {
++    for_each_container_plane(shape, |_, _| {})
++}
++
++/// The largest value of `normal.dot(p)` over every point `p` of the convex shape `inner`.
++///
++/// Both `normal` and the result are expressed in the frame the container lives in, with `pos12`
++/// mapping the local frame of `inner` into that frame.
++pub fn support_extent(pos12: &Pose, inner: &dyn SupportMap, normal: Vector) -> Real {
++    normal.dot(inner.support_point(pos12, normal))
++}
++
++/// Containment verdict for a container bounded by planes and a convex contained shape.
++///
++/// `part` and `inner` must denote the same shape; `inner` is used to reach past the boundary of
++/// curved shapes, while `part` is used for the overlap test that separates `Crossing` from
++/// `Outside`.
++pub fn containment_planar_shape(
++    g1: &dyn Shape,
++    pos12: &Pose,
++    part: &dyn Shape,
++    inner: &dyn SupportMap,
++) -> Result<Containment, Unsupported> {
++    let mut inside = true;
++
++    let planar = for_each_container_plane(g1, |normal, offset| {
++        if inside && support_extent(pos12, inner, normal) > offset {
++            inside = false;
++        }
++    });
++
++    if !planar {
++        return Err(Unsupported);
++    }
++
++    if inside {
++        return Ok(Containment::Inside);
++    }
++
++    if DefaultQueryDispatcher.intersection_test(pos12, g1, part)? {
++        Ok(Containment::Crossing)
++    } else {
++        Ok(Containment::Outside)
++    }
++}
+diff --git a/src/query/containment/containment_fit.rs b/src/query/containment/containment_fit.rs
+new file mode 100644
+index 0000000..c739a87
+--- /dev/null
++++ b/src/query/containment/containment_fit.rs
+@@ -0,0 +1,292 @@
++use crate::math::{Pose, Real, Vector, DIM};
++use crate::query::containment::containment_convex_shape::{
++    for_each_container_plane, support_extent,
++};
++use crate::query::Unsupported;
++use crate::shape::{Shape, ShapeType};
++use alloc::vec::Vec;
++
++/// The largest value of `normal.dot(p)` over every point `p` of `g2`, parts included.
++///
++/// A shape made of parts is covered by the plane exactly when its furthest-reaching part is, so
++/// the extents of the parts combine by taking the largest, not by combining their verdicts.
++///
++/// Returns `None` when `g2` has no supported decomposition into convex pieces.
++pub fn max_support_extent(pos12: &Pose, g2: &dyn Shape, normal: Vector) -> Option<Real> {
++    if let Some(compound) = g2.as_compound() {
++        let mut furthest = Real::MIN;
++
++        for (part_pos, part) in compound.shapes() {
++            let part_pos12 = *pos12 * *part_pos;
++            furthest = furthest.max(max_support_extent(&part_pos12, &**part, normal)?);
++        }
++
++        return Some(furthest);
++    }
++
++    if let Some(trimesh) = g2.as_trimesh() {
++        let mut furthest = Real::MIN;
++
++        for i in 0..trimesh.num_triangles() as u32 {
++            furthest = furthest.max(max_support_extent(pos12, &trimesh.triangle(i), normal)?);
++        }
++
++        return Some(furthest);
++    }
++
++    if let Some(polyline) = g2.as_polyline() {
++        let mut furthest = Real::MIN;
++
++        for i in 0..polyline.num_segments() as u32 {
++            furthest = furthest.max(max_support_extent(pos12, &polyline.segment(i), normal)?);
++        }
++
++        return Some(furthest);
++    }
++
++    if g2.shape_type() == ShapeType::Custom {
++        return None;
++    }
++
++    g2.as_support_map()
++        .map(|inner| support_extent(pos12, inner, normal))
++}
++
++/// Solves the leading `size` by `size` system stored in `rows`, whose right-hand side sits in
++/// column `size`, by Gaussian elimination with partial pivoting.
++///
++/// Returns `None` when the system is singular, which is what happens whenever the chosen planes
++/// are not linearly independent.
++fn solve_leading(size: usize, rows: &mut [[Real; DIM + 1]; DIM]) -> Option<[Real; DIM]> {
++    for col in 0..size {
++        let mut pivot = col;
++        for row in (col + 1)..size {
++            if rows[row][col].abs() > rows[pivot][col].abs() {
++                pivot = row;
++            }
++        }
++
++        if rows[pivot][col].abs() < 1.0e-9 {
++            return None;
++        }
++
++        rows.swap(col, pivot);
++
++        for row in 0..size {
++            if row == col {
++                continue;
++            }
++
++            let factor = rows[row][col] / rows[col][col];
++            let pivot = rows[col];
++
++            for (k, cell) in rows[row].iter_mut().enumerate().take(size + 1).skip(col) {
++                *cell -= factor * pivot[k];
++            }
++        }
++    }
++
++    let mut solution = [0.0; DIM];
++    for col in 0..size {
++        solution[col] = rows[col][size] / rows[col][col];
++    }
++
++    Some(solution)
++}
++
++/// The point of smallest length at which the selected planes are all met exactly.
++///
++/// Minimising the length subject to linear equations puts the answer in the span of the selected
++/// normals, which turns the problem into a small system in as many unknowns as planes chosen.
++fn shortest_point_on_planes(selection: &[usize], planes: &[(Vector, Real)]) -> Option<Vector> {
++    let size = selection.len();
++    let mut rows = [[0.0; DIM + 1]; DIM];
++
++    for (row, index) in selection.iter().enumerate() {
++        let (normal, bound) = planes[*index];
++
++        for (col, other) in selection.iter().enumerate() {
++            rows[row][col] = normal.dot(planes[*other].0);
++        }
++
++        rows[row][size] = bound;
++    }
++
++    let weights = solve_leading(size, &mut rows)?;
++    let mut point = Vector::ZERO;
++
++    for (row, index) in selection.iter().enumerate() {
++        point += planes[*index].0 * weights[row];
++    }
++
++    Some(point)
++}
++
++/// Whether the walls leave any room between them.
++///
++/// Two walls that face each other admit a translation only when the room between them is not
++/// negative, and that comparison weighs one bound against another rather than against a computed
++/// point, so it is exact and stays exact however narrow the shortfall. Asking it before the search
++/// keeps a shape wider than its container out of a comparison that has to tolerate rounding.
++fn planes_leave_room(planes: &[(Vector, Real)]) -> bool {
++    for (index, (normal, bound)) in planes.iter().enumerate() {
++        for (facing, facing_bound) in planes.iter().skip(index + 1) {
++            let opposed = normal.dot(*facing) < -1.0 + crate::math::DEFAULT_EPSILON * 8.0;
++
++            if opposed && *bound + *facing_bound < 0.0 {
++                return false;
++            }
++        }
++    }
++
++    true
++}
++
++/// Whether `candidate` obeys every plane, allowing for the arithmetic that produced it.
++///
++/// A candidate is solved from the planes it was built on, so on a slanted wall it can land a few
++/// units in the last place outside the very plane it came from; refusing it for that would lose a
++/// translation that exists. The allowance is sized to the magnitudes involved. It cannot let an
++/// impossible placement through, because walls that leave no room are rejected before the search.
++fn satisfies_all(candidate: Vector, planes: &[(Vector, Real)]) -> bool {
++    planes.iter().all(|(normal, bound)| {
++        let slack = crate::math::DEFAULT_EPSILON * 8.0 * (1.0 + bound.abs());
++
++        normal.dot(candidate) <= *bound + slack
++    })
++}
++
++/// Whether `candidate` obeys every plane with nothing allowed for rounding.
++fn satisfies_all_exactly(candidate: Vector, planes: &[(Vector, Real)]) -> bool {
++    planes
++        .iter()
++        .all(|(normal, bound)| normal.dot(candidate) <= *bound)
++}
++
++fn next_selection(selection: &mut [usize], count: usize) -> bool {
++    let size = selection.len();
++    let mut slot = size;
++
++    while slot > 0 {
++        slot -= 1;
++
++        if selection[slot] + (size - slot) < count {
++            selection[slot] += 1;
++            for later in (slot + 1)..size {
++                selection[later] = selection[later - 1] + 1;
++            }
++            return true;
++        }
++    }
++
++    false
++}
++
++/// The shortest translation satisfying `normal.dot(t) <= bound` for every plane.
++///
++/// The admissible translations form a convex region, so the shortest one is either the origin or
++/// sits where some of the planes are met exactly; trying every small group of planes and keeping
++/// the shortest point that still respects all of them finds it.
++fn shortest_admissible_translation(planes: &[(Vector, Real)]) -> Option<Vector> {
++    if !planes_leave_room(planes) {
++        return None;
++    }
++
++    if satisfies_all_exactly(Vector::ZERO, planes) {
++        return Some(Vector::ZERO);
++    }
++
++    let count = planes.len();
++    let mut best: Option<Vector> = None;
++
++    for size in 1..=DIM.min(count) {
++        let mut selection = [0usize; DIM];
++        for (slot, value) in selection.iter_mut().enumerate().take(size) {
++            *value = slot;
++        }
++
++        loop {
++            if let Some(candidate) = shortest_point_on_planes(&selection[..size], planes) {
++                let shorter = best
++                    .map(|current| candidate.length_squared() < current.length_squared())
++                    .unwrap_or(true);
++
++                if shorter && satisfies_all(candidate, planes) {
++                    best = Some(candidate);
++                }
++            }
++
++            if !next_selection(&mut selection[..size], count) {
++                break;
++            }
++        }
++    }
++
++    best
++}
++
++fn admissible_planes(
++    pos12: &Pose,
++    g1: &dyn Shape,
++    g2: &dyn Shape,
++) -> Result<Vec<(Vector, Real)>, Unsupported> {
++    let mut planes = Vec::new();
++    let mut unsupported_part = false;
++
++    let planar = for_each_container_plane(g1, |normal, offset| {
++        if unsupported_part {
++            return;
++        }
++
++        match max_support_extent(pos12, g2, normal) {
++            Some(extent) => planes.push((normal, offset - extent)),
++            None => unsupported_part = true,
++        }
++    });
++
++    if !planar || unsupported_part || planes.is_empty() {
++        return Err(Unsupported);
++    }
++
++    Ok(planes)
++}
++
++/// The shortest translation that would bring `g2` entirely inside `g1`, if one exists.
++///
++/// The translation is expressed in the local frame of `g1`. `pos12` maps the local frame of `g2`
++/// into that same frame.
++pub fn fitting_translation_shape(
++    pos12: &Pose,
++    g1: &dyn Shape,
++    g2: &dyn Shape,
++) -> Result<Option<Vector>, Unsupported> {
++    let planes = admissible_planes(pos12, g1, g2)?;
++    Ok(shortest_admissible_translation(&planes))
++}
++
++/// Tests whether `g2` could be brought entirely inside `g1` by translating it.
++pub fn fits_inside_shape(
++    pos12: &Pose,
++    g1: &dyn Shape,
++    g2: &dyn Shape,
++) -> Result<bool, Unsupported> {
++    fitting_translation_shape(pos12, g1, g2).map(|translation| translation.is_some())
++}
++
++/// How much room separates `g2` from the boundary of the container `g1`.
++///
++/// Each of the container's planes leaves the contained shape some slack, and the tightest of them
++/// decides: while every plane is respected the tightest slack is the room still available, and
++/// once one is breached the tightest slack is how far past it the shape reaches, negated.
++pub fn containment_clearance_shape(
++    pos12: &Pose,
++    g1: &dyn Shape,
++    g2: &dyn Shape,
++) -> Result<Real, Unsupported> {
++    let planes = admissible_planes(pos12, g1, g2)?;
++
++    Ok(planes
++        .iter()
++        .map(|(_, slack)| *slack)
++        .fold(Real::MAX, Real::min))
++}
+diff --git a/src/query/containment/containment_mesh_shape.rs b/src/query/containment/containment_mesh_shape.rs
+new file mode 100644
+index 0000000..a717960
+--- /dev/null
++++ b/src/query/containment/containment_mesh_shape.rs
+@@ -0,0 +1,144 @@
++use crate::math::{Pose, Real, Vector};
++use crate::query::containment::containment_convex_shape::support_extent;
++use crate::query::{Containment, DefaultQueryDispatcher, QueryDispatcher, Unsupported};
++use crate::shape::{Shape, SupportMap};
++
++/// Calls `f` with the outward normal and offset of every plane carrying a face of `g1`.
++///
++/// The boundary encloses a convex region, so each of its faces lies on a plane that supports
++/// that region, and a point belongs to the region exactly when it sits behind all of them.
++/// Faces too small to give a reliable normal are skipped; the remaining ones still describe
++/// the region. Returns `false` when `g1` carries no oriented boundary.
++pub fn for_each_boundary_plane(g1: &dyn Shape, mut f: impl FnMut(Vector, Real)) -> bool {
++    #[cfg(all(feature = "dim2", feature = "alloc"))]
++    if let Some(polyline) = g1.as_polyline() {
++        if !polyline
++            .flags()
++            .contains(crate::shape::PolylineFlags::ORIENTED)
++        {
++            return false;
++        }
++
++        let segments = polyline.num_segments() as u32;
++        let mut sum = Vector::ZERO;
++
++        for i in 0..segments {
++            let segment = polyline.segment(i);
++            sum += segment.a + segment.b;
++        }
++
++        let Some(inside) = centre_of(sum, 2 * segments) else {
++            return false;
++        };
++
++        for i in 0..segments {
++            let segment = polyline.segment(i);
++            let edge = segment.b - segment.a;
++
++            if let Some(normal) = Vector::new(edge.y, -edge.x).try_normalize() {
++                report_plane(&mut f, normal, segment.a, inside);
++            }
++        }
++
++        return true;
++    }
++
++    #[cfg(all(feature = "dim3", feature = "alloc"))]
++    if let Some(trimesh) = g1.as_trimesh() {
++        if trimesh.pseudo_normals_if_oriented().is_none() {
++            return false;
++        }
++
++        let triangles = trimesh.num_triangles() as u32;
++        let mut sum = Vector::ZERO;
++
++        for i in 0..triangles {
++            let triangle = trimesh.triangle(i);
++            sum += triangle.a + triangle.b + triangle.c;
++        }
++
++        let Some(inside) = centre_of(sum, 3 * triangles) else {
++            return false;
++        };
++
++        for i in 0..triangles {
++            let triangle = trimesh.triangle(i);
++            let spanning = (triangle.b - triangle.a).cross(triangle.c - triangle.a);
++
++            if let Some(normal) = spanning.try_normalize() {
++                report_plane(&mut f, normal, triangle.a, inside);
++            }
++        }
++
++        return true;
++    }
++
++    let _ = &mut f;
++    false
++}
++
++/// The average of the corners the boundary's own faces are drawn between.
++///
++/// Only corners a face refers to take part, so a point left in the shape's buffer without any
++/// face using it cannot drag the average out of the region. Returns `None` when the boundary
++/// has no faces to average.
++#[cfg(feature = "alloc")]
++fn centre_of(sum: Vector, corners: u32) -> Option<Vector> {
++    (corners > 0).then(|| sum / corners as Real)
++}
++
++/// Reports one face plane, turning its normal outward so that `inside` sits behind it.
++#[cfg(feature = "alloc")]
++fn report_plane(f: &mut impl FnMut(Vector, Real), normal: Vector, on_face: Vector, inside: Vector) {
++    let offset = normal.dot(on_face);
++
++    if normal.dot(inside) > offset {
++        f(-normal, -offset);
++    } else {
++        f(normal, offset);
++    }
++}
++
++/// Whether `g1` is a boundary carrying the surface of a solid region.
++pub fn is_solid_container(g1: &dyn Shape) -> bool {
++    for_each_boundary_plane(g1, |_, _| {})
++}
++
++/// Containment verdict for a container whose own geometry is only the boundary of a solid region.
++///
++/// The region is the intersection of the half-spaces behind the boundary's own faces, so the
++/// contained shape stays inside exactly when it reaches past none of them. Deciding this from
++/// the faces rather than from how deeply the two overlap keeps a shape that lies along the
++/// boundary and runs past its edge out of `Inside`. A shape that reaches past a face without
++/// meeting the boundary at all lies wholly beyond it, since a connected shape cannot leave the
++/// region without crossing its surface.
++pub fn containment_solid_shape(
++    g1: &dyn Shape,
++    pos12: &Pose,
++    part: &dyn Shape,
++    inner: &dyn SupportMap,
++) -> Result<Containment, Unsupported> {
++    let mut inside = true;
++
++    let bounded = for_each_boundary_plane(g1, |normal, offset| {
++        if inside && support_extent(pos12, inner, normal) > offset {
++            inside = false;
++        }
++    });
++
++    if !bounded {
++        return Err(Unsupported);
++    }
++
++    if inside {
++        return Ok(Containment::Inside);
++    }
++
++    Ok(
++        if DefaultQueryDispatcher.intersection_test(pos12, g1, part)? {
++            Containment::Crossing
++        } else {
++            Containment::Outside
++        },
++    )
++}
+diff --git a/src/query/containment/containment_shape_shape.rs b/src/query/containment/containment_shape_shape.rs
+new file mode 100644
+index 0000000..6580a9e
+--- /dev/null
++++ b/src/query/containment/containment_shape_shape.rs
+@@ -0,0 +1,71 @@
++use crate::math::Pose;
++use crate::query::containment::containment_convex_shape::{
++    containment_planar_shape, is_planar_container,
++};
++use crate::query::containment::containment_mesh_shape::{
++    containment_solid_shape, is_solid_container,
++};
++use crate::query::{Containment, Unsupported};
++use crate::shape::{Shape, ShapeType};
++
++#[cfg(feature = "alloc")]
++use crate::query::containment::containment_composite_inner::containment_union;
++
++/// The way a container shape delimits the region a containment query is asked about.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub enum ContainerKind {
++    /// The region is the intersection of the half-spaces behind finitely many planes.
++    Planar,
++    /// The region is the solid delimited by a one-sided boundary.
++    Solid,
++}
++
++/// The kind of region enclosed by `g1`, or `None` if it encloses no region at all.
++pub fn container_kind(g1: &dyn Shape) -> Option<ContainerKind> {
++    if is_planar_container(g1) {
++        return Some(ContainerKind::Planar);
++    }
++
++    if is_solid_container(g1) {
++        return Some(ContainerKind::Solid);
++    }
++
++    None
++}
++
++/// Computes how `g2` sits relative to the region enclosed by the container `g1`.
++///
++/// `pos12` maps the local frame of `g2` into the local frame of `g1`.
++pub fn containment_shape_shape(
++    pos12: &Pose,
++    g1: &dyn Shape,
++    g2: &dyn Shape,
++) -> Result<Containment, Unsupported> {
++    let kind = container_kind(g1).ok_or(Unsupported)?;
++    containment_in_region(kind, g1, pos12, g2)
++}
++
++fn containment_in_region(
++    kind: ContainerKind,
++    g1: &dyn Shape,
++    pos12: &Pose,
++    g2: &dyn Shape,
++) -> Result<Containment, Unsupported> {
++    #[cfg(feature = "alloc")]
++    if let Some(result) = containment_union(pos12, g2, &mut |part_pos12, part| {
++        containment_in_region(kind, g1, part_pos12, part)
++    }) {
++        return result;
++    }
++
++    if g2.shape_type() == ShapeType::Custom {
++        return Err(Unsupported);
++    }
++
++    let inner = g2.as_support_map().ok_or(Unsupported)?;
++
++    match kind {
++        ContainerKind::Planar => containment_planar_shape(g1, pos12, g2, inner),
++        ContainerKind::Solid => containment_solid_shape(g1, pos12, g2, inner),
++    }
++}
+diff --git a/src/query/containment/mod.rs b/src/query/containment/mod.rs
+new file mode 100644
+index 0000000..56e34ec
+--- /dev/null
++++ b/src/query/containment/mod.rs
+@@ -0,0 +1,24 @@
++//! Implementation details of the `containment` function.
++
++pub use self::containment::{containment, contains_shape, Containment};
++#[cfg(feature = "alloc")]
++pub use self::containment::{containment_clearance, fits_inside, fitting_translation};
++pub use self::containment_convex_shape::containment_planar_shape;
++#[cfg(feature = "alloc")]
++pub use self::containment_fit::{
++    containment_clearance_shape, fits_inside_shape, fitting_translation_shape,
++};
++pub use self::containment_mesh_shape::containment_solid_shape;
++pub use self::containment_shape_shape::containment_shape_shape;
++
++#[cfg(feature = "alloc")]
++pub use self::containment_composite_inner::containment_union;
++
++mod containment;
++#[cfg(feature = "alloc")]
++mod containment_composite_inner;
++mod containment_convex_shape;
++#[cfg(feature = "alloc")]
++mod containment_fit;
++mod containment_mesh_shape;
++mod containment_shape_shape;
+diff --git a/src/query/default_query_dispatcher.rs b/src/query/default_query_dispatcher.rs
+index 2c03f02..bb80d25 100644
+--- a/src/query/default_query_dispatcher.rs
++++ b/src/query/default_query_dispatcher.rs
+@@ -1,8 +1,8 @@
+ use crate::math::{Pose, Real, Vector};
+ use crate::query::details::ShapeCastOptions;
+ use crate::query::{
+-    self, details::NonlinearShapeCastMode, ClosestPoints, Contact, NonlinearRigidMotion,
+-    QueryDispatcher, ShapeCastHit, Unsupported,
++    self, details::NonlinearShapeCastMode, ClosestPoints, Contact, Containment,
++    NonlinearRigidMotion, QueryDispatcher, ShapeCastHit, Unsupported,
+ };
+ #[cfg(feature = "alloc")]
+ use crate::query::{
+@@ -243,6 +243,16 @@ impl QueryDispatcher for DefaultQueryDispatcher {
+         }
+     }
+ 
++    /// Determines how `shape2` sits relative to the region enclosed by the container `shape1`.
++    fn containment(
++        &self,
++        pos12: &Pose,
++        shape1: &dyn Shape,
++        shape2: &dyn Shape,
++    ) -> Result<Containment, Unsupported> {
++        query::details::containment_shape_shape(pos12, shape1, shape2)
++    }
++
+     /// Computes the minimum distance separating two shapes.
+     ///
+     /// Returns `0.0` if the objects are touching or penetrating.
+diff --git a/src/query/mod.rs b/src/query/mod.rs
+index fed9909..4b4d73d 100644
+--- a/src/query/mod.rs
++++ b/src/query/mod.rs
+@@ -31,6 +31,9 @@ pub use self::contact::{contact, Contact};
+ pub use self::contact_manifolds::{
+     ContactManifold, ContactManifoldsWorkspace, TrackedContact, TypedWorkspaceData, WorkspaceData,
+ };
++pub use self::containment::{containment, contains_shape, Containment};
++#[cfg(feature = "alloc")]
++pub use self::containment::{containment_clearance, fits_inside, fitting_translation};
+ pub use self::default_query_dispatcher::DefaultQueryDispatcher;
+ pub use self::distance::distance;
+ pub use self::error::Unsupported;
+@@ -57,6 +60,7 @@ pub mod closest_points;
+ pub mod contact;
+ #[cfg(feature = "alloc")]
+ mod contact_manifolds;
++mod containment;
+ mod default_query_dispatcher;
+ mod distance;
+ #[cfg(feature = "alloc")]
+@@ -80,6 +84,7 @@ pub mod details {
+     pub use super::contact::*;
+     #[cfg(feature = "alloc")]
+     pub use super::contact_manifolds::*;
++    pub use super::containment::*;
+     pub use super::distance::*;
+     pub use super::intersection_test::*;
+     pub use super::nonlinear_shape_cast::*;
+diff --git a/src/query/query_dispatcher.rs b/src/query/query_dispatcher.rs
+index 630c2e8..e505d91 100644
+--- a/src/query/query_dispatcher.rs
++++ b/src/query/query_dispatcher.rs
+@@ -195,7 +195,9 @@ use crate::query::{
+     contact_manifolds::{ContactManifoldsWorkspace, NormalConstraints},
+     ContactManifold,
+ };
+-use crate::query::{ClosestPoints, Contact, NonlinearRigidMotion, ShapeCastHit, Unsupported};
++use crate::query::{
++    ClosestPoints, Contact, Containment, NonlinearRigidMotion, ShapeCastHit, Unsupported,
++};
+ use crate::shape::Shape;
+ #[cfg(feature = "alloc")]
+ use alloc::vec::Vec;
+@@ -419,6 +421,19 @@ pub trait QueryDispatcher: Send + Sync {
+     /// Returns `0.0` if the objects are touching or penetrating.
+     fn distance(&self, pos12: &Pose, g1: &dyn Shape, g2: &dyn Shape) -> Result<Real, Unsupported>;
+ 
++    /// Determines how `g2` sits relative to the region enclosed by the container `g1`.
++    ///
++    /// Dispatchers that do not handle containment keep the default implementation, which reports
++    /// every pair as unsupported.
++    fn containment(
++        &self,
++        _pos12: &Pose,
++        _g1: &dyn Shape,
++        _g2: &dyn Shape,
++    ) -> Result<Containment, Unsupported> {
++        Err(Unsupported)
++    }
++
+     /// Computes one pair of contact points point between two shapes.
+     ///
+     /// Returns `None` if the objects are separated by a distance greater than `prediction`.
+@@ -599,6 +614,12 @@ where
+ 
+     chain_method!(distance(pos12: &Pose, g1: &dyn Shape, g2: &dyn Shape,) -> Real);
+ 
++    chain_method!(containment(
++        pos12: &Pose,
++        g1: &dyn Shape,
++        g2: &dyn Shape,
++    ) -> Containment);
++
+     chain_method!(contact(
+         pos12: &Pose,
+         g1: &dyn Shape,

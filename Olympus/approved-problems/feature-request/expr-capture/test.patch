@@ -1,0 +1,973 @@
+diff --git a/capture_test.go b/capture_test.go
+new file mode 100644
+index 0000000..2668251
+--- /dev/null
++++ b/capture_test.go
+@@ -0,0 +1,916 @@
++//go:build capture
++
++package expr_test
++
++import (
++	"testing"
++
++	"github.com/expr-lang/expr"
++	"github.com/expr-lang/expr/internal/testify/assert"
++	"github.com/expr-lang/expr/internal/testify/require"
++)
++
++func TestCapture_BasicNamedGroups(t *testing.T) {
++	env := map[string]any{"text": "2024-01-15"}
++	program, err := expr.Compile(`capture(text, "(?P<year>\\d{4})-(?P<month>\\d{2})-(?P<day>\\d{2})")`, expr.Env(env))
++	require.NoError(t, err)
++	out, err := expr.Run(program, env)
++	require.NoError(t, err)
++	result := out.(map[string]any)
++	assert.Equal(t, "2024", result["year"])
++	assert.Equal(t, "01", result["month"])
++	assert.Equal(t, "15", result["day"])
++	require.NotContains(t, result, "0")
++}
++
++func TestCapture_UnnamedGroups(t *testing.T) {
++	out, err := expr.Eval(`capture("hello world", "(\\w+) (\\w+)")`, nil)
++	require.NoError(t, err)
++	result := out.(map[string]any)
++	assert.Equal(t, "hello", result["1"])
++	assert.Equal(t, "world", result["2"])
++	require.NotContains(t, result, "0")
++}
++
++func TestCapture_MixedNamedAndUnnamed(t *testing.T) {
++	out, err := expr.Eval(`capture("John 30", "(?P<name>\\w+) (\\d+)")`, nil)
++	require.NoError(t, err)
++	result := out.(map[string]any)
++	assert.Equal(t, "John", result["name"])
++	assert.Equal(t, "30", result["2"])
++	require.NotContains(t, result, "0")
++}
++
++func TestCapture_EdgeCases(t *testing.T) {
++	t.Run("no match returns nil", func(t *testing.T) {
++		out, err := expr.Eval(`capture("abc", "\\d+")`, nil)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++
++	t.Run("nil input returns nil", func(t *testing.T) {
++		env := map[string]any{"text": nil}
++		out, err := expr.Eval(`capture(text, "\\d+")`, env)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++
++	t.Run("empty string match", func(t *testing.T) {
++		out, err := expr.Eval(`capture("", "(.*)")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "", result["1"])
++	})
++
++	t.Run("unicode input", func(t *testing.T) {
++		out, err := expr.Eval(`capture("café 42", "(?P<word>[\\p{L}]+) (?P<num>\\d+)")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "café", result["word"])
++		assert.Equal(t, "42", result["num"])
++	})
++
++	t.Run("first match only", func(t *testing.T) {
++		out, err := expr.Eval(`capture("foo123 bar456", "([a-z]+)(\\d+)")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "foo", result["1"])
++		assert.Equal(t, "123", result["2"])
++	})
++
++	t.Run("nested groups", func(t *testing.T) {
++		out, err := expr.Eval(`capture("2024-01", "((?P<year>\\d{4})-(?P<month>\\d{2}))")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "2024-01", result["1"])
++		assert.Equal(t, "2024", result["year"])
++		assert.Equal(t, "01", result["month"])
++	})
++
++	t.Run("alternation groups", func(t *testing.T) {
++		out, err := expr.Eval(`capture("error: crash", "(?P<level>error|warn|info): (?P<msg>.+)")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "error", result["level"])
++		assert.Equal(t, "crash", result["msg"])
++	})
++
++	t.Run("special regex chars in input", func(t *testing.T) {
++		out, err := expr.Eval(`capture("price: $42.50", "\\$([\\d.]+)")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "42.50", result["1"])
++	})
++
++	t.Run("no groups in pattern", func(t *testing.T) {
++		out, err := expr.Eval(`capture("hello", "hello")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, 0, len(result))
++	})
++
++	t.Run("three unnamed groups", func(t *testing.T) {
++		out, err := expr.Eval(`capture("a:b:c", "(\\w+):(\\w+):(\\w+)")`, nil)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "a", result["1"])
++		assert.Equal(t, "b", result["2"])
++		assert.Equal(t, "c", result["3"])
++	})
++
++	t.Run("three groups length", func(t *testing.T) {
++		out, err := expr.Eval(`len(capture("a:b:c", "(\\w+):(\\w+):(\\w+)"))`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, 3, out)
++	})
++}
++
++func TestCapture_InvalidRegexCompile(t *testing.T) {
++	t.Run("unclosed bracket", func(t *testing.T) {
++		_, err := expr.Compile(`capture("test", "[invalid")`)
++		require.Error(t, err)
++	})
++
++	t.Run("unclosed paren", func(t *testing.T) {
++		_, err := expr.Compile(`capture("test", "(unclosed")`)
++		require.Error(t, err)
++	})
++}
++
++func TestCapture_PipeIntegration(t *testing.T) {
++	env := map[string]any{"text": "version-1.2.3"}
++	program, err := expr.Compile(`text | capture("(?P<major>\\d+)\\.(?P<minor>\\d+)\\.(?P<patch>\\d+)")`, expr.Env(env))
++	require.NoError(t, err)
++	out, err := expr.Run(program, env)
++	require.NoError(t, err)
++	result := out.(map[string]any)
++	assert.Equal(t, "1", result["major"])
++	assert.Equal(t, "2", result["minor"])
++	assert.Equal(t, "3", result["patch"])
++}
++
++func TestCapture_CompilePath(t *testing.T) {
++	program, err := expr.Compile(`capture("test-123", "(?P<prefix>[a-z]+)-(?P<num>\\d+)")`)
++	require.NoError(t, err)
++	out, err := expr.Run(program, nil)
++	require.NoError(t, err)
++	result := out.(map[string]any)
++	assert.Equal(t, "test", result["prefix"])
++	assert.Equal(t, "123", result["num"])
++}
++
++func TestCapture_Composability(t *testing.T) {
++	t.Run("nested with len", func(t *testing.T) {
++		out, err := expr.Eval(`len(capture("abc 123", "(\\w+) (\\d+)"))`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, 2, out)
++	})
++
++	t.Run("pipe then map access", func(t *testing.T) {
++		env := map[string]any{"input": "user=admin"}
++		program, err := expr.Compile(`(input | capture("(?P<key>\\w+)=(?P<val>\\w+)"))["val"]`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "admin", out)
++	})
++
++	t.Run("nil used in ternary", func(t *testing.T) {
++		out, err := expr.Eval(`capture("abc", "\\d+") == nil ? "no match" : "matched"`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "no match", out)
++	})
++
++	t.Run("match used in ternary", func(t *testing.T) {
++		out, err := expr.Eval(`capture("abc123", "(\\d+)") != nil ? "matched" : "no match"`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "matched", out)
++	})
++
++	t.Run("result keys", func(t *testing.T) {
++		out, err := expr.Eval(`"name" in keys(capture("John:30", "(?P<name>\\w+):(?P<age>\\d+)"))`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, true, out)
++	})
++
++	t.Run("result values", func(t *testing.T) {
++		out, err := expr.Eval(`"John" in values(capture("John:30", "(?P<name>\\w+):(?P<age>\\d+)"))`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, true, out)
++	})
++
++	t.Run("map access on result", func(t *testing.T) {
++		out, err := expr.Eval(`capture("user:admin", "(?P<key>\\w+):(?P<value>\\w+)")["key"]`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "user", out)
++	})
++
++	t.Run("multiple calls same expression", func(t *testing.T) {
++		out, err := expr.Eval(`capture("a:1", "(?P<k>\\w+):(?P<v>\\w+)")["k"] + "=" + capture("b:2", "(?P<k>\\w+):(?P<v>\\w+)")["v"]`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "a=2", out)
++	})
++
++	t.Run("nil and ternary with env", func(t *testing.T) {
++		env := map[string]any{"text": nil}
++		program, err := expr.Compile(`capture(text, "(\\d+)") == nil ? "empty" : capture(text, "(\\d+)")["1"]`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "empty", out)
++	})
++
++	t.Run("filter predicate", func(t *testing.T) {
++		env := map[string]any{
++			"lines": []any{"error: disk full", "info: started", "error: timeout"},
++		}
++		program, err := expr.Compile(`filter(lines, capture(#, "(?P<level>\\w+): (?P<msg>.+)")["level"] == "error")`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 2, len(result))
++		assert.Equal(t, "error: disk full", result[0])
++		assert.Equal(t, "error: timeout", result[1])
++	})
++
++	t.Run("map func extraction", func(t *testing.T) {
++		env := map[string]any{
++			"items": []any{"name:Alice", "name:Bob", "name:Charlie"},
++		}
++		program, err := expr.Compile(`map(items, capture(#, "(?P<key>\\w+):(?P<val>\\w+)")["val"])`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 3, len(result))
++		assert.Equal(t, "Alice", result[0])
++		assert.Equal(t, "Bob", result[1])
++		assert.Equal(t, "Charlie", result[2])
++	})
++
++	t.Run("count with filter", func(t *testing.T) {
++		env := map[string]any{
++			"logs": []any{"ERROR: msg1", "INFO: msg2", "ERROR: msg3", "WARN: msg4"},
++		}
++		program, err := expr.Compile(`count(logs, capture(#, "(?P<level>\\w+): .+")["level"] == "ERROR")`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, 2, out)
++	})
++
++	t.Run("combined with name extraction", func(t *testing.T) {
++		env := map[string]any{"input": "John Doe, age 30"}
++		program, err := expr.Compile(`capture(input, "(?P<name>[A-Za-z ]+), age (?P<age>\\d+)")["name"]`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "John Doe", out)
++	})
++}
++
++func TestCaptureAll_NoCaptureGroups(t *testing.T) {
++	out, err := expr.Eval(`captureAll("apple banana apple", "apple")`, nil)
++	require.NoError(t, err)
++	result := out.([]any)
++	assert.Equal(t, 2, len(result))
++	first := result[0].(map[string]any)
++	second := result[1].(map[string]any)
++	assert.Empty(t, first)
++	assert.Empty(t, second)
++}
++
++func TestCaptureAll_MultipleMatches(t *testing.T) {
++	out, err := expr.Eval(`captureAll("foo123bar456baz789", "([a-z]+)(\\d+)")`, nil)
++	require.NoError(t, err)
++	result := out.([]any)
++	assert.Equal(t, 3, len(result))
++	first := result[0].(map[string]any)
++	assert.Equal(t, "foo", first["1"])
++	assert.Equal(t, "123", first["2"])
++	second := result[1].(map[string]any)
++	assert.Equal(t, "bar", second["1"])
++	assert.Equal(t, "456", second["2"])
++	third := result[2].(map[string]any)
++	assert.Equal(t, "baz", third["1"])
++	assert.Equal(t, "789", third["2"])
++	require.NotContains(t, first, "0")
++	require.NotContains(t, second, "0")
++	require.NotContains(t, third, "0")
++}
++
++func TestCaptureAll_NamedGroups(t *testing.T) {
++	out, err := expr.Eval(`captureAll("2024-01-15 2023-12-25", "(?P<year>\\d{4})-(?P<month>\\d{2})-(?P<day>\\d{2})")`, nil)
++	require.NoError(t, err)
++	result := out.([]any)
++	assert.Equal(t, 2, len(result))
++	first := result[0].(map[string]any)
++	assert.Equal(t, "2024", first["year"])
++	assert.Equal(t, "01", first["month"])
++	assert.Equal(t, "15", first["day"])
++	second := result[1].(map[string]any)
++	assert.Equal(t, "2023", second["year"])
++	assert.Equal(t, "12", second["month"])
++	assert.Equal(t, "25", second["day"])
++	require.NotContains(t, first, "0")
++	require.NotContains(t, second, "0")
++}
++
++func TestCaptureAll_EdgeCases(t *testing.T) {
++	t.Run("no matches returns empty slice", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("abc", "\\d+")`, nil)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 0, len(result))
++	})
++
++	t.Run("nil input returns nil", func(t *testing.T) {
++		env := map[string]any{"text": nil}
++		out, err := expr.Eval(`captureAll(text, "\\d+")`, env)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++
++	t.Run("single match", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("hello42", "([a-z]+)(\\d+)")`, nil)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 1, len(result))
++		first := result[0].(map[string]any)
++		assert.Equal(t, "hello", first["1"])
++		assert.Equal(t, "42", first["2"])
++	})
++
++	t.Run("empty string match", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("abc", "()")`, nil)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.True(t, len(result) > 0)
++	})
++
++	t.Run("mixed named unnamed", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("a1 b2", "(?P<letter>[a-z])(\\d)")`, nil)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 2, len(result))
++		first := result[0].(map[string]any)
++		assert.Equal(t, "a", first["letter"])
++		assert.Equal(t, "1", first["2"])
++		second := result[1].(map[string]any)
++		assert.Equal(t, "b", second["letter"])
++		assert.Equal(t, "2", second["2"])
++	})
++}
++
++func TestCaptureAll_InvalidRegexCompile(t *testing.T) {
++	t.Run("unclosed bracket", func(t *testing.T) {
++		_, err := expr.Compile(`captureAll("test", "[invalid")`)
++		require.Error(t, err)
++	})
++
++	t.Run("bad repeat", func(t *testing.T) {
++		_, err := expr.Compile(`captureAll("test", "*invalid")`)
++		require.Error(t, err)
++	})
++}
++
++func TestCaptureAll_PipeIntegration(t *testing.T) {
++	env := map[string]any{"text": "key1=val1&key2=val2"}
++	program, err := expr.Compile(`text | captureAll("(\\w+)=(\\w+)")`, expr.Env(env))
++	require.NoError(t, err)
++	out, err := expr.Run(program, env)
++	require.NoError(t, err)
++	result := out.([]any)
++	assert.Equal(t, 2, len(result))
++	first := result[0].(map[string]any)
++	assert.Equal(t, "key1", first["1"])
++	assert.Equal(t, "val1", first["2"])
++}
++
++func TestCaptureAll_CompilePath(t *testing.T) {
++	program, err := expr.Compile(`captureAll("x1 y2 z3", "([a-z])(\\d)")`)
++	require.NoError(t, err)
++	out, err := expr.Run(program, nil)
++	require.NoError(t, err)
++	result := out.([]any)
++	assert.Equal(t, 3, len(result))
++}
++
++func TestCaptureAll_Composability(t *testing.T) {
++	t.Run("count results", func(t *testing.T) {
++		out, err := expr.Eval(`len(captureAll("a1 b2 c3", "([a-z])(\\d)"))`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, 3, out)
++	})
++
++	t.Run("index access", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("foo1 bar2", "(?P<word>\\w+)(\\d)")[0]["word"]`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "foo", out)
++	})
++
++	t.Run("second match access", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("aaa111 bbb222", "([a-z]+)(\\d+)")[1]["1"]`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "bbb", out)
++	})
++
++	t.Run("map extraction", func(t *testing.T) {
++		out, err := expr.Eval(`map(captureAll("a1 b2 c3", "(?P<letter>[a-z])(?P<digit>\\d)"), #["letter"])`, nil)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 3, len(result))
++		assert.Equal(t, "a", result[0])
++		assert.Equal(t, "b", result[1])
++		assert.Equal(t, "c", result[2])
++	})
++
++	t.Run("filter by condition", func(t *testing.T) {
++		out, err := expr.Eval(`filter(captureAll("a1 b2 c3", "(?P<letter>[a-z])(?P<digit>\\d)"), int(#["digit"]) > 1)`, nil)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 2, len(result))
++		m0 := result[0].(map[string]any)
++		assert.Equal(t, "b", m0["letter"])
++		m1 := result[1].(map[string]any)
++		assert.Equal(t, "c", m1["letter"])
++	})
++
++	t.Run("all func", func(t *testing.T) {
++		out, err := expr.Eval(`all(captureAll("a1 b2 c3", "(?P<letter>[a-z])(?P<digit>\\d)"), len(#) == 2)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, true, out)
++	})
++
++	t.Run("any func", func(t *testing.T) {
++		out, err := expr.Eval(`any(captureAll("a1 b2 c3", "(?P<letter>[a-z])(?P<digit>\\d)"), #["digit"] == "3")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, true, out)
++	})
++
++	t.Run("none func", func(t *testing.T) {
++		out, err := expr.Eval(`none(captureAll("a1 b2 c3", "(?P<letter>[a-z])(?P<digit>\\d)"), #["digit"] == "9")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, true, out)
++	})
++
++	t.Run("reduce to concat", func(t *testing.T) {
++		out, err := expr.Eval(`reduce(captureAll("x1 y2 z3", "(?P<c>[a-z])\\d"), #acc + #["c"], "")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "xyz", out)
++	})
++
++	t.Run("len of five matches", func(t *testing.T) {
++		out, err := expr.Eval(`len(captureAll("11 22 33 44 55", "(\\d+)"))`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, 5, out)
++	})
++}
++
++func TestReplacePattern_Basic(t *testing.T) {
++	out, err := expr.Eval(`replacePattern("Hello World", "(\\w+)", "[$1]")`, nil)
++	require.NoError(t, err)
++	assert.Equal(t, "[Hello] [World]", out)
++}
++
++func TestReplacePattern_NamedGroupReference(t *testing.T) {
++	out, err := expr.Eval(`replacePattern("2024-01-15", "(?P<y>\\d{4})-(?P<m>\\d{2})-(?P<d>\\d{2})", "${m}/${d}/${y}")`, nil)
++	require.NoError(t, err)
++	assert.Equal(t, "01/15/2024", out)
++}
++
++func TestReplacePattern_EdgeCases(t *testing.T) {
++	t.Run("empty replacement", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("foo123bar456", "\\d+", "")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "foobar", out)
++	})
++
++	t.Run("nil input returns nil", func(t *testing.T) {
++		env := map[string]any{"text": nil}
++		out, err := expr.Eval(`replacePattern(text, "\\d+", "X")`, env)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++
++	t.Run("no match returns original", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("hello", "\\d+", "X")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "hello", out)
++	})
++
++	t.Run("multiple occurrences", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a1b2c3", "\\d", "#")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "a#b#c#", out)
++	})
++
++	t.Run("preserves unmatched", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("abc--123--def", "(\\d+)", "[$1]")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "abc--[123]--def", out)
++	})
++
++	t.Run("special chars in input", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("price: $42.50", "\\$([\\d.]+)", "€$1")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "price: €42.50", out)
++	})
++
++	t.Run("literal dollar sign", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("price 42", "(\\d+)", "$$${1}")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "price $42", out)
++	})
++}
++
++func TestReplacePattern_PositionalGroupRef(t *testing.T) {
++	out, err := expr.Eval(`replacePattern("John Doe", "(\\w+) (\\w+)", "$2, $1")`, nil)
++	require.NoError(t, err)
++	assert.Equal(t, "Doe, John", out)
++}
++
++func TestReplacePattern_PositionalGroupRefCurly(t *testing.T) {
++	out, err := expr.Eval(`replacePattern("John Doe", "(\\w+) (\\w+)", "${2}, ${1}")`, nil)
++	require.NoError(t, err)
++	assert.Equal(t, "Doe, John", out)
++}
++
++func TestReplacePattern_InvalidRegexCompile(t *testing.T) {
++	t.Run("unclosed bracket", func(t *testing.T) {
++		_, err := expr.Compile(`replacePattern("test", "[invalid", "X")`)
++		require.Error(t, err)
++	})
++
++	t.Run("bad range", func(t *testing.T) {
++		_, err := expr.Compile(`replacePattern("test", "[z-a]", "X")`)
++		require.Error(t, err)
++	})
++}
++
++func TestCapture_DynamicInvalidRegexRuntime(t *testing.T) {
++	env := map[string]any{"pattern": "[z-a]"}
++	program, err := expr.Compile(`capture("text", pattern)`, expr.Env(env))
++	require.NoError(t, err)
++	_, err = expr.Run(program, env)
++	require.Error(t, err)
++}
++
++func TestReplacePattern_DynamicInvalidRegexRuntime(t *testing.T) {
++	env := map[string]any{"pattern": "[invalid"}
++	program, err := expr.Compile(`replacePattern("test", pattern, "X")`, expr.Env(env))
++	require.NoError(t, err)
++	_, err = expr.Run(program, env)
++	require.Error(t, err)
++}
++
++func TestCaptureAll_DynamicInvalidRegexRuntime(t *testing.T) {
++	env := map[string]any{"pattern": "[invalid"}
++	program, err := expr.Compile(`captureAll("test", pattern)`, expr.Env(env))
++	require.NoError(t, err)
++	_, err = expr.Run(program, env)
++	require.Error(t, err)
++}
++
++func TestReplacePattern_PipeIntegration(t *testing.T) {
++	env := map[string]any{"text": "foo_bar_baz"}
++	program, err := expr.Compile(`text | replacePattern("_", "-")`, expr.Env(env))
++	require.NoError(t, err)
++	out, err := expr.Run(program, env)
++	require.NoError(t, err)
++	assert.Equal(t, "foo-bar-baz", out)
++}
++
++func TestReplacePattern_CompilePath(t *testing.T) {
++	program, err := expr.Compile(`replacePattern("hello world", "\\w+", "X")`)
++	require.NoError(t, err)
++	out, err := expr.Run(program, nil)
++	require.NoError(t, err)
++	assert.Equal(t, "X X", out)
++}
++
++func TestReplacePattern_Composability(t *testing.T) {
++	t.Run("anchored start", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("hello", "^h", "H")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "Hello", out)
++	})
++
++	t.Run("anchored end", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("hello", "o$", "O!")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "hellO!", out)
++	})
++
++	t.Run("whole string wrap", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("hello", "^(.+)$", "[$1]")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "[hello]", out)
++	})
++
++	t.Run("chained pipes", func(t *testing.T) {
++		env := map[string]any{"text": "hello_world_test"}
++		program, err := expr.Compile(`text | replacePattern("_", " ") | replacePattern("\\b(\\w)", "[$1]")`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "[h]ello [w]orld [t]est", out)
++	})
++
++	t.Run("map on array", func(t *testing.T) {
++		env := map[string]any{
++			"items": []any{"foo_bar", "baz_qux"},
++		}
++		program, err := expr.Compile(`map(items, replacePattern(#, "_", "-"))`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, "foo-bar", result[0])
++		assert.Equal(t, "baz-qux", result[1])
++	})
++
++	t.Run("dynamic replacement var", func(t *testing.T) {
++		env := map[string]any{
++			"text": "hello world",
++			"repl": "***",
++		}
++		program, err := expr.Compile(`replacePattern(text, "\\w+", repl)`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "*** ***", out)
++	})
++}
++
++func TestDynamicPatterns(t *testing.T) {
++	t.Run("capture dynamic", func(t *testing.T) {
++		env := map[string]any{
++			"text":    "hello 42",
++			"pattern": "(\\w+) (\\d+)",
++		}
++		program, err := expr.Compile(`capture(text, pattern)`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		result := out.(map[string]any)
++		assert.Equal(t, "hello", result["1"])
++		assert.Equal(t, "42", result["2"])
++	})
++
++	t.Run("captureAll dynamic", func(t *testing.T) {
++		env := map[string]any{
++			"text":    "a1 b2 c3",
++			"pattern": "([a-z])(\\d)",
++		}
++		program, err := expr.Compile(`captureAll(text, pattern)`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		result := out.([]any)
++		assert.Equal(t, 3, len(result))
++	})
++
++	t.Run("replacePattern dynamic", func(t *testing.T) {
++		env := map[string]any{
++			"text":    "hello 42",
++			"pattern": "\\d+",
++		}
++		program, err := expr.Compile(`replacePattern(text, pattern, "NUM")`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "hello NUM", out)
++	})
++}
++
++func TestNilInputAllFunctions(t *testing.T) {
++	env := map[string]any{"data": nil}
++
++	t.Run("capture nil via compile", func(t *testing.T) {
++		program, err := expr.Compile(`capture(data, "(\\d+)")`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++
++	t.Run("captureAll nil via compile", func(t *testing.T) {
++		program, err := expr.Compile(`captureAll(data, "(\\d+)")`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++
++	t.Run("replacePattern nil via compile", func(t *testing.T) {
++		program, err := expr.Compile(`replacePattern(data, "(\\d+)", "X")`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++}
++
++func TestReplacePattern_Closure(t *testing.T) {
++	t.Run("basic closure replace", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("hello 123", "\\d+", { #["0"] + #["0"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "hello 123123", out)
++	})
++
++	t.Run("named groups with upper", func(t *testing.T) {
++		env := map[string]any{"text": "John:30, Jane:25"}
++		program, err := expr.Compile(`replacePattern(text, "(?P<name>\\w+):(?P<age>\\d+)", { upper(#["name"]) })`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "JOHN, JANE", out)
++	})
++
++	t.Run("mixed closure and pipe", func(t *testing.T) {
++		env := map[string]any{"text": "foo 1 bar 2"}
++		program, err := expr.Compile(`text | replacePattern("(?P<w>[a-z]+) (?P<n>\\d)", { #["n"] + "-" + #["w"] })`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "1-foo 2-bar", out)
++	})
++
++	t.Run("nested regex in closure", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("apple-1", "([a-z]+)-\\d+", { replacePattern(#["1"], "p", "P") })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "aPPle", out)
++	})
++
++	t.Run("closure error type checking", func(t *testing.T) {
++		_, err := expr.Compile(`replacePattern("error", "\\w+", { 42 })`)
++		require.Error(t, err)
++	})
++}
++
++func TestReplacePattern_ClosureIndex(t *testing.T) {
++	t.Run("index_conditional_uppercase_first", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a b c d e", "\\w+", { #["_index"] == 0 ? upper(#["0"]) : #["0"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "A b c d e", out)
++	})
++
++	t.Run("index_skip_middle", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("aa bb cc", "[a-z]+", { #["_index"] < 2 ? upper(#["0"]) : #["0"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "AA BB cc", out)
++	})
++
++	t.Run("index_with_named_groups", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("k:1 v:2 k:3", "(?P<key>\\w+):(?P<val>\\d+)", { #["_index"] == 0 ? #["key"] : #["val"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "k 2 3", out)
++	})
++
++	t.Run("index_type_is_integer", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("x y z", "\\w+", { #["_index"] >= 0 ? "ok" : "bad" })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "ok ok ok", out)
++	})
++
++	t.Run("index_across_chained_closures", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a b c", "\\w+", { #["_index"] == 1 ? upper(#["0"]) : #["0"] }) | replacePattern("\\w+", { #["_index"] == 0 ? #["0"] + "!" : #["0"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "a! B c", out)
++	})
++}
++
++func TestReplacePattern_Limit(t *testing.T) {
++	t.Run("limit_basic", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a b c d e", "\\w+", "X", 2)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "X X c d e", out)
++	})
++
++	t.Run("limit_zero_no_replacement", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a b c", "\\w+", "X", 0)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "a b c", out)
++	})
++
++	t.Run("limit_exceeds_matches", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a b", "\\w+", "X", 100)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "X X", out)
++	})
++
++	t.Run("limit_with_backreference", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a1 b2 c3", "(\\w)(\\d)", "[$1]", 2)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "[a] [b] c3", out)
++	})
++
++	t.Run("limit_with_closure", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a b c d", "\\w+", { upper(#["0"]) }, 2)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "A B c d", out)
++	})
++
++	t.Run("limit_with_closure_and_index", func(t *testing.T) {
++		out, err := expr.Eval(`replacePattern("a b c d e", "\\w+", { upper(#["0"]) }, 3)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "A B C d e", out)
++		out2, err := expr.Eval(`replacePattern("a b c d e", "\\w+", { #["_index"] == 0 ? "FIRST" : upper(#["0"]) }, 3)`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "FIRST B C d e", out2)
++	})
++
++	t.Run("limit_dynamic_variable", func(t *testing.T) {
++		env := map[string]any{"text": "x y z w", "n": 2}
++		program, err := expr.Compile(`replacePattern(text, "\\w+", "Q", n)`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, "Q Q z w", out)
++	})
++}
++
++func TestCaptureAll_NoIndexMetadata(t *testing.T) {
++	out, err := expr.Eval(`captureAll("a1 b2", "([a-z])(\\d)")`, nil)
++	require.NoError(t, err)
++	result := out.([]any)
++	first := result[0].(map[string]any)
++	require.NotContains(t, first, "_index")
++}
++
++func TestCapture_NoIndexMetadata(t *testing.T) {
++	out, err := expr.Eval(`capture("hello123", "(\\w+)(\\d+)")`, nil)
++	require.NoError(t, err)
++	result := out.(map[string]any)
++	require.NotContains(t, result, "_index")
++}
++
++func TestCaptureAll_ClosureTransform(t *testing.T) {
++	t.Run("basic_uppercase", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("hello world", "\\w+", { upper(#["0"]) })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, []any{"HELLO", "WORLD"}, out)
++	})
++
++	t.Run("index_access", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("a b c", "\\w+", { #["_index"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, []any{0, 1, 2}, out)
++	})
++
++	t.Run("nil_returns_nil", func(t *testing.T) {
++		env := map[string]any{"text": nil}
++		program, err := expr.Compile(`captureAll(text, "\\w+", { #["0"] })`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Nil(t, out)
++	})
++
++	t.Run("no_match_returns_empty", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("!!!", "\\w+", { #["0"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, []any{}, out)
++	})
++
++	t.Run("named_group_concat", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("2024-01-15 2023-12-25", "(?P<year>\\d{4})-(?P<month>\\d{2})-(?P<day>\\d{2})", { #["year"] + "/" + #["month"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, []any{"2024/01", "2023/12"}, out)
++	})
++
++	t.Run("conditional_on_index", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("a b c d", "\\w+", { #["_index"] % 2 == 0 ? upper(#["0"]) : #["0"] })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, []any{"A", "b", "C", "d"}, out)
++	})
++
++	t.Run("pipe_integration_with_join", func(t *testing.T) {
++		out, err := expr.Eval(`"a1 b2 c3" | captureAll("([a-z])\\d", { upper(#["1"]) }) | join(",")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "A,B,C", out)
++	})
++
++	t.Run("chained_with_replacePattern", func(t *testing.T) {
++		out, err := expr.Eval(`"hello world" | captureAll("\\w+", { upper(#["0"]) }) | join(" ") | replacePattern("(\\w+)", "[$1]")`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, "[HELLO] [WORLD]", out)
++	})
++
++	t.Run("closure_returns_integer", func(t *testing.T) {
++		out, err := expr.Eval(`captureAll("a b c", "\\w+", { len(#["0"]) })`, nil)
++		require.NoError(t, err)
++		assert.Equal(t, []any{1, 1, 1}, out)
++	})
++
++	t.Run("dynamic_pattern_with_closure", func(t *testing.T) {
++		env := map[string]any{"text": "foo123 bar456", "pat": "([a-z]+)(\\d+)"}
++		program, err := expr.Compile(`captureAll(text, pat, { #["1"] + "=" + #["2"] })`, expr.Env(env))
++		require.NoError(t, err)
++		out, err := expr.Run(program, env)
++		require.NoError(t, err)
++		assert.Equal(t, []any{"foo=123", "bar=456"}, out)
++	})
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..5a6d20d
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,45 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++if [ "$MODE" = "base" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    set +e
++    go test -v ./... 2>&1 | go-junit-report > "$OUTPUT_PATH"
++    TEST_EXIT=${PIPESTATUS[0]}
++    set -e
++    exit $TEST_EXIT
++  else
++    go test -v ./...
++  fi
++elif [ "$MODE" = "new" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    set +e
++    go test -v -tags=capture -run 'TestCapture|TestCaptureAll|TestReplacePattern|TestDynamicPatterns|TestNilInputAllFunctions' -count=1 2>&1 | go-junit-report > "$OUTPUT_PATH"
++    TEST_EXIT=${PIPESTATUS[0]}
++    set -e
++    exit $TEST_EXIT
++  else
++    set +e
++    go test -v -tags=capture -run 'TestCapture|TestCaptureAll|TestReplacePattern|TestDynamicPatterns|TestNilInputAllFunctions' -count=1
++    TEST_EXIT=$?
++    set -e
++    exit $TEST_EXIT
++  fi
++else
++  echo "Usage: ./test.sh {base|new}"
++  exit 1
++fi

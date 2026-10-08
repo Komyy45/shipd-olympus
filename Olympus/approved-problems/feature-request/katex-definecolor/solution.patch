@@ -1,0 +1,663 @@
+diff --git a/src/MacroExpander.ts b/src/MacroExpander.ts
+index 548724ad..ac5fc723 100644
+--- a/src/MacroExpander.ts
++++ b/src/MacroExpander.ts
+@@ -31,6 +31,7 @@ export default class MacroExpander implements MacroContextInterface {
+     expansionCount: number;
+     lexer!: Lexer;
+     macros: Namespace<MacroDefinition>;
++    colors: Namespace<string>;
+     stack: Token[];
+     mode: Mode;
+ 
+@@ -40,6 +41,7 @@ export default class MacroExpander implements MacroContextInterface {
+         this.feed(input);
+         // Make new global namespace
+         this.macros = new Namespace(macros, settings.macros);
++        this.colors = new Namespace<string>();
+         this.mode = mode;
+         this.stack = []; // contains tokens in REVERSE order
+     }
+@@ -64,6 +66,7 @@ export default class MacroExpander implements MacroContextInterface {
+      */
+     beginGroup() {
+         this.macros.beginGroup();
++        this.colors.beginGroup();
+     }
+ 
+     /**
+@@ -71,6 +74,7 @@ export default class MacroExpander implements MacroContextInterface {
+      */
+     endGroup() {
+         this.macros.endGroup();
++        this.colors.endGroup();
+     }
+ 
+     /**
+@@ -79,6 +83,7 @@ export default class MacroExpander implements MacroContextInterface {
+      */
+     endGroups() {
+         this.macros.endGroups();
++        this.colors.endGroups();
+     }
+ 
+     /**
+diff --git a/src/Parser.ts b/src/Parser.ts
+index 169b2c2a..51c84c46 100644
+--- a/src/Parser.ts
++++ b/src/Parser.ts
+@@ -683,25 +683,61 @@ export default class Parser {
+         if (res == null) {
+             return null;
+         }
+-        const match = (
+-            /^(#[a-f0-9]{3,4}|#[a-f0-9]{6}|#[a-f0-9]{8}|[a-f0-9]{6}|[a-z]+)$/i
+-        ).exec(res.text);
+-        if (!match) {
+-            throw new ParseError("Invalid color: '" + res.text + "'", res);
++
++        const text = res.text;
++
++        const hexMatch = (
++            /^(#[a-f0-9]{3,4}|#[a-f0-9]{6}|#[a-f0-9]{8})$/i
++        ).exec(text);
++        if (hexMatch) {
++            return {
++                type: "color-token",
++                mode: this.mode,
++                color: hexMatch[0],
++            };
+         }
+-        let color = match[0];
+-        if (/^[0-9a-f]{6}$/i.test(color)) {
+-            // We allow a 6-digit HTML color spec without a leading "#".
+-            // This follows the xcolor package's HTML color model.
+-            // Predefined color names are all missed by this RegEx pattern.
+-            color = "#" + color;
++
++        if (/^[0-9a-f]{6}$/i.test(text)) {
++            return {
++                type: "color-token",
++                mode: this.mode,
++                color: "#" + text,
++            };
+         }
+ 
+-        return {
+-            type: "color-token",
+-            mode: this.mode,
+-            color,
+-        };
++        if (text.indexOf("!") !== -1) {
++            const {parseColorExpression} =
++                require("./functions/definecolor");
++            const colorMap = this.gullet.colors.current;
++            const hex = parseColorExpression(text, colorMap);
++            if (!hex) {
++                throw new ParseError(
++                    "Invalid color expression: '" + text + "'", res);
++            }
++            return {
++                type: "color-token",
++                mode: this.mode,
++                color: hex,
++            };
++        }
++
++        if (/^[a-z]+$/i.test(text)) {
++            const userColor = this.gullet.colors.get(text);
++            if (userColor != null) {
++                return {
++                    type: "color-token",
++                    mode: this.mode,
++                    color: userColor,
++                };
++            }
++            return {
++                type: "color-token",
++                mode: this.mode,
++                color: text,
++            };
++        }
++
++        throw new ParseError("Invalid color: '" + text + "'", res);
+     }
+ 
+     /**
+diff --git a/src/functions.ts b/src/functions.ts
+index bb0a155d..2a9e0ece 100644
+--- a/src/functions.ts
++++ b/src/functions.ts
+@@ -13,6 +13,7 @@ import "./functions/pmb";
+ import "./environments/cd";
+ import "./functions/char";
+ import "./functions/color";
++import "./functions/definecolor";
+ import "./functions/cr";
+ import "./functions/def";
+ import "./functions/delimsizing";
+diff --git a/src/functions/definecolor.ts b/src/functions/definecolor.ts
+new file mode 100644
+index 00000000..0d8c2a60
+--- /dev/null
++++ b/src/functions/definecolor.ts
+@@ -0,0 +1,519 @@
++import defineFunction from "../defineFunction";
++import ParseError from "../ParseError";
++import {Token} from "../Token";
++
++import type {FunctionContext} from "../defineFunction";
++
++type RGB = [number, number, number];
++
++const colorModels: Record<string, (spec: string) => RGB> = {
++    rgb(spec: string): RGB {
++        const parts = spec.split(",");
++        if (parts.length !== 3) {
++            throw new ParseError(
++                "rgb color spec must have 3 components, got " + parts.length);
++        }
++        const channels: RGB = [0, 0, 0];
++        for (let i = 0; i < 3; i++) {
++            const val = parseFloat(parts[i].trim());
++            if (isNaN(val) || val < 0 || val > 1) {
++                throw new ParseError(
++                    "rgb values must be between 0 and 1, got '" +
++                    parts[i].trim() + "'");
++            }
++            channels[i] = val;
++        }
++        return channels;
++    },
++
++    RGB(spec: string): RGB {
++        const parts = spec.split(",");
++        if (parts.length !== 3) {
++            throw new ParseError(
++                "RGB color spec must have 3 components, got " + parts.length);
++        }
++        const channels: RGB = [0, 0, 0];
++        for (let i = 0; i < 3; i++) {
++            const val = parseInt(parts[i].trim(), 10);
++            if (isNaN(val) || val < 0 || val > 255) {
++                throw new ParseError(
++                    "RGB values must be integers between 0 and 255, got '" +
++                    parts[i].trim() + "'");
++            }
++            channels[i] = val / 255;
++        }
++        return channels;
++    },
++
++    HTML(spec: string): RGB {
++        const trimmed = spec.trim();
++        if (!/^[0-9a-f]{6}$/i.test(trimmed)) {
++            throw new ParseError(
++                "HTML color spec must be 6 hex digits, got '" + trimmed + "'");
++        }
++        return [
++            parseInt(trimmed.slice(0, 2), 16) / 255,
++            parseInt(trimmed.slice(2, 4), 16) / 255,
++            parseInt(trimmed.slice(4, 6), 16) / 255,
++        ];
++    },
++
++    gray(spec: string): RGB {
++        const val = parseFloat(spec.trim());
++        if (isNaN(val) || val < 0 || val > 1) {
++            throw new ParseError(
++                "gray value must be between 0 and 1, got '" +
++                spec.trim() + "'");
++        }
++        return [val, val, val];
++    },
++
++    cmyk(spec: string): RGB {
++        const parts = spec.split(",");
++        if (parts.length !== 4) {
++            throw new ParseError(
++                "cmyk color spec must have 4 components, got " + parts.length);
++        }
++        const cmyk: number[] = [];
++        for (let i = 0; i < 4; i++) {
++            const val = parseFloat(parts[i].trim());
++            if (isNaN(val) || val < 0 || val > 1) {
++                throw new ParseError(
++                    "cmyk values must be between 0 and 1, got '" +
++                    parts[i].trim() + "'");
++            }
++            cmyk.push(val);
++        }
++        const [c, m, y, k] = cmyk;
++        return [
++            (1 - c) * (1 - k),
++            (1 - m) * (1 - k),
++            (1 - y) * (1 - k),
++        ];
++    },
++
++    wave(spec: string): RGB {
++        const nm = parseFloat(spec.trim());
++        if (isNaN(nm) || nm < 380 || nm > 780) {
++            throw new ParseError(
++                "wave value must be wavelength in nm between 380 and 780, got '" +
++                spec.trim() + "'");
++        }
++        return wavelengthToRgb(nm);
++    },
++
++    Hsv(spec: string): RGB {
++        const parts = spec.split(",");
++        if (parts.length !== 3) {
++            throw new ParseError(
++                "Hsv color spec must have 3 components, got " + parts.length);
++        }
++        const h = parseFloat(parts[0].trim());
++        const s = parseFloat(parts[1].trim());
++        const v = parseFloat(parts[2].trim());
++        if (isNaN(h) || h < 0 || h > 1) {
++            throw new ParseError(
++                "Hsv hue must be between 0 and 1, got '" + parts[0].trim() + "'");
++        }
++        if (isNaN(s) || s < 0 || s > 1) {
++            throw new ParseError(
++                "Hsv saturation must be between 0 and 1, got '" + parts[1].trim() + "'");
++        }
++        if (isNaN(v) || v < 0 || v > 1) {
++            throw new ParseError(
++                "Hsv value must be between 0 and 1, got '" + parts[2].trim() + "'");
++        }
++        return hsvToRgb(h, s, v);
++    },
++};
++
++function wavelengthToRgb(wavelength: number): RGB {
++    let r: number;
++    let g: number;
++    let b: number;
++    if (wavelength >= 380 && wavelength < 440) {
++        r = -(wavelength - 440) / (440 - 380);
++        g = 0;
++        b = 1;
++    } else if (wavelength >= 440 && wavelength < 490) {
++        r = 0;
++        g = (wavelength - 440) / (490 - 440);
++        b = 1;
++    } else if (wavelength >= 490 && wavelength < 510) {
++        r = 0;
++        g = 1;
++        b = -(wavelength - 510) / (510 - 490);
++    } else if (wavelength >= 510 && wavelength < 580) {
++        r = (wavelength - 510) / (580 - 510);
++        g = 1;
++        b = 0;
++    } else if (wavelength >= 580 && wavelength < 645) {
++        r = 1;
++        g = -(wavelength - 645) / (645 - 580);
++        b = 0;
++    } else {
++        r = 1;
++        g = 0;
++        b = 0;
++    }
++    let factor: number;
++    if (wavelength >= 380 && wavelength < 420) {
++        factor = 0.3 + 0.7 * (wavelength - 380) / (420 - 380);
++    } else if (wavelength >= 420 && wavelength < 700) {
++        factor = 1.0;
++    } else {
++        factor = 0.3 + 0.7 * (780 - wavelength) / (780 - 700);
++    }
++    return [
++        Math.pow(r * factor, 0.8),
++        Math.pow(g * factor, 0.8),
++        Math.pow(b * factor, 0.8),
++    ];
++}
++
++function hsvToRgb(h: number, s: number, v: number): RGB {
++    const i = Math.floor(h * 6);
++    const f = h * 6 - i;
++    const p = v * (1 - s);
++    const q = v * (1 - f * s);
++    const t = v * (1 - (1 - f) * s);
++    switch (i % 6) {
++        case 0: return [v, t, p];
++        case 1: return [q, v, p];
++        case 2: return [p, v, t];
++        case 3: return [p, q, v];
++        case 4: return [t, p, v];
++        default: return [v, p, q];
++    }
++}
++
++function rgbToHsv(rgb: RGB): [number, number, number] {
++    const [r, g, b] = rgb;
++    const max = Math.max(r, g, b);
++    const min = Math.min(r, g, b);
++    const d = max - min;
++    let h = 0;
++    const s = max === 0 ? 0 : d / max;
++    const v = max;
++    if (max !== min) {
++        switch (max) {
++            case r: h = (g - b) / d + (g < b ? 6 : 0); break;
++            case g: h = (b - r) / d + 2; break;
++            case b: h = (r - g) / d + 4; break;
++        }
++        h /= 6;
++    }
++    return [h, s, v];
++}
++
++function blendMultiply(a: RGB, b: RGB): RGB {
++    return [a[0] * b[0], a[1] * b[1], a[2] * b[2]];
++}
++
++function blendScreen(a: RGB, b: RGB): RGB {
++    return [
++        1 - (1 - a[0]) * (1 - b[0]),
++        1 - (1 - a[1]) * (1 - b[1]),
++        1 - (1 - a[2]) * (1 - b[2]),
++    ];
++}
++
++function blendOverlay(a: RGB, b: RGB): RGB {
++    const overlay = (ca: number, cb: number): number => {
++        if (cb < 0.5) {
++            return 2 * ca * cb;
++        } else {
++            return 1 - 2 * (1 - ca) * (1 - cb);
++        }
++    };
++    return [overlay(a[0], b[0]), overlay(a[1], b[1]), overlay(a[2], b[2])];
++}
++
++function rgbToHex(rgb: RGB): string {
++    const toHex = (val: number): string => {
++        const clamped = Math.max(0, Math.min(1, val));
++        const byte = Math.round(clamped * 255);
++        return byte.toString(16).padStart(2, "0");
++    };
++    return "#" + toHex(rgb[0]) + toHex(rgb[1]) + toHex(rgb[2]);
++}
++
++function hexToRgb(hex: string): RGB {
++    let h = hex;
++    if (h.startsWith("#")) {
++        h = h.slice(1);
++    }
++    if (h.length === 3) {
++        h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
++    }
++    return [
++        parseInt(h.slice(0, 2), 16) / 255,
++        parseInt(h.slice(2, 4), 16) / 255,
++        parseInt(h.slice(4, 6), 16) / 255,
++    ];
++}
++
++function mixRgb(a: RGB, b: RGB, pct: number): RGB {
++    const t = pct / 100;
++    return [
++        a[0] * t + b[0] * (1 - t),
++        a[1] * t + b[1] * (1 - t),
++        a[2] * t + b[2] * (1 - t),
++    ];
++}
++
++function complementRgb(rgb: RGB): RGB {
++    return [1 - rgb[0], 1 - rgb[1], 1 - rgb[2]];
++}
++
++const predefinedColors: Record<string, string> = {
++    red: "#ff0000",
++    green: "#00ff00",
++    blue: "#0000ff",
++    cyan: "#00ffff",
++    magenta: "#ff00ff",
++    yellow: "#ffff00",
++    black: "#000000",
++    white: "#ffffff",
++    darkgray: "#404040",
++    gray: "#808080",
++    lightgray: "#c0c0c0",
++    brown: "#bf8040",
++    lime: "#bfff00",
++    olive: "#808000",
++    orange: "#ff8000",
++    pink: "#ffbfbf",
++    purple: "#bf0040",
++    teal: "#008080",
++    violet: "#800080",
++};
++
++export function resolveColor(
++    name: string,
++    colorMap: Record<string, string>,
++): string | null {
++    if (colorMap.hasOwnProperty(name)) {
++        return colorMap[name];
++    }
++    if (predefinedColors.hasOwnProperty(name)) {
++        return predefinedColors[name];
++    }
++    return null;
++}
++
++export function parseColorExpression(
++    expr: string,
++    colorMap: Record<string, string>,
++): string {
++    let workingExpr = expr;
++    let shadeMode = false;
++    const shadeMatch = workingExpr.match(/!!(\d+)$/);
++    if (shadeMatch) {
++        shadeMode = true;
++        workingExpr = workingExpr.slice(0, -shadeMatch[0].length) + "!" + shadeMatch[1];
++    }
++
++    const segments = workingExpr.split("!");
++
++    if (segments.length === 1) {
++        const hex = resolveColor(segments[0], colorMap);
++        if (hex == null) {
++            return "";
++        }
++        return hex;
++    }
++
++    let currentRgb: RGB | null = null;
++
++    let i = 0;
++    while (i < segments.length) {
++        if (currentRgb === null) {
++            const colorName = segments[i];
++            const colorHex = resolveColor(colorName, colorMap);
++            if (colorHex == null) {
++                return "";
++            }
++            currentRgb = hexToRgb(colorHex);
++            i += 1;
++        } else {
++            const segment = segments[i];
++
++            if (segment === "comp") {
++                currentRgb = complementRgb(currentRgb);
++                i += 1;
++                continue;
++            }
++
++            const satMatch = segment.match(/^sat(\d+)$/);
++            if (satMatch) {
++                const satVal = parseInt(satMatch[1], 10);
++                if (satVal < 0 || satVal > 100) {
++                    return "";
++                }
++                const hsv = rgbToHsv(currentRgb);
++                currentRgb = hsvToRgb(hsv[0], satVal / 100, hsv[2]);
++                i += 1;
++                continue;
++            }
++
++            const lightMatch = segment.match(/^light(\d+)$/);
++            if (lightMatch) {
++                const lightVal = parseInt(lightMatch[1], 10);
++                if (lightVal < 0 || lightVal > 100) {
++                    return "";
++                }
++                const hsv = rgbToHsv(currentRgb);
++                currentRgb = hsvToRgb(hsv[0], hsv[1], lightVal / 100);
++                i += 1;
++                continue;
++            }
++
++            const blendMatch = segment.match(/^>(\w+)$/);
++            if (blendMatch) {
++                const mode = blendMatch[1];
++                if (mode !== "multiply" && mode !== "screen" && mode !== "overlay") {
++                    return "";
++                }
++                if (i + 1 >= segments.length) {
++                    return "";
++                }
++                const nextSegment = segments[i + 1];
++                const nextHex = resolveColor(nextSegment, colorMap);
++                if (nextHex == null) {
++                    return "";
++                }
++                const nextRgb = hexToRgb(nextHex);
++                if (mode === "multiply") {
++                    currentRgb = blendMultiply(currentRgb, nextRgb);
++                } else if (mode === "screen") {
++                    currentRgb = blendScreen(currentRgb, nextRgb);
++                } else {
++                    currentRgb = blendOverlay(currentRgb, nextRgb);
++                }
++                i += 2;
++                continue;
++            }
++
++            if (!/^\d+$/.test(segment)) {
++                return "";
++            }
++            const pct = parseInt(segment, 10);
++            if (pct < 0 || pct > 100) {
++                return "";
++            }
++
++            if (i + 1 < segments.length) {
++                const nextSegment = segments[i + 1];
++                if (nextSegment === "comp" ||
++                    nextSegment.match(/^sat\d+$/) ||
++                    nextSegment.match(/^light\d+$/)) {
++                    return "";
++                }
++                const nextHex = resolveColor(nextSegment, colorMap);
++                if (nextHex == null) {
++                    return "";
++                }
++                currentRgb = mixRgb(currentRgb, hexToRgb(nextHex), pct);
++                i += 2;
++            } else {
++                if (shadeMode) {
++                    currentRgb = mixRgb(currentRgb, [0, 0, 0], pct);
++                } else {
++                    currentRgb = mixRgb(currentRgb, [1, 1, 1], pct);
++                }
++                i += 1;
++            }
++        }
++    }
++
++    if (currentRgb === null) {
++        return "";
++    }
++    return rgbToHex(currentRgb);
++}
++
++export {colorModels, rgbToHex, hexToRgb, mixRgb, predefinedColors};
++
++function consumeBracedString(gullet: any): string {
++    const arg = gullet.consumeArg();
++    const tokens: Token[] = arg.tokens;
++    let str = "";
++    for (let i = tokens.length - 1; i >= 0; i--) {
++        str += tokens[i].text;
++    }
++    return str;
++}
++
++defineFunction({
++    type: "internal",
++    names: ["\\definecolor"],
++    props: {
++        numArgs: 0,
++        allowedInText: true,
++        primitive: true,
++    },
++    handler(context: FunctionContext) {
++        const parser = context.parser;
++        const gullet = parser.gullet;
++
++        const name = consumeBracedString(gullet).trim();
++        if (!name) {
++            throw new ParseError("\\definecolor requires a non-empty name");
++        }
++
++        const model = consumeBracedString(gullet).trim();
++
++        const spec = consumeBracedString(gullet).trim();
++
++        const converter = colorModels[model];
++        if (!converter) {
++            throw new ParseError(
++                "Unknown color model: '" + model + "'");
++        }
++
++        const rgb = converter(spec);
++        const hex = rgbToHex(rgb);
++
++        gullet.colors.set(name, hex);
++
++        return {
++            type: "internal",
++            mode: parser.mode,
++        };
++    },
++});
++
++defineFunction({
++    type: "internal",
++    names: ["\\colorlet"],
++    props: {
++        numArgs: 0,
++        allowedInText: true,
++        primitive: true,
++    },
++    handler(context: FunctionContext) {
++        const parser = context.parser;
++        const gullet = parser.gullet;
++
++        const name = consumeBracedString(gullet).trim();
++        if (!name) {
++            throw new ParseError("\\colorlet requires a non-empty name");
++        }
++
++        const expr = consumeBracedString(gullet).trim();
++
++        const colorMap = gullet.colors.current;
++        const hex = parseColorExpression(expr, colorMap);
++        if (!hex) {
++            throw new ParseError(
++                "Invalid color expression: '" + expr + "'");
++        }
++
++        gullet.colors.set(name, hex);
++
++        return {
++            type: "internal",
++            mode: parser.mode,
++        };
++    },
++});

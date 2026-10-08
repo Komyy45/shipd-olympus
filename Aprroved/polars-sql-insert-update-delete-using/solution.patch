@@ -1,0 +1,1846 @@
+diff --git a/crates/polars-sql/src/context.rs b/crates/polars-sql/src/context.rs
+index 73ae944eed..2beb0e8507 100644
+--- a/crates/polars-sql/src/context.rs
++++ b/crates/polars-sql/src/context.rs
+@@ -306,7 +306,18 @@ impl SQLContext {
+     pub(crate) fn execute_statement(&mut self, stmt: &Statement) -> PolarsResult<LazyFrame> {
+         let ast = stmt;
+         Ok(match ast {
+-            Statement::Query(query) => self.execute_query(query)?,
++            Statement::Query(query) => {
++                // A `WITH ... <INSERT|UPDATE|DELETE>` prelude parses as a query whose body
++                // is the data-modification statement. Register the CTEs so the statement's
++                // sources can reference them, then run the inner statement.
++                match query.body.as_ref() {
++                    SetExpr::Insert(stmt) | SetExpr::Update(stmt) | SetExpr::Delete(stmt) => {
++                        self.register_ctes(query)?;
++                        self.execute_statement(stmt)?
++                    },
++                    _ => self.execute_query(query)?,
++                }
++            },
+             stmt @ Statement::ShowTables { .. } => self.execute_show_tables(stmt)?,
+             stmt @ Statement::CreateTable { .. } => self.execute_create_table(stmt)?,
+             stmt @ Statement::Drop {
+@@ -316,6 +327,8 @@ impl SQLContext {
+             stmt @ Statement::Explain { .. } => self.execute_explain(stmt)?,
+             stmt @ Statement::Truncate { .. } => self.execute_truncate_table(stmt)?,
+             stmt @ Statement::Delete { .. } => self.execute_delete_from_table(stmt)?,
++            Statement::Insert(insert) => self.execute_insert(insert)?,
++            Statement::Update(update) => self.execute_update(update)?,
+             _ => polars_bail!(
+                 SQLInterface: "statement type is not supported:\n{:?}", ast,
+             ),
+@@ -796,22 +809,8 @@ impl SQLContext {
+             output: _,
+         }) = stmt
+         {
+-            let error_message: Option<&'static str> = if !tables.is_empty() {
+-                Some("DELETE expects exactly one table name")
+-            } else if using.is_some() {
+-                Some("DELETE does not support the USING clause")
+-            } else if returning.is_some() {
+-                Some("DELETE does not support the RETURNING clause")
+-            } else if limit.is_some() {
+-                Some("DELETE does not support the LIMIT clause")
+-            } else if !order_by.is_empty() {
+-                Some("DELETE does not support the ORDER BY clause")
+-            } else {
+-                None
+-            };
+-
+-            if let Some(msg) = error_message {
+-                polars_bail!(SQLInterface: msg);
++            if !tables.is_empty() {
++                polars_bail!(SQLInterface: "DELETE expects exactly one table name");
+             }
+ 
+             let from_tables = match &from {
+@@ -825,14 +824,67 @@ impl SQLContext {
+             if !tbl_expr.joins.is_empty() {
+                 polars_bail!(SQLInterface: "DELETE does not support table JOINs")
+             }
++            if limit.is_some() || !order_by.is_empty() {
++                polars_bail!(SQLInterface: "DELETE does not support the ORDER BY / LIMIT clauses");
++            }
++            // Correlated `DELETE ... USING source WHERE ...` deletes the target rows that
++            // join to a source row.
++            if let Some(using_tables) = using {
++                return self.execute_delete_using(
++                    &tbl_expr.relation,
++                    using_tables,
++                    selection.as_ref(),
++                    returning.as_deref(),
++                );
++            }
+             let (_, lf) = self.get_table(&tbl_expr.relation)?;
+-            if selection.is_none() {
+-                // no WHERE clause; equivalent to TRUNCATE (drop all rows)
+-                Ok(lf.clear())
++            // Resolve the target's registered name and its alias with the same helper the
++            // correlated DML paths use, so naming behaves identically across statements.
++            let (target_name, target_alias) = crate::dml::table_name_and_alias(&tbl_expr.relation)?;
++            // The rows that survive and the rows that are removed; the latter is only
++            // built when a RETURNING clause will read it. Project back to the target's
++            // own columns: a subquery predicate can leave a helper column on the frame.
++            let mut lf_schema = lf.clone();
++            let schema = self.get_frame_schema(&mut lf_schema)?;
++            let out_cols: Vec<Expr> = schema.iter_names().map(|n| col(n.clone())).collect();
++            let want_removed = returning.is_some();
++            let kept = if selection.is_none() {
++                lf.clone().clear()
+             } else {
+-                // apply constraint as inverted filter (drops rows matching the selection)
+-                Ok(self.process_where(lf.clone(), selection, FilterMode::RemoveTrue, None)?)
++                self.process_where(lf.clone(), selection, FilterMode::RemoveTrue, None)?
++                    .select(out_cols.clone())
++            };
++            let removed = if !want_removed {
++                None
++            } else if selection.is_none() {
++                Some(lf.clone())
++            } else {
++                Some(
++                    self.process_where(lf.clone(), selection, FilterMode::KeepTrue, None)?
++                        .select(out_cols),
++                )
++            };
++            // Materialize the statement, RETURNING included, before rebinding, so a
++            // rejected statement leaves the stored table untouched.
++            let kept = kept.collect()?.lazy();
++            let output = match returning {
++                // RETURNING resolves against the target's alias, as in the correlated forms.
++                Some(items) => {
++                    let removed =
++                        removed.expect("RETURNING implies the removed rows were computed");
++                    self.project_returning_removed(removed, items, &target_alias)?
++                        .collect()?
++                        .lazy()
++                },
++                None => kept.clone(),
++            };
++            match self.table_map.write().unwrap().get_mut(&target_name) {
++                Some(slot) => *slot = kept,
++                None => {
++                    polars_bail!(SQLInterface: "cannot persist DELETE: '{}' is not a registered table", target_name)
++                },
+             }
++            Ok(output)
+         } else {
+             polars_bail!(SQLInterface: "unexpected statement type; expected DELETE")
+         }
+@@ -2135,7 +2187,10 @@ impl SQLContext {
+         }
+     }
+ 
+-    fn get_table(&mut self, relation: &TableFactor) -> PolarsResult<(String, LazyFrame)> {
++    pub(crate) fn get_table(
++        &mut self,
++        relation: &TableFactor,
++    ) -> PolarsResult<(String, LazyFrame)> {
+         match relation {
+             TableFactor::Table {
+                 name, alias, args, ..
+diff --git a/crates/polars-sql/src/dml.rs b/crates/polars-sql/src/dml.rs
+new file mode 100644
+index 0000000000..50d23c578b
+--- /dev/null
++++ b/crates/polars-sql/src/dml.rs
+@@ -0,0 +1,1685 @@
++//! Execution of the `INSERT`, `UPDATE`, and `DELETE ... USING` data-modification
++//! statements, including `ON CONFLICT` upserts, correlated sources, and `RETURNING`. Each
++//! statement rebinds its target table and returns the whole table (or `RETURNING` rows).
++
++use polars_core::prelude::*;
++use polars_core::scalar::Scalar;
++use polars_lazy::prelude::*;
++use polars_ops::frame::JoinCoalesce;
++use polars_plan::plans::LiteralValue;
++use polars_utils::format_pl_smallstr;
++use polars_utils::pl_str::PlSmallStr;
++use sqlparser::ast::{
++    Assignment, AssignmentTarget, BinaryOperator, ConflictTarget, Expr as SQLExpr, FunctionArg,
++    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, Insert, ObjectName,
++    OnConflictAction, OnInsert, SelectItem, SelectItemQualifiedWildcardKind, TableFactor,
++    TableObject, TableWithJoins, Update, UpdateTableFromKind, WildcardAdditionalOptions,
++};
++
++use crate::SQLContext;
++use crate::sql_expr::parse_sql_expr;
++
++/// Prefix applied to the proposed row of an upsert so its columns cannot collide with
++/// the target's.
++const SRC_PREFIX: &str = "__dml_src__";
++/// Hidden per-target-row index used to detect multiple source matches and to subtract
++/// the matched target rows from the whole table.
++const TID: &str = "__dml_tid__";
++/// Hidden presence flag produced by a left anti-join emulation.
++const PRESENT: &str = "__dml_present__";
++
++fn src_name(col: &str) -> PlSmallStr {
++    format_pl_smallstr!("{}{}", SRC_PREFIX, col)
++}
++
++/// Prefixes for the pre-statement (`OLD`) and post-statement (`NEW`) images carried
++/// alongside the target columns so a `RETURNING` list can project either one.
++const OLD_PREFIX: &str = "__dml_old__";
++const NEW_PREFIX: &str = "__dml_new__";
++
++fn old_name(col: &str) -> PlSmallStr {
++    format_pl_smallstr!("{}{}", OLD_PREFIX, col)
++}
++fn new_name(col: &str) -> PlSmallStr {
++    format_pl_smallstr!("{}{}", NEW_PREFIX, col)
++}
++
++/// The `OLD` and `NEW` images exposed to `RETURNING`, modelled as two pseudo-sources whose
++/// columns are the target's, prefixed so they cannot collide with the target or a real
++/// source. `OLD.c`/`NEW.c` and `OLD.*`/`NEW.*` then resolve through the ordinary source
++/// machinery, while a bare name still means the default image already stored in `c`.
++fn old_new_sources(target_set: &PlHashSet<String>) -> Vec<SourceRef> {
++    vec![
++        SourceRef {
++            alias: "old".to_string(),
++            prefix: PlSmallStr::from_static(OLD_PREFIX),
++            cols: target_set.clone(),
++        },
++        SourceRef {
++            alias: "new".to_string(),
++            prefix: PlSmallStr::from_static(NEW_PREFIX),
++            cols: target_set.clone(),
++        },
++    ]
++}
++
++/// The `__dml_old__c` / `__dml_new__c` columns to attach to an affected frame, given how to
++/// compute each column's pre- and post-statement value.
++fn image_columns(
++    target_cols: &[PlSmallStr],
++    old: impl Fn(&PlSmallStr) -> Expr,
++    new: impl Fn(&PlSmallStr) -> Expr,
++) -> Vec<Expr> {
++    let mut cols = Vec::with_capacity(target_cols.len() * 2);
++    for c in target_cols {
++        cols.push(old(c).alias(old_name(c)));
++        cols.push(new(c).alias(new_name(c)));
++    }
++    cols
++}
++
++/// A NULL literal carrying `dtype`, used to fill columns a statement leaves unset.
++fn typed_null(dtype: &DataType) -> Expr {
++    Expr::Literal(LiteralValue::Scalar(Scalar::null(dtype.clone())))
++}
++
++/// Cast an assigned `value` to the type of target column `name`, so a write never changes
++/// a column's type.
++fn align_to_column(value: Expr, name: &str, schema: &Schema) -> Expr {
++    match schema.get(name) {
++        Some(dtype) => value.strict_cast(dtype.clone()),
++        None => unreachable!("assignment column '{name}' is validated against the target schema"),
++    }
++}
++
++/// A resolved correlated source (one relation after `FROM` / `USING`, or the proposed
++/// row of an upsert): its alias, the private prefix its columns were renamed to so they
++/// cannot collide with the target or with another source, and its original column names.
++struct SourceRef {
++    alias: String,
++    prefix: PlSmallStr,
++    cols: PlHashSet<String>,
++}
++
++impl SourceRef {
++    fn prefixed(&self, name: &str) -> PlSmallStr {
++        format_pl_smallstr!("{}{}", self.prefix, name)
++    }
++}
++
++/// The private column prefix for the i-th correlated source.
++fn source_prefix(i: usize) -> PlSmallStr {
++    format_pl_smallstr!("__dml_s{}__", i)
++}
++
++/// The private constant join key used to cross-join the i-th source when the condition
++/// has no equality that references it.
++fn source_xkey(i: usize) -> PlSmallStr {
++    format_pl_smallstr!("__dml_xk{}__", i)
++}
++
++/// Rewrite a correlated sub-expression so that target references become bare column
++/// names and source references become their prefixed column names. Every expression
++/// variant that can plausibly appear in a WHERE predicate, assignment, or value is
++/// walked so that references buried inside it are resolved too.
++fn rewrite(
++    expr: &SQLExpr,
++    target_alias: &str,
++    target_cols: &PlHashSet<String>,
++    sources: &[SourceRef],
++) -> PolarsResult<SQLExpr> {
++    let rw = |e: &SQLExpr| rewrite(e, target_alias, target_cols, sources);
++    let rw_box = |e: &SQLExpr| -> PolarsResult<Box<SQLExpr>> { Ok(Box::new(rw(e)?)) };
++    let rw_opt = |e: &Option<Box<SQLExpr>>| -> PolarsResult<Option<Box<SQLExpr>>> {
++        match e {
++            Some(inner) => Ok(Some(Box::new(rw(inner)?))),
++            None => Ok(None),
++        }
++    };
++    let rw_vec =
++        |es: &[SQLExpr]| -> PolarsResult<Vec<SQLExpr>> { es.iter().map(|e| rw(e)).collect() };
++    Ok(match expr {
++        SQLExpr::Identifier(ident) => {
++            let name = &ident.value;
++            if target_cols.contains(name) {
++                SQLExpr::Identifier(ident.clone())
++            } else if let Some(src) = sources.iter().find(|s| s.cols.contains(name)) {
++                SQLExpr::Identifier(Ident::new(src.prefixed(name).as_str()))
++            } else {
++                SQLExpr::Identifier(ident.clone())
++            }
++        },
++        SQLExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
++            let qual = parts[0].value.as_str();
++            let colname = parts[1].value.as_str();
++            if qual.eq_ignore_ascii_case(target_alias) {
++                SQLExpr::Identifier(Ident::new(colname))
++            } else if let Some(src) = sources.iter().find(|s| s.alias.eq_ignore_ascii_case(qual)) {
++                SQLExpr::Identifier(Ident::new(src.prefixed(colname).as_str()))
++            } else {
++                polars_bail!(
++                    SQLInterface:
++                    "reference '{}.{}' is neither the target nor a source", qual, colname
++                );
++            }
++        },
++        SQLExpr::BinaryOp { left, op, right } => SQLExpr::BinaryOp {
++            left: rw_box(left)?,
++            op: op.clone(),
++            right: rw_box(right)?,
++        },
++        SQLExpr::UnaryOp { op, expr } => SQLExpr::UnaryOp {
++            op: *op,
++            expr: rw_box(expr)?,
++        },
++        SQLExpr::Nested(e) => SQLExpr::Nested(rw_box(e)?),
++        SQLExpr::Cast {
++            kind,
++            expr,
++            data_type,
++            array,
++            format,
++        } => SQLExpr::Cast {
++            kind: kind.clone(),
++            expr: rw_box(expr)?,
++            data_type: data_type.clone(),
++            array: *array,
++            format: format.clone(),
++        },
++        SQLExpr::IsNull(e) => SQLExpr::IsNull(rw_box(e)?),
++        SQLExpr::IsNotNull(e) => SQLExpr::IsNotNull(rw_box(e)?),
++        SQLExpr::IsTrue(e) => SQLExpr::IsTrue(rw_box(e)?),
++        SQLExpr::IsFalse(e) => SQLExpr::IsFalse(rw_box(e)?),
++        SQLExpr::IsNotTrue(e) => SQLExpr::IsNotTrue(rw_box(e)?),
++        SQLExpr::IsNotFalse(e) => SQLExpr::IsNotFalse(rw_box(e)?),
++        SQLExpr::IsDistinctFrom(a, b) => SQLExpr::IsDistinctFrom(rw_box(a)?, rw_box(b)?),
++        SQLExpr::IsNotDistinctFrom(a, b) => SQLExpr::IsNotDistinctFrom(rw_box(a)?, rw_box(b)?),
++        SQLExpr::Between {
++            expr,
++            negated,
++            low,
++            high,
++        } => SQLExpr::Between {
++            expr: rw_box(expr)?,
++            negated: *negated,
++            low: rw_box(low)?,
++            high: rw_box(high)?,
++        },
++        SQLExpr::InList {
++            expr,
++            list,
++            negated,
++        } => SQLExpr::InList {
++            expr: rw_box(expr)?,
++            list: rw_vec(list)?,
++            negated: *negated,
++        },
++        SQLExpr::Like {
++            negated,
++            any,
++            expr,
++            pattern,
++            escape_char,
++        } => SQLExpr::Like {
++            negated: *negated,
++            any: *any,
++            expr: rw_box(expr)?,
++            pattern: rw_box(pattern)?,
++            escape_char: escape_char.clone(),
++        },
++        SQLExpr::ILike {
++            negated,
++            any,
++            expr,
++            pattern,
++            escape_char,
++        } => SQLExpr::ILike {
++            negated: *negated,
++            any: *any,
++            expr: rw_box(expr)?,
++            pattern: rw_box(pattern)?,
++            escape_char: escape_char.clone(),
++        },
++        SQLExpr::Position { expr, r#in } => SQLExpr::Position {
++            expr: rw_box(expr)?,
++            r#in: rw_box(r#in)?,
++        },
++        SQLExpr::Tuple(items) => SQLExpr::Tuple(rw_vec(items)?),
++        SQLExpr::Case {
++            case_token,
++            end_token,
++            operand,
++            conditions,
++            else_result,
++        } => SQLExpr::Case {
++            case_token: case_token.clone(),
++            end_token: end_token.clone(),
++            operand: rw_opt(operand)?,
++            conditions: conditions
++                .iter()
++                .map(|cw| {
++                    Ok(sqlparser::ast::CaseWhen {
++                        condition: rw(&cw.condition)?,
++                        result: rw(&cw.result)?,
++                    })
++                })
++                .collect::<PolarsResult<Vec<_>>>()?,
++            else_result: rw_opt(else_result)?,
++        },
++        SQLExpr::Collate { expr, collation } => SQLExpr::Collate {
++            expr: rw_box(expr)?,
++            collation: collation.clone(),
++        },
++        SQLExpr::Extract {
++            field,
++            syntax,
++            expr,
++        } => SQLExpr::Extract {
++            field: field.clone(),
++            syntax: syntax.clone(),
++            expr: rw_box(expr)?,
++        },
++        SQLExpr::AtTimeZone {
++            timestamp,
++            time_zone,
++        } => SQLExpr::AtTimeZone {
++            timestamp: rw_box(timestamp)?,
++            time_zone: rw_box(time_zone)?,
++        },
++        SQLExpr::Ceil { expr, field } => SQLExpr::Ceil {
++            expr: rw_box(expr)?,
++            field: field.clone(),
++        },
++        SQLExpr::Floor { expr, field } => SQLExpr::Floor {
++            expr: rw_box(expr)?,
++            field: field.clone(),
++        },
++        SQLExpr::Struct { values, fields } => SQLExpr::Struct {
++            values: rw_vec(values)?,
++            fields: fields.clone(),
++        },
++        SQLExpr::Prefixed { prefix, value } => SQLExpr::Prefixed {
++            prefix: prefix.clone(),
++            value: rw_box(value)?,
++        },
++        SQLExpr::Function(func) => {
++            let mut func = func.clone();
++            func.args = rewrite_fn_args(&func.args, target_alias, target_cols, sources)?;
++            SQLExpr::Function(func)
++        },
++        SQLExpr::Substring {
++            expr,
++            substring_from,
++            substring_for,
++            special,
++            shorthand,
++        } => SQLExpr::Substring {
++            expr: rw_box(expr)?,
++            substring_from: rw_opt(substring_from)?,
++            substring_for: rw_opt(substring_for)?,
++            special: *special,
++            shorthand: *shorthand,
++        },
++        SQLExpr::Trim {
++            trim_where,
++            trim_what,
++            expr,
++            trim_characters,
++        } => SQLExpr::Trim {
++            trim_where: trim_where.clone(),
++            trim_what: rw_opt(trim_what)?,
++            expr: rw_box(expr)?,
++            trim_characters: match trim_characters {
++                Some(v) => Some(rw_vec(v)?),
++                None => None,
++            },
++        },
++        SQLExpr::AnyOp {
++            left,
++            compare_op,
++            right,
++            is_some,
++        } => SQLExpr::AnyOp {
++            left: rw_box(left)?,
++            compare_op: compare_op.clone(),
++            right: rw_box(right)?,
++            is_some: *is_some,
++        },
++        SQLExpr::AllOp {
++            left,
++            compare_op,
++            right,
++        } => SQLExpr::AllOp {
++            left: rw_box(left)?,
++            compare_op: compare_op.clone(),
++            right: rw_box(right)?,
++        },
++        SQLExpr::InSubquery {
++            expr,
++            subquery,
++            negated,
++        } => SQLExpr::InSubquery {
++            expr: rw_box(expr)?,
++            subquery: subquery.clone(),
++            negated: *negated,
++        },
++        SQLExpr::Named { expr, name } => SQLExpr::Named {
++            expr: rw_box(expr)?,
++            name: name.clone(),
++        },
++        SQLExpr::Array(array) => {
++            let mut array = array.clone();
++            array.elem = rw_vec(&array.elem)?;
++            SQLExpr::Array(array)
++        },
++        SQLExpr::Interval(interval) => {
++            let mut interval = interval.clone();
++            interval.value = rw_box(&interval.value)?;
++            SQLExpr::Interval(interval)
++        },
++        SQLExpr::Dictionary(fields) => {
++            let mut fields = fields.clone();
++            for field in fields.iter_mut() {
++                field.value = rw_box(&field.value)?;
++            }
++            SQLExpr::Dictionary(fields)
++        },
++        SQLExpr::CompoundFieldAccess { root, access_chain } => SQLExpr::CompoundFieldAccess {
++            root: rw_box(root)?,
++            access_chain: access_chain.clone(),
++        },
++        SQLExpr::IsNormalized {
++            expr,
++            form,
++            negated,
++        } => SQLExpr::IsNormalized {
++            expr: rw_box(expr)?,
++            form: form.clone(),
++            negated: *negated,
++        },
++        // A subquery carries its own scope, so it is passed through unchanged rather than
++        // having the correlated rewrite reach inside it.
++        SQLExpr::Subquery(_) | SQLExpr::Exists { .. } => expr.clone(),
++        // Literals, wildcards, and anything not carrying a column reference pass through.
++        other => other.clone(),
++    })
++}
++
++/// Rewrite the argument expressions of a function call so that column references inside
++/// them resolve to the correct side of the correlation.
++fn rewrite_fn_args(
++    args: &FunctionArguments,
++    target_alias: &str,
++    target_cols: &PlHashSet<String>,
++    sources: &[SourceRef],
++) -> PolarsResult<FunctionArguments> {
++    match args {
++        FunctionArguments::List(list) => {
++            let new_args = list
++                .args
++                .iter()
++                .map(|a| match a {
++                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Ok(FunctionArg::Unnamed(
++                        FunctionArgExpr::Expr(rewrite(e, target_alias, target_cols, sources)?),
++                    )),
++                    other => Ok(other.clone()),
++                })
++                .collect::<PolarsResult<Vec<_>>>()?;
++            Ok(FunctionArguments::List(FunctionArgumentList {
++                duplicate_treatment: list.duplicate_treatment,
++                args: new_args,
++                clauses: list.clauses.clone(),
++            }))
++        },
++        other => Ok(other.clone()),
++    }
++}
++
++/// Which side a join-condition operand refers to: the target, or the i-th source.
++enum Side {
++    Target(PlSmallStr),
++    Source(usize, PlSmallStr),
++    Other,
++}
++
++impl SQLContext {
++    /// Resolve a source relation (a named table or a parenthesized subquery) to its alias
++    /// and a lazy frame.
++    fn resolve_source(&mut self, source: &TableFactor) -> PolarsResult<(String, LazyFrame)> {
++        match source {
++            TableFactor::Table { .. } => {
++                let (alias, lf) = self.get_table(source)?;
++                Ok((alias, lf))
++            },
++            TableFactor::Derived {
++                subquery, alias, ..
++            } => {
++                let mut lf = self.execute_isolated(|ctx| ctx.execute_query(subquery))?;
++                let name = alias
++                    .as_ref()
++                    .map(|a| a.name.value.clone())
++                    .unwrap_or_else(|| "source".to_string());
++                // An explicit column-alias list `AS s(a, b)` renames the subquery's output
++                // columns positionally.
++                if let Some(a) = alias {
++                    if !a.columns.is_empty() {
++                        let schema = self.get_frame_schema(&mut lf)?;
++                        let current: Vec<PlSmallStr> = schema.iter_names().cloned().collect();
++                        if a.columns.len() != current.len() {
++                            polars_bail!(
++                                SQLInterface:
++                                "source alias '{}' lists {} column(s) but the subquery produces {}",
++                                name, a.columns.len(), current.len()
++                            );
++                        }
++                        let renamed: Vec<PlSmallStr> = a
++                            .columns
++                            .iter()
++                            .map(|c| PlSmallStr::from_str(c.name.value.as_str()))
++                            .collect();
++                        lf = lf.rename(current, renamed, true);
++                    }
++                }
++                Ok((name, lf))
++            },
++            _ => polars_bail!(SQLInterface: "source must be a table or a subquery"),
++        }
++    }
++
++    /// Rewrite `e` so its column references resolve to the target and sources, then parse
++    /// it into a polars `Expr` against `schema`.
++    fn parse_dml_expr(
++        &mut self,
++        e: &SQLExpr,
++        rw: &dyn Fn(&SQLExpr) -> PolarsResult<SQLExpr>,
++        schema: &Schema,
++    ) -> PolarsResult<Expr> {
++        let rewritten = rw(e)?;
++        parse_sql_expr(&rewritten, self, Some(schema))
++    }
++
++    /// Project a `RETURNING` list over `affected` when the statement has no correlated
++    /// sources (a plain UPDATE or DELETE): only the target columns are in scope. Used by
++    /// the non-`USING` DELETE path, which lives in the statement dispatcher.
++    pub(crate) fn project_returning_removed(
++        &mut self,
++        affected: LazyFrame,
++        returning: &[SelectItem],
++        target_alias: &str,
++    ) -> PolarsResult<LazyFrame> {
++        let mut affected = affected;
++        let schema = self.get_frame_schema(&mut affected)?;
++        let target_cols: Vec<PlSmallStr> = schema.iter_names().cloned().collect();
++        let target_set: PlHashSet<String> = target_cols.iter().map(|c| c.to_string()).collect();
++        // For a delete, `c` and OLD are the removed row; NEW is null.
++        let images = image_columns(
++            &target_cols,
++            |c| col(c.clone()),
++            |c| typed_null(&schema.get(c.as_str()).cloned().unwrap_or(DataType::Null)),
++        );
++        let affected = affected.with_columns(images);
++        let sources = old_new_sources(&target_set);
++        self.build_returning(
++            affected,
++            returning,
++            target_alias,
++            &target_cols,
++            &target_set,
++            &sources,
++        )
++    }
++
++    /// Project a `RETURNING` list over `affected` (the rows a statement wrote or removed).
++    /// References resolve by the same target-first rule as the statement body, and in the
++    /// correlated forms the paired source columns are in scope. A bare `*` and a
++    /// `target.*` expand to the target columns; a `source.*` expands to that source's
++    /// columns under their original names.
++    fn build_returning(
++        &mut self,
++        affected: LazyFrame,
++        returning: &[SelectItem],
++        target_alias: &str,
++        target_cols: &[PlSmallStr],
++        target_set: &PlHashSet<String>,
++        sources: &[SourceRef],
++    ) -> PolarsResult<LazyFrame> {
++        let mut affected = affected;
++        let schema = self.get_frame_schema(&mut affected)?;
++        let rw = |e: &SQLExpr| rewrite(e, target_alias, target_set, sources);
++        let mut exprs: Vec<Expr> = Vec::new();
++        for item in returning {
++            match item {
++                SelectItem::UnnamedExpr(e) => {
++                    validate_returning_ref(e, target_alias, target_set, sources)?;
++                    let parsed = self.parse_dml_expr(e, &rw, &schema)?;
++                    // A bare column reference is named by its simple column name, so a
++                    // qualified `s.a` is returned as `a`, not its internal join name.
++                    match returning_output_name(e) {
++                        Some(name) => exprs.push(parsed.alias(name)),
++                        None => exprs.push(parsed),
++                    }
++                },
++                SelectItem::ExprWithAlias { expr, alias } => {
++                    validate_returning_ref(expr, target_alias, target_set, sources)?;
++                    exprs.push(
++                        self.parse_dml_expr(expr, &rw, &schema)?
++                            .alias(PlSmallStr::from_str(alias.value.as_str())),
++                    )
++                },
++                SelectItem::Wildcard(opts) => {
++                    ensure_plain_wildcard(opts)?;
++                    exprs.extend(target_cols.iter().cloned().map(col));
++                },
++                SelectItem::QualifiedWildcard(kind, opts) => {
++                    ensure_plain_wildcard(opts)?;
++                    let obj = match kind {
++                        SelectItemQualifiedWildcardKind::ObjectName(o) => o,
++                        SelectItemQualifiedWildcardKind::Expr(_) => polars_bail!(
++                            SQLInterface: "RETURNING does not support a wildcard over an expression"
++                        ),
++                    };
++                    let qual = obj
++                        .0
++                        .last()
++                        .and_then(|p| p.as_ident())
++                        .map(|i| i.value.clone())
++                        .ok_or_else(|| polars_err!(SQLInterface: "invalid RETURNING wildcard"))?;
++                    if qual.eq_ignore_ascii_case(target_alias) {
++                        exprs.extend(target_cols.iter().cloned().map(col));
++                    } else if let Some(src) =
++                        sources.iter().find(|s| s.alias.eq_ignore_ascii_case(&qual))
++                    {
++                        let mut names: Vec<&String> = src.cols.iter().collect();
++                        names.sort();
++                        for n in names {
++                            exprs.push(col(src.prefixed(n)).alias(PlSmallStr::from_str(n)));
++                        }
++                    } else {
++                        polars_bail!(
++                            SQLInterface: "RETURNING wildcard '{}.*' is neither the target nor a source", qual
++                        );
++                    }
++                },
++                other => {
++                    polars_bail!(SQLInterface: "unsupported RETURNING item: {:?}", other)
++                },
++            }
++        }
++        if exprs.is_empty() {
++            polars_bail!(SQLInterface: "RETURNING requires at least one column or expression");
++        }
++        Ok(affected.select(exprs))
++    }
++
++    /// Parse a single assignment, returning one or more (column, value) pairs. A tuple
++    /// target such as `SET (a, b) = (x, y)` yields several pairs.
++    fn parse_assignment(
++        &mut self,
++        assignment: &Assignment,
++        rw: &dyn Fn(&SQLExpr) -> PolarsResult<SQLExpr>,
++        schema: &Schema,
++    ) -> PolarsResult<Vec<(PlSmallStr, Expr)>> {
++        match &assignment.target {
++            AssignmentTarget::ColumnName(obj) => {
++                let name = object_last_ident(obj)?;
++                let value = self.parse_dml_expr(&assignment.value, rw, schema)?;
++                Ok(vec![(name, value)])
++            },
++            AssignmentTarget::Tuple(cols) => {
++                let names: Vec<PlSmallStr> = cols
++                    .iter()
++                    .map(object_last_ident)
++                    .collect::<PolarsResult<_>>()?;
++                let value_exprs = match &assignment.value {
++                    SQLExpr::Tuple(items) => items.clone(),
++                    other => vec![other.clone()],
++                };
++                if names.len() != value_exprs.len() {
++                    polars_bail!(
++                        SQLInterface:
++                        "tuple assignment has {} target(s) but {} value(s)",
++                        names.len(), value_exprs.len()
++                    );
++                }
++                names
++                    .into_iter()
++                    .zip(value_exprs.iter())
++                    .map(|(name, e)| Ok((name, self.parse_dml_expr(e, rw, schema)?)))
++                    .collect()
++            },
++        }
++    }
++
++    /// Execute an `UPDATE`, in either the plain form or the correlated `... FROM` form,
++    /// and rebind the target table to the mutated frame.
++    pub(crate) fn execute_update(&mut self, update: &Update) -> PolarsResult<LazyFrame> {
++        if !update.table.joins.is_empty() {
++            polars_bail!(SQLInterface: "UPDATE with a joined target is not supported; use FROM");
++        }
++        if update.limit.is_some() || !update.order_by.is_empty() {
++            polars_bail!(SQLInterface: "UPDATE does not support the ORDER BY / LIMIT clauses");
++        }
++        let (target_name, target_alias) = table_name_and_alias(&update.table.relation)?;
++        let mut target_lf = self.get_table_from_current_scope(&target_name).ok_or_else(
++            || polars_err!(SQLInterface: "UPDATE target '{}' was not found", target_name),
++        )?;
++        let target_schema = self.get_frame_schema(&mut target_lf)?;
++        let target_cols: Vec<PlSmallStr> = target_schema.iter_names().cloned().collect();
++        let target_set: PlHashSet<String> = target_cols.iter().map(|c| c.to_string()).collect();
++        assignment_target_names(&update.assignments, &target_set)?;
++        let out_cols = || -> Vec<Expr> { target_cols.iter().cloned().map(col).collect() };
++        let want_returning = update.returning.is_some();
++
++        // Each branch produces the whole post-mutation table and, when RETURNING is
++        // present, the affected rows together with any correlated sources in scope.
++        let (result, affected): (LazyFrame, Option<(LazyFrame, Vec<SourceRef>)>) = match &update
++            .from
++        {
++            None => {
++                // Plain update: assignments are computed over the target and gated by the
++                // optional WHERE, so unmatched rows keep their old values.
++                let no_sources: [SourceRef; 0] = [];
++                let rw = |e: &SQLExpr| rewrite(e, &target_alias, &target_set, &no_sources);
++                let where_pred = match &update.selection {
++                    Some(sel) => self.parse_dml_expr(sel, &rw, &target_schema)?,
++                    None => lit(true),
++                };
++                let mut assigned: Vec<(PlSmallStr, Expr)> = Vec::new();
++                for assignment in &update.assignments {
++                    for pair in self.parse_assignment(assignment, &rw, &target_schema)? {
++                        assigned.push(pair);
++                    }
++                }
++                // The rows in scope: every row the WHERE matches.
++                let (base, scope_pred): (LazyFrame, Expr) = (target_lf.clone(), where_pred.clone());
++                let gated: Vec<Expr> = target_cols
++                    .iter()
++                    .map(|c| {
++                        let base_c = col(c.clone());
++                        match assigned.iter().find(|(n, _)| n == c) {
++                            Some((_, v)) => when(scope_pred.clone())
++                                .then(align_to_column(v.clone(), c, &target_schema))
++                                .otherwise(base_c)
++                                .alias(c.clone()),
++                            None => base_c,
++                        }
++                    })
++                    .collect();
++                let result = base.clone().with_columns(gated).select(out_cols());
++                let affected = if want_returning {
++                    // The rows in scope. `c` and NEW hold the post-image; OLD the pre-image.
++                    let post_of = |c: &PlSmallStr| match assigned.iter().find(|(n, _)| n == c) {
++                        Some((_, v)) => align_to_column(v.clone(), c, &target_schema),
++                        None => col(c.clone()),
++                    };
++                    let cols: Vec<Expr> = target_cols
++                        .iter()
++                        .map(|c| post_of(c).alias(c.clone()))
++                        .chain(image_columns(
++                            &target_cols,
++                            |c| col(c.clone()),
++                            |c| post_of(c),
++                        ))
++                        .collect();
++                    let matched = base.clone().filter(scope_pred.clone()).select(cols);
++                    Some((matched, old_new_sources(&target_set)))
++                } else {
++                    None
++                };
++                (result, affected)
++            },
++            Some(kind) => {
++                let froms = match kind {
++                    UpdateTableFromKind::BeforeSet(v) | UpdateTableFromKind::AfterSet(v) => v,
++                };
++                if froms.is_empty() {
++                    polars_bail!(SQLInterface: "UPDATE ... FROM requires at least one source table");
++                }
++                let mut relations = Vec::with_capacity(froms.len());
++                for f in froms {
++                    if !f.joins.is_empty() {
++                        polars_bail!(SQLInterface: "UPDATE ... FROM does not support joined sources");
++                    }
++                    relations.push(&f.relation);
++                }
++                self.update_from(
++                    target_lf.clone(),
++                    &target_alias,
++                    &target_cols,
++                    &target_set,
++                    &relations,
++                    update,
++                    want_returning,
++                )?
++            },
++        };
++
++        // Materialize the whole statement, RETURNING included, before rebinding: a
++        // failing statement (an unconvertible value, a bad RETURNING item, ...) surfaces
++        // its error here and leaves the stored table untouched.
++        let result = result.collect()?.lazy();
++        let output = match &update.returning {
++            Some(items) => {
++                let (aff, sources) =
++                    affected.expect("RETURNING implies the affected rows were computed");
++                self.build_returning(
++                    aff,
++                    items,
++                    &target_alias,
++                    &target_cols,
++                    &target_set,
++                    &sources,
++                )?
++                .collect()?
++                .lazy()
++            },
++            None => result.clone(),
++        };
++        match self.table_map.write().unwrap().get_mut(&target_name) {
++            Some(slot) => *slot = result,
++            None => {
++                polars_bail!(SQLInterface: "cannot persist UPDATE: '{}' is not a registered table", target_name)
++            },
++        }
++        Ok(output)
++    }
++
++    /// Join the target (already carrying the row index `TID`) to one or more correlated
++    /// sources. Equalities in `selection` that relate the target to a source drive an
++    /// equi-join with that source; a source that no equality references is cross-joined;
++    /// the full condition is then re-applied as a filter. Errors if a target row matches
++    /// more than one combined source row. Returns the joined "pairs" frame together with
++    /// the resolved sources, so callers can rewrite their SET / value expressions.
++    fn correlated_pairs(
++        &mut self,
++        target_idx: LazyFrame,
++        target_alias: &str,
++        target_set: &PlHashSet<String>,
++        relations: &[&TableFactor],
++        selection: &SQLExpr,
++    ) -> PolarsResult<(LazyFrame, Vec<SourceRef>)> {
++        let mut sources: Vec<SourceRef> = Vec::with_capacity(relations.len());
++        let mut source_frames: Vec<LazyFrame> = Vec::with_capacity(relations.len());
++        for (i, rel) in relations.iter().enumerate() {
++            let (alias, mut lf) = self.resolve_source(rel)?;
++            let schema = self.get_frame_schema(&mut lf)?;
++            let cols: PlHashSet<String> = schema.iter_names().map(|c| c.to_string()).collect();
++            let prefix = source_prefix(i);
++            let renamed: Vec<PlSmallStr> = schema
++                .iter_names()
++                .map(|n| format_pl_smallstr!("{}{}", prefix, n))
++                .collect();
++            let pref = lf.rename(
++                schema.iter_names().cloned().collect::<Vec<_>>(),
++                renamed,
++                true,
++            );
++            sources.push(SourceRef {
++                alias,
++                prefix,
++                cols,
++            });
++            source_frames.push(pref);
++        }
++        // Source aliases must be distinct from each other and from the target, otherwise a
++        // qualified reference would be ambiguous.
++        for (i, src) in sources.iter().enumerate() {
++            if src.alias.eq_ignore_ascii_case(target_alias) {
++                polars_bail!(SQLInterface: "source alias '{}' collides with the target", src.alias);
++            }
++            for other in &sources[..i] {
++                if other.alias.eq_ignore_ascii_case(&src.alias) {
++                    polars_bail!(SQLInterface: "source alias '{}' is used more than once", src.alias);
++                }
++            }
++        }
++
++        let keys = collect_equi_keys(selection, target_alias, target_set, &sources)?;
++        let mut joined = target_idx;
++        for (i, src) in source_frames.into_iter().enumerate() {
++            let sk: Vec<&(PlSmallStr, usize, PlSmallStr)> =
++                keys.iter().filter(|(_, idx, _)| *idx == i).collect();
++            joined = if sk.is_empty() {
++                let xk = source_xkey(i);
++                joined
++                    .with_column(lit(1i32).alias(xk.clone()))
++                    .join_builder()
++                    .with(src.with_column(lit(1i32).alias(xk.clone())))
++                    .on([col(xk)])
++                    .how(JoinType::Inner)
++                    .finish()
++            } else {
++                let left_on: Vec<Expr> = sk.iter().map(|(t, _, _)| col(t.clone())).collect();
++                let right_on: Vec<Expr> = sk
++                    .iter()
++                    .map(|(_, _, s)| col(sources[i].prefixed(s)))
++                    .collect();
++                joined
++                    .join_builder()
++                    .with(src)
++                    .left_on(left_on)
++                    .right_on(right_on)
++                    .how(JoinType::Inner)
++                    .join_nulls(false)
++                    .coalesce(JoinCoalesce::KeepColumns)
++                    .finish()
++            };
++        }
++
++        let mut joined = joined;
++        let schema = self.get_frame_schema(&mut joined)?;
++        let where_pred = {
++            let rw = |e: &SQLExpr| rewrite(e, target_alias, target_set, &sources);
++            self.parse_dml_expr(selection, &rw, &schema)?
++        };
++        let pairs = joined.filter(where_pred);
++
++        // The cardinality rule is a whole-relation predicate (does any target row appear
++        // twice?), so it must materialize the join to decide before the statement can be
++        // built; the caller re-collects the returned lazy `pairs` to run the mutation.
++        let tid_df = pairs
++            .clone()
++            .select([col(PlSmallStr::from_static(TID))])
++            .collect()?;
++        if tid_df.is_duplicated()?.any() {
++            polars_bail!(SQLInterface: "a target row matched more than one source row");
++        }
++        Ok((pairs, sources))
++    }
++
++    /// The correlated `UPDATE ... FROM` path: join the target to the source(s), apply the
++    /// assignments to the matched target rows, and carry the unmatched target rows
++    /// through unchanged.
++    #[allow(clippy::too_many_arguments)]
++    fn update_from(
++        &mut self,
++        target_lf: LazyFrame,
++        target_alias: &str,
++        target_cols: &[PlSmallStr],
++        target_set: &PlHashSet<String>,
++        relations: &[&TableFactor],
++        update: &Update,
++        want_returning: bool,
++    ) -> PolarsResult<(LazyFrame, Option<(LazyFrame, Vec<SourceRef>)>)> {
++        let selection = update
++            .selection
++            .as_ref()
++            .ok_or_else(|| polars_err!(SQLInterface: "UPDATE ... FROM requires a WHERE clause"))?;
++
++        let target_idx = target_lf
++            .clone()
++            .with_row_index(PlSmallStr::from_static(TID), None);
++        let (pairs, sources) = self.correlated_pairs(
++            target_idx.clone(),
++            target_alias,
++            target_set,
++            relations,
++            selection,
++        )?;
++
++        let mut pairs_schema_lf = pairs.clone();
++        let schema = self.get_frame_schema(&mut pairs_schema_lf)?;
++        let assigns: Vec<Expr> = {
++            let rw = |e: &SQLExpr| rewrite(e, target_alias, target_set, &sources);
++            let mut new_vals: Vec<(PlSmallStr, Expr)> = target_cols
++                .iter()
++                .map(|c| (c.clone(), col(c.clone())))
++                .collect();
++            for assignment in &update.assignments {
++                for (name, value) in self.parse_assignment(assignment, &rw, &schema)? {
++                    for (col_name, expr) in new_vals.iter_mut() {
++                        if *col_name == name {
++                            *expr = align_to_column(value.clone(), &name, &schema);
++                        }
++                    }
++                }
++            }
++            new_vals
++                .into_iter()
++                .map(|(name, expr)| expr.alias(name))
++                .collect()
++        };
++
++        let out_cols: Vec<Expr> = target_cols.iter().cloned().map(col).collect();
++        // The matched rows with the assignments applied, still carrying the (prefixed)
++        // source columns so a RETURNING clause can read from either side. OLD is snapshot
++        // before the assignments and NEW mirrors the post-image now in `c`.
++        let old_cols: Vec<Expr> = target_cols
++            .iter()
++            .map(|c| col(c.clone()).alias(old_name(c)))
++            .collect();
++        let new_cols: Vec<Expr> = target_cols
++            .iter()
++            .map(|c| col(c.clone()).alias(new_name(c)))
++            .collect();
++        let matched_full = pairs
++            .clone()
++            .with_columns(old_cols)
++            .with_columns(assigns)
++            .with_columns(new_cols);
++        // Keep the row index so the mutated rows land back in their original positions.
++        let tid = PlSmallStr::from_static(TID);
++        let out_with_tid: Vec<Expr> = out_cols
++            .iter()
++            .cloned()
++            .chain(std::iter::once(col(tid.clone())))
++            .collect();
++        let matched_result = matched_full.clone().select(out_with_tid.clone());
++
++        let matched_tids = pairs
++            .select([col(tid.clone())])
++            .unique(None, UniqueKeepStrategy::Any)
++            .with_column(lit(true).alias(PRESENT));
++        let unmatched_target = target_idx
++            .join_builder()
++            .with(matched_tids)
++            .on([col(tid.clone())])
++            .how(JoinType::Left)
++            .finish()
++            .filter(col(PRESENT).is_null())
++            .select(out_with_tid.clone());
++
++        let opts = UnionArgs {
++            parallel: true,
++            to_supertypes: true,
++            maintain_order: true,
++            ..Default::default()
++        };
++        let result = concat(vec![matched_result, unmatched_target], opts)?
++            .sort([tid], SortMultipleOptions::default())
++            .select(out_cols);
++        let affected = if want_returning {
++            let mut ret_sources = old_new_sources(target_set);
++            ret_sources.extend(sources);
++            Some((matched_full, ret_sources))
++        } else {
++            None
++        };
++        Ok((result, affected))
++    }
++
++    /// Execute an `INSERT` statement, appending the source rows to the target table. An
++    /// `ON CONFLICT (keys)` clause turns it into an upsert: rows whose key already
++    /// exists either do nothing or update the existing row.
++    pub(crate) fn execute_insert(&mut self, insert: &Insert) -> PolarsResult<LazyFrame> {
++        let target_name = match &insert.table {
++            TableObject::TableName(name) => object_last_ident(name)?.to_string(),
++            _ => polars_bail!(SQLInterface: "INSERT target must be a table name"),
++        };
++        let mut target_lf = self.get_table_from_current_scope(&target_name).ok_or_else(
++            || polars_err!(SQLInterface: "INSERT target '{}' was not found", target_name),
++        )?;
++        let target_schema = self.get_frame_schema(&mut target_lf)?;
++        let target_cols: Vec<PlSmallStr> = target_schema.iter_names().cloned().collect();
++
++        // Evaluate the source rows (a VALUES list or a SELECT).
++        let source_query = insert.source.as_ref().ok_or_else(
++            || polars_err!(SQLInterface: "INSERT requires a VALUES or SELECT source"),
++        )?;
++        let mut source_lf = self.execute_isolated(|ctx| ctx.execute_query(source_query))?;
++        let source_schema = self.get_frame_schema(&mut source_lf)?;
++        let source_names: Vec<PlSmallStr> = source_schema.iter_names().cloned().collect();
++
++        // The target columns being written map positionally onto the source columns.
++        let insert_cols: Vec<PlSmallStr> = if insert.columns.is_empty() {
++            target_cols.clone()
++        } else {
++            insert
++                .columns
++                .iter()
++                .map(object_last_ident)
++                .collect::<PolarsResult<_>>()?
++        };
++        if insert_cols.len() != source_names.len() {
++            polars_bail!(
++                SQLInterface:
++                "INSERT names {} column(s) but the source produces {}",
++                insert_cols.len(), source_names.len()
++            );
++        }
++        // Every written column must be a real target column, named at most once.
++        let target_set: PlHashSet<String> = target_cols.iter().map(|c| c.to_string()).collect();
++        {
++            let mut seen: PlHashSet<String> = PlHashSet::new();
++            for c in &insert_cols {
++                if !target_set.contains(c.as_str()) {
++                    polars_bail!(SQLInterface: "INSERT names unknown target column '{}'", c);
++                }
++                if !seen.insert(c.to_string()) {
++                    polars_bail!(SQLInterface: "column '{}' is named more than once in INSERT", c);
++                }
++            }
++        }
++        let mut mapping: PlHashMap<PlSmallStr, PlSmallStr> = PlHashMap::new();
++        for (c, s) in insert_cols.iter().zip(source_names.iter()) {
++            mapping.insert(c.clone(), s.clone());
++        }
++        // Align to the full target schema; a written column is cast to the target
++        // column's type, and a column the statement omits defaults to a typed NULL.
++        let aligned: Vec<Expr> = target_cols
++            .iter()
++            .map(|c| {
++                let dt = target_schema
++                    .get(c.as_str())
++                    .cloned()
++                    .unwrap_or(DataType::Null);
++                match mapping.get(c) {
++                    Some(sn) => col(sn.clone()).strict_cast(dt).alias(c.clone()),
++                    None => typed_null(&dt).alias(c.clone()),
++                }
++            })
++            .collect();
++        let inserted = source_lf.select(aligned);
++
++        let out_cols: Vec<Expr> = target_cols.iter().cloned().map(col).collect();
++        let opts = UnionArgs {
++            parallel: true,
++            to_supertypes: true,
++            maintain_order: true,
++            ..Default::default()
++        };
++
++        // Each statement yields the whole post-mutation table together with the rows it
++        // actually wrote (for RETURNING).
++        let (result, affected): (LazyFrame, LazyFrame) = match &insert.on {
++            None => {
++                let r = concat(vec![target_lf.clone(), inserted.clone()], opts)?.select(out_cols);
++                // Every inserted row is new: `c` and NEW are the inserted value, OLD is null.
++                let images = image_columns(
++                    &target_cols,
++                    |c| {
++                        typed_null(
++                            &target_schema
++                                .get(c.as_str())
++                                .cloned()
++                                .unwrap_or(DataType::Null),
++                        )
++                    },
++                    |c| col(c.clone()),
++                );
++                (r, inserted.with_columns(images))
++            },
++            Some(OnInsert::OnConflict(oc)) => {
++                let keys = match &oc.conflict_target {
++                    Some(ConflictTarget::Columns(cols)) => cols
++                        .iter()
++                        .map(|i| PlSmallStr::from_str(i.value.as_str()))
++                        .collect::<Vec<_>>(),
++                    _ => {
++                        polars_bail!(SQLInterface: "INSERT ON CONFLICT requires a target column list")
++                    },
++                };
++                for k in &keys {
++                    if !target_set.contains(k.as_str()) {
++                        polars_bail!(SQLInterface: "ON CONFLICT key '{}' is not a target column", k);
++                    }
++                }
++                self.insert_on_conflict(
++                    target_lf.clone(),
++                    &target_name,
++                    &target_cols,
++                    &target_schema,
++                    inserted,
++                    &keys,
++                    &oc.action,
++                )?
++            },
++            Some(_) => polars_bail!(SQLInterface: "this INSERT conflict clause is not supported"),
++        };
++
++        let result = result.collect()?.lazy();
++        // INSERT RETURNING projects over the written rows. The proposed row (EXCLUDED) is
++        // not in scope, but OLD (the replaced row, or null) and NEW (the written row) are.
++        // Build it before rebinding, so a rejected RETURNING changes nothing.
++        let output = match &insert.returning {
++            Some(items) => {
++                let sources = old_new_sources(&target_set);
++                self.build_returning(
++                    affected,
++                    items,
++                    &target_name,
++                    &target_cols,
++                    &target_set,
++                    &sources,
++                )?
++                .collect()?
++                .lazy()
++            },
++            None => result.clone(),
++        };
++        match self.table_map.write().unwrap().get_mut(&target_name) {
++            Some(slot) => *slot = result,
++            None => {
++                polars_bail!(SQLInterface: "cannot persist INSERT: '{}' is not a registered table", target_name)
++            },
++        }
++        Ok(output)
++    }
++
++    /// Resolve an `INSERT ... ON CONFLICT` into either a skip (`DO NOTHING`) or an
++    /// upsert (`DO UPDATE`). The proposed row is visible to the update as `EXCLUDED`.
++    #[allow(clippy::too_many_arguments)]
++    fn insert_on_conflict(
++        &mut self,
++        target_lf: LazyFrame,
++        target_alias: &str,
++        target_cols: &[PlSmallStr],
++        target_schema: &Schema,
++        inserted: LazyFrame,
++        keys: &[PlSmallStr],
++        action: &OnConflictAction,
++    ) -> PolarsResult<(LazyFrame, LazyFrame)> {
++        let out_cols: Vec<Expr> = target_cols.iter().cloned().map(col).collect();
++        // The affected frame carries the target columns plus their OLD/NEW images.
++        let img_out: Vec<Expr> = out_cols
++            .iter()
++            .cloned()
++            .chain(target_cols.iter().map(|c| col(old_name(c))))
++            .chain(target_cols.iter().map(|c| col(new_name(c))))
++            .collect();
++        let key_exprs: Vec<Expr> = keys.iter().map(|k| col(k.clone())).collect();
++        let opts = UnionArgs {
++            parallel: true,
++            to_supertypes: true,
++            maintain_order: true,
++            ..Default::default()
++        };
++
++        // A conflict key proposed more than once in one batch is ambiguous: the second row
++        // would have to act on a row the first already wrote. Reject it whether or not the
++        // key already exists in the target, so a wholly new duplicated key is caught too.
++        let proposed_keys = inserted.clone().select(key_exprs.clone()).collect()?;
++        if proposed_keys.is_duplicated()?.any() {
++            polars_bail!(
++                SQLInterface: "INSERT ON CONFLICT proposes the same conflict key more than once"
++            );
++        }
++
++        // Inserted rows whose key does not already exist: genuinely new.
++        let existing_keys = target_lf
++            .clone()
++            .select(key_exprs.clone())
++            .unique(None, UniqueKeepStrategy::Any)
++            .with_column(lit(true).alias(PRESENT));
++        let fresh = inserted
++            .clone()
++            .join_builder()
++            .with(existing_keys)
++            .on(key_exprs.clone())
++            .how(JoinType::Left)
++            .finish()
++            .filter(col(PRESENT).is_null())
++            .select(out_cols.clone());
++        // A fresh insert has no prior row: OLD is null, NEW (and `c`) the inserted value.
++        let fresh_img = fresh
++            .clone()
++            .with_columns(image_columns(
++                target_cols,
++                |c| {
++                    typed_null(
++                        &target_schema
++                            .get(c.as_str())
++                            .cloned()
++                            .unwrap_or(DataType::Null),
++                    )
++                },
++                |c| col(c.clone()),
++            ))
++            .select(img_out.clone());
++
++        match action {
++            OnConflictAction::DoNothing => {
++                let result = concat(vec![target_lf, fresh.clone()], opts)?.select(out_cols);
++                // The rows the statement actually wrote are exactly the fresh inserts.
++                Ok((result, fresh_img))
++            },
++            OnConflictAction::DoUpdate(do_update) => {
++                let target_set: PlHashSet<String> =
++                    target_cols.iter().map(|c| c.to_string()).collect();
++                assignment_target_names(&do_update.assignments, &target_set)?;
++                // The inserted rows carry the target schema; prefix them so `EXCLUDED`
++                // columns are distinct in the join.
++                let inserted_pref = inserted.rename(
++                    target_cols.iter().cloned().collect::<Vec<_>>(),
++                    target_cols.iter().map(|c| src_name(c)).collect::<Vec<_>>(),
++                    true,
++                );
++                // The proposed row is referenced as `EXCLUDED`; its columns carry the
++                // target names but were prefixed for the join.
++                let excluded = SourceRef {
++                    alias: "excluded".to_string(),
++                    prefix: PlSmallStr::from_static(SRC_PREFIX),
++                    cols: target_set.clone(),
++                };
++                let excluded = std::slice::from_ref(&excluded);
++                // A bare column is the existing row; `EXCLUDED` is the proposed row; and
++                // the target may also be named explicitly (e.g. `t.val`).
++                let rw = |e: &SQLExpr| rewrite(e, target_alias, &target_set, excluded);
++
++                let target_idx = target_lf
++                    .clone()
++                    .with_row_index(PlSmallStr::from_static(TID), None);
++                let left_on: Vec<Expr> = keys.iter().map(|k| col(k.clone())).collect();
++                let right_on: Vec<Expr> = keys.iter().map(|k| col(src_name(k))).collect();
++                let mut joined = target_idx
++                    .clone()
++                    .join_builder()
++                    .with(inserted_pref)
++                    .left_on(left_on)
++                    .right_on(right_on)
++                    .how(JoinType::Inner)
++                    .join_nulls(false)
++                    .coalesce(JoinCoalesce::KeepColumns)
++                    .finish();
++                let schema = self.get_frame_schema(&mut joined)?;
++                // Each target row can be matched at most once here: duplicate proposed keys
++                // were already rejected above.
++
++                let where_pred = match &do_update.selection {
++                    Some(p) => self.parse_dml_expr(p, &rw, &schema)?,
++                    None => lit(true),
++                };
++                let mut new_vals: Vec<(PlSmallStr, Expr)> = target_cols
++                    .iter()
++                    .map(|c| (c.clone(), col(c.clone())))
++                    .collect();
++                for assignment in &do_update.assignments {
++                    for (name, value) in self.parse_assignment(assignment, &rw, &schema)? {
++                        for (col_name, expr) in new_vals.iter_mut() {
++                            if *col_name == name {
++                                *expr = when(where_pred.clone())
++                                    .then(align_to_column(value.clone(), &name, &schema))
++                                    .otherwise(expr.clone());
++                            }
++                        }
++                    }
++                }
++                let assigns: Vec<Expr> = new_vals
++                    .into_iter()
++                    .map(|(name, expr)| expr.alias(name))
++                    .collect();
++                // Keep the row index so existing rows keep their positions and the fresh
++                // rows append after them.
++                let tid = PlSmallStr::from_static(TID);
++                let out_with_tid: Vec<Expr> = out_cols
++                    .iter()
++                    .cloned()
++                    .chain(std::iter::once(col(tid.clone())))
++                    .collect();
++                let matched_updated = joined
++                    .clone()
++                    .with_columns(assigns.clone())
++                    .select(out_with_tid.clone());
++                // For RETURNING, a conflicting row counts as written only when the DO UPDATE
++                // WHERE actually applied to it; a gated-off row keeps its value and is not
++                // affected. OLD is the existing row (pre-assignment), NEW the post-image.
++                let old_cols: Vec<Expr> = target_cols
++                    .iter()
++                    .map(|c| col(c.clone()).alias(old_name(c)))
++                    .collect();
++                let new_cols: Vec<Expr> = target_cols
++                    .iter()
++                    .map(|c| col(c.clone()).alias(new_name(c)))
++                    .collect();
++                let affected_updated = joined
++                    .clone()
++                    .filter(where_pred.clone())
++                    .with_columns(old_cols)
++                    .with_columns(assigns)
++                    .with_columns(new_cols)
++                    .select(img_out.clone());
++
++                let matched_tids = joined
++                    .select([col(PlSmallStr::from_static(TID))])
++                    .unique(None, UniqueKeepStrategy::Any)
++                    .with_column(lit(true).alias(PRESENT));
++                let unmatched_target = target_idx
++                    .join_builder()
++                    .with(matched_tids)
++                    .on([col(PlSmallStr::from_static(TID))])
++                    .how(JoinType::Left)
++                    .finish()
++                    .filter(col(PRESENT).is_null())
++                    .select(out_with_tid.clone());
++
++                // Restore the original order of the existing rows, then append fresh ones.
++                let existing = concat(vec![matched_updated, unmatched_target], opts.clone())?
++                    .sort([tid], SortMultipleOptions::default())
++                    .select(out_cols.clone());
++                let result =
++                    concat(vec![existing, fresh.clone()], opts.clone())?.select(out_cols.clone());
++                // The written rows are the rows the update actually applied to plus the
++                // fresh inserts.
++                let affected = concat(vec![affected_updated, fresh_img], opts)?.select(img_out);
++                Ok((result, affected))
++            },
++        }
++    }
++
++    /// Execute a correlated `DELETE ... USING source WHERE ...`: drop the target rows
++    /// that join to a source row under the WHERE condition and keep the rest. The
++    /// surviving rows replace the target table.
++    pub(crate) fn execute_delete_using(
++        &mut self,
++        target: &TableFactor,
++        using: &[TableWithJoins],
++        selection: Option<&SQLExpr>,
++        returning: Option<&[SelectItem]>,
++    ) -> PolarsResult<LazyFrame> {
++        if using.is_empty() {
++            polars_bail!(SQLInterface: "DELETE ... USING requires at least one source table");
++        }
++        let mut relations = Vec::with_capacity(using.len());
++        for u in using {
++            if !u.joins.is_empty() {
++                polars_bail!(SQLInterface: "DELETE ... USING does not support joined sources");
++            }
++            relations.push(&u.relation);
++        }
++        let selection = selection
++            .ok_or_else(|| polars_err!(SQLInterface: "DELETE ... USING requires a WHERE clause"))?;
++
++        let (target_name, target_alias_owned) = table_name_and_alias(target)?;
++        let target_name = target_name.as_str();
++        let target_alias = target_alias_owned.as_str();
++        let mut target_lf = self.get_table_from_current_scope(target_name).ok_or_else(
++            || polars_err!(SQLInterface: "DELETE target '{}' was not found", target_name),
++        )?;
++        let target_schema = self.get_frame_schema(&mut target_lf)?;
++        let target_cols: Vec<PlSmallStr> = target_schema.iter_names().cloned().collect();
++        let target_set: PlHashSet<String> = target_cols.iter().map(|c| c.to_string()).collect();
++        let out_cols: Vec<Expr> = target_cols.iter().cloned().map(col).collect();
++
++        let target_idx = target_lf
++            .clone()
++            .with_row_index(PlSmallStr::from_static(TID), None);
++        let (pairs, sources) = self.correlated_pairs(
++            target_idx.clone(),
++            target_alias,
++            &target_set,
++            &relations,
++            selection,
++        )?;
++        let doomed_tids = pairs
++            .clone()
++            .select([col(PlSmallStr::from_static(TID))])
++            .unique(None, UniqueKeepStrategy::Any)
++            .with_column(lit(true).alias(PRESENT));
++
++        let kept = target_idx
++            .join_builder()
++            .with(doomed_tids)
++            .on([col(PlSmallStr::from_static(TID))])
++            .how(JoinType::Left)
++            .finish()
++            .filter(col(PRESENT).is_null())
++            .sort(
++                [PlSmallStr::from_static(TID)],
++                SortMultipleOptions::default(),
++            )
++            .select(out_cols);
++
++        let kept = kept.collect()?.lazy();
++        // The removed rows (with the paired source columns still in scope) feed RETURNING.
++        // For a delete, `c` and OLD are the removed row; NEW is null (nothing remains).
++        // Build it before rebinding, so a rejected RETURNING changes nothing.
++        let output = match returning {
++            Some(items) => {
++                let images = image_columns(
++                    &target_cols,
++                    |c| col(c.clone()),
++                    |c| {
++                        typed_null(
++                            &target_schema
++                                .get(c.as_str())
++                                .cloned()
++                                .unwrap_or(DataType::Null),
++                        )
++                    },
++                );
++                let removed = pairs.with_columns(images);
++                let mut ret_sources = old_new_sources(&target_set);
++                ret_sources.extend(sources);
++                self.build_returning(
++                    removed,
++                    items,
++                    target_alias,
++                    &target_cols,
++                    &target_set,
++                    &ret_sources,
++                )?
++                .collect()?
++                .lazy()
++            },
++            None => kept.clone(),
++        };
++        match self.table_map.write().unwrap().get_mut(target_name) {
++            Some(slot) => *slot = kept,
++            None => {
++                polars_bail!(SQLInterface: "cannot persist DELETE: '{}' is not a registered table", target_name)
++            },
++        }
++        Ok(output)
++    }
++}
++
++pub(crate) fn table_name_and_alias(tf: &TableFactor) -> PolarsResult<(String, String)> {
++    match tf {
++        TableFactor::Table { name, alias, .. } => {
++            let name = name
++                .0
++                .first()
++                .and_then(|p| p.as_ident())
++                .map(|i| i.value.clone())
++                .ok_or_else(|| polars_err!(SQLInterface: "invalid target table"))?;
++            let alias = alias
++                .as_ref()
++                .map(|a| a.name.value.clone())
++                .unwrap_or_else(|| name.clone());
++            Ok((name, alias))
++        },
++        _ => polars_bail!(SQLInterface: "target must be a table"),
++    }
++}
++
++fn object_last_ident(obj: &ObjectName) -> PolarsResult<PlSmallStr> {
++    obj.0
++        .last()
++        .and_then(|p| p.as_ident())
++        .map(|i| PlSmallStr::from_str(i.value.as_str()))
++        .ok_or_else(|| polars_err!(SQLInterface: "invalid column name in assignment"))
++}
++
++/// The output column name for a bare `RETURNING` item: the simple name of a plain column
++/// reference (`id` or `t.id` -> `id`), or `None` for a compound expression.
++fn returning_output_name(e: &SQLExpr) -> Option<PlSmallStr> {
++    match e {
++        SQLExpr::Identifier(ident) => Some(PlSmallStr::from_str(ident.value.as_str())),
++        SQLExpr::CompoundIdentifier(parts) => {
++            parts.last().map(|p| PlSmallStr::from_str(p.value.as_str()))
++        },
++        _ => None,
++    }
++}
++
++/// Reject the SELECT-wildcard modifiers (`EXCLUDE`, `EXCEPT`, `RENAME`, `REPLACE`,
++/// `ILIKE`) inside a `RETURNING` clause, which supports only a plain `*` or `qualifier.*`.
++fn ensure_plain_wildcard(opts: &WildcardAdditionalOptions) -> PolarsResult<()> {
++    if opts.opt_exclude.is_some()
++        || opts.opt_except.is_some()
++        || opts.opt_rename.is_some()
++        || opts.opt_replace.is_some()
++        || opts.opt_ilike.is_some()
++    {
++        polars_bail!(SQLInterface: "RETURNING does not support wildcard modifiers");
++    }
++    Ok(())
++}
++
++/// Names each assignment writes, in order, rejecting an empty `SET`, an assignment to a
++/// column that is not in the target, and an assignment that writes the same column twice.
++fn assignment_target_names(
++    assignments: &[Assignment],
++    target_set: &PlHashSet<String>,
++) -> PolarsResult<Vec<PlSmallStr>> {
++    if assignments.is_empty() {
++        polars_bail!(SQLInterface: "SET must assign at least one column");
++    }
++    let mut seen: PlHashSet<String> = PlHashSet::new();
++    let mut names: Vec<PlSmallStr> = Vec::new();
++    for assignment in assignments {
++        let targets: Vec<PlSmallStr> = match &assignment.target {
++            AssignmentTarget::ColumnName(obj) => vec![object_last_ident(obj)?],
++            AssignmentTarget::Tuple(cols) => {
++                if cols.is_empty() {
++                    polars_bail!(SQLInterface: "a tuple assignment target must name a column");
++                }
++                cols.iter()
++                    .map(object_last_ident)
++                    .collect::<PolarsResult<_>>()?
++            },
++        };
++        for name in targets {
++            if !target_set.contains(name.as_str()) {
++                polars_bail!(SQLInterface: "assignment names unknown target column '{}'", name);
++            }
++            if !seen.insert(name.to_string()) {
++                polars_bail!(SQLInterface: "column '{}' is assigned more than once", name);
++            }
++            names.push(name);
++        }
++    }
++    Ok(names)
++}
++
++/// Verify that a plain column reference in a `RETURNING` item names a column that is in
++/// scope (a target column, or a source column via its alias). Compound expressions are
++/// validated when they are parsed against the affected frame.
++fn validate_returning_ref(
++    e: &SQLExpr,
++    target_alias: &str,
++    target_set: &PlHashSet<String>,
++    sources: &[SourceRef],
++) -> PolarsResult<()> {
++    match e {
++        SQLExpr::Identifier(ident) => {
++            let name = ident.value.as_str();
++            let known = target_set.contains(name) || sources.iter().any(|s| s.cols.contains(name));
++            if !known {
++                polars_bail!(SQLInterface: "RETURNING references unknown column '{}'", name);
++            }
++        },
++        SQLExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
++            let qual = parts[0].value.as_str();
++            let colname = parts[1].value.as_str();
++            let ok = if qual.eq_ignore_ascii_case(target_alias) {
++                target_set.contains(colname)
++            } else if let Some(src) = sources.iter().find(|s| s.alias.eq_ignore_ascii_case(qual)) {
++                src.cols.contains(colname)
++            } else {
++                false
++            };
++            if !ok {
++                polars_bail!(
++                    SQLInterface: "RETURNING references unknown column '{}.{}'", qual, colname
++                );
++            }
++        },
++        _ => {},
++    }
++    Ok(())
++}
++
++/// Collect equi-join keys `(target_col, source_index, source_col)` from the `=`
++/// comparisons in a conjunction. Non-equality parts and comparisons between two sources
++/// are ignored here (they are re-checked by the WHERE/ON filter), so any boolean
++/// condition is accepted.
++fn collect_equi_keys(
++    on: &SQLExpr,
++    target_alias: &str,
++    target_cols: &PlHashSet<String>,
++    sources: &[SourceRef],
++) -> PolarsResult<Vec<(PlSmallStr, usize, PlSmallStr)>> {
++    let mut keys = Vec::new();
++    walk_conjunction(on, target_alias, target_cols, sources, &mut keys)?;
++    Ok(keys)
++}
++
++fn walk_conjunction(
++    on: &SQLExpr,
++    target_alias: &str,
++    target_cols: &PlHashSet<String>,
++    sources: &[SourceRef],
++    keys: &mut Vec<(PlSmallStr, usize, PlSmallStr)>,
++) -> PolarsResult<()> {
++    match on {
++        SQLExpr::Nested(e) => walk_conjunction(e, target_alias, target_cols, sources, keys),
++        SQLExpr::BinaryOp {
++            left,
++            op: BinaryOperator::And,
++            right,
++        } => {
++            walk_conjunction(left, target_alias, target_cols, sources, keys)?;
++            walk_conjunction(right, target_alias, target_cols, sources, keys)
++        },
++        SQLExpr::BinaryOp {
++            left,
++            op: BinaryOperator::Eq,
++            right,
++        } => {
++            let l = classify_side(left, target_alias, target_cols, sources);
++            let r = classify_side(right, target_alias, target_cols, sources);
++            if let (Side::Target(t), Side::Source(i, s)) | (Side::Source(i, s), Side::Target(t)) =
++                (l, r)
++            {
++                keys.push((t, i, s));
++            }
++            Ok(())
++        },
++        _ => Ok(()),
++    }
++}
++
++fn classify_side(
++    e: &SQLExpr,
++    target_alias: &str,
++    target_cols: &PlHashSet<String>,
++    sources: &[SourceRef],
++) -> Side {
++    match e {
++        SQLExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
++            let qual = parts[0].value.as_str();
++            let colname = parts[1].value.as_str();
++            if qual.eq_ignore_ascii_case(target_alias) {
++                Side::Target(PlSmallStr::from_str(colname))
++            } else if let Some((i, _)) = sources
++                .iter()
++                .enumerate()
++                .find(|(_, s)| s.alias.eq_ignore_ascii_case(qual))
++            {
++                Side::Source(i, PlSmallStr::from_str(colname))
++            } else {
++                Side::Other
++            }
++        },
++        SQLExpr::Identifier(ident) => {
++            let name = ident.value.as_str();
++            let in_t = target_cols.contains(name);
++            let src = sources
++                .iter()
++                .enumerate()
++                .find(|(_, s)| s.cols.contains(name));
++            if in_t && src.is_none() {
++                Side::Target(PlSmallStr::from_str(name))
++            } else if !in_t {
++                match src {
++                    Some((i, _)) => Side::Source(i, PlSmallStr::from_str(name)),
++                    None => Side::Other,
++                }
++            } else {
++                Side::Other
++            }
++        },
++        _ => Side::Other,
++    }
++}
+diff --git a/crates/polars-sql/src/lib.rs b/crates/polars-sql/src/lib.rs
+index 292338c6ec..c91bbfed8a 100644
+--- a/crates/polars-sql/src/lib.rs
++++ b/crates/polars-sql/src/lib.rs
+@@ -2,6 +2,7 @@
+ //! This crate provides a SQL interface for Polars DataFrames
+ #![deny(missing_docs)]
+ mod context;
++mod dml;
+ pub mod function_registry;
+ mod functions;
+ pub mod keywords;

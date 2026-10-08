@@ -1,0 +1,1994 @@
+diff --git a/crates/polars-io/tests/json_infer_reader_f31347.rs b/crates/polars-io/tests/json_infer_reader_f31347.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-io/tests/json_infer_reader_f31347.rs
+@@ -0,0 +1,418 @@
++//! End-to-end reader tests: value-aware inference options set via
++//! `JsonReader::with_infer_options` must flow through schema inference and
++//! deserialization into the JSON-array reader's DataFrame dtypes and values.
++
++use std::io::Cursor;
++use std::num::NonZeroUsize;
++
++use polars_core::prelude::*;
++use polars_io::prelude::*;
++use polars_json::json::InferOptions;
++
++fn read_array(body: &str, options: InferOptions) -> DataFrame {
++    JsonReader::new(Cursor::new(body.to_string()))
++        .with_json_format(JsonFormat::Json)
++        .with_infer_options(options)
++        .finish()
++        .unwrap()
++}
++
++fn read_array_result(body: &str, options: InferOptions) -> PolarsResult<DataFrame> {
++    JsonReader::new(Cursor::new(body.to_string()))
++        .with_json_format(JsonFormat::Json)
++        .with_infer_options(options)
++        .finish()
++}
++
++fn opts(f: impl FnOnce(&mut InferOptions)) -> InferOptions {
++    let mut o = InferOptions::default();
++    f(&mut o);
++    o
++}
++
++#[test]
++fn array_default_keeps_decimal_strings_as_text() {
++    let df = read_array(r#"[{"n":"1.50"},{"n":"2.25"}]"#, InferOptions::default());
++    assert_eq!(df.column("n").unwrap().dtype(), &DataType::String);
++}
++
++#[test]
++fn array_infers_decimal_column_with_values() {
++    let df = read_array(r#"[{"n":"1.50"},{"n":"2.25"}]"#, opts(|o| o.infer_decimals = true));
++    assert_eq!(df.column("n").unwrap().dtype(), &DataType::Decimal(3, 2));
++    assert_eq!(df.height(), 2);
++}
++
++#[test]
++fn array_decimal_mixed_with_integer_stays_decimal() {
++    // A decimal string meeting a native integer stays a decimal, and both
++    // materialize end-to-end.
++    let df = read_array(r#"[{"a":"1.50"},{"a":3}]"#, opts(|o| o.infer_decimals = true));
++    let col = df.column("a").unwrap();
++    assert!(
++        matches!(col.dtype(), DataType::Decimal(_, 2)),
++        "expected a scale-2 decimal, got {:?}",
++        col.dtype()
++    );
++    let as_float = col.cast(&DataType::Float64).unwrap();
++    assert_eq!(as_float.get(0).unwrap(), AnyValue::Float64(1.5));
++    assert_eq!(as_float.get(1).unwrap(), AnyValue::Float64(3.0));
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_decimal_mixed_with_float_materializes_as_float() {
++    // A decimal string meeting a native float widens to Float64, and the decimal
++    // string must still materialize (as its float value), not fail to deserialize.
++    let df = read_array(r#"[{"a":"1.50"},{"a":2.5}]"#, opts(|o| o.infer_decimals = true));
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Float64);
++    assert_eq!(col.get(0).unwrap(), AnyValue::Float64(1.5));
++    assert_eq!(col.get(1).unwrap(), AnyValue::Float64(2.5));
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_shrinks_integers_to_unsigned() {
++    // All non-negative, so the observed range gives the narrowest unsigned width.
++    let df = read_array(r#"[{"a":1},{"a":2},{"a":3}]"#, opts(|o| o.shrink_integers = true));
++    assert_eq!(df.column("a").unwrap().dtype(), &DataType::UInt8);
++}
++
++#[test]
++fn array_shrink_uses_signed_when_negative() {
++    let df = read_array(
++        r#"[{"a":-1},{"a":-2},{"a":-128}]"#,
++        opts(|o| o.shrink_integers = true),
++    );
++    assert_eq!(df.column("a").unwrap().dtype(), &DataType::Int8);
++}
++
++#[test]
++fn array_parses_numeric_strings_with_values() {
++    let df = read_array(
++        r#"[{"a":"1"},{"a":"2"},{"a":"3"}]"#,
++        opts(|o| o.parse_numeric_strings = true),
++    );
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Int64);
++    assert_eq!(col.get(0).unwrap(), AnyValue::Int64(1));
++    assert_eq!(col.get(2).unwrap(), AnyValue::Int64(3));
++}
++
++#[test]
++fn array_parses_boolean_strings_with_values() {
++    let df = read_array(
++        r#"[{"b":"true"},{"b":"false"}]"#,
++        opts(|o| o.parse_bool_strings = true),
++    );
++    let col = df.column("b").unwrap();
++    assert_eq!(col.dtype(), &DataType::Boolean);
++    assert_eq!(col.get(0).unwrap(), AnyValue::Boolean(true));
++}
++
++#[test]
++fn array_null_string_placeholder_yields_null() {
++    let options = opts(|o| {
++        o.parse_null_strings = true;
++        o.parse_numeric_strings = true;
++    });
++    let df = read_array(r#"[{"a":"1"},{"a":"null"},{"a":"3"}]"#, options);
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Int64);
++    assert_eq!(col.get(1).unwrap(), AnyValue::Null);
++    assert_eq!(col.null_count(), 1);
++}
++
++#[test]
++fn array_strict_mode_errors_on_conflict() {
++    let result = read_array_result(r#"[{"age":1},{"age":"x"}]"#, opts(|o| o.strict = true));
++    let err = result.expect_err("strict inference should error on a conflicting column");
++    assert!(
++        err.to_string().contains("age"),
++        "strict error should name the offending field: {err}"
++    );
++}
++
++#[test]
++fn array_strict_mode_allows_null_and_absent_fields() {
++    // strict only rejects genuinely conflicting types. A null (absorbed by
++    // anything) or a field absent from some record is not a conflict, so strict
++    // reading succeeds and just yields a nullable column.
++    let df = read_array(r#"[{"a":1},{"a":null},{"a":3}]"#, opts(|o| o.strict = true));
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Int64);
++    assert_eq!(col.get(1).unwrap(), AnyValue::Null);
++    assert_eq!(col.null_count(), 1);
++    // A field absent from a record is likewise not a conflict.
++    let df = read_array(r#"[{"a":1},{"b":2}]"#, opts(|o| o.strict = true));
++    assert_eq!(df.shape(), (2, 2));
++    assert_eq!(df.column("a").unwrap().null_count(), 1);
++    assert_eq!(df.column("b").unwrap().null_count(), 1);
++}
++
++#[test]
++fn array_infers_and_materializes_date() {
++    // `try_parse_dates` must both infer Date and materialize the day values
++    // end-to-end through the reader, not merely name the column's type.
++    let df = read_array(
++        r#"[{"d":"2021-07-04"},{"d":"2021-12-31"}]"#,
++        opts(|o| o.try_parse_dates = true),
++    );
++    let col = df.column("d").unwrap();
++    assert_eq!(col.dtype(), &DataType::Date);
++    assert_eq!(col.get(0).unwrap(), AnyValue::Date(18812));
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_infers_and_materializes_time() {
++    let df = read_array(
++        r#"[{"t":"23:59:59"},{"t":"00:00:00"}]"#,
++        opts(|o| o.try_parse_dates = true),
++    );
++    let col = df.column("t").unwrap();
++    assert_eq!(col.dtype(), &DataType::Time);
++    assert_eq!(col.get(0).unwrap(), AnyValue::Time(86_399_000_000_000));
++    assert_eq!(col.get(1).unwrap(), AnyValue::Time(0));
++}
++
++#[test]
++fn array_infers_and_materializes_naive_timestamp() {
++    // A date-time with no offset is a wall-clock reading: naive Datetime in
++    // microseconds. The stored value must match the parsed instant.
++    let df = read_array(
++        r#"[{"ts":"2021-07-04T12:30:00"},{"ts":"2021-07-04 12:30:00"}]"#,
++        opts(|o| o.try_parse_dates = true),
++    );
++    let col = df.column("ts").unwrap();
++    assert_eq!(col.dtype(), &DataType::Datetime(TimeUnit::Microseconds, None));
++    let physical = col.cast(&DataType::Int64).unwrap();
++    assert_eq!(physical.get(0).unwrap(), AnyValue::Int64(1_625_401_800_000_000));
++    // Both separators denote the same wall-clock instant.
++    assert_eq!(physical.get(1).unwrap(), AnyValue::Int64(1_625_401_800_000_000));
++}
++
++#[test]
++fn array_sub_microsecond_timestamp_is_nanoseconds() {
++    // A date-time carrying sub-microsecond digits keeps nanosecond precision, and
++    // the reader must materialize the exact nanosecond instant.
++    let df = read_array(
++        r#"[{"ts":"2021-07-04T12:30:00.1234567"}]"#,
++        opts(|o| o.try_parse_dates = true),
++    );
++    let col = df.column("ts").unwrap();
++    assert_eq!(col.dtype(), &DataType::Datetime(TimeUnit::Nanoseconds, None));
++    let physical = col.cast(&DataType::Int64).unwrap();
++    assert_eq!(physical.get(0).unwrap(), AnyValue::Int64(1_625_401_800_123_456_700));
++}
++
++#[test]
++fn array_offset_aware_timestamps_materialize_as_utc() {
++    // Offset-aware date-times normalize to UTC end-to-end: the column carries the
++    // UTC (+00:00) zone, and each stored instant is the UTC-normalized value, so a
++    // `+02:00` wall clock is shifted back two hours during deserialization.
++    let df = read_array(
++        r#"[{"ts":"2021-01-01T10:00:00+02:00"},{"ts":"2021-06-01T00:00:00Z"}]"#,
++        opts(|o| o.try_parse_dates = true),
++    );
++    let col = df.column("ts").unwrap();
++    assert!(
++        matches!(
++            col.dtype(),
++            DataType::Datetime(TimeUnit::Microseconds, Some(tz)) if tz.to_string() == "+00:00"
++        ),
++        "expected a UTC-normalized microsecond datetime, got {:?}",
++        col.dtype()
++    );
++    let physical = col.cast(&DataType::Int64).unwrap();
++    // 2021-01-01T10:00:00+02:00 is 2021-01-01T08:00:00Z.
++    assert_eq!(physical.get(0).unwrap(), AnyValue::Int64(1_609_488_000_000_000));
++    assert_eq!(physical.get(1).unwrap(), AnyValue::Int64(1_622_505_600_000_000));
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_date_and_datetime_reconcile_and_materialize() {
++    // A date and a date-time reconcile to a microsecond timestamp, and both
++    // materialize end-to-end: the bare date becomes midnight of that day.
++    let df = read_array(
++        r#"[{"t":"2021-07-04"},{"t":"2021-07-04T12:30:00"}]"#,
++        opts(|o| o.try_parse_dates = true),
++    );
++    let col = df.column("t").unwrap();
++    assert_eq!(col.dtype(), &DataType::Datetime(TimeUnit::Microseconds, None));
++    let physical = col.cast(&DataType::Int64).unwrap();
++    // 2021-07-04 -> midnight; 2021-07-04T12:30:00.
++    assert_eq!(physical.get(0).unwrap(), AnyValue::Int64(1_625_356_800_000_000));
++    assert_eq!(physical.get(1).unwrap(), AnyValue::Int64(1_625_401_800_000_000));
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_offset_aware_micro_and_nano_reconcile_at_finer_unit() {
++    // Two offset-aware timestamps at different units reconcile to UTC at the finer
++    // (nanosecond) unit, and both materialize.
++    let df = read_array(
++        r#"[{"t":"2021-01-01T00:00:00+00:00"},{"t":"2021-01-01T00:00:00.123456789+00:00"}]"#,
++        opts(|o| o.try_parse_dates = true),
++    );
++    let col = df.column("t").unwrap();
++    assert!(
++        matches!(
++            col.dtype(),
++            DataType::Datetime(TimeUnit::Nanoseconds, Some(tz)) if tz.to_string() == "+00:00"
++        ),
++        "expected a UTC-normalized nanosecond datetime, got {:?}",
++        col.dtype()
++    );
++    let physical = col.cast(&DataType::Int64).unwrap();
++    assert_eq!(physical.get(0).unwrap(), AnyValue::Int64(1_609_459_200_000_000_000));
++    assert_eq!(physical.get(1).unwrap(), AnyValue::Int64(1_609_459_200_123_456_789));
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_reader_honors_infer_schema_len_with_options() {
++    // The record limit bounds how many records schema inference inspects, even
++    // through the options-aware path. The second record would widen the column to
++    // Float64, but a limit of one stops before it, so the column stays Int64.
++    let body = r#"[{"a":1},{"a":2.0}]"#;
++    let full = JsonReader::new(Cursor::new(body.to_string()))
++        .with_json_format(JsonFormat::Json)
++        .with_infer_options(InferOptions::default())
++        .finish()
++        .unwrap();
++    assert_eq!(full.column("a").unwrap().dtype(), &DataType::Float64);
++
++    let limited = JsonReader::new(Cursor::new(body.to_string()))
++        .with_json_format(JsonFormat::Json)
++        .with_infer_options(InferOptions::default())
++        .infer_schema_len(NonZeroUsize::new(1))
++        .finish()
++        .unwrap();
++    assert_eq!(limited.column("a").unwrap().dtype(), &DataType::Int64);
++    assert_eq!(limited.shape(), (2, 1));
++}
++
++#[test]
++fn array_null_placeholder_nulls_a_text_column() {
++    // `parse_null_strings` must be honored uniformly: a placeholder in an
++    // otherwise-text column becomes a real null, not the literal string "null".
++    let df = read_array(
++        r#"[{"a":"hello"},{"a":"null"},{"a":""}]"#,
++        opts(|o| o.parse_null_strings = true),
++    );
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::String);
++    assert_eq!(col.get(0).unwrap(), AnyValue::String("hello"));
++    assert_eq!(col.get(1).unwrap(), AnyValue::Null);
++    assert_eq!(col.get(2).unwrap(), AnyValue::Null);
++    assert_eq!(col.null_count(), 2);
++}
++
++#[test]
++fn array_null_placeholder_in_decimal_column() {
++    // A placeholder alongside decimal strings must null out rather than fail to
++    // parse as a decimal.
++    let df = read_array(
++        r#"[{"a":"1.50"},{"a":"null"},{"a":"2.25"}]"#,
++        opts(|o| {
++            o.infer_decimals = true;
++            o.parse_null_strings = true;
++        }),
++    );
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Decimal(3, 2));
++    assert_eq!(col.get(1).unwrap(), AnyValue::Null);
++    assert_eq!(col.null_count(), 1);
++}
++
++#[test]
++fn array_empty_string_is_a_null_placeholder() {
++    // The empty string counts as a placeholder just like the literal "null".
++    let df = read_array(
++        r#"[{"a":"1"},{"a":""},{"a":"3"}]"#,
++        opts(|o| {
++            o.parse_numeric_strings = true;
++            o.parse_null_strings = true;
++        }),
++    );
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Int64);
++    assert_eq!(col.get(1).unwrap(), AnyValue::Null);
++    assert_eq!(col.null_count(), 1);
++}
++
++#[test]
++fn array_shrink_is_range_tight_across_records() {
++    // A column that is non-negative in one record and negative in another must
++    // shrink to the tightest width holding the observed range, not the wider type
++    // that folding per-record signed/unsigned widths would produce.
++    let df = read_array(
++        r#"[{"a":1},{"a":-1},{"a":127}]"#,
++        opts(|o| o.shrink_integers = true),
++    );
++    assert_eq!(df.column("a").unwrap().dtype(), &DataType::Int8);
++}
++
++#[test]
++fn array_numeric_string_switch_does_not_coerce_booleans() {
++    // Only parse_numeric_strings is on, so a true/false column is neither inferred
++    // as Boolean nor coerced during deserialization -- the switches are independent.
++    let df = read_array(
++        r#"[{"b":"true"},{"b":"false"}]"#,
++        opts(|o| o.parse_numeric_strings = true),
++    );
++    assert_eq!(df.column("b").unwrap().dtype(), &DataType::String);
++}
++
++#[test]
++fn array_mixed_bool_and_numeric_strings_each_materialize() {
++    // A column mixing boolean and numeric strings infers to the numeric supertype
++    // (a boolean combines with a number as that number). With both switches on,
++    // each string must still materialize: the boolean literals become their
++    // numeric value (true=1, false=0) rather than failing to parse as numbers.
++    let df = read_array(
++        r#"[{"a":"true"},{"a":"1"},{"a":"false"},{"a":"2"}]"#,
++        opts(|o| {
++            o.parse_numeric_strings = true;
++            o.parse_bool_strings = true;
++        }),
++    );
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Int64);
++    assert_eq!(col.get(0).unwrap(), AnyValue::Int64(1));
++    assert_eq!(col.get(1).unwrap(), AnyValue::Int64(1));
++    assert_eq!(col.get(2).unwrap(), AnyValue::Int64(0));
++    assert_eq!(col.get(3).unwrap(), AnyValue::Int64(2));
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_numeric_string_above_i128_materializes_as_float() {
++    // A whole-number string beyond the signed 128-bit range is still numeric, but
++    // as a lossy float -- and the reader must materialize it end to end, not error,
++    // matching the lattice-level rule.
++    let df = read_array(
++        r#"[{"a":"200000000000000000000000000000000000000"}]"#,
++        opts(|o| o.parse_numeric_strings = true),
++    );
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::Float64);
++    assert_eq!(col.null_count(), 0);
++}
++
++#[test]
++fn array_zero_padded_numeric_string_stays_text_through_reader() {
++    // A zero-padded integer string is an identifier, not a number, so it stays text
++    // and is stored verbatim even with numeric-string parsing enabled -- the reader
++    // mirrors the lattice-level inference rule end to end.
++    let df = read_array(
++        r#"[{"a":"007"},{"a":"008"}]"#,
++        opts(|o| o.parse_numeric_strings = true),
++    );
++    let col = df.column("a").unwrap();
++    assert_eq!(col.dtype(), &DataType::String);
++    assert_eq!(col.get(0).unwrap(), AnyValue::String("007"));
++}
+diff --git a/crates/polars-io/tests/json_reader_regression_f31347.rs b/crates/polars-io/tests/json_reader_regression_f31347.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-io/tests/json_reader_regression_f31347.rs
+@@ -0,0 +1,55 @@
++//! Pass-to-pass regression coverage for the pre-existing JSON-array and
++//! JSON-lines readers. These use only the reader API that exists before the
++//! value-aware options are added (`JsonReader` with no `with_infer_options`), so
++//! they pass on the unpatched tree and after the solution -- guarding that the
++//! default read path (which the feature reroutes through the new inference and
++//! deserialization) still reproduces the historical behavior.
++
++use std::io::Cursor;
++
++use polars_core::prelude::*;
++use polars_io::prelude::*;
++
++fn read(body: &str, format: JsonFormat) -> DataFrame {
++    JsonReader::new(Cursor::new(body.to_string()))
++        .with_json_format(format)
++        .finish()
++        .unwrap()
++}
++
++#[test]
++fn json_array_default_read_types_and_shape() {
++    let df = read(r#"[{"a":1,"b":"x"},{"a":2,"b":"y"}]"#, JsonFormat::Json);
++    assert_eq!(df.shape(), (2, 2));
++    assert_eq!(df.column("a").unwrap().dtype(), &DataType::Int64);
++    assert_eq!(df.column("b").unwrap().dtype(), &DataType::String);
++    assert_eq!(df.column("a").unwrap().get(1).unwrap(), AnyValue::Int64(2));
++}
++
++#[test]
++fn json_array_widens_integer_and_float_column() {
++    let df = read(r#"[{"a":1},{"a":2.5}]"#, JsonFormat::Json);
++    assert_eq!(df.column("a").unwrap().dtype(), &DataType::Float64);
++}
++
++#[test]
++fn json_array_keeps_date_like_strings_as_text_by_default() {
++    let df = read(r#"[{"d":"2021-01-01"},{"d":"2021-02-02"}]"#, JsonFormat::Json);
++    assert_eq!(df.column("d").unwrap().dtype(), &DataType::String);
++}
++
++#[test]
++fn json_lines_default_read_types_and_shape() {
++    let df = read("{\"a\":1}\n{\"a\":2}\n{\"a\":3}", JsonFormat::JsonLines);
++    assert_eq!(df.shape(), (3, 1));
++    assert_eq!(df.column("a").unwrap().dtype(), &DataType::Int64);
++    assert_eq!(df.column("a").unwrap().get(2).unwrap(), AnyValue::Int64(3));
++}
++
++#[test]
++fn json_lines_unordered_fields_union() {
++    let df = read("{\"a\":1,\"b\":2}\n{\"b\":3,\"a\":4}", JsonFormat::JsonLines);
++    assert_eq!(df.shape(), (2, 2));
++    assert_eq!(df.column("a").unwrap().dtype(), &DataType::Int64);
++    assert_eq!(df.column("b").unwrap().dtype(), &DataType::Int64);
++}
+diff --git a/crates/polars-json/tests/json_infer_lattice_f31347.rs b/crates/polars-json/tests/json_infer_lattice_f31347.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-json/tests/json_infer_lattice_f31347.rs
+@@ -0,0 +1,1089 @@
++//! Behavioural tests for value-aware JSON schema inference.
++//!
++//! Each test exercises one inference rule or an edge case a naive one-pass
++//! implementation gets wrong, driving the value-aware inference entry points end
++//! to end.
++
++use arrow::datatypes::{ArrowDataType, Field, TimeUnit};
++use polars_json::json::{
++    InferOptions, coerce_pair, common_supertype, infer, infer_records, infer_with_options,
++};
++use simd_json::BorrowedValue;
++
++/// The name used for list element fields in the expected types below. The actual
++/// name a list carries is a representation detail, so inferred and expected types
++/// are both rewritten to this name before comparison.
++const LIST_ELEM: &str = "_";
++
++/// Rewrite every list element field to a fixed name so comparisons do not depend
++/// on the child field name, while preserving element type and nullability and
++/// keeping struct field names (which are meaningful data column names).
++fn canonical(dt: ArrowDataType) -> ArrowDataType {
++    match dt {
++        ArrowDataType::LargeList(field) => ArrowDataType::LargeList(Box::new(Field::new(
++            LIST_ELEM.into(),
++            canonical(field.dtype().clone()),
++            field.is_nullable,
++        ))),
++        ArrowDataType::Struct(fields) => ArrowDataType::Struct(
++            fields
++                .into_iter()
++                .map(|f| Field::new(f.name.clone(), canonical(f.dtype().clone()), f.is_nullable))
++                .collect(),
++        ),
++        other => other,
++    }
++}
++
++fn infer_str(json: &str, options: &InferOptions) -> ArrowDataType {
++    let mut bytes = json.as_bytes().to_vec();
++    let value = simd_json::to_borrowed_value(&mut bytes).unwrap();
++    canonical(infer_with_options(&value, options).unwrap())
++}
++
++fn infer_ok(json: &str, options: &InferOptions) -> bool {
++    let mut bytes = json.as_bytes().to_vec();
++    let value = simd_json::to_borrowed_value(&mut bytes).unwrap();
++    infer_with_options(&value, options).is_ok()
++}
++
++/// Infer the combined record type over the elements of a JSON array.
++fn records(json: &str, options: &InferOptions) -> ArrowDataType {
++    let mut bytes = json.as_bytes().to_vec();
++    let value = simd_json::to_borrowed_value(&mut bytes).unwrap();
++    match &value {
++        BorrowedValue::Array(values) => canonical(infer_records(values, options, None).unwrap()),
++        _ => panic!("expected a JSON array"),
++    }
++}
++
++/// Infer the combined record type over at most `limit` leading array elements.
++fn records_limited(json: &str, options: &InferOptions, limit: usize) -> ArrowDataType {
++    let mut bytes = json.as_bytes().to_vec();
++    let value = simd_json::to_borrowed_value(&mut bytes).unwrap();
++    match &value {
++        BorrowedValue::Array(values) => {
++            canonical(infer_records(values, options, Some(limit)).unwrap())
++        },
++        _ => panic!("expected a JSON array"),
++    }
++}
++
++fn records_err(json: &str, options: &InferOptions) -> String {
++    let mut bytes = json.as_bytes().to_vec();
++    let value = simd_json::to_borrowed_value(&mut bytes).unwrap();
++    match &value {
++        BorrowedValue::Array(values) => {
++            format!("{}", infer_records(values, options, None).unwrap_err())
++        },
++        _ => panic!("expected a JSON array"),
++    }
++}
++
++fn list_of(inner: ArrowDataType) -> ArrowDataType {
++    ArrowDataType::LargeList(Box::new(Field::new(LIST_ELEM.into(), inner, true)))
++}
++
++fn list_of_n(inner: ArrowDataType, nullable: bool) -> ArrowDataType {
++    ArrowDataType::LargeList(Box::new(Field::new(LIST_ELEM.into(), inner, nullable)))
++}
++
++fn strct(fields: Vec<(&str, ArrowDataType)>) -> ArrowDataType {
++    ArrowDataType::Struct(
++        fields
++            .into_iter()
++            .map(|(name, dt)| Field::new(name.into(), dt, true))
++            .collect(),
++    )
++}
++
++fn strct_n(fields: Vec<(&str, ArrowDataType, bool)>) -> ArrowDataType {
++    ArrowDataType::Struct(
++        fields
++            .into_iter()
++            .map(|(name, dt, nullable)| Field::new(name.into(), dt, nullable))
++            .collect(),
++    )
++}
++
++fn track_nulls() -> InferOptions {
++    InferOptions {
++        track_nullability: true,
++        ..Default::default()
++    }
++}
++
++fn dates() -> InferOptions {
++    InferOptions {
++        try_parse_dates: true,
++        ..Default::default()
++    }
++}
++fn shrink() -> InferOptions {
++    InferOptions {
++        shrink_integers: true,
++        ..Default::default()
++    }
++}
++fn decimals() -> InferOptions {
++    InferOptions {
++        infer_decimals: true,
++        ..Default::default()
++    }
++}
++fn numbers() -> InferOptions {
++    InferOptions {
++        parse_numeric_strings: true,
++        ..Default::default()
++    }
++}
++
++// --- Default options equal the existing inference ---------------------------
++
++#[test]
++fn default_options_match_existing_infer() {
++    // Under default options, infer_with_options must reproduce infer exactly
++    // across scalars, containers, and heterogeneous cases.
++    let samples = [
++        "1",
++        "true",
++        "3.14",
++        "\"hello\"",
++        "null",
++        "[1, 2, 3]",
++        "[1, 2.5]",
++        "[]",
++        "[1, \"x\"]",
++        "[\"2021-01-01\", \"2021-02-02\"]",
++        "{\"a\": 1, \"b\": \"x\"}",
++        "[{\"a\": 1}, {\"b\": 2}]",
++        "[1, 9223372036854775808]",
++        "[18446744073709551615, -1]",
++    ];
++    for sample in samples {
++        let mut bytes = sample.as_bytes().to_vec();
++        let value = simd_json::to_borrowed_value(&mut bytes).unwrap();
++        let baseline = infer(&value).unwrap();
++        let defaulted = infer_with_options(&value, &InferOptions::default()).unwrap();
++        assert_eq!(baseline, defaulted, "mismatch for {sample}");
++    }
++}
++
++// --- Lossless numeric lattice (default options) -----------------------------
++
++#[test]
++fn wide_integer_mix_is_int128_not_string() {
++    // i64::MAX + 1 is parsed as a 128-bit integer; mixing it with a small int
++    // must widen, not fall back to string.
++    let dt = infer_str("[1, 9223372036854775808]", &InferOptions::default());
++    assert_eq!(dt, list_of(ArrowDataType::Int128));
++}
++
++#[test]
++fn boolean_and_float_is_float() {
++    let dt = infer_str("[true, 1.5]", &InferOptions::default());
++    assert_eq!(dt, list_of(ArrowDataType::Float64));
++}
++
++#[test]
++fn boolean_and_integer_is_that_integer() {
++    // A boolean combines with a number as that number, so it neither widens the
++    // integer nor drags the column to text.
++    let dt = infer_str("[true, 1]", &InferOptions::default());
++    assert_eq!(dt, list_of(ArrowDataType::Int64));
++    // The same holds for a narrowed integer under shrinking.
++    let dt = infer_str("[true, 1]", &shrink());
++    assert_eq!(dt, list_of(ArrowDataType::UInt8));
++}
++
++#[test]
++fn inference_is_order_independent() {
++    let a = infer_str("[true, 1, 2.5]", &InferOptions::default());
++    let b = infer_str("[2.5, true, 1]", &InferOptions::default());
++    let c = infer_str("[1, 2.5, true]", &InferOptions::default());
++    assert_eq!(a, list_of(ArrowDataType::Float64));
++    assert_eq!(a, b);
++    assert_eq!(b, c);
++}
++
++#[test]
++fn decimal_integer_float_mix_is_order_independent() {
++    // With infer_decimals on, a decimal string, a native integer and a native
++    // float can share one column. Each pair reconciles (a decimal joins an integer
++    // as a decimal, and either meeting a float widens to Float64), so every
++    // ordering yields the same Float64 -- the merged type may not depend on order.
++    // A missing decimal+integer arm makes the fold order-dependent (string here,
++    // float there), which this pins down.
++    let opts = decimals();
++    let expected = list_of(ArrowDataType::Float64);
++    let perms = [
++        "[\"1.5\", 3, 2.5]",
++        "[3, 2.5, \"1.5\"]",
++        "[2.5, \"1.5\", 3]",
++        "[3, \"1.5\", 2.5]",
++        "[2.5, 3, \"1.5\"]",
++        "[\"1.5\", 2.5, 3]",
++    ];
++    for p in perms {
++        assert_eq!(infer_str(p, &opts), expected, "order-dependent for {p}");
++    }
++}
++
++#[test]
++fn struct_union_keeps_first_seen_field_order() {
++    // Fields must appear in first-seen order (b before a), not sorted.
++    let dt = infer_str("[{\"b\": 1}, {\"a\": 2}]", &InferOptions::default());
++    assert_eq!(
++        dt,
++        list_of(strct(vec![
++            ("b", ArrowDataType::Int64),
++            ("a", ArrowDataType::Int64),
++        ]))
++    );
++}
++
++// --- Temporal recognition (config toggle) -----------------------------------
++
++#[test]
++fn dates_off_keeps_strings() {
++    let dt = infer_str("[\"2021-01-01\", \"2021-02-02\"]", &InferOptions::default());
++    assert_eq!(dt, list_of(ArrowDataType::LargeUtf8));
++}
++
++#[test]
++fn dates_on_infers_date() {
++    let dt = infer_str("[\"2021-01-01\", \"2021-02-02\"]", &dates());
++    assert_eq!(dt, list_of(ArrowDataType::Date32));
++}
++
++#[test]
++fn datetime_strings_infer_timestamp() {
++    let dt = infer_str(
++        "[\"2021-01-01T10:00:00\", \"2021-06-01T00:00:00\"]",
++        &dates(),
++    );
++    assert_eq!(
++        dt,
++        list_of(ArrowDataType::Timestamp(TimeUnit::Microsecond, None))
++    );
++}
++
++#[test]
++fn date_and_datetime_widen_to_timestamp() {
++    let dt = infer_str("[\"2021-01-01\", \"2021-01-01T10:00:00\"]", &dates());
++    assert_eq!(
++        dt,
++        list_of(ArrowDataType::Timestamp(TimeUnit::Microsecond, None))
++    );
++}
++
++#[test]
++fn one_non_temporal_reverts_whole_column_to_string() {
++    let dt = infer_str("[\"2021-01-01\", \"not-a-date\"]", &dates());
++    assert_eq!(dt, list_of(ArrowDataType::LargeUtf8));
++}
++
++#[test]
++fn time_strings_infer_time() {
++    let dt = infer_str("[\"10:00:00\", \"23:59:59\"]", &dates());
++    assert_eq!(dt, list_of(ArrowDataType::Time64(TimeUnit::Nanosecond)));
++}
++
++#[test]
++fn offset_aware_datetimes_carry_utc() {
++    let dt = infer_str(
++        "[\"2021-01-01T10:00:00Z\", \"2021-06-01T00:00:00+02:00\"]",
++        &dates(),
++    );
++    assert_eq!(
++        dt,
++        list_of(ArrowDataType::Timestamp(
++            TimeUnit::Microsecond,
++            Some("+00:00".into())
++        ))
++    );
++}
++
++#[test]
++fn space_separated_datetime_is_recognised() {
++    let dt = infer_str("[\"2021-01-01 10:00:00\"]", &dates());
++    assert_eq!(
++        dt,
++        list_of(ArrowDataType::Timestamp(TimeUnit::Microsecond, None))
++    );
++}
++
++#[test]
++fn space_separated_offset_datetime_is_offset_aware() {
++    // A space separator with a numeric offset is still an absolute instant.
++    let dt = infer_str("[\"2021-01-01 10:00:00+00:00\"]", &dates());
++    assert_eq!(
++        dt,
++        list_of(ArrowDataType::Timestamp(
++            TimeUnit::Microsecond,
++            Some("+00:00".into())
++        ))
++    );
++}
++
++#[test]
++fn naive_and_offset_aware_datetimes_conflict() {
++    // A wall-clock reading and an absolute instant are different types.
++    let dt = infer_str(
++        "[\"2021-01-01T10:00:00\", \"2021-01-01T10:00:00Z\"]",
++        &dates(),
++    );
++    assert_eq!(dt, list_of(ArrowDataType::LargeUtf8));
++}
++
++#[test]
++fn sub_microsecond_datetime_is_nanoseconds() {
++    let dt = infer_str("[\"2021-01-01T10:00:00.123456789\"]", &dates());
++    assert_eq!(
++        dt,
++        list_of(ArrowDataType::Timestamp(TimeUnit::Nanosecond, None))
++    );
++}
++
++#[test]
++fn exponent_string_is_not_a_decimal() {
++    assert_eq!(
++        infer_str("[\"1.5e3\"]", &decimals()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++    // But it is a float when number parsing is on.
++    assert_eq!(
++        infer_str("[\"1.5e3\"]", &numbers()),
++        list_of(ArrowDataType::Float64)
++    );
++}
++
++#[test]
++fn zero_padded_integer_string_stays_text() {
++    assert_eq!(
++        infer_str("[\"007\", \"008\"]", &numbers()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++}
++
++// --- Integer shrinking (config toggle) --------------------------------------
++
++#[test]
++fn shrink_off_keeps_int64() {
++    assert_eq!(
++        infer_str("[1, 2, 3]", &InferOptions::default()),
++        list_of(ArrowDataType::Int64)
++    );
++}
++
++#[test]
++fn shrink_on_picks_unsigned_minimal_width() {
++    // All non-negative, so the narrowest unsigned type that fits the range.
++    assert_eq!(infer_str("[1, 2, 3]", &shrink()), list_of(ArrowDataType::UInt8));
++    assert_eq!(infer_str("[0, 255]", &shrink()), list_of(ArrowDataType::UInt8));
++    assert_eq!(infer_str("[0, 256]", &shrink()), list_of(ArrowDataType::UInt16));
++    assert_eq!(
++        infer_str("[1, 70000]", &shrink()),
++        list_of(ArrowDataType::UInt32)
++    );
++    assert_eq!(
++        infer_str("[1, 5000000000]", &shrink()),
++        list_of(ArrowDataType::UInt64)
++    );
++}
++
++#[test]
++fn shrink_uses_observed_range_not_per_value_width() {
++    // -1 and 127 both fit a signed byte, so the column is Int8 even though 127
++    // alone would fit an unsigned byte. A per-value width choice widens to Int16.
++    assert_eq!(infer_str("[-1, 127]", &shrink()), list_of(ArrowDataType::Int8));
++    // 128 exceeds the signed-byte maximum, so the negative sibling forces Int16.
++    assert_eq!(infer_str("[-1, 128]", &shrink()), list_of(ArrowDataType::Int16));
++    // A non-negative range above the signed-byte max still fits an unsigned byte.
++    assert_eq!(infer_str("[128, 255]", &shrink()), list_of(ArrowDataType::UInt8));
++}
++
++#[test]
++fn shrink_ignores_interspersed_nulls_when_ranging() {
++    // A null is absorbed by anything, so it must not enter the observed range: the
++    // integers -2..1 fit a signed byte, and an interspersed null cannot widen the
++    // shrunk type by resetting the range to a wider width. The list element stays
++    // nullable because the null is still present.
++    assert_eq!(
++        infer_str("[1, null, -2]", &shrink()),
++        list_of(ArrowDataType::Int8)
++    );
++    assert_eq!(
++        infer_str("[5, null, -3]", &shrink()),
++        list_of(ArrowDataType::Int8)
++    );
++    // A leading and trailing null around a non-negative range keeps it unsigned.
++    assert_eq!(
++        infer_str("[null, 1, 2, null]", &shrink()),
++        list_of(ArrowDataType::UInt8)
++    );
++}
++
++#[test]
++fn shrink_accounts_for_sign() {
++    assert_eq!(infer_str("[5, -3]", &shrink()), list_of(ArrowDataType::Int8));
++    // 200 does not fit a signed byte, so a negative sibling forces Int16.
++    assert_eq!(infer_str("[200, -5]", &shrink()), list_of(ArrowDataType::Int16));
++}
++
++#[test]
++fn unsigned_max_and_negative_needs_int128() {
++    // u64::MAX cannot share a signed 64-bit type with a negative; the result
++    // must be a 128-bit integer, never a lossy float or an overflowing int64.
++    let dt = infer_str("[18446744073709551615, -1]", &shrink());
++    assert_eq!(dt, list_of(ArrowDataType::Int128));
++    let dt = infer_str("[18446744073709551615, -1]", &InferOptions::default());
++    assert_eq!(dt, list_of(ArrowDataType::Int128));
++}
++
++// --- Decimal recognition (config toggle) ------------------------------------
++
++#[test]
++fn decimals_off_keeps_strings() {
++    assert_eq!(
++        infer_str("[\"1.50\", \"2.25\"]", &InferOptions::default()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++}
++
++#[test]
++fn decimal_meeting_a_float_becomes_float() {
++    // A decimal string beside a native JSON float cannot stay exact, and a float
++    // already approximates it, so the column widens to a float rather than
++    // falling back to text -- in either order.
++    assert_eq!(
++        infer_str("[\"1.50\", 2.5]", &decimals()),
++        list_of(ArrowDataType::Float64)
++    );
++    assert_eq!(
++        infer_str("[2.5, \"1.50\"]", &decimals()),
++        list_of(ArrowDataType::Float64)
++    );
++}
++
++#[test]
++fn decimal_meeting_an_integer_stays_a_decimal() {
++    // A decimal string beside a native integer stays a decimal (wide enough to
++    // hold the integer), not widened to a float or dropped to text. The exact
++    // precision is unspecified, so only the decimal kind is asserted, in either
++    // order.
++    for json in ["[\"1.5\", 3]", "[3, \"1.5\"]"] {
++        match infer_str(json, &decimals()) {
++            ArrowDataType::LargeList(field) => assert!(
++                matches!(field.dtype(), ArrowDataType::Decimal(_, _)),
++                "expected a decimal element for {json}, got {:?}",
++                field.dtype()
++            ),
++            other => panic!("expected a list for {json}, got {other:?}"),
++        }
++    }
++}
++
++#[test]
++fn decimal_float_and_text_fall_back_to_string() {
++    // A decimal string and a native float reconcile to a float, but a trailing
++    // irreconcilable text value drops the whole column to text -- in every order.
++    // A fast path that commits to Float64 on the first float, before seeing the
++    // text, would type this list Float64 and order-dependently; both are wrong.
++    let opts = decimals();
++    let expected = list_of(ArrowDataType::LargeUtf8);
++    let perms = [
++        "[\"1.5\", 2.5, \"abc\"]",
++        "[\"1.5\", \"abc\", 2.5]",
++        "[2.5, \"1.5\", \"abc\"]",
++        "[2.5, \"abc\", \"1.5\"]",
++        "[\"abc\", \"1.5\", 2.5]",
++        "[\"abc\", 2.5, \"1.5\"]",
++    ];
++    for p in perms {
++        assert_eq!(infer_str(p, &opts), expected, "order-dependent for {p}");
++    }
++}
++
++#[test]
++fn decimals_on_infers_scale() {
++    assert_eq!(
++        infer_str("[\"1.50\", \"2.25\"]", &decimals()),
++        list_of(ArrowDataType::Decimal(3, 2))
++    );
++}
++
++#[test]
++fn decimal_scale_widens_to_the_largest() {
++    // Scale is the maximum observed; precision grows to keep the integer part.
++    assert_eq!(
++        infer_str("[\"1.5\", \"2.25\"]", &decimals()),
++        list_of(ArrowDataType::Decimal(3, 2))
++    );
++}
++
++#[test]
++fn decimal_mixed_with_text_is_string() {
++    assert_eq!(
++        infer_str("[\"1.5\", \"abc\"]", &decimals()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++}
++
++#[test]
++fn integer_shaped_string_is_not_a_decimal() {
++    // No fractional point means it is not a decimal.
++    assert_eq!(
++        infer_str("[\"5\"]", &decimals()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++}
++
++// --- Numeric and boolean strings (config toggle) ----------------------------
++
++#[test]
++fn numeric_string_is_not_promoted_by_default() {
++    // A number next to a string stays a string; nothing is silently parsed.
++    assert_eq!(
++        infer_str("[1, \"2\"]", &InferOptions::default()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++}
++
++#[test]
++fn numeric_strings_parsed_when_enabled() {
++    assert_eq!(
++        infer_str("[\"1\", \"2\", \"3\"]", &numbers()),
++        list_of(ArrowDataType::Int64)
++    );
++    assert_eq!(
++        infer_str("[\"1\", \"2.5\"]", &numbers()),
++        list_of(ArrowDataType::Float64)
++    );
++}
++
++#[test]
++fn numeric_strings_respect_shrink() {
++    let options = InferOptions {
++        parse_numeric_strings: true,
++        shrink_integers: true,
++        ..Default::default()
++    };
++    assert_eq!(
++        infer_str("[\"1\", \"2\"]", &options),
++        list_of(ArrowDataType::UInt8)
++    );
++}
++
++#[test]
++fn numeric_string_shrink_uses_observed_range() {
++    // A numeric string that parses to an integer is an integer, so shrinking types
++    // it by the array's observed range just like a native integer: a signed range
++    // inside a byte is Int8, not the wider type a per-value width choice picks. The
++    // result must match the same values written as native JSON integers.
++    let options = InferOptions {
++        parse_numeric_strings: true,
++        shrink_integers: true,
++        ..Default::default()
++    };
++    assert_eq!(
++        infer_str("[\"-1\", \"127\"]", &options),
++        list_of(ArrowDataType::Int8)
++    );
++    assert_eq!(
++        infer_str("[\"5\", \"-3\"]", &options),
++        list_of(ArrowDataType::Int8)
++    );
++    assert_eq!(
++        infer_str("[\"200\", \"-5\"]", &options),
++        list_of(ArrowDataType::Int16)
++    );
++    assert_eq!(
++        infer_str("[-1, 127]", &options),
++        list_of(ArrowDataType::Int8)
++    );
++}
++
++#[test]
++fn decimal_takes_precedence_over_number() {
++    let both = InferOptions {
++        infer_decimals: true,
++        parse_numeric_strings: true,
++        ..Default::default()
++    };
++    assert_eq!(
++        infer_str("[\"1.5\"]", &both),
++        list_of(ArrowDataType::Decimal(2, 1))
++    );
++    assert_eq!(
++        infer_str("[\"1.5\"]", &numbers()),
++        list_of(ArrowDataType::Float64)
++    );
++}
++
++#[test]
++fn boolean_strings_toggle() {
++    assert_eq!(
++        infer_str("[\"true\", \"false\"]", &InferOptions::default()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++    let options = InferOptions {
++        parse_bool_strings: true,
++        ..Default::default()
++    };
++    assert_eq!(
++        infer_str("[\"true\", \"false\"]", &options),
++        list_of(ArrowDataType::Boolean)
++    );
++}
++
++// --- Strict mode (config toggle) --------------------------------------------
++
++#[test]
++fn strict_off_falls_back_to_string() {
++    assert_eq!(
++        infer_str("[1, \"x\"]", &InferOptions::default()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++}
++
++#[test]
++fn strict_on_rejects_conflicts_but_allows_compatible() {
++    let strict = InferOptions {
++        strict: true,
++        ..Default::default()
++    };
++    assert!(!infer_ok("[1, \"x\"]", &strict));
++    assert_eq!(infer_str("[1, 2.5]", &strict), list_of(ArrowDataType::Float64));
++}
++
++// --- Recursion and cross-record folding -------------------------------------
++
++#[test]
++fn options_propagate_into_nested_containers() {
++    let options = InferOptions {
++        try_parse_dates: true,
++        shrink_integers: true,
++        ..Default::default()
++    };
++    let dt = infer_str("[{\"d\": \"2021-01-01\", \"vals\": [1, 2]}]", &options);
++    assert_eq!(
++        dt,
++        list_of(strct(vec![
++            ("d", ArrowDataType::Date32),
++            ("vals", list_of(ArrowDataType::UInt8)),
++        ]))
++    );
++}
++
++#[test]
++fn struct_fields_union_across_records() {
++    // a is int then float -> float; a record contributing only b still yields b.
++    // Without nullability tracking every field is nullable.
++    let dt = records("[{\"a\": 1}, {\"a\": 2.5}, {\"b\": \"x\"}]", &InferOptions::default());
++    assert_eq!(
++        dt,
++        strct(vec![
++            ("a", ArrowDataType::Float64),
++            ("b", ArrowDataType::LargeUtf8),
++        ])
++    );
++}
++
++// --- Nullability tracking (config toggle) -----------------------------------
++
++#[test]
++fn nullability_off_marks_everything_nullable() {
++    let dt = records("[{\"a\": 1}, {\"a\": 2}]", &InferOptions::default());
++    assert_eq!(dt, strct_n(vec![("a", ArrowDataType::Int64, true)]));
++}
++
++#[test]
++fn field_without_nulls_is_non_nullable() {
++    let dt = records("[{\"a\": 1}, {\"a\": 2}]", &track_nulls());
++    assert_eq!(dt, strct_n(vec![("a", ArrowDataType::Int64, false)]));
++}
++
++#[test]
++fn shrink_is_range_tight_across_records() {
++    // A field that is non-negative in one record and negative in another shrinks
++    // to the narrowest width holding the whole observed range, not the wider type
++    // that folding per-record signed/unsigned widths would yield.
++    let dt = records("[{\"a\": 1}, {\"a\": -1}, {\"a\": 127}]", &shrink());
++    assert_eq!(dt, strct_n(vec![("a", ArrowDataType::Int8, true)]));
++}
++
++#[test]
++fn shrink_across_records_widens_when_range_requires_it() {
++    let dt = records("[{\"a\": 1}, {\"a\": 300}]", &shrink());
++    assert_eq!(dt, strct_n(vec![("a", ArrowDataType::UInt16, true)]));
++}
++
++#[test]
++fn shrink_across_records_ranges_nested_list_elements() {
++    let dt = records("[{\"a\": [1, 2]}, {\"a\": [3, -1]}]", &shrink());
++    assert_eq!(dt, strct_n(vec![("a", list_of(ArrowDataType::Int8), true)]));
++}
++
++#[test]
++fn field_with_an_explicit_null_is_nullable() {
++    let dt = records("[{\"a\": 1}, {\"a\": null}]", &track_nulls());
++    assert_eq!(dt, strct_n(vec![("a", ArrowDataType::Int64, true)]));
++}
++
++#[test]
++fn field_missing_from_a_record_is_nullable() {
++    let dt = records("[{\"a\": 1}, {\"b\": 2}]", &track_nulls());
++    assert_eq!(
++        dt,
++        strct_n(vec![
++            ("a", ArrowDataType::Int64, true),
++            ("b", ArrowDataType::Int64, true),
++        ])
++    );
++}
++
++#[test]
++fn list_element_nullability_reflects_nulls() {
++    // A dense array has a non-nullable element; a null in the array makes it
++    // nullable. Without tracking, the element is always nullable.
++    assert_eq!(
++        infer_str("[1, 2, 3]", &track_nulls()),
++        list_of_n(ArrowDataType::Int64, false)
++    );
++    assert_eq!(
++        infer_str("[1, null, 3]", &track_nulls()),
++        list_of_n(ArrowDataType::Int64, true)
++    );
++    assert_eq!(
++        infer_str("[1, 2, 3]", &InferOptions::default()),
++        list_of_n(ArrowDataType::Int64, true)
++    );
++}
++
++// --- Null-string placeholders (config toggle) -------------------------------
++
++#[test]
++fn null_string_placeholder_does_not_force_text() {
++    let options = InferOptions {
++        parse_null_strings: true,
++        parse_numeric_strings: true,
++        ..Default::default()
++    };
++    // Both the literal "null" and the empty string are treated as a JSON null
++    // and absorbed, leaving an integer column.
++    assert_eq!(
++        infer_str("[\"1\", \"null\", \"2\"]", &options),
++        list_of(ArrowDataType::Int64)
++    );
++    assert_eq!(
++        infer_str("[\"1\", \"\", \"2\"]", &options),
++        list_of(ArrowDataType::Int64)
++    );
++    // Without the knob the placeholders keep the column as text.
++    assert_eq!(
++        infer_str("[\"1\", \"null\", \"2\"]", &numbers()),
++        list_of(ArrowDataType::LargeUtf8)
++    );
++}
++
++// --- Strict conflict reporting ----------------------------------------------
++
++#[test]
++fn strict_conflict_names_the_offending_field() {
++    let strict = InferOptions {
++        strict: true,
++        ..Default::default()
++    };
++    let msg = records_err("[{\"age\": 1}, {\"age\": \"x\"}]", &strict);
++    assert!(msg.contains("age"), "message should name the field: {msg}");
++}
++
++// --- Record limit -----------------------------------------------------------
++
++#[test]
++fn record_limit_stops_inference_early() {
++    // Only the first two records are inspected, so the conflicting string in the
++    // third record is never seen and the field stays a float.
++    let dt = records_limited(
++        "[{\"a\": 1}, {\"a\": 2.5}, {\"a\": \"x\"}]",
++        &InferOptions::default(),
++        2,
++    );
++    assert_eq!(dt, strct(vec![("a", ArrowDataType::Float64)]));
++    // Without the limit the third record forces a string fallback.
++    let dt = records("[{\"a\": 1}, {\"a\": 2.5}, {\"a\": \"x\"}]", &InferOptions::default());
++    assert_eq!(dt, strct(vec![("a", ArrowDataType::LargeUtf8)]));
++}
++
++#[test]
++fn decimal_widens_scale_and_precision() {
++    // Combining two decimals keeps the largest scale and grows precision to hold
++    // the integer digits.
++    let dt = infer_str("[\"1.00\", \"12345.6\"]", &decimals());
++    assert_eq!(dt, list_of(ArrowDataType::Decimal(7, 2)));
++}
++
++#[test]
++fn coerce_pair_joins_two_types() {
++    // coerce_pair is the public pairwise join: an integer with a float widens to a
++    // float, and a null takes the other operand.
++    let opts = InferOptions::default();
++    assert_eq!(
++        coerce_pair(&ArrowDataType::Int64, &ArrowDataType::Float64, &opts).unwrap(),
++        ArrowDataType::Float64
++    );
++    assert_eq!(
++        coerce_pair(&ArrowDataType::Null, &ArrowDataType::Int8, &opts).unwrap(),
++        ArrowDataType::Int8
++    );
++}
++
++#[test]
++fn integer_with_any_float_is_float64() {
++    // An integer met with a float always becomes Float64, for every integer and
++    // float width and in either order. A narrower result (e.g. Float32) would make
++    // the join non-associative: Int8 with UInt16 widens to Int32, which then meets
++    // a float differently than the narrow integers would, so only Float64 keeps
++    // Int8, UInt16 and Float16 order-independent -- see join_is_associative.
++    use ArrowDataType::{Float16, Float32, Float64, Int32, Int8, UInt16};
++    let opts = InferOptions::default();
++    let ints = [Int8, UInt16, Int32];
++    let floats = [Float16, Float32, Float64];
++    for int in &ints {
++        for float in &floats {
++            assert_eq!(coerce_pair(int, float, &opts).unwrap(), Float64, "{int:?} with {float:?}");
++            assert_eq!(coerce_pair(float, int, &opts).unwrap(), Float64, "{float:?} with {int:?}");
++        }
++    }
++}
++
++#[test]
++fn common_supertype_folds_a_set() {
++    // common_supertype reconciles a whole set through the join.
++    let opts = InferOptions::default();
++    let out = common_supertype(
++        &[
++            ArrowDataType::Int8,
++            ArrowDataType::Int32,
++            ArrowDataType::Float64,
++        ],
++        &opts,
++    )
++    .unwrap();
++    assert_eq!(out, ArrowDataType::Float64);
++}
++
++#[test]
++fn naive_and_offset_aware_do_not_unify() {
++    // A wall-clock timestamp and an absolute instant remain incompatible even
++    // through the lattice entry point, falling back to string in non-strict mode.
++    let naive = ArrowDataType::Timestamp(TimeUnit::Microsecond, None);
++    let aware = ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("+02:00".into()));
++    let out = common_supertype(&[naive, aware], &InferOptions::default()).unwrap();
++    assert_eq!(out, ArrowDataType::LargeUtf8);
++}
++
++// --- Algebraic laws of the join lattice -------------------------------------
++//
++// coerce_pair is a join over ArrowDataType. These exhaustively check the laws a
++// value-aware inferrer must satisfy for its results to be order-independent: a
++// naive per-branch implementation that is not a genuine semilattice fails them.
++
++/// Whether `a` joins into `b`, i.e. reconciling the two yields `b` unchanged.
++fn joins_into(a: &ArrowDataType, b: &ArrowDataType, opts: &InferOptions) -> bool {
++    match coerce_pair(a, b, opts) {
++        Ok(j) => canonical(j) == canonical(b.clone()),
++        Err(_) => false,
++    }
++}
++
++/// A spread of types touching every branch of the join: null, the numeric tower
++/// (bool, signed, unsigned, wide, float), decimals, temporals with and without a
++/// zone, strings and nested containers.
++fn lattice_samples() -> Vec<ArrowDataType> {
++    use ArrowDataType::*;
++    vec![
++        Null,
++        Boolean,
++        UInt8,
++        Int8,
++        UInt16,
++        Int32,
++        UInt64,
++        Int128,
++        Float16,
++        Float32,
++        Float64,
++        Decimal(5, 2),
++        Decimal(10, 4),
++        Date32,
++        Timestamp(TimeUnit::Microsecond, None),
++        Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
++        Timestamp(TimeUnit::Microsecond, Some("+02:00".into())),
++        LargeUtf8,
++        list_of(Int8),
++        list_of(Float64),
++        list_of(list_of(Int8)),
++        strct(vec![("a", Int8)]),
++        strct(vec![("a", list_of(Int8)), ("b", Float64)]),
++    ]
++}
++
++/// The sublattice over which the join is fully associative. Decimals are left out
++/// on purpose: an intermediate integer type records a width, not the value range
++/// that produced it, so folding a decimal in before versus after an
++/// unsigned/signed widening can land on differently sized decimals.
++fn associative_samples() -> Vec<ArrowDataType> {
++    lattice_samples()
++        .into_iter()
++        .filter(|dt| !matches!(dt, ArrowDataType::Decimal(_, _)))
++        .collect()
++}
++
++#[test]
++fn join_is_commutative() {
++    let opts = InferOptions::default();
++    let samples = lattice_samples();
++    for a in &samples {
++        for b in &samples {
++            assert_eq!(
++                canonical(coerce_pair(a, b, &opts).unwrap()),
++                canonical(coerce_pair(b, a, &opts).unwrap()),
++                "not commutative for {a:?}, {b:?}"
++            );
++        }
++    }
++}
++
++#[test]
++fn join_is_associative() {
++    let opts = InferOptions::default();
++    let samples = associative_samples();
++    for a in &samples {
++        for b in &samples {
++            for c in &samples {
++                let left = coerce_pair(&coerce_pair(a, b, &opts).unwrap(), c, &opts).unwrap();
++                let right = coerce_pair(a, &coerce_pair(b, c, &opts).unwrap(), &opts).unwrap();
++                assert_eq!(canonical(left), canonical(right), "not associative for {a:?}, {b:?}, {c:?}");
++            }
++        }
++    }
++}
++
++#[test]
++fn join_is_idempotent() {
++    let opts = InferOptions::default();
++    for a in lattice_samples() {
++        assert_eq!(canonical(coerce_pair(&a, &a, &opts).unwrap()), canonical(a.clone()), "not idempotent for {a:?}");
++    }
++}
++
++#[test]
++fn null_is_the_identity_element() {
++    let opts = InferOptions::default();
++    for a in lattice_samples() {
++        assert_eq!(canonical(coerce_pair(&ArrowDataType::Null, &a, &opts).unwrap()), canonical(a.clone()), "Null not identity for {a:?}");
++    }
++}
++
++#[test]
++fn join_is_an_upper_bound_of_both_operands() {
++    let opts = InferOptions::default();
++    let samples = lattice_samples();
++    for a in &samples {
++        for b in &samples {
++            let j = coerce_pair(a, b, &opts).unwrap();
++            assert!(joins_into(a, &j, &opts), "{a:?} does not join into {a:?} v {b:?} = {j:?}");
++            assert!(joins_into(b, &j, &opts), "{b:?} does not join into {a:?} v {b:?} = {j:?}");
++        }
++    }
++}
++
++#[test]
++fn join_is_the_least_upper_bound() {
++    let opts = InferOptions::default();
++    let samples = associative_samples();
++    for a in &samples {
++        for b in &samples {
++            let j = coerce_pair(a, b, &opts).unwrap();
++            for c in &samples {
++                if joins_into(a, c, &opts) && joins_into(b, c, &opts) {
++                    assert!(joins_into(&j, c, &opts), "join {a:?} v {b:?} = {j:?} not below common bound {c:?}");
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn join_is_monotone() {
++    let opts = InferOptions::default();
++    let samples = associative_samples();
++    for a in &samples {
++        for b in &samples {
++            if !joins_into(a, b, &opts) {
++                continue;
++            }
++            for c in &samples {
++                let ac = coerce_pair(a, c, &opts).unwrap();
++                let bc = coerce_pair(b, c, &opts).unwrap();
++                assert!(joins_into(&ac, &bc, &opts), "monotonicity: {a:?}<={b:?} but {ac:?} !-> {bc:?}");
++            }
++        }
++    }
++}
++
++// --- Hard edge cases --------------------------------------------------------
++
++#[test]
++fn differing_offset_aware_timestamps_unify_to_utc() {
++    // Two offset-aware timestamps in different zones each denote an absolute
++    // instant, so they reconcile to UTC at the finer unit rather than conflicting.
++    let a = ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("+05:00".into()));
++    let b = ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some("-03:00".into()));
++    assert_eq!(
++        common_supertype(&[a, b], &InferOptions::default()).unwrap(),
++        ArrowDataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into()))
++    );
++}
++
++#[test]
++fn naive_and_offset_aware_timestamps_conflict() {
++    let naive = ArrowDataType::Timestamp(TimeUnit::Microsecond, None);
++    let aware = ArrowDataType::Timestamp(TimeUnit::Microsecond, Some("+02:00".into()));
++    assert_eq!(
++        common_supertype(&[naive, aware], &InferOptions::default()).unwrap(),
++        ArrowDataType::LargeUtf8
++    );
++}
++
++#[test]
++fn decimal_precision_overflow_falls_back_to_float() {
++    // Each value fits a 128-bit decimal alone, but reconciling a 30-fractional-digit
++    // value with a 10-integer-digit one needs 40 digits of precision, which no
++    // 128-bit decimal holds, so the join widens to a float, not a lossy decimal.
++    assert_eq!(
++        infer_str("[\"1.000000000000000000000000000000\", \"1234567890.12345\"]", &decimals()),
++        list_of(ArrowDataType::Float64)
++    );
++}
++
++#[test]
++fn numeric_string_overflowing_i128_becomes_float_not_text() {
++    // A whole-number string beyond the signed 128-bit range is still a number, so
++    // a numeric-string column keeps it as a (lossy) float rather than text.
++    let opts = InferOptions {
++        parse_numeric_strings: true,
++        ..Default::default()
++    };
++    assert_eq!(
++        infer_str("[\"170141183460469231731687303715884105728\"]", &opts),
++        list_of(ArrowDataType::Float64)
++    );
++    // The signed 128-bit maximum itself still fits an exact integer.
++    assert_eq!(
++        infer_str("[\"170141183460469231731687303715884105727\"]", &opts),
++        list_of(ArrowDataType::Int128)
++    );
++}
+diff --git a/crates/polars-json/tests/json_regression_f31347.rs b/crates/polars-json/tests/json_regression_f31347.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/polars-json/tests/json_regression_f31347.rs
+@@ -0,0 +1,80 @@
++//! Pass-to-pass regression coverage for the pre-existing `polars-json` inference
++//! and deserialization surface. These tests use only the public API that exists
++//! before the value-aware feature is added (`infer`, `deserialize`), so they must
++//! pass both on the unpatched tree and after the solution -- guarding the default
++//! (kind-only) inference behavior the new options-aware code must reproduce.
++
++use arrow::datatypes::{ArrowDataType as ADT, Field};
++use polars_json::json::{deserialize, infer};
++use simd_json::BorrowedValue;
++
++fn parse(s: &str) -> BorrowedValue<'static> {
++    let bytes = s.as_bytes().to_vec();
++    let leaked: &'static mut [u8] = Box::leak(bytes.into_boxed_slice());
++    simd_json::to_borrowed_value(leaked).unwrap()
++}
++
++fn large_list(inner: ADT) -> ADT {
++    ADT::LargeList(Box::new(Field::new("item".into(), inner, true)))
++}
++
++#[test]
++fn infer_scalar_kinds_are_wide_by_default() {
++    assert_eq!(infer(&parse("1")).unwrap(), ADT::Int64);
++    assert_eq!(infer(&parse("-5")).unwrap(), ADT::Int64);
++    assert_eq!(infer(&parse("1.5")).unwrap(), ADT::Float64);
++    assert_eq!(infer(&parse("true")).unwrap(), ADT::Boolean);
++    assert_eq!(infer(&parse("\"2021-01-01\"")).unwrap(), ADT::LargeUtf8);
++    assert_eq!(infer(&parse("null")).unwrap(), ADT::Null);
++}
++
++#[test]
++fn infer_array_is_a_large_list_of_the_element_supertype() {
++    assert_eq!(infer(&parse("[1, 2, 3]")).unwrap(), large_list(ADT::Int64));
++    // An integer next to a float widens to Float64, as it always has.
++    assert_eq!(infer(&parse("[1, 2.5]")).unwrap(), large_list(ADT::Float64));
++}
++
++#[test]
++fn infer_object_is_a_struct_in_first_seen_order() {
++    match infer(&parse("{\"b\": 1, \"a\": \"x\"}")).unwrap() {
++        ADT::Struct(fields) => {
++            assert_eq!(fields.len(), 2);
++            assert_eq!(fields[0].name.as_str(), "b");
++            assert_eq!(fields[0].dtype(), &ADT::Int64);
++            assert_eq!(fields[1].name.as_str(), "a");
++            assert_eq!(fields[1].dtype(), &ADT::LargeUtf8);
++        },
++        other => panic!("expected struct, got {other:?}"),
++    }
++}
++
++#[test]
++fn infer_native_integer_tower_defaults_to_signed() {
++    // Default (options-off) inference keeps the historical widths across the whole
++    // native integer tower: a small non-negative value is Int64, and everything
++    // past i64 -- including a native u128 in (i128::MAX, u128::MAX] -- stays the
++    // signed Int128. No unsigned width is emitted by default.
++    assert_eq!(infer(&parse("5")).unwrap(), ADT::Int64);
++    assert_eq!(infer(&parse("18446744073709551615")).unwrap(), ADT::Int128);
++    assert_eq!(
++        infer(&parse("170141183460469231731687303715884105727")).unwrap(),
++        ADT::Int128
++    );
++    assert_eq!(
++        infer(&parse("200000000000000000000000000000000000000")).unwrap(),
++        ADT::Int128
++    );
++    assert_eq!(
++        infer(&parse("340282366920938463463374607431768211455")).unwrap(),
++        ADT::Int128
++    );
++}
++
++#[test]
++fn deserialize_records_into_a_struct_array() {
++    let value = parse("[{\"a\": 1}, {\"a\": 2}, {\"a\": 3}]");
++    let dtype = infer(&value).unwrap();
++    let arr = deserialize(&value, dtype, false).unwrap();
++    assert_eq!(arr.len(), 3);
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,327 @@
++#!/usr/bin/env bash
++# Feature-scoped test runner for value-aware JSON schema inference.
++#
++# Usage:
++#   test.sh [--output_path <path>] base|new
++#
++#   base : run pre-existing inference behaviour that must stay unchanged.
++#   new  : run the behavioural suites for the new feature.
++#
++# A JUnit report is written to --output_path (or ./report.xml). The runner's
++# exit code is propagated; if the runner produces no report (for example a
++# compile error in `new` mode before the feature exists) a failing report is
++# synthesized so the absence can never be read as a pass.
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++    case "$1" in
++        --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++        --output_path=*) OUTPUT_PATH="${1#*=}"; shift ;;
++        base|new) MODE="$1"; shift ;;
++        *) echo "unknown arg: $1" >&2; exit 2 ;;
++    esac
++done
++
++if [ -z "$MODE" ]; then
++    echo "usage: $0 [--output_path <path>] base|new" >&2
++    exit 2
++fi
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$SCRIPT_DIR" || exit 2
++
++if [ -z "$OUTPUT_PATH" ]; then
++    OUTPUT_PATH="$SCRIPT_DIR/report.xml"
++fi
++case "$OUTPUT_PATH" in
++    /*) : ;;
++    *) OUTPUT_PATH="$SCRIPT_DIR/$OUTPUT_PATH" ;;
++esac
++
++# XML-escape stdin for embedding inside a JUnit element body.
++xml_escape() {
++    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
++}
++
++# Extract the `#[test]` function names of a suite's source file, in order.
++suite_test_names() {
++    local file="$1"
++    awk '/#\[test\]/{s=1} s && match($0, /fn [A-Za-z0-9_]+/){print substr($0, RSTART+3, RLENGTH-3); s=0}' "$file"
++}
++
++# Emit one `<testsuite>` of failing `<testcase>`s named after the real tests of a
++# `--test <name>` suite, matching nextest's `classname="<pkg>::<name>"` /
++# `name="<fn>"` layout so the harness maps each to the known test it stands for.
++# Prints nothing (returns 1) when the suite's source or its test names cannot be
++# found. The captured diagnostics are embedded once, in the first testcase.
++emit_failed_suite() {
++    local pkg="$1" name="$2" message="$3" detail_file="$4"
++    local file
++    file="$(find crates -path "*/tests/${name}.rs" 2>/dev/null | head -1)"
++    [ -z "$file" ] && return 1
++    local names
++    names="$(suite_test_names "$file")"
++    [ -z "$names" ] && return 1
++    local classname="${pkg}::${name}"
++    local count
++    count="$(printf '%s\n' "$names" | grep -c .)"
++    printf '  <testsuite name="%s" tests="%s" disabled="0" errors="0" failures="%s">\n' \
++        "$classname" "$count" "$count"
++    local first=1
++    while IFS= read -r t; do
++        [ -z "$t" ] && continue
++        printf '    <testcase name="%s" classname="%s">\n' "$t" "$classname"
++        if [ "$first" -eq 1 ] && [ -s "$detail_file" ]; then
++            printf '      <failure message="%s" type="build-failure">' "$message"
++            xml_escape < "$detail_file"
++            printf '</failure>\n'
++            first=0
++        else
++            printf '      <failure message="%s" type="build-failure"></failure>\n' "$message"
++        fi
++        printf '    </testcase>\n'
++    done <<EOT
++$names
++EOT
++    printf '  </testsuite>\n'
++    return 0
++}
++
++# Write a JUnit report when the runner produced no per-test report of its own (for
++# example a compile failure in `new` mode on the unpatched tree). Rather than a
++# single skipped placeholder -- which reports zero failures and can be misread as a
++# pass -- this synthesizes a failing testcase for every real test of each affected
++# `--test` suite, so the absence is recorded as genuine failures the harness can
++# map to the known tests. Only if no suite's test names can be enumerated (for
++# example a suite selected solely via `--lib`) does it fall back to a single
++# skipped placeholder, purely so the report is never empty.
++write_failure_report() {
++    local message="$1"
++    local detail="${2:-}"
++    mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++    local detail_file
++    detail_file="$(mktemp)"
++    printf '%s' "$detail" > "$detail_file"
++    local body
++    body="$(
++        while IFS='|' read -r pkg feats sel filter; do
++            [ -z "$pkg" ] && continue
++            case "$sel" in
++                "--test "*) emit_failed_suite "$pkg" "${sel#--test }" "$message" "$detail_file" ;;
++            esac
++        done <<EOT
++$RUNS
++EOT
++    )"
++    if [ -n "$body" ]; then
++        {
++            printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++            printf '<testsuites name="json_infer_%s">\n' "$MODE"
++            printf '%s\n' "$body"
++            printf '</testsuites>\n'
++        } > "$OUTPUT_PATH"
++    else
++        local escaped_detail
++        escaped_detail="$(printf '%s' "$detail" | xml_escape)"
++        cat > "$OUTPUT_PATH" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites tests="1" failures="0" errors="0" skipped="1">
++  <testsuite name="json_infer_${MODE}" tests="1" failures="0" errors="0" skipped="1">
++    <testcase name="runner" classname="json_infer_${MODE}">
++      <skipped message="${message}">${escaped_detail}</skipped>
++    </testcase>
++  </testsuite>
++</testsuites>
++EOF
++    fi
++    rm -f "$detail_file" 2>/dev/null
++}
++
++# Locate a cargo toolchain, probing the locations the base image may use.
++CARGO=""
++for candidate in \
++    "${CARGO_HOME:-}/bin/cargo" \
++    /usr/local/cargo/bin/cargo \
++    "$HOME/.cargo/bin/cargo" \
++    /root/.cargo/bin/cargo \
++    cargo ; do
++    [ -z "$candidate" ] && continue
++    if command -v "$candidate" >/dev/null 2>&1; then
++        CARGO="$candidate"
++        break
++    fi
++done
++
++if [ -z "$CARGO" ]; then
++    write_failure_report "cargo toolchain not found"
++    exit 127
++fi
++
++# Each mode runs one or more suites, encoded as
++# "package|features|target-selector|name-filter". The selector picks the cargo
++# target (`--lib`, or `--test <name>`); the filter, when non-empty, narrows the
++# run to test names containing it.
++#
++# `base` runs pass-to-pass regressions over the pre-existing inference and reader
++# surface the feature reroutes -- `polars-json`'s `infer`/`deserialize` and the
++# `polars-io` JSON-array and JSON-lines readers -- using only APIs that exist on
++# the unpatched tree, so a break in the changed default behaviour surfaces here.
++# It also keeps a `polars-io` CSV unit slice as a broad sanity check. `new` runs
++# the crate-local value-aware inference suite plus the polars-io JSON-array reader
++# suite, which drive the whole ingestion stack (with_infer_options, inference and
++# deserialization); both depend on the new feature and cannot pass unpatched.
++POLARS_IO_FEATURES="json,dtype-decimal,dtype-i8,dtype-i16,dtype-u8,dtype-u16,dtype-date,dtype-datetime,dtype-time"
++case "$MODE" in
++    base) RUNS="polars-json|dtype-decimal|--test json_regression_f31347|
++polars-io|${POLARS_IO_FEATURES}|--test json_reader_regression_f31347|
++polars-io|${POLARS_IO_FEATURES}|--lib|csv::" ;;
++    new)  RUNS="polars-json|dtype-decimal|--test json_infer_lattice_f31347|
++polars-io|${POLARS_IO_FEATURES}|--test json_infer_reader_f31347|" ;;
++esac
++
++NEXTEST_PROFILE="jsoninfer"
++
++# nextest writes its JUnit report under <cargo-target-dir>/nextest/. Locate it by
++# searching the plausible target directories (an explicit CARGO_TARGET_DIR and the
++# workspace default), so the report is found regardless of the environment.
++NEXTEST_DIRS="$SCRIPT_DIR/target/nextest"
++if [ -n "${CARGO_TARGET_DIR:-}" ]; then
++    case "$CARGO_TARGET_DIR" in
++        /*) NEXTEST_DIRS="$CARGO_TARGET_DIR/nextest $NEXTEST_DIRS" ;;
++        *) NEXTEST_DIRS="$SCRIPT_DIR/$CARGO_TARGET_DIR/nextest $NEXTEST_DIRS" ;;
++    esac
++fi
++
++# Find the freshest junit.xml across the candidate directories.
++find_junit() {
++    for d in $NEXTEST_DIRS; do
++        f="$(find "$d" -name junit.xml 2>/dev/null | head -1)"
++        if [ -n "$f" ] && [ -f "$f" ]; then
++            printf '%s' "$f"
++            return 0
++        fi
++    done
++    return 1
++}
++
++scrub_junit() {
++    for d in $NEXTEST_DIRS; do
++        find "$d" -name junit.xml -delete 2>/dev/null
++    done
++}
++
++# Scrub stale reports before running.
++rm -f "$OUTPUT_PATH" 2>/dev/null
++scrub_junit
++
++# Write a single passing-testcase report (used by the cargo-test fallback when
++# every suite succeeds but no per-test JUnit is available).
++write_pass_report() {
++    mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++    cat > "$OUTPUT_PATH" <<EOF
++<?xml version="1.0" encoding="UTF-8"?>
++<testsuites tests="1" failures="0" errors="0">
++  <testsuite name="json_infer_${MODE}" tests="1" failures="0" errors="0">
++    <testcase name="suite" classname="json_infer_${MODE}"/>
++  </testsuite>
++</testsuites>
++EOF
++}
++
++# Merge the per-suite JUnit files (passed as arguments) into one report.
++merge_reports() {
++    mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++    {
++        echo '<?xml version="1.0" encoding="UTF-8"?>'
++        echo '<testsuites name="json_infer">'
++        for f in "$@"; do
++            [ -f "$f" ] && sed -n '/<testsuite /,/<\/testsuite>/p' "$f"
++        done
++        echo '</testsuites>'
++    } > "$OUTPUT_PATH"
++}
++
++if "$CARGO" nextest --version >/dev/null 2>&1; then
++    # Preferred path: nextest emits a per-test JUnit report per suite.
++    NEXTEST_CONFIG="$(mktemp)"
++    cat > "$NEXTEST_CONFIG" <<EOF
++[profile.$NEXTEST_PROFILE.junit]
++path = "junit.xml"
++EOF
++
++    STATUS=0
++    COLLECTED=""
++    DIAG=""
++    while IFS='|' read -r pkg feats sel filter; do
++        [ -z "$pkg" ] && continue
++        scrub_junit
++        # $sel and $filter are intentionally unquoted: the selector may be two
++        # words ("--test <name>") and the filter is omitted when empty. Capture the
++        # combined output so a build failure (which yields no JUnit) can be embedded
++        # in the synthesized failure report.
++        suite_out="$("$CARGO" nextest run \
++            --profile "$NEXTEST_PROFILE" \
++            --config-file "$NEXTEST_CONFIG" \
++            -p "$pkg" \
++            --features "$feats" \
++            $sel $filter 2>&1)"
++        rc=$?
++        printf '%s\n' "$suite_out"
++        DIAG="$DIAG
++$suite_out"
++        [ "$rc" -ne 0 ] && STATUS="$rc"
++        # Locate the report wherever nextest placed it under the target dir.
++        report="$(find_junit)"
++        if [ -n "$report" ]; then
++            saved="$(mktemp)"
++            cp "$report" "$saved"
++            COLLECTED="$COLLECTED $saved"
++        fi
++    done <<EOF
++$RUNS
++EOF
++
++    rm -f "$NEXTEST_CONFIG" 2>/dev/null
++
++    if [ -n "$COLLECTED" ]; then
++        merge_reports $COLLECTED
++    else
++        # No suite produced a report (e.g. a compile error in `new` mode on the
++        # unpatched tree). Record a genuine failure carrying the diagnostics.
++        write_failure_report "test runner produced no report (build or execution failure)" "$DIAG"
++        if [ "$STATUS" -eq 0 ]; then
++            STATUS=1
++        fi
++    fi
++else
++    # Fallback: nextest is unavailable, so drive the built-in test harness for
++    # each suite and synthesize a report from the aggregate result.
++    STATUS=0
++    FAILED=0
++    DIAG=""
++    while IFS='|' read -r pkg feats sel filter; do
++        [ -z "$pkg" ] && continue
++        RUN_OUTPUT="$("$CARGO" test -p "$pkg" --features "$feats" $sel $filter 2>&1)"
++        rc=$?
++        printf '%s\n' "$RUN_OUTPUT"
++        DIAG="$DIAG
++$RUN_OUTPUT"
++        FAILED_COUNT="$(printf '%s\n' "$RUN_OUTPUT" | sed -n 's/^test result:.* \([0-9][0-9]*\) failed.*/\1/p' | tail -1)"
++        [ "$rc" -ne 0 ] && STATUS="$rc"
++        [ -n "$FAILED_COUNT" ] && [ "$FAILED_COUNT" != "0" ] && FAILED=1
++    done <<EOF
++$RUNS
++EOF
++    if [ "$STATUS" -eq 0 ] && [ "$FAILED" -eq 0 ]; then
++        write_pass_report
++    else
++        write_failure_report "cargo test reported failure (see runner output)" "$DIAG"
++        if [ "$STATUS" -eq 0 ]; then
++            STATUS=1
++        fi
++    fi
++fi
++
++exit "$STATUS"

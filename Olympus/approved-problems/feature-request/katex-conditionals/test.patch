@@ -1,0 +1,998 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..d7911eda
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,8 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++case "$1" in
++  base) npx jest --no-coverage test/katex-spec.ts ;;
++  new)  npx jest --no-coverage test/conditionals-spec.ts ;;
++  *)    echo "Usage: ./test.sh {base|new}"; exit 1 ;;
++esac
+diff --git a/test/conditionals-spec.ts b/test/conditionals-spec.ts
+new file mode 100644
+index 00000000..a5735fe3
+--- /dev/null
++++ b/test/conditionals-spec.ts
+@@ -0,0 +1,978 @@
++import katex from "../katex";
++import ParseError from "../src/ParseError";
++
++function renderToString(input: string): string {
++    return katex.renderToString(input, {throwOnError: true});
++}
++
++function getTextContent(html: string): string {
++    const mathSpanMatch = html.match(
++        /<span class="katex-html"[^>]*>([\s\S]*?)<\/span>\s*$/
++    );
++    if (!mathSpanMatch) {
++        return "";
++    }
++    const inner = mathSpanMatch[1];
++    const textParts: string[] = [];
++    const regex = />([\s\S]*?)</g;
++    let m;
++    while ((m = regex.exec(inner)) !== null) {
++        if (m[1].trim()) {
++            textParts.push(m[1].trim());
++        }
++    }
++    return textParts.join("");
++}
++
++describe("\\iftrue and \\iffalse", () => {
++    it("should select the true branch for \\iftrue", () => {
++        const html = renderToString("\\iftrue x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should select the else branch for \\iffalse", () => {
++        const html = renderToString("\\iffalse x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should handle \\iftrue without \\else", () => {
++        const html = renderToString("\\iftrue x\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle \\iffalse without \\else", () => {
++        const result = renderToString("\\iffalse x\\fi");
++        expect(getTextContent(result)).toBe("");
++    });
++
++    it("should handle empty true branch with else", () => {
++        const html = renderToString("\\iftrue\\else y\\fi");
++        expect(getTextContent(html)).toBe("");
++    });
++
++    it("should handle empty false then else branch", () => {
++        const html = renderToString("\\iffalse\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++});
++
++describe("\\ifnum comparisons", () => {
++    it("should evaluate less than", () => {
++        const html = renderToString("\\ifnum 1<2 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should evaluate equal", () => {
++        const html = renderToString("\\ifnum 5=5 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should evaluate greater than", () => {
++        const html = renderToString("\\ifnum 10>3 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle negative numbers", () => {
++        const html = renderToString("\\ifnum -3<0 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle positive sign", () => {
++        const html = renderToString("\\ifnum +5=5 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should select else when comparison is false", () => {
++        const html = renderToString("\\ifnum 10<5 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should handle zero comparison", () => {
++        const html = renderToString("\\ifnum 0=0 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle multi-digit numbers", () => {
++        const html = renderToString("\\ifnum 123=123 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle backtick character codes", () => {
++        const html = renderToString("\\ifnum `A=65 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle backtick with control sequence", () => {
++        const html = renderToString("\\ifnum `\\A=65 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("\\ifdim comparisons", () => {
++    it("should compare same units", () => {
++        const html = renderToString("\\ifdim 1pt<2pt x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle equal dimensions", () => {
++        const html = renderToString("\\ifdim 10pt=10pt x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle greater than", () => {
++        const html = renderToString("\\ifdim 3cm>1cm x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should compare different units", () => {
++        const html = renderToString("\\ifdim 1in>2cm x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle negative dimensions", () => {
++        const html = renderToString("\\ifdim -1pt<0pt x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle decimal dimensions", () => {
++        const html = renderToString("\\ifdim 1.5pt>1.4pt x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("\\ifx token comparison", () => {
++    it("should be true for two undefined tokens", () => {
++        const html = renderToString(
++            "\\ifx\\unknownA\\unknownB x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should be false for different primitives", () => {
++        const html = renderToString(
++            "\\ifx\\alpha\\beta x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should compare macros with same definitions", () => {
++        const html = renderToString(
++            "\\def\\foo{abc}\\def\\bar{abc}\\ifx\\foo\\bar x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should compare macros with different definitions", () => {
++        const html = renderToString(
++            "\\def\\foo{abc}\\def\\bar{xyz}\\ifx\\foo\\bar x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should handle \\relax comparison", () => {
++        const html = renderToString(
++            "\\ifx\\relax\\relax x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should be false for macros with different parameter structure", () => {
++        const html = renderToString(
++            "\\def\\foo#1{#1}\\def\\bar{abc}\\ifx\\foo\\bar x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++});
++
++describe("\\ifmmode", () => {
++    it("should be true in math mode", () => {
++        const html = renderToString("\\ifmmode x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle complex expressions in math mode", () => {
++        const html = renderToString("\\ifmmode x^2\\else text\\fi");
++        expect(getTextContent(html)).toContain("x");
++    });
++
++    it("should be false in text mode", () => {
++        const html = renderToString("\\text{\\ifmmode x\\else y\\fi}");
++        expect(getTextContent(html)).toBe("y");
++    });
++});
++
++describe("\\ifodd", () => {
++    it("should be true for odd numbers", () => {
++        const html = renderToString("\\ifodd 3 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should be false for even numbers", () => {
++        const html = renderToString("\\ifodd 4 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should handle zero as even", () => {
++        const html = renderToString("\\ifodd 0 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should handle negative odd numbers", () => {
++        const html = renderToString("\\ifodd -3 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle negative even numbers", () => {
++        const html = renderToString("\\ifodd -4 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++});
++
++describe("\\ifcase multi-way branching", () => {
++    it("should select case 0", () => {
++        const html = renderToString(
++            "\\ifcase 0 a\\or b\\or c\\fi");
++        expect(getTextContent(html)).toBe("a");
++    });
++
++    it("should select case 1", () => {
++        const html = renderToString(
++            "\\ifcase 1 a\\or b\\or c\\fi");
++        expect(getTextContent(html)).toBe("b");
++    });
++
++    it("should select case 2", () => {
++        const html = renderToString(
++            "\\ifcase 2 a\\or b\\or c\\fi");
++        expect(getTextContent(html)).toBe("c");
++    });
++
++    it("should select else for out-of-range", () => {
++        const html = renderToString(
++            "\\ifcase 5 a\\or b\\or c\\else d\\fi");
++        expect(getTextContent(html)).toBe("d");
++    });
++
++    it("should select else for negative", () => {
++        const html = renderToString(
++            "\\ifcase -1 a\\or b\\else c\\fi");
++        expect(getTextContent(html)).toBe("c");
++    });
++
++    it("should handle ifcase without else", () => {
++        const result = renderToString(
++            "\\ifcase 5 a\\or b\\or c\\fi");
++        expect(getTextContent(result)).toBe("");
++    });
++});
++
++describe("Nested conditionals", () => {
++    it("should handle nested \\iftrue inside \\iftrue", () => {
++        const html = renderToString(
++            "\\iftrue\\iftrue x\\fi\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should skip nested conditionals in false branch", () => {
++        const html = renderToString(
++            "\\iffalse\\iftrue x\\fi\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should handle deeply nested conditions", () => {
++        const html = renderToString(
++            "\\iftrue\\iftrue\\iftrue x\\fi\\fi\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle nested ifnum inside iftrue", () => {
++        const html = renderToString(
++            "\\iftrue\\ifnum 1<2 x\\else y\\fi\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should skip nested conditionals in false ifnum", () => {
++        const html = renderToString(
++            "\\ifnum 5<3\\iftrue x\\fi\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should not expand tokens in untaken true branch", () => {
++        const html = renderToString(
++            "\\iffalse\\undefinedcommand\\fi");
++        expect(getTextContent(html)).toBe("");
++    });
++
++    it("should not expand tokens in untaken else branch", () => {
++        const html = renderToString(
++            "\\iftrue x\\else\\undefinedcommand\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("\\unless negation", () => {
++    it("should negate \\iftrue", () => {
++        const html = renderToString(
++            "\\unless\\iftrue x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should negate \\iffalse", () => {
++        const html = renderToString(
++            "\\unless\\iffalse x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should negate true \\ifnum", () => {
++        const html = renderToString(
++            "\\unless\\ifnum 1<2 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should negate false \\ifnum", () => {
++        const html = renderToString(
++            "\\unless\\ifnum 5<3 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should negate \\ifodd", () => {
++        const html = renderToString(
++            "\\unless\\ifodd 4 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("\\ifcsname", () => {
++    it("should be true for defined commands", () => {
++        const html = renderToString(
++            "\\ifcsname alpha\\endcsname x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should be false for undefined commands", () => {
++        const html = renderToString(
++            "\\ifcsname totallyundefined\\endcsname x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should work with user-defined macros", () => {
++        const html = renderToString(
++            "\\def\\mymacro{z}\\ifcsname mymacro\\endcsname x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle \\unless\\ifcsname", () => {
++        const html = renderToString(
++            "\\unless\\ifcsname totallyundefined\\endcsname x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("\\newif", () => {
++    it("should create a conditional that defaults to false", () => {
++        const html = renderToString(
++            "\\newif\\iffoo\\iffoo x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should set conditional to true", () => {
++        const html = renderToString(
++            "\\newif\\iffoo\\footrue\\iffoo x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should set conditional back to false", () => {
++        const html = renderToString(
++            "\\newif\\iffoo\\footrue\\foofalse\\iffoo x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should handle true branch without else", () => {
++        const html = renderToString(
++            "\\newif\\iffoo\\footrue\\iffoo x\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("Error handling", () => {
++    it("should throw for missing \\fi", () => {
++        expect(getTextContent(renderToString("\\iftrue x\\fi"))).toBe("x");
++        expect(() => renderToString("\\iftrue x")).toThrow(ParseError);
++    });
++
++    it("should throw for missing \\fi in false branch", () => {
++        expect(getTextContent(renderToString("\\iffalse x\\else y\\fi")))
++            .toBe("y");
++        expect(() => renderToString("\\iffalse x")).toThrow(ParseError);
++    });
++
++    it("should throw for invalid \\ifnum operator", () => {
++        expect(getTextContent(renderToString("\\ifnum 1<2 x\\fi")))
++            .toBe("x");
++        expect(() => renderToString("\\ifnum 1+2 x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw for missing number in \\ifnum", () => {
++        expect(getTextContent(renderToString("\\ifnum 5=5 x\\fi")))
++            .toBe("x");
++        expect(() => renderToString("\\ifnum <2 x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw for missing dimension in \\ifdim", () => {
++        expect(getTextContent(renderToString("\\ifdim 1pt<2pt x\\fi")))
++            .toBe("x");
++        expect(() => renderToString("\\ifdim <2pt x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw for invalid unit in \\ifdim", () => {
++        expect(getTextContent(renderToString("\\ifdim 1pt=1pt x\\fi")))
++            .toBe("x");
++        expect(() => renderToString("\\ifdim 1foo<2pt x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw when \\unless not followed by conditional", () => {
++        expect(getTextContent(renderToString(
++            "\\unless\\iffalse x\\else y\\fi"))).toBe("x");
++        expect(() => renderToString("\\unless\\alpha x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw when \\unless is followed by \\ifcase", () => {
++        expect(getTextContent(renderToString(
++            "\\ifcase 0 x\\or y\\fi"))).toBe("x");
++        expect(() => renderToString("\\unless\\ifcase 0 x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw for missing \\endcsname", () => {
++        expect(getTextContent(renderToString(
++            "\\ifcsname alpha\\endcsname x\\else y\\fi"))).toBe("x");
++        expect(() => renderToString("\\ifcsname alpha x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw for extra \\endcsname", () => {
++        expect(getTextContent(renderToString(
++            "\\ifcsname alpha\\endcsname x\\else y\\fi"))).toBe("x");
++        expect(() => renderToString("\\endcsname")).toThrow(ParseError);
++    });
++
++    it("should throw for \\newif with invalid name", () => {
++        expect(getTextContent(renderToString(
++            "\\newif\\iffoo\\iffoo x\\else y\\fi"))).toBe("y");
++        expect(() => renderToString("\\newif\\abc")).toThrow(ParseError);
++    });
++});
++
++describe("Edge cases", () => {
++    it("should handle consecutive conditionals", () => {
++        const html = renderToString(
++            "\\iftrue x\\fi\\iftrue y\\fi");
++        expect(getTextContent(html)).toBe("xy");
++    });
++
++    it("should handle conditionals with braces", () => {
++        const html = renderToString(
++            "\\iftrue{x}\\else{y}\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle conditionals with superscripts", () => {
++        const html = renderToString(
++            "\\iftrue x^2\\else y\\fi");
++        expect(getTextContent(html)).toContain("x");
++    });
++
++    it("should handle conditional in macro definition", () => {
++        const html = renderToString(
++            "\\def\\test{\\iftrue x\\else y\\fi}\\test");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle conditional with fractions", () => {
++        const html = renderToString(
++            "\\iftrue\\frac{1}{2}\\else\\frac{3}{4}\\fi");
++        expect(getTextContent(html)).toContain("1");
++    });
++});
++
++describe("Integration with macros", () => {
++    it("should work with \\newcommand", () => {
++        const html = renderToString(
++            "\\newcommand{\\test}[1]{\\ifnum#1>0 +\\else -\\fi}" +
++            "\\test{5}");
++        expect(getTextContent(html)).toBe("+");
++    });
++
++    it("should work with \\def", () => {
++        const html = renderToString(
++            "\\def\\test#1{\\ifnum#1=0 z\\else n\\fi}\\test{0}");
++        expect(getTextContent(html)).toBe("z");
++    });
++
++    it("should work in math mode rendering", () => {
++        const html = renderToString(
++            "\\ifmmode\\alpha\\else x\\fi");
++        expect(html).toContain("α");
++    });
++});
++
++describe("\\expandafter", () => {
++    it("should expand the token after the next token first", () => {
++        const html = renderToString(
++            "\\def\\foo{x}\\expandafter\\iftrue\\foo\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should expand macros before processing", () => {
++        const html = renderToString(
++            "\\def\\A{\\alpha}\\def\\B{\\A}\\expandafter\\ifx\\B\\alpha x\\else y\\fi");
++        expect(getTextContent(html)).toBe("y");
++    });
++
++    it("should work with \\ifcsname", () => {
++        const html = renderToString(
++            "\\def\\name{alpha}\\expandafter\\ifcsname\\name\\endcsname x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle chained expansion", () => {
++        const html = renderToString(
++            "\\def\\inner{x}\\def\\outer{\\inner}\\expandafter\\iftrue\\outer\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should expand second token before first is processed", () => {
++        const html = renderToString(
++            "\\def\\inner{y}\\expandafter\\ifx\\inner y x\\else n\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should reorder expansion for correct macro result", () => {
++        const html = renderToString(
++            "\\def\\source{z}\\expandafter\\iftrue\\source\\fi");
++        expect(getTextContent(html)).toBe("z");
++    });
++});
++
++describe("\\romannumeral", () => {
++    it("should convert 1 to i", () => {
++        const html = renderToString(
++            "\\def\\result{\\romannumeral 1}\\result");
++        expect(getTextContent(html)).toBe("i");
++    });
++
++    it("should convert 4 to iv (subtractive notation)", () => {
++        const html = renderToString(
++            "\\def\\result{\\romannumeral 4}\\result");
++        expect(getTextContent(html)).toBe("iv");
++    });
++
++    it("should convert 42 to xlii", () => {
++        const html = renderToString(
++            "\\def\\result{\\romannumeral 42}\\result");
++        expect(getTextContent(html)).toBe("xlii");
++    });
++
++    it("should produce empty result for zero", () => {
++        const html = renderToString(
++            "\\romannumeral 0 x");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should produce empty result for negative numbers", () => {
++        const html = renderToString(
++            "\\romannumeral -5 x");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should convert 1999 to mcmxcix", () => {
++        const html = renderToString(
++            "\\def\\result{\\romannumeral 1999}\\result");
++        expect(getTextContent(html)).toBe("mcmxcix");
++    });
++});
++
++describe("\\number", () => {
++    it("should convert positive integer to digits", () => {
++        const html = renderToString(
++            "\\def\\digits{\\number 42}\\digits");
++        expect(getTextContent(html)).toBe("42");
++    });
++
++    it("should convert negative integer to digits with minus", () => {
++        const html = renderToString(
++            "\\def\\digits{\\number -7}\\digits");
++        const content = getTextContent(html);
++        expect(content).toContain("7");
++        expect(content).toMatch(/[-\u2212]/);
++    });
++
++    it("should convert zero", () => {
++        const html = renderToString(
++            "\\def\\digits{\\number 0}\\digits");
++        expect(getTextContent(html)).toBe("0");
++    });
++
++    it("should work with conditionals", () => {
++        const html = renderToString(
++            "\\def\\val{\\number 42}\\ifnum 42=42 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("\\string", () => {
++    it("should decompose control sequence to name characters", () => {
++        const html = renderToString(
++            "\\def\\test{\\string\\abc}\\test");
++        const content = getTextContent(html);
++        expect(content).toBe("abc");
++    });
++
++    it("should pass through single characters", () => {
++        const html = renderToString("\\string a");
++        expect(getTextContent(html)).toBe("a");
++    });
++
++    it("should work with \\ifcsname for dynamic lookup", () => {
++        const html = renderToString(
++            "\\ifcsname alpha\\endcsname x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should decompose \\relax to name characters", () => {
++        const html = renderToString(
++            "\\def\\test{\\string\\relax}\\test");
++        const content = getTextContent(html);
++        expect(content).toBe("relax");
++    });
++});
++
++describe("Missing \\fi detection", () => {
++    it("should throw for missing \\fi after \\iftrue branch", () => {
++        expect(getTextContent(renderToString("\\iftrue x\\fi"))).toBe("x");
++        expect(() => renderToString("\\iftrue x")).toThrow(ParseError);
++    });
++
++    it("should throw for missing \\fi after \\ifnum true", () => {
++        expect(getTextContent(renderToString("\\ifnum 1<2 x\\fi"))).toBe("x");
++        expect(() => renderToString("\\ifnum 1<2 x")).toThrow(ParseError);
++    });
++
++    it("should throw for missing \\fi after \\ifcase", () => {
++        expect(getTextContent(renderToString(
++            "\\ifcase 0 a\\or b\\fi"))).toBe("a");
++        expect(() => renderToString("\\ifcase 0 a\\or b")).toThrow(ParseError);
++    });
++
++    it("should throw for missing \\fi after \\unless\\iffalse", () => {
++        expect(getTextContent(renderToString(
++            "\\unless\\iffalse x\\fi"))).toBe("x");
++        expect(() => renderToString("\\unless\\iffalse x")).toThrow(ParseError);
++    });
++
++    it("should throw for missing inner \\fi in nested conditionals", () => {
++        expect(getTextContent(renderToString(
++            "\\iftrue\\iftrue x\\fi\\fi"))).toBe("x");
++        expect(() => renderToString("\\iftrue\\iftrue x\\fi")).toThrow(ParseError);
++    });
++
++    it("should throw for missing \\fi after \\ifodd", () => {
++        expect(getTextContent(renderToString(
++            "\\ifodd 3 x\\fi"))).toBe("x");
++        expect(() => renderToString("\\ifodd 3 x")).toThrow(ParseError);
++    });
++});
++
++describe("\\count register assignment and \\the", () => {
++    it("should default registers to zero", () => {
++        const html = renderToString(
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("0");
++    });
++
++    it("should assign and read back a register value", () => {
++        const html = renderToString(
++            "\\count 0=42\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("42");
++    });
++
++    it("should handle register assignment without equals", () => {
++        const html = renderToString(
++            "\\count 1 7\\def\\result{\\the\\count 1}\\result");
++        expect(getTextContent(html)).toBe("7");
++    });
++
++    it("should assign negative values to registers", () => {
++        const html = renderToString(
++            "\\count 0=-5\\def\\result{\\the\\count 0}\\result");
++        const content = getTextContent(html);
++        expect(content).toContain("5");
++        expect(content).toMatch(/[-\u2212]/);
++    });
++
++    it("should handle multiple register assignments", () => {
++        const html = renderToString(
++            "\\count 0=10\\count 1=20\\def\\result{\\the\\count 1}\\result");
++        expect(getTextContent(html)).toBe("20");
++    });
++
++    it("should handle high register numbers", () => {
++        const html = renderToString(
++            "\\count 255=99\\def\\result{\\the\\count 255}\\result");
++        expect(getTextContent(html)).toBe("99");
++    });
++});
++
++describe("\\advance register arithmetic", () => {
++    it("should add to a register", () => {
++        const html = renderToString(
++            "\\count 0=10\\advance\\count 0 by 5" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("15");
++    });
++
++    it("should advance with negative value", () => {
++        const html = renderToString(
++            "\\count 0=10\\advance\\count 0 by -3" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("7");
++    });
++
++    it("should advance without by keyword", () => {
++        const html = renderToString(
++            "\\count 0=10\\advance\\count 0 5" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("15");
++    });
++
++    it("should accumulate multiple advances", () => {
++        const html = renderToString(
++            "\\count 0=1\\advance\\count 0 by 2" +
++            "\\advance\\count 0 by 3" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("6");
++    });
++});
++
++describe("\\multiply register arithmetic", () => {
++    it("should multiply a register", () => {
++        const html = renderToString(
++            "\\count 0=6\\multiply\\count 0 by 7" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("42");
++    });
++
++    it("should multiply by negative", () => {
++        const html = renderToString(
++            "\\count 0=5\\multiply\\count 0 by -3" +
++            "\\def\\result{\\the\\count 0}\\result");
++        const content = getTextContent(html);
++        expect(content).toContain("15");
++        expect(content).toMatch(/[-\u2212]/);
++    });
++
++    it("should handle multiply by zero", () => {
++        const html = renderToString(
++            "\\count 0=999\\multiply\\count 0 by 0" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("0");
++    });
++});
++
++describe("\\divide register arithmetic", () => {
++    it("should divide a register with truncation", () => {
++        const html = renderToString(
++            "\\count 0=7\\divide\\count 0 by 2" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("3");
++    });
++
++    it("should divide exactly", () => {
++        const html = renderToString(
++            "\\count 0=42\\divide\\count 0 by 6" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("7");
++    });
++
++    it("should throw for division by zero", () => {
++        const html = renderToString(
++            "\\count 0=10\\divide\\count 0 by 2" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("5");
++        expect(() => renderToString(
++            "\\count 0=5\\divide\\count 0 by 0 x"))
++            .toThrow(ParseError);
++    });
++
++    it("should truncate toward zero for negative results", () => {
++        const html = renderToString(
++            "\\count 0=-7\\divide\\count 0 by 2" +
++            "\\def\\result{\\the\\count 0}\\result");
++        const content = getTextContent(html);
++        expect(content).toContain("3");
++        expect(content).toMatch(/[-\u2212]/);
++    });
++});
++
++describe("\\ifnum with \\count registers", () => {
++    it("should compare register value with literal", () => {
++        const html = renderToString(
++            "\\count 0=5\\ifnum\\count 0>3 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should compare two registers", () => {
++        const html = renderToString(
++            "\\count 0=10\\count 1=10" +
++            "\\ifnum\\count 0=\\count 1 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should compare modified register", () => {
++        const html = renderToString(
++            "\\count 0=5\\advance\\count 0 by 5" +
++            "\\ifnum\\count 0=10 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should compare register after multiply", () => {
++        const html = renderToString(
++            "\\count 0=3\\multiply\\count 0 by 4" +
++            "\\ifnum\\count 0=12 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("Register error handling", () => {
++    it("should throw for register number out of range", () => {
++        const html = renderToString(
++            "\\count 0=42\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("42");
++        expect(() => renderToString("\\count 256=1 x"))
++            .toThrow(ParseError);
++    });
++
++    it("should throw for \\the without register", () => {
++        const html = renderToString(
++            "\\count 0=7\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("7");
++        expect(() => renderToString("\\the\\alpha x"))
++            .toThrow(ParseError);
++    });
++
++    it("should throw for \\advance without \\count", () => {
++        const html = renderToString(
++            "\\count 0=1\\advance\\count 0 by 5" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("6");
++        expect(() => renderToString("\\advance\\alpha by 1 x"))
++            .toThrow(ParseError);
++    });
++
++    it("should throw for \\multiply without \\count", () => {
++        const html = renderToString(
++            "\\count 0=3\\multiply\\count 0 by 2" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("6");
++        expect(() => renderToString("\\multiply\\alpha by 2 x"))
++            .toThrow(ParseError);
++    });
++
++    it("should throw for \\divide without \\count", () => {
++        const html = renderToString(
++            "\\count 0=10\\divide\\count 0 by 5" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("2");
++        expect(() => renderToString("\\divide\\alpha by 2 x"))
++            .toThrow(ParseError);
++    });
++});
++
++describe("\\romannumeral with \\count register", () => {
++    it("should convert register value to roman numerals", () => {
++        const html = renderToString(
++            "\\count 0=14" +
++            "\\def\\result{\\romannumeral\\count 0}\\result");
++        expect(getTextContent(html)).toBe("xiv");
++    });
++});
++
++describe("\\number with \\count register", () => {
++    it("should convert register value to digits", () => {
++        const html = renderToString(
++            "\\count 0=42" +
++            "\\def\\result{\\number\\count 0}\\result");
++        expect(getTextContent(html)).toBe("42");
++    });
++});
++
++describe("Registers with conditionals integration", () => {
++    it("should use \\ifcase with \\count register", () => {
++        const html = renderToString(
++            "\\count 0=1\\ifcase\\count 0 zero\\or one\\or two\\fi");
++        expect(getTextContent(html)).toBe("one");
++    });
++
++    it("should use \\ifodd with \\count register", () => {
++        const html = renderToString(
++            "\\count 0=7\\ifodd\\count 0 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should combine \\advance and conditionals", () => {
++        const html = renderToString(
++            "\\count 0=0\\advance\\count 0 by 1" +
++            "\\advance\\count 0 by 1\\advance\\count 0 by 1" +
++            "\\ifnum\\count 0=3 x\\else y\\fi");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("Register group scoping", () => {
++    it("should restore register value after group ends", () => {
++        const html = renderToString(
++            "\\count 0=5{\\count 0=99}\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("5");
++    });
++
++    it("should scope advance within a group", () => {
++        const html = renderToString(
++            "\\count 0=10{\\advance\\count 0 by 20}\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("10");
++    });
++
++    it("should scope multiply within a group", () => {
++        const html = renderToString(
++            "\\count 0=3{\\multiply\\count 0 by 5}\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("3");
++    });
++
++    it("should see modified value inside group", () => {
++        const html = renderToString(
++            "\\count 0=5{\\count 0=99\\ifnum\\count 0=99 x\\else y\\fi}");
++        expect(getTextContent(html)).toBe("x");
++    });
++
++    it("should handle nested groups", () => {
++        const html = renderToString(
++            "\\count 0=1{\\count 0=2{\\count 0=3}" +
++            "\\ifnum\\count 0=2 x\\else y\\fi}");
++        expect(getTextContent(html)).toBe("x");
++    });
++});
++
++describe("\\multiply and \\divide without by keyword", () => {
++    it("should multiply without by keyword", () => {
++        const html = renderToString(
++            "\\count 0=6\\multiply\\count 0 4" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("24");
++    });
++
++    it("should divide without by keyword", () => {
++        const html = renderToString(
++            "\\count 0=20\\divide\\count 0 4" +
++            "\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("5");
++    });
++
++    it("should throw for negative register number", () => {
++        const html = renderToString(
++            "\\count 0=5\\def\\result{\\the\\count 0}\\result");
++        expect(getTextContent(html)).toBe("5");
++        expect(() => renderToString("\\count -1=5 x"))
++            .toThrow(ParseError);
++    });
++});

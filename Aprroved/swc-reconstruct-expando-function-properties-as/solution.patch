@@ -1,0 +1,1633 @@
+diff --git a/crates/swc_typescript/src/fast_dts/expando/collect.rs b/crates/swc_typescript/src/fast_dts/expando/collect.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_typescript/src/fast_dts/expando/collect.rs
+@@ -0,0 +1,86 @@
++//! Parsing the left-hand side of an expando assignment.
++//!
++//! An expando assignment looks like `foo.a.b = <expr>`. To fold it into a
++//! synthesized namespace we need the root identifier (`foo`) and the ordered
++//! list of property segments (`["a", "b"]`). Only plain identifier-named
++//! properties are handled; a computed or private-name key cannot be represented
++//! and blocks the whole target. Anything not rooted at a plain identifier is
++//! simply not an expando assignment.
++
++use swc_atoms::Atom;
++use swc_ecma_ast::{Expr, Ident, MemberExpr, MemberProp};
++
++/// The property segment that routes an assignment onto the instance side.
++pub(super) const PROTOTYPE: &str = "prototype";
++
++/// Reserved words that cannot name a namespace `let`/`function` member. Such a
++/// key is a legal member access (`foo.default`) but has no valid declaration
++/// spelling, so it blocks the target. Declaration files are always strict, so
++/// the strict-mode reserved words are included.
++const RESERVED_WORDS: &[&str] = &[
++    "break", "case", "catch", "class", "const", "continue", "debugger",
++    "default", "delete", "do", "else", "enum", "export", "extends", "false",
++    "finally", "for", "function", "if", "import", "in", "instanceof", "new",
++    "null", "return", "super", "switch", "this", "throw", "true", "try",
++    "typeof", "var", "void", "while", "with", "implements", "interface", "let",
++    "package", "private", "protected", "public", "static", "yield",
++    // Reserved as a binding identifier in module code, which a `.d.ts` is.
++    "await",
++];
++
++fn is_reserved_word(name: &str) -> bool {
++    RESERVED_WORDS.contains(&name)
++}
++
++/// Result of decoding a member-expression left-hand side.
++pub(crate) enum LhsPath<'a> {
++    /// A property path rooted at `root`, from outermost object to the assigned
++    /// property, e.g. `foo.a.b` yields `root = foo`, `segments = [a, b]`.
++    Path {
++        root: &'a Ident,
++        segments: Vec<Atom>,
++    },
++    /// A member chain rooted at an identifier, but one segment cannot be
++    /// represented (a computed or private-name key). Still carries the root so
++    /// the whole target can be rejected.
++    Blocked { root: &'a Ident },
++    /// Not an expando assignment at all (the object is not an identifier).
++    NotExpando,
++}
++
++/// Decode `member` into a root identifier and a property path.
++pub(crate) fn parse_member_path(member: &MemberExpr) -> LhsPath<'_> {
++    let mut segments_rev: Vec<Atom> = Vec::new();
++    let mut blocked = false;
++    let mut current = member;
++
++    let root = loop {
++        match &current.prop {
++            // A plain identifier names a member, unless it is a reserved word:
++            // a reserved word is a legal member access but cannot be a namespace
++            // binding, so it blocks the target.
++            MemberProp::Ident(ident_name) if !is_reserved_word(ident_name.sym.as_str()) => {
++                segments_rev.push(ident_name.sym.clone())
++            }
++            // A reserved word, a computed key, or a private-name key has no
++            // usable namespace-member spelling.
++            _ => blocked = true,
++        }
++
++        match current.obj.as_ref() {
++            Expr::Member(inner) => current = inner,
++            Expr::Ident(root) => break root,
++            _ => return LhsPath::NotExpando,
++        }
++    };
++
++    if blocked {
++        LhsPath::Blocked { root }
++    } else {
++        segments_rev.reverse();
++        LhsPath::Path {
++            root,
++            segments: segments_rev,
++        }
++    }
++}
+diff --git a/crates/swc_typescript/src/fast_dts/expando/mod.rs b/crates/swc_typescript/src/fast_dts/expando/mod.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_typescript/src/fast_dts/expando/mod.rs
+@@ -0,0 +1,698 @@
++//! Expando-function declaration merging.
++//!
++//! When a top-level function (or a function-typed `const`/`let`/`var`, or a
++//! class) has properties assigned to it afterwards, TypeScript treats the
++//! declaration and the bag of properties as a single merged symbol. Under
++//! `--isolatedDeclarations` the emitter cannot ask a type checker what those
++//! properties are, so it used to give up and report TS9023. This module instead
++//! reconstructs the merged shape directly from the assignments and emits a
++//! `declare namespace` (and, for `prototype` assignments, an `interface`) that
++//! sits alongside the declaration.
++//!
++//! The work splits into three steps that mirror the submodules: decode each
++//! assignment's left-hand side ([`collect`]), group the decoded paths into a
++//! property tree ([`tree`]), and render the tree back into declaration AST
++//! ([`synth`]).
++
++mod collect;
++mod synth;
++mod tree;
++
++use rustc_hash::{FxHashMap, FxHashSet};
++use swc_atoms::Atom;
++use swc_common::{Span, Spanned, DUMMY_SP};
++use swc_ecma_ast::{
++    AssignOp, ClassMember, Decl, ExportDecl, Expr, Id, Ident, ModuleDecl, ModuleExportName,
++    ModuleItem, PropName, Stmt, TsKeywordTypeKind, TsModuleName, TsNamespaceBody, TsType,
++};
++
++use self::{
++    collect::{parse_member_path, LhsPath, PROTOTYPE},
++    synth::{build_interface_decl, build_namespace_decl},
++    tree::NamespaceTree,
++};
++use super::{
++    visitors::type_usage::{SymbolFlags, UsedRefs},
++    FastDts,
++};
++
++/// A declaration that can receive an expando namespace.
++struct TargetInfo {
++    /// The declaration identifier, reused so the namespace merges with it.
++    ident: Ident,
++    /// Whether the declaration carries an inline `export`.
++    exported: bool,
++}
++
++/// One decoded expando definition: a member assignment.
++struct RawAssign {
++    root_id: Id,
++    root_sym: Atom,
++    segments: Vec<Atom>,
++    span: Span,
++    source: Source,
++}
++
++/// Where a defined property's type comes from.
++enum Source {
++    /// A directly assigned value (`foo.x = expr`).
++    Value(Box<Expr>),
++    /// The left-hand side is present but cannot be represented (a computed or
++    /// private-name key).
++    Blocked,
++}
++
++/// The per-target result of walking the assignments.
++#[derive(Default)]
++struct TargetState {
++    tree: NamespaceTree,
++    /// Members defined through `prototype`, which describe instances.
++    instance: NamespaceTree,
++    /// The span of the first assignment that made synthesis impossible.
++    blocked: Option<Span>,
++}
++
++impl FastDts {
++    /// Fold expando assignments in a module body into synthesized namespaces,
++    /// then drop the now-consumed assignment statements.
++    pub(crate) fn transform_expando_functions_in_module(&mut self, items: &mut Vec<ModuleItem>) {
++        let exported = collect_exported_names(items);
++        let (targets, function_names) = collect_module_targets(items, &self.used_refs, &exported);
++        let raw = collect_module_assignments(items);
++        let declared = collect_declared_members(items);
++        let (states, order) = self.resolve_targets(&raw, &targets, &function_names, &declared);
++        let synthesized = self.finalize_targets(states, order, &targets);
++
++        // Drop consumed assignment statements (and other non-declarations).
++        items.retain(|item| {
++            item.as_stmt()
++                .map(|stmt| stmt.is_decl() && !self.has_internal_annotation(stmt.span_lo()))
++                .unwrap_or(true)
++        });
++
++        for (root_id, decl, exported) in synthesized {
++            // Keep both the target declaration and its merged namespace alive
++            // through unused-declaration removal: the namespace is kept as a
++            // type, and the underlying function/class/const as a value.
++            self.used_refs
++                .add_usage(root_id.clone(), SymbolFlags::all());
++
++            let item = if exported {
++                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(ExportDecl {
++                    span: DUMMY_SP,
++                    decl,
++                }))
++            } else {
++                ModuleItem::Stmt(Stmt::Decl(decl))
++            };
++
++            match items.iter().position(|it| item_declares(it, &root_id)) {
++                Some(pos) => items.insert(pos + 1, item),
++                None => items.push(item),
++            }
++        }
++    }
++
++    /// The script counterpart. Scripts have no exports and keep every
++    /// declaration, so the bookkeeping is simpler.
++    pub(crate) fn transform_expando_functions_in_script(&mut self, stmts: &mut Vec<Stmt>) {
++        let (targets, function_names) = collect_script_targets(stmts);
++        let raw = collect_script_assignments(stmts);
++        let declared = collect_declared_members_from_stmts(stmts);
++        let (states, order) = self.resolve_targets(&raw, &targets, &function_names, &declared);
++
++        let mut synthesized: Vec<(Id, Decl)> = Vec::new();
++        for root_id in order {
++            let state = states.get(&root_id).expect("state exists for ordered id");
++            if let Some(span) = state.blocked {
++                self.function_with_assigning_properties(span);
++                continue;
++            }
++            // A conflict on either side (static namespace or prototype instance
++            // interface) rejects the whole reconstruction.
++            let conflict = state
++                .tree
++                .first_conflict()
++                .or_else(|| state.instance.first_conflict());
++            if let Some(span) = conflict {
++                self.function_with_assigning_properties(span);
++                continue;
++            }
++            if state.tree.is_empty() && state.instance.is_empty() {
++                continue;
++            }
++            let info = targets.get(&root_id).expect("target exists");
++            if let Some(decl) =
++                build_namespace_decl(&info.ident, self.is_top_level, &state.tree.roots)
++            {
++                synthesized.push((root_id.clone(), decl));
++            }
++            // Prototype assignments describe instances, so they become a merging
++            // interface just as on the module path. Interfaces are ambient, so
++            // no `declare`.
++            if let Some(decl) = build_interface_decl(&info.ident, false, &state.instance.roots) {
++                synthesized.push((root_id, decl));
++            }
++        }
++
++        stmts.retain(|stmt| stmt.is_decl() && !self.has_internal_annotation(stmt.span_lo()));
++
++        for (root_id, decl) in synthesized {
++            let stmt = Stmt::Decl(decl);
++            match stmts.iter().position(|it| stmt_declares(it, &root_id)) {
++                Some(pos) => stmts.insert(pos + 1, stmt),
++                None => stmts.push(stmt),
++            }
++        }
++    }
++
++    /// Walk the decoded assignments and build each target's property tree,
++    /// tracking the source order of first appearance for deterministic output.
++    fn resolve_targets(
++        &mut self,
++        raw: &[RawAssign],
++        targets: &FxHashMap<Id, TargetInfo>,
++        function_names: &FxHashSet<Atom>,
++        declared: &DeclaredMembers,
++    ) -> (FxHashMap<Id, TargetState>, Vec<Id>) {
++        let mut states: FxHashMap<Id, TargetState> = FxHashMap::default();
++        let mut order: Vec<Id> = Vec::new();
++
++        for assign in raw {
++            if targets.contains_key(&assign.root_id) {
++                if !states.contains_key(&assign.root_id) {
++                    order.push(assign.root_id.clone());
++                    states.insert(assign.root_id.clone(), TargetState::default());
++                }
++
++                let already_blocked = states
++                    .get(&assign.root_id)
++                    .map(|state| state.blocked.is_some())
++                    .unwrap_or(false);
++                if already_blocked {
++                    continue;
++                }
++
++                // A path through `prototype` describes instances, not the
++                // namespace; anything but exactly `target.prototype.name`
++                // cannot be placed on either side.
++                let side = classify_path(&assign.segments);
++                if matches!(side, PathSide::Invalid) {
++                    states.get_mut(&assign.root_id).unwrap().blocked = Some(assign.span);
++                    continue;
++                }
++
++                // A static member the target already declares -- in an existing
++                // namespace of the same name, or on a class's static side -- is
++                // left to that declaration rather than synthesized again.
++                if !matches!(side, PathSide::Instance)
++                    && declared
++                        .get(&assign.root_sym)
++                        .is_some_and(|set| set.contains(&assign.segments))
++                {
++                    continue;
++                }
++
++                let inferred = match &assign.source {
++                    Source::Blocked => None,
++                    Source::Value(expr) => self.try_infer_property_type(expr),
++                };
++
++                match inferred {
++                    Some(ty) => {
++                        let state = states.get_mut(&assign.root_id).unwrap();
++                        let (tree, path) = match side {
++                            PathSide::Instance => (&mut state.instance, &assign.segments[1..]),
++                            _ => (&mut state.tree, &assign.segments[..]),
++                        };
++                        // A plain assignment is always writable, so every
++                        // synthesized member is emitted as `let`.
++                        tree.insert(path, ty, true, assign.span);
++                    }
++                    None => states.get_mut(&assign.root_id).unwrap().blocked = Some(assign.span),
++                }
++            } else if function_names.contains(&assign.root_sym) {
++                // A binding that looks like a target by name but is out of scope
++                // for synthesis keeps the historical diagnostic.
++                self.function_with_assigning_properties(assign.span);
++            }
++        }
++
++        (states, order)
++    }
++
++    /// Turn resolved target states into declarations, emitting the blocking
++    /// diagnostics along the way.
++    fn finalize_targets(
++        &mut self,
++        states: FxHashMap<Id, TargetState>,
++        order: Vec<Id>,
++        targets: &FxHashMap<Id, TargetInfo>,
++    ) -> Vec<(Id, Decl, bool)> {
++        let mut out = Vec::new();
++
++        for root_id in order {
++            let state = states.get(&root_id).expect("state exists for ordered id");
++
++            if let Some(span) = state.blocked {
++                self.function_with_assigning_properties(span);
++                continue;
++            }
++            let conflict = state
++                .tree
++                .first_conflict()
++                .or_else(|| state.instance.first_conflict());
++            if let Some(span) = conflict {
++                self.function_with_assigning_properties(span);
++                continue;
++            }
++            if state.tree.is_empty() && state.instance.is_empty() {
++                continue;
++            }
++
++            let info = targets.get(&root_id).expect("target exists for ordered id");
++            if let Some(decl) =
++                build_namespace_decl(&info.ident, self.is_top_level, &state.tree.roots)
++            {
++                out.push((root_id.clone(), decl, info.exported));
++            }
++            // The instance side is an interface, which merges with the
++            // declaration by name. Interfaces are ambient already, so no
++            // `declare`.
++            if let Some(decl) = build_interface_decl(&info.ident, false, &state.instance.roots) {
++                out.push((root_id, decl, info.exported));
++            }
++        }
++
++        out
++    }
++
++    /// Infer a property's type, rolling back any diagnostics the attempt
++    /// produced so that a failure is reported once, uniformly, as TS9023.
++    ///
++    /// A value is only usable when inference both succeeds and does not fall
++    /// back to `unknown` (the marker the underlying inferrer uses for arrays
++    /// without `as const`, class expressions, and similar unrepresentable
++    /// values).
++    fn try_infer_property_type(&mut self, rhs: &Expr) -> Option<Box<TsType>> {
++        let checkpoint = self.diagnostics.len();
++        let inferred = self.infer_type_from_expr(rhs);
++
++        let usable = self.diagnostics.len() == checkpoint
++            && inferred
++                .as_ref()
++                .map(|ty| !is_unknown_keyword(ty))
++                .unwrap_or(false);
++
++        if usable {
++            inferred
++        } else {
++            self.diagnostics.truncate(checkpoint);
++            None
++        }
++    }
++}
++
++/// Which side of the target a property path describes.
++enum PathSide {
++    /// An ordinary namespace member.
++    Static,
++    /// Exactly `target.prototype.name`, describing instances.
++    Instance,
++    /// A `prototype` path that cannot be placed on either side: assigning the
++    /// prototype itself, reaching through it, or a nested `prototype`.
++    Invalid,
++}
++
++fn classify_path(segments: &[Atom]) -> PathSide {
++    match segments.iter().position(|seg| seg.as_str() == PROTOTYPE) {
++        None => PathSide::Static,
++        Some(0) if segments.len() == 2 => PathSide::Instance,
++        _ => PathSide::Invalid,
++    }
++}
++
++fn is_unknown_keyword(ty: &TsType) -> bool {
++    matches!(
++        ty,
++        TsType::TsKeywordType(keyword) if keyword.kind == TsKeywordTypeKind::TsUnknownKeyword
++    )
++}
++
++fn item_declares(item: &ModuleItem, id: &Id) -> bool {
++    let decl = match item {
++        ModuleItem::Stmt(Stmt::Decl(decl)) => Some(decl),
++        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => Some(&export.decl),
++        _ => None,
++    };
++    decl.map(|decl| decl_declares(decl, id)).unwrap_or(false)
++}
++
++fn stmt_declares(stmt: &Stmt, id: &Id) -> bool {
++    match stmt {
++        Stmt::Decl(decl) => decl_declares(decl, id),
++        _ => false,
++    }
++}
++
++fn decl_declares(decl: &Decl, id: &Id) -> bool {
++    match decl {
++        Decl::Fn(fn_decl) => fn_decl.ident.to_id() == *id,
++        Decl::Class(class_decl) => class_decl.ident.to_id() == *id,
++        Decl::Var(var_decl) => var_decl
++            .decls
++            .iter()
++            .any(|d| d.name.as_ident().map(|i| i.to_id() == *id).unwrap_or(false)),
++        _ => false,
++    }
++}
++
++// --- module-level collection helpers ---
++
++fn collect_exported_names(items: &[ModuleItem]) -> FxHashSet<Id> {
++    let mut set = FxHashSet::default();
++    for item in items {
++        if let ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(named)) = item {
++            if named.src.is_some() {
++                continue;
++            }
++            for specifier in &named.specifiers {
++                if let Some(named_spec) = specifier.as_named() {
++                    if let ModuleExportName::Ident(ident) = &named_spec.orig {
++                        set.insert(ident.to_id());
++                    }
++                }
++            }
++        }
++    }
++    set
++}
++
++fn collect_module_targets(
++    items: &[ModuleItem],
++    used: &UsedRefs,
++    exported_names: &FxHashSet<Id>,
++) -> (FxHashMap<Id, TargetInfo>, FxHashSet<Atom>) {
++    let mut targets = FxHashMap::default();
++    let mut function_names = FxHashSet::default();
++
++    for item in items {
++        let (decl, exported_here) = match item {
++            ModuleItem::Stmt(Stmt::Decl(decl)) => (Some(decl), false),
++            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => (Some(&export.decl), true),
++            _ => (None, false),
++        };
++
++        let Some(decl) = decl else { continue };
++        register_target_decl(
++            decl,
++            exported_here,
++            Some((used, exported_names)),
++            &mut targets,
++            &mut function_names,
++        );
++    }
++
++    (targets, function_names)
++}
++
++fn collect_script_targets(stmts: &[Stmt]) -> (FxHashMap<Id, TargetInfo>, FxHashSet<Atom>) {
++    let mut targets = FxHashMap::default();
++    let mut function_names = FxHashSet::default();
++
++    for stmt in stmts {
++        if let Stmt::Decl(decl) = stmt {
++            register_target_decl(decl, false, None, &mut targets, &mut function_names);
++        }
++    }
++
++    (targets, function_names)
++}
++
++/// Whether a variable's type annotation is a function (or constructor) type,
++/// looking through parentheses so `(() => void)` is still recognized as a
++/// function-typed variable.
++fn is_function_type_ann(ty: &TsType) -> bool {
++    match ty {
++        TsType::TsParenthesizedType(paren) => is_function_type_ann(&paren.type_ann),
++        _ => ty.is_ts_fn_or_constructor_type(),
++    }
++}
++
++/// Register a declaration as a possible expando target.
++///
++/// `survivability` is `Some` for module bodies (where an unexported, unused
++/// function is dropped and never receives a namespace) and `None` for scripts
++/// (which keep every declaration).
++fn register_target_decl(
++    decl: &Decl,
++    exported_here: bool,
++    survivability: Option<(&UsedRefs, &FxHashSet<Id>)>,
++    targets: &mut FxHashMap<Id, TargetInfo>,
++    function_names: &mut FxHashSet<Atom>,
++) {
++    match decl {
++        Decl::Fn(fn_decl) => {
++            add_target(
++                &fn_decl.ident,
++                exported_here,
++                survivability,
++                targets,
++                function_names,
++            );
++        }
++        Decl::Var(var_decl) => {
++            for declarator in &var_decl.decls {
++                if let Some(binding) = declarator.name.as_ident() {
++                    let is_function_typed = binding
++                        .type_ann
++                        .as_ref()
++                        .map(|ann| is_function_type_ann(&ann.type_ann))
++                        .unwrap_or(false);
++                    if is_function_typed {
++                        add_target(
++                            &binding.id,
++                            exported_here,
++                            survivability,
++                            targets,
++                            function_names,
++                        );
++                    }
++                }
++            }
++        }
++        // A class can be augmented on its static side, merging with a namespace.
++        Decl::Class(class_decl) => {
++            add_class_target(&class_decl.ident, exported_here, survivability, targets);
++        }
++        _ => {}
++    }
++}
++
++/// Register a class as an expando target. Unlike a function, a class survives
++/// when it is used in any position, not only as a value.
++fn add_class_target(
++    ident: &Ident,
++    exported_here: bool,
++    survivability: Option<(&UsedRefs, &FxHashSet<Id>)>,
++    targets: &mut FxHashMap<Id, TargetInfo>,
++) {
++    let id = ident.to_id();
++
++    if let Some((used, exported_names)) = survivability {
++        let survives = exported_here || exported_names.contains(&id) || used.used(&id);
++        if !survives {
++            return;
++        }
++    }
++
++    targets.entry(id).or_insert_with(|| TargetInfo {
++        ident: ident.clone(),
++        exported: exported_here,
++    });
++}
++
++fn add_target(
++    ident: &Ident,
++    exported_here: bool,
++    survivability: Option<(&UsedRefs, &FxHashSet<Id>)>,
++    targets: &mut FxHashMap<Id, TargetInfo>,
++    function_names: &mut FxHashSet<Atom>,
++) {
++    let id = ident.to_id();
++
++    if let Some((used, exported_names)) = survivability {
++        let survives = exported_here || exported_names.contains(&id) || used.used_as_value(&id);
++        if !survives {
++            return;
++        }
++    }
++
++    function_names.insert(ident.sym.clone());
++    targets.entry(id).or_insert_with(|| TargetInfo {
++        ident: ident.clone(),
++        exported: exported_here,
++    });
++}
++
++fn collect_module_assignments(items: &[ModuleItem]) -> Vec<RawAssign> {
++    let mut raw = Vec::new();
++    for item in items {
++        if let ModuleItem::Stmt(Stmt::Expr(expr_stmt)) = item {
++            decode_statement_expr(&expr_stmt.expr, &mut raw);
++        }
++    }
++    raw
++}
++
++fn collect_script_assignments(stmts: &[Stmt]) -> Vec<RawAssign> {
++    let mut raw = Vec::new();
++    for stmt in stmts {
++        if let Stmt::Expr(expr_stmt) = stmt {
++            decode_statement_expr(&expr_stmt.expr, &mut raw);
++        }
++    }
++    raw
++}
++
++/// Decode a top-level expression statement into a raw expando definition, when
++/// it is a member assignment.
++fn decode_statement_expr(expr: &Expr, raw: &mut Vec<RawAssign>) {
++    let Some(assign) = expr.as_assign() else {
++        return;
++    };
++    if assign.op != AssignOp::Assign {
++        return;
++    }
++    let Some(member) = assign
++        .left
++        .as_simple()
++        .and_then(|simple| simple.as_member())
++    else {
++        return;
++    };
++
++    match parse_member_path(member) {
++        LhsPath::Path { root, segments } => raw.push(RawAssign {
++            root_id: root.to_id(),
++            root_sym: root.sym.clone(),
++            segments,
++            span: member.span(),
++            source: Source::Value(assign.right.clone()),
++        }),
++        LhsPath::Blocked { root } => raw.push(RawAssign {
++            root_id: root.to_id(),
++            root_sym: root.sym.clone(),
++            segments: Vec::new(),
++            span: member.span(),
++            source: Source::Blocked,
++        }),
++        LhsPath::NotExpando => {}
++    }
++}
++
++/// Member paths a target already declares, keyed by target name. A static
++/// assignment landing on one of these paths is left to that declaration instead
++/// of being synthesized again into a duplicate member.
++type DeclaredMembers = FxHashMap<Atom, FxHashSet<Vec<Atom>>>;
++
++fn collect_declared_members(items: &[ModuleItem]) -> DeclaredMembers {
++    let mut map = DeclaredMembers::default();
++    for item in items {
++        let decl = match item {
++            ModuleItem::Stmt(Stmt::Decl(decl)) => decl,
++            ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => &export.decl,
++            _ => continue,
++        };
++        record_declared(decl, &mut map);
++    }
++    map
++}
++
++fn collect_declared_members_from_stmts(stmts: &[Stmt]) -> DeclaredMembers {
++    let mut map = DeclaredMembers::default();
++    for stmt in stmts {
++        if let Stmt::Decl(decl) = stmt {
++            record_declared(decl, &mut map);
++        }
++    }
++    map
++}
++
++/// Record the members an existing `namespace <name>` block, or a class's static
++/// side, already declares under that name.
++fn record_declared(decl: &Decl, map: &mut DeclaredMembers) {
++    match decl {
++        Decl::TsModule(module) => {
++            if let (TsModuleName::Ident(name), Some(TsNamespaceBody::TsModuleBlock(block))) =
++                (&module.id, module.body.as_ref())
++            {
++                let set = map.entry(name.sym.clone()).or_default();
++                collect_block_member_paths(&block.body, &mut Vec::new(), set);
++            }
++        }
++        Decl::Class(class_decl) => {
++            let set = map.entry(class_decl.ident.sym.clone()).or_default();
++            for member in &class_decl.class.body {
++                let name = match member {
++                    ClassMember::ClassProp(prop) if prop.is_static => prop_name_atom(&prop.key),
++                    ClassMember::Method(method) if method.is_static => prop_name_atom(&method.key),
++                    _ => None,
++                };
++                if let Some(name) = name {
++                    set.insert(vec![name]);
++                }
++            }
++        }
++        _ => {}
++    }
++}
++
++/// Collect every member path declared inside a namespace block, descending into
++/// nested namespaces so a deep assignment can be matched against the exact
++/// declaration it lands on.
++fn collect_block_member_paths(
++    items: &[ModuleItem],
++    prefix: &mut Vec<Atom>,
++    out: &mut FxHashSet<Vec<Atom>>,
++) {
++    for item in items {
++        let Some(decl) = item.as_stmt().and_then(|stmt| stmt.as_decl()) else {
++            continue;
++        };
++        let name = match decl {
++            Decl::Var(var_decl) => var_decl
++                .decls
++                .first()
++                .and_then(|d| d.name.as_ident())
++                .map(|i| i.sym.clone()),
++            Decl::Fn(fn_decl) => Some(fn_decl.ident.sym.clone()),
++            Decl::Class(class_decl) => Some(class_decl.ident.sym.clone()),
++            Decl::TsModule(module) => match &module.id {
++                TsModuleName::Ident(ident) => Some(ident.sym.clone()),
++                TsModuleName::Str(_) => None,
++            },
++            _ => None,
++        };
++        let Some(name) = name else { continue };
++        prefix.push(name);
++        out.insert(prefix.clone());
++        if let Decl::TsModule(module) = decl {
++            if let Some(TsNamespaceBody::TsModuleBlock(block)) = module.body.as_ref() {
++                collect_block_member_paths(&block.body, prefix, out);
++            }
++        }
++        prefix.pop();
++    }
++}
++
++/// A static string name for a property key. A string-literal key (`static "x"`)
++/// names the same member as `Foo.x`, so it is recorded too; only computed and
++/// numeric keys have no such name.
++fn prop_name_atom(key: &PropName) -> Option<Atom> {
++    match key {
++        PropName::Ident(ident) => Some(ident.sym.clone()),
++        PropName::Str(s) => s.value.as_str().map(Atom::from),
++        _ => None,
++    }
++}
+diff --git a/crates/swc_typescript/src/fast_dts/expando/synth.rs b/crates/swc_typescript/src/fast_dts/expando/synth.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_typescript/src/fast_dts/expando/synth.rs
+@@ -0,0 +1,222 @@
++//! Turning a resolved [`NamespaceTree`] into declaration AST.
++//!
++//! A leaf property becomes `const`/`let name: T;`, or -- when its definitions
++//! are functions -- one ambient `function` declaration per definition, which is
++//! how an overload set is spelled. A branch property becomes a nested
++//! `namespace name { ... }`. The whole thing is wrapped in a
++//! `namespace <target> { ... }` declaration; the caller decides whether it is
++//! `declare`d and/or `export`ed based on the target function.
++
++use swc_common::DUMMY_SP;
++use swc_ecma_ast::{
++    BindingIdent, Decl, Expr, FnDecl, Function, Ident, ModuleItem, Param, Pat, Stmt,
++    TsFnOrConstructorType, TsFnParam, TsInterfaceBody, TsInterfaceDecl, TsMethodSignature,
++    TsModuleBlock, TsModuleDecl, TsModuleName, TsNamespaceBody, TsPropertySignature, TsType,
++    TsTypeElement, VarDecl, VarDeclKind, VarDeclarator,
++};
++
++use super::tree::PropNode;
++use crate::fast_dts::util::types::type_ann;
++
++/// Build the `namespace <target> { ... }` declaration for the property nodes
++/// that survived collection and namespace-merge filtering.
++///
++/// The outer namespace reuses the target's identifier (symbol and syntax
++/// context) so it merges with the function declaration and survives
++/// unused-declaration removal. Returns `None` when there is nothing to emit.
++pub(crate) fn build_namespace_decl(
++    target: &Ident,
++    declare: bool,
++    roots: &[PropNode],
++) -> Option<Decl> {
++    if roots.is_empty() {
++        return None;
++    }
++
++    let body: Vec<ModuleItem> = roots.iter().flat_map(synth_member).collect();
++
++    let module = TsModuleDecl {
++        span: DUMMY_SP,
++        declare,
++        global: false,
++        namespace: true,
++        id: TsModuleName::Ident(target.clone()),
++        body: Some(TsNamespaceBody::TsModuleBlock(TsModuleBlock {
++            span: DUMMY_SP,
++            body,
++        })),
++    };
++
++    Some(Decl::TsModule(Box::new(module)))
++}
++
++/// Build the namespace members for one property node. A property defined more
++/// than once with function values yields one declaration per overload.
++fn synth_member(node: &PropNode) -> Vec<ModuleItem> {
++    if node.children.is_empty() {
++        let kind = if node.leaf_mutable {
++            VarDeclKind::Let
++        } else {
++            VarDeclKind::Const
++        };
++
++        let mut members = Vec::with_capacity(node.leaf_types.len());
++        for ty in &node.leaf_types {
++            let decl = match function_type_parts((**ty).clone()) {
++                // A function value becomes an ambient function declaration;
++                // repeating the name is exactly how overloads are written.
++                Ok(mut fn_decl) => {
++                    fn_decl.ident = Ident::new_no_ctxt(node.name.clone(), DUMMY_SP);
++                    Decl::Fn(fn_decl)
++                }
++                Err(ty) => Decl::Var(Box::new(VarDecl {
++                    span: DUMMY_SP,
++                    kind,
++                    declare: false,
++                    decls: vec![VarDeclarator {
++                        span: DUMMY_SP,
++                        name: Pat::Ident(BindingIdent {
++                            id: Ident::new_no_ctxt(node.name.clone(), DUMMY_SP),
++                            type_ann: Some(type_ann(Box::new(ty))),
++                        }),
++                        init: None,
++                        definite: false,
++                    }],
++                    ..Default::default()
++                })),
++            };
++            members.push(ModuleItem::Stmt(Stmt::Decl(decl)));
++        }
++        members
++    } else {
++        // A property with deeper assignments becomes a nested namespace.
++        let body: Vec<ModuleItem> = node.children.iter().flat_map(synth_member).collect();
++
++        let module = TsModuleDecl {
++            span: DUMMY_SP,
++            declare: false,
++            global: false,
++            namespace: true,
++            id: TsModuleName::Ident(Ident::new_no_ctxt(node.name.clone(), DUMMY_SP)),
++            body: Some(TsNamespaceBody::TsModuleBlock(TsModuleBlock {
++                span: DUMMY_SP,
++                body,
++            })),
++        };
++
++        vec![ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(Box::new(
++            module,
++        ))))]
++    }
++}
++
++/// If `ty` is a plain function type, rebuild it as an ambient `function`
++/// declaration (with a placeholder identifier the caller overwrites).
++/// Otherwise return the type unchanged so it can be emitted as a variable.
++fn function_type_parts(ty: TsType) -> Result<FnDecl, TsType> {
++    let fn_type = match ty {
++        TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(fn_type)) => fn_type,
++        other => return Err(other),
++    };
++
++    let params = fn_type
++        .params
++        .into_iter()
++        .map(ts_fn_param_to_param)
++        .collect();
++
++    let function = Function {
++        params,
++        body: None,
++        is_generator: false,
++        is_async: false,
++        type_params: fn_type.type_params,
++        return_type: Some(fn_type.type_ann),
++        ..Default::default()
++    };
++
++    Ok(FnDecl {
++        ident: Ident::new_no_ctxt(swc_atoms::Atom::default(), DUMMY_SP),
++        declare: false,
++        function: Box::new(function),
++    })
++}
++
++/// Lower a function-type parameter back into a value parameter pattern.
++fn ts_fn_param_to_param(param: TsFnParam) -> Param {
++    let pat = match param {
++        TsFnParam::Ident(binding) => Pat::Ident(binding),
++        TsFnParam::Array(array) => Pat::Array(array),
++        TsFnParam::Rest(rest) => Pat::Rest(rest),
++        TsFnParam::Object(object) => Pat::Object(object),
++        #[cfg(swc_ast_unknown)]
++        _ => Pat::Invalid(swc_ecma_ast::Invalid { span: DUMMY_SP }),
++    };
++    Param {
++        span: DUMMY_SP,
++        decorators: Vec::new(),
++        pat,
++    }
++}
++
++/// Build the `interface <target> { ... }` declaration describing instances of a
++/// constructor function, from the members defined through its `prototype`.
++///
++/// A function value becomes a method signature and anything else a property
++/// signature. The interface reuses the target's identifier so it merges with
++/// the function declaration. Returns `None` when there is nothing to emit.
++pub(crate) fn build_interface_decl(
++    target: &Ident,
++    declare: bool,
++    members: &[PropNode],
++) -> Option<Decl> {
++    if members.is_empty() {
++        return None;
++    }
++
++    let body: Vec<TsTypeElement> = members.iter().flat_map(interface_members).collect();
++
++    Some(Decl::TsInterface(Box::new(TsInterfaceDecl {
++        span: DUMMY_SP,
++        id: target.clone(),
++        declare,
++        type_params: None,
++        extends: Vec::new(),
++        body: TsInterfaceBody {
++            span: DUMMY_SP,
++            body,
++        },
++    })))
++}
++
++/// Build the interface elements for one prototype member. A member defined more
++/// than once with function values yields one method signature per overload.
++fn interface_members(node: &PropNode) -> Vec<TsTypeElement> {
++    let key = Box::new(Expr::Ident(Ident::new_no_ctxt(node.name.clone(), DUMMY_SP)));
++
++    node.leaf_types
++        .iter()
++        .map(|ty| match (**ty).clone() {
++            // A function value is spelled as a method on the instance side.
++            TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(fn_type)) => {
++                TsTypeElement::TsMethodSignature(TsMethodSignature {
++                    span: DUMMY_SP,
++                    key: key.clone(),
++                    computed: false,
++                    optional: false,
++                    params: fn_type.params,
++                    type_ann: Some(fn_type.type_ann),
++                    type_params: fn_type.type_params,
++                })
++            }
++            other => TsTypeElement::TsPropertySignature(TsPropertySignature {
++                span: DUMMY_SP,
++                readonly: !node.leaf_mutable,
++                key: key.clone(),
++                computed: false,
++                optional: false,
++                type_ann: Some(type_ann(Box::new(other))),
++            }),
++        })
++        .collect()
++}
+diff --git a/crates/swc_typescript/src/fast_dts/expando/tree.rs b/crates/swc_typescript/src/fast_dts/expando/tree.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/swc_typescript/src/fast_dts/expando/tree.rs
+@@ -0,0 +1,170 @@
++//! The property tree built from a function's expando assignments.
++//!
++//! Every `foo.a.b = <expr>` assignment contributes one path (`["a", "b"]`)
++//! and an inferred leaf type. The tree groups those paths so that a shared
++//! prefix becomes a nested namespace and a terminal segment becomes a member.
++//!
++//! A property can be defined more than once. When the values are functions the
++//! definitions accumulate into an overload set, in source order; when they are
++//! not, the last one wins. Defining the same property with both a function and
++//! a non-function value, or using one path both as a value and as a namespace
++//! prefix, cannot be represented and is reported as a conflict.
++
++use swc_atoms::Atom;
++use swc_common::Span;
++use swc_ecma_ast::{TsFnOrConstructorType, TsType};
++
++/// Whether a member type is a plain function type, which is what makes repeated
++/// definitions of a property combine into an overload set.
++pub(crate) fn is_function_type(ty: &TsType) -> bool {
++    matches!(
++        ty,
++        TsType::TsFnOrConstructorType(TsFnOrConstructorType::TsFnType(_))
++    )
++}
++
++/// A single node in the synthesized namespace tree.
++///
++/// A node can be a *leaf* (a property that was directly defined, so it becomes
++/// one or more members), a *branch* (a property that only has deeper
++/// assignments, so it becomes `namespace name { ... }`), or -- illegally --
++/// both, which is reported as a conflict.
++pub(crate) struct PropNode {
++    /// The final path segment this node represents.
++    pub name: Atom,
++    /// The types this property was defined with. More than one entry means an
++    /// overload set, which is only ever built from function types.
++    pub leaf_types: Vec<Box<TsType>>,
++    /// Whether the property is writable and should be emitted as `let` rather
++    /// than `const`.
++    pub leaf_mutable: bool,
++    /// Span of the assignment that last defined this property.
++    pub leaf_span: Span,
++    /// Set when the property was defined with both a function and a
++    /// non-function value, which has no single representation.
++    pub kind_conflict: Option<Span>,
++    /// Child properties, kept in first-seen order.
++    pub children: Vec<PropNode>,
++    /// Whether any deeper assignment ever created a child under this node.
++    pub had_child: bool,
++}
++
++impl PropNode {
++    fn new(name: Atom) -> Self {
++        Self {
++            name,
++            leaf_types: Vec::new(),
++            leaf_mutable: false,
++            leaf_span: Span::default(),
++            kind_conflict: None,
++            children: Vec::new(),
++            had_child: false,
++        }
++    }
++
++    /// True when this property was directly defined (as opposed to only having
++    /// deeper assignments beneath it).
++    pub fn is_leaf(&self) -> bool {
++        !self.leaf_types.is_empty()
++    }
++}
++
++/// The roots of a single target function's synthesized namespace.
++#[derive(Default)]
++pub(crate) struct NamespaceTree {
++    pub roots: Vec<PropNode>,
++}
++
++impl NamespaceTree {
++    /// Insert one definition path with its already-inferred type.
++    ///
++    /// Repeated function definitions of the same property accumulate as
++    /// overloads in source order; repeated non-function definitions keep only
++    /// the last type. Either way the property stays in its first-seen position.
++    pub(crate) fn insert(&mut self, path: &[Atom], ty: Box<TsType>, mutable: bool, span: Span) {
++        debug_assert!(!path.is_empty());
++
++        let mut level = &mut self.roots;
++        let mut parent_had_child: Option<&mut bool> = None;
++
++        for (idx, segment) in path.iter().enumerate() {
++            let is_last = idx + 1 == path.len();
++
++            if let Some(flag) = parent_had_child {
++                *flag = true;
++            }
++
++            // Find or create the node for this segment at the current level.
++            let position = level.iter().position(|node| node.name == *segment);
++            let node_idx = match position {
++                Some(existing) => existing,
++                None => {
++                    level.push(PropNode::new(segment.clone()));
++                    level.len() - 1
++                }
++            };
++
++            let node = &mut level[node_idx];
++
++            if is_last {
++                // Writability is sticky: if any definition is writable, the
++                // property is emitted as `let`.
++                node.leaf_mutable = node.leaf_mutable || mutable;
++                node.leaf_span = span;
++
++                let incoming_is_fn = is_function_type(&ty);
++                let existing_is_fn = node.leaf_types.first().map(|t| is_function_type(t));
++
++                match existing_is_fn {
++                    // First definition of this property.
++                    None => node.leaf_types.push(ty),
++                    // Function added to functions: another overload.
++                    Some(true) if incoming_is_fn => node.leaf_types.push(ty),
++                    // Value replacing a value: the last one wins.
++                    Some(false) if !incoming_is_fn => {
++                        node.leaf_types.clear();
++                        node.leaf_types.push(ty);
++                    }
++                    // Mixing a function and a non-function has no single form.
++                    _ => {
++                        if node.kind_conflict.is_none() {
++                            node.kind_conflict = Some(span);
++                        }
++                    }
++                }
++                return;
++            }
++
++            // Descend one level, remembering to flag this node as a branch.
++            parent_had_child = Some(&mut node.had_child);
++            level = &mut node.children;
++        }
++    }
++
++    /// Find the first path that cannot be represented: one used both as a
++    /// concrete value and as a namespace prefix (`foo.a = 1` with `foo.a.b =
++    /// 2`), or one defined with both a function and a non-function value.
++    /// Either aborts synthesis for the whole target.
++    pub(crate) fn first_conflict(&self) -> Option<Span> {
++        fn walk(nodes: &[PropNode]) -> Option<Span> {
++            for node in nodes {
++                if let Some(span) = node.kind_conflict {
++                    return Some(span);
++                }
++                if node.is_leaf() && node.had_child {
++                    return Some(node.leaf_span);
++                }
++                if let Some(span) = walk(&node.children) {
++                    return Some(span);
++                }
++            }
++            None
++        }
++        walk(&self.roots)
++    }
++
++    /// True when no property survived collection.
++    pub(crate) fn is_empty(&self) -> bool {
++        self.roots.is_empty()
++    }
++}
+diff --git a/crates/swc_typescript/src/fast_dts/mod.rs b/crates/swc_typescript/src/fast_dts/mod.rs
+--- a/crates/swc_typescript/src/fast_dts/mod.rs
++++ b/crates/swc_typescript/src/fast_dts/mod.rs
+@@ -1,39 +1,38 @@
+ use std::{borrow::Cow, mem::take, sync::Arc};
+ 
+-use rustc_hash::{FxHashMap, FxHashSet};
++use rustc_hash::FxHashSet;
+ use swc_atoms::Atom;
+ use swc_common::{
+     comments::SingleThreadedComments, util::take::Take, BytePos, FileName, Mark, Span, Spanned,
+     DUMMY_SP,
+ };
+ use swc_ecma_ast::{
+-    BindingIdent, Decl, DefaultDecl, ExportDefaultExpr, Ident, ImportSpecifier, ModuleDecl,
+-    ModuleItem, NamedExport, Pat, Program, Script, Stmt, TsExportAssignment, VarDecl, VarDeclKind,
++    BindingIdent, Decl, ExportDefaultExpr, Ident, ImportSpecifier, ModuleDecl, ModuleItem,
++    NamedExport, Pat, Program, Script, Stmt, TsExportAssignment, VarDecl, VarDeclKind,
+     VarDeclarator,
+ };
+ use type_usage::TypeUsageAnalyzer;
+-use util::{
+-    ast_ext::MemberPropExt, expando_function_collector::ExpandoFunctionCollector, types::type_ann,
+-};
++use util::types::type_ann;
+ use visitors::type_usage::{self, SymbolFlags, UsedRefs};
+ 
+ use crate::diagnostic::{DtsIssue, SourceRange};
+ 
+ mod class;
+ mod decl;
+ mod r#enum;
++mod expando;
+ mod function;
+ mod inferrer;
+ mod types;
+ mod util;
+ mod visitors;
+ 
+ /// TypeScript Isolated Declaration support.
+ ///
+ /// ---
+ ///
+ /// # License
+ ///
+ /// Mostly translated from <https://github.com/oxc-project/oxc/tree/main/crates/oxc_isolated_declarations>
+ ///
+ /// The original code is MIT licensed.
+@@ -110,37 +109,33 @@ impl FastDts {
+             if let Some(Stmt::Decl(Decl::TsModule(ts_module))) = item.as_mut_stmt() {
+                 if ts_module.global || !ts_module.id.is_str() {
+                     continue;
+                 }
+ 
+                 if let Some(body) = ts_module
+                     .body
+                     .as_mut()
+                     .and_then(|body| body.as_mut_ts_module_block())
+                 {
+                     self.strip_export(&mut body.body);
+                 }
+             }
+         }
+ 
+-        // 4. Report error for expando function and remove statements.
+-        self.report_error_for_expando_function_in_module(items);
+-        items.retain(|item| {
+-            item.as_stmt()
+-                .map(|stmt| stmt.is_decl() && !self.has_internal_annotation(stmt.span_lo()))
+-                .unwrap_or(true)
+-        });
++        // 4. Fold expando-function assignments into synthesized namespaces and remove
++        //    the now-consumed assignment statements.
++        self.transform_expando_functions_in_module(items);
+ 
+         // 5. Remove unused imports and decls
+         self.remove_ununsed(items, in_global_or_lit_module);
+ 
+         // 6. Add empty export mark if there's any declaration that is used but not
+         // exported to keep its privacy.
+         let mut has_non_exported_stmt = false;
+         let mut has_export = false;
+         for item in items.iter_mut() {
+             match item {
+                 ModuleItem::Stmt(stmt)
+                     if stmt.as_decl().map_or(true, |decl| !decl.is_ts_module()) =>
+                 {
+                     has_non_exported_stmt = true;
+                 }
+@@ -170,35 +165,33 @@ impl FastDts {
+ 
+     fn transform_script(&mut self, script: &mut Script) {
+         // 1. Transform.
+         Self::remove_function_overloads_in_script(script);
+         let body = script.body.take();
+         for mut stmt in body {
+             if self.has_internal_annotation(stmt.span_lo()) {
+                 continue;
+             }
+             if let Some(decl) = stmt.as_mut_decl() {
+                 self.transform_decl(decl, false);
+             }
+             script.body.push(stmt);
+         }
+ 
+-        // 2. Report error for expando function and remove statements.
+-        self.report_error_for_expando_function_in_script(&script.body);
+-        script
+-            .body
+-            .retain(|stmt| stmt.is_decl() && !self.has_internal_annotation(stmt.span_lo()));
++        // 2. Fold expando-function assignments into synthesized namespaces and remove
++        //    the now-consumed assignment statements.
++        self.transform_expando_functions_in_script(&mut script.body);
+     }
+ 
+     fn transform_module_items(&mut self, items: &mut Vec<ModuleItem>) {
+         let orig_items = take(items);
+ 
+         for mut item in orig_items {
+             match &mut item {
+                 ModuleItem::ModuleDecl(
+                     ModuleDecl::Import(..)
+                     | ModuleDecl::TsImportEquals(_)
+                     | ModuleDecl::TsNamespaceExport(_),
+                 ) => items.push(item),
+                 ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(_) | ModuleDecl::ExportAll(_)) => {
+                     items.push(item);
+                 }
+@@ -283,188 +276,30 @@ impl FastDts {
+                                 TsExportAssignment {
+                                     span: export.span,
+                                     expr: name_ident.into(),
+                                 }
+                                 .into(),
+                             ),
+                         _ => unreachable!(),
+                     };
+                 }
+                 #[cfg(swc_ast_unknown)]
+                 _ => panic!("unable to access unknown nodes"),
+             }
+         }
+     }
+ 
+-    fn report_error_for_expando_function_in_module(&mut self, items: &[ModuleItem]) {
+-        let used_refs = self.used_refs.clone();
+-        let mut assignable_properties_for_namespace = FxHashMap::<&str, FxHashSet<Atom>>::default();
+-        let mut collector = ExpandoFunctionCollector::new(&used_refs);
+-
+-        for item in items {
+-            let decl = match item {
+-                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export_decl)) => {
+-                    if let Some(ts_module) = export_decl.decl.as_ts_module() {
+-                        ts_module
+-                    } else {
+-                        continue;
+-                    }
+-                }
+-                ModuleItem::Stmt(Stmt::Decl(Decl::TsModule(ts_module))) => ts_module,
+-                _ => continue,
+-            };
+-
+-            let (Some(name), Some(block)) = (
+-                decl.id.as_ident(),
+-                decl.body
+-                    .as_ref()
+-                    .and_then(|body| body.as_ts_module_block()),
+-            ) else {
+-                continue;
+-            };
+-
+-            for item in &block.body {
+-                // Note that all the module blocks have been transformed
+-                let Some(decl) = item.as_stmt().and_then(|stmt| stmt.as_decl()) else {
+-                    continue;
+-                };
+-
+-                match &decl {
+-                    Decl::Class(class_decl) => {
+-                        assignable_properties_for_namespace
+-                            .entry(name.sym.as_str())
+-                            .or_default()
+-                            .insert(class_decl.ident.sym.clone());
+-                    }
+-                    Decl::Fn(fn_decl) => {
+-                        assignable_properties_for_namespace
+-                            .entry(name.sym.as_str())
+-                            .or_default()
+-                            .insert(fn_decl.ident.sym.clone());
+-                    }
+-                    Decl::Var(var_decl) => {
+-                        for decl in &var_decl.decls {
+-                            if let Some(ident) = decl.name.as_ident() {
+-                                assignable_properties_for_namespace
+-                                    .entry(name.sym.as_str())
+-                                    .or_default()
+-                                    .insert(ident.sym.clone());
+-                            }
+-                        }
+-                    }
+-                    Decl::Using(using_decl) => {
+-                        for decl in &using_decl.decls {
+-                            if let Some(ident) = decl.name.as_ident() {
+-                                assignable_properties_for_namespace
+-                                    .entry(name.sym.as_str())
+-                                    .or_default()
+-                                    .insert(ident.sym.clone());
+-                            }
+-                        }
+-                    }
+-                    _ => {}
+-                }
+-            }
+-        }
+-
+-        for item in items {
+-            match item {
+-                ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export_decl)) => {
+-                    match &export_decl.decl {
+-                        Decl::Fn(fn_decl) => collector.add_fn_decl(fn_decl, false),
+-                        Decl::Var(var_decl) => collector.add_var_decl(var_decl, false),
+-                        _ => (),
+-                    }
+-                }
+-                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(export_decl)) => {
+-                    if let DefaultDecl::Fn(fn_expr) = &export_decl.decl {
+-                        collector.add_fn_expr(fn_expr)
+-                    }
+-                }
+-                ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(_export_named)) => {
+-                    // TODO: may be function
+-                }
+-                ModuleItem::Stmt(Stmt::Decl(decl)) => match decl {
+-                    Decl::Fn(fn_decl) => collector.add_fn_decl(fn_decl, true),
+-                    Decl::Var(var_decl) => collector.add_var_decl(var_decl, true),
+-                    _ => (),
+-                },
+-                ModuleItem::Stmt(Stmt::Expr(expr_stmt)) => {
+-                    let Some(assign_expr) = expr_stmt.expr.as_assign() else {
+-                        continue;
+-                    };
+-                    let Some(member_expr) = assign_expr
+-                        .left
+-                        .as_simple()
+-                        .and_then(|simple| simple.as_member())
+-                    else {
+-                        continue;
+-                    };
+-
+-                    if let Some(ident) = member_expr.obj.as_ident() {
+-                        if collector.contains(&ident.sym)
+-                            && !assignable_properties_for_namespace
+-                                .get(ident.sym.as_str())
+-                                .is_some_and(|properties| {
+-                                    member_expr
+-                                        .prop
+-                                        .static_name()
+-                                        .is_some_and(|name| properties.contains(name))
+-                                })
+-                        {
+-                            self.function_with_assigning_properties(member_expr.span);
+-                        }
+-                    }
+-                }
+-                _ => (),
+-            }
+-        }
+-    }
+-
+-    fn report_error_for_expando_function_in_script(&mut self, stmts: &[Stmt]) {
+-        let used_refs = self.used_refs.clone();
+-        let mut collector = ExpandoFunctionCollector::new(&used_refs);
+-        for stmt in stmts {
+-            match stmt {
+-                Stmt::Decl(decl) => match decl {
+-                    Decl::Fn(fn_decl) => collector.add_fn_decl(fn_decl, false),
+-                    Decl::Var(var_decl) => collector.add_var_decl(var_decl, false),
+-                    _ => (),
+-                },
+-                Stmt::Expr(expr_stmt) => {
+-                    let Some(assign_expr) = expr_stmt.expr.as_assign() else {
+-                        continue;
+-                    };
+-                    let Some(member_expr) = assign_expr
+-                        .left
+-                        .as_simple()
+-                        .and_then(|simple| simple.as_member())
+-                    else {
+-                        continue;
+-                    };
+-
+-                    if let Some(ident) = member_expr.obj.as_ident() {
+-                        if collector.contains(&ident.sym) {
+-                            self.function_with_assigning_properties(member_expr.span);
+-                        }
+-                    }
+-                }
+-                _ => (),
+-            }
+-        }
+-    }
+-
+     fn strip_export(&self, items: &mut Vec<ModuleItem>) {
+         for item in items {
+             if let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export_decl)) = item {
+                 *item = ModuleItem::Stmt(Stmt::Decl(export_decl.decl.clone()));
+             }
+         }
+     }
+ 
+     fn remove_ununsed(&self, items: &mut Vec<ModuleItem>, in_global_or_lit_module: bool) {
+         let used_refs = &self.used_refs;
+         items.retain_mut(|node| match node {
+             ModuleItem::Stmt(Stmt::Decl(decl)) if !in_global_or_lit_module => match decl {
+                 Decl::Class(class_decl) => used_refs.used(&class_decl.ident.to_id()),
+                 Decl::Fn(fn_decl) => used_refs.used_as_value(&fn_decl.ident.to_id()),
+                 Decl::Var(var_decl) => {
+diff --git a/crates/swc_typescript/src/fast_dts/util/expando_function_collector.rs b/crates/swc_typescript/src/fast_dts/util/expando_function_collector.rs
+deleted file mode 100644
+--- a/crates/swc_typescript/src/fast_dts/util/expando_function_collector.rs
++++ /dev/null
+@@ -1,54 +0,0 @@
+-use rustc_hash::FxHashSet;
+-use swc_atoms::Atom;
+-use swc_ecma_ast::{FnDecl, FnExpr, VarDecl};
+-
+-use super::ast_ext::PatExt;
+-use crate::fast_dts::visitors::type_usage::UsedRefs;
+-
+-pub(crate) struct ExpandoFunctionCollector<'a> {
+-    declared_function_names: FxHashSet<Atom>,
+-    used_refs: &'a UsedRefs,
+-}
+-
+-impl<'a> ExpandoFunctionCollector<'a> {
+-    pub(crate) fn new(used_refs: &'a UsedRefs) -> Self {
+-        Self {
+-            declared_function_names: FxHashSet::default(),
+-            used_refs,
+-        }
+-    }
+-
+-    pub(crate) fn add_fn_expr(&mut self, fn_expr: &FnExpr) {
+-        if let Some(ident) = fn_expr.ident.as_ref() {
+-            self.declared_function_names.insert(ident.sym.clone());
+-        }
+-    }
+-
+-    pub(crate) fn add_fn_decl(&mut self, fn_decl: &FnDecl, check_binding: bool) {
+-        if !check_binding || self.used_refs.used_as_value(&fn_decl.ident.to_id()) {
+-            self.declared_function_names
+-                .insert(fn_decl.ident.sym.clone());
+-        }
+-    }
+-
+-    pub(crate) fn add_var_decl(&mut self, var_decl: &VarDecl, check_binding: bool) {
+-        for decl in &var_decl.decls {
+-            if decl
+-                .name
+-                .get_type_ann()
+-                .as_ref()
+-                .is_some_and(|type_ann| type_ann.type_ann.is_ts_fn_or_constructor_type())
+-            {
+-                if let Some(name) = decl.name.as_ident() {
+-                    if !check_binding || self.used_refs.used_as_value(&name.to_id()) {
+-                        self.declared_function_names.insert(name.sym.clone());
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
+-    pub(crate) fn contains(&self, name: &Atom) -> bool {
+-        self.declared_function_names.contains(name)
+-    }
+-}
+diff --git a/crates/swc_typescript/src/fast_dts/util/mod.rs b/crates/swc_typescript/src/fast_dts/util/mod.rs
+--- a/crates/swc_typescript/src/fast_dts/util/mod.rs
++++ b/crates/swc_typescript/src/fast_dts/util/mod.rs
+@@ -1,3 +1,2 @@
+ pub mod ast_ext;
+-pub mod expando_function_collector;
+ pub mod types;
+diff --git a/crates/swc_typescript/tests/oxc_fixture/expando-function.snap b/crates/swc_typescript/tests/oxc_fixture/expando-function.snap
+--- a/crates/swc_typescript/tests/oxc_fixture/expando-function.snap
++++ b/crates/swc_typescript/tests/oxc_fixture/expando-function.snap
+@@ -1,47 +1,36 @@
+ ```==================== .D.TS ====================
+ 
+ export declare function foo(): void;
+ export declare const bar: () => void;
+ export declare namespace NS {
+     const goo: () => void;
++    namespace goo {
++        let length: number;
++    }
+ }
+ export declare namespace foo {
+     let baz: number;
+ }
+ declare function qux(): void;
+ declare namespace qux {
+     let woo: number;
+ }
+ export default qux;
+ 
+ 
+ ==================== Errors ====================
+-  x TS9023: Assigning properties to functions without declaring them is not supported with --isolatedDeclarations. Add an explicit declaration for the properties assigned to this function.
+-    ,-[$DIR/tests/oxc_fixture/expando-function.ts:10:1]
+-  9 |   export const goo = (): void => {}
+- 10 |   goo.length = 10
+-    :   ^^^^^^^^^^
+- 11 | }
+-    `----
+   x TS9023: Assigning properties to functions without declaring them is not supported with --isolatedDeclarations. Add an explicit declaration for the properties assigned to this function.
+    ,-[$DIR/tests/oxc_fixture/expando-function.ts:2:1]
+  1 | export function foo(): void {}
+  2 | foo.apply = () => {}
+    : ^^^^^^^^^
+    `----
+   x TS9023: Assigning properties to functions without declaring them is not supported with --isolatedDeclarations. Add an explicit declaration for the properties assigned to this function.
+    ,-[$DIR/tests/oxc_fixture/expando-function.ts:5:1]
+  4 | export const bar = (): void => {}
+  5 | bar.call = () => {}
+    : ^^^^^^^^
+    `----
+-  x TS9023: Assigning properties to functions without declaring them is not supported with --isolatedDeclarations. Add an explicit declaration for the properties assigned to this function.
+-    ,-[$DIR/tests/oxc_fixture/expando-function.ts:19:1]
+- 18 | 
+- 19 | foo.bar = 42;
+-    : ^^^^^^^
+- 20 | foo.baz = 100;
+-    `----
+ 
+ 
+ ```

@@ -1,0 +1,1024 @@
+diff --git a/crates/resvg/src/path.rs b/crates/resvg/src/path.rs
+index c11349a..1abc00d 100644
+--- a/crates/resvg/src/path.rs
++++ b/crates/resvg/src/path.rs
+@@ -110,7 +110,15 @@ fn stroke_path(
+     paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
+     paint.blend_mode = blend_mode;
+ 
+-    pixmap.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
++    if path.vector_effect() == usvg::VectorEffect::NonScalingStroke {
++        let document = path.abs_transform();
++        let root = transform.pre_concat(document.invert()?);
++        let data = path.data().clone().transform(document)?;
++        paint.shader.transform(document);
++        pixmap.stroke_path(&data, &paint, &stroke.to_tiny_skia(), root, None);
++    } else {
++        pixmap.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
++    }
+ 
+     Some(())
+ }
+diff --git a/crates/usvg/src/parser/converter.rs b/crates/usvg/src/parser/converter.rs
+index 2908e28..c459523 100644
+--- a/crates/usvg/src/parser/converter.rs
++++ b/crates/usvg/src/parser/converter.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2018 the Resvg Authors
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
++use kurbo::{ParamCurve, ParamCurveArclen};
+ use std::collections::{HashMap, HashSet};
+ use std::hash::{Hash, Hasher};
+ use std::str::FromStr;
+@@ -788,6 +789,29 @@ impl<'a, 'input: 'a> FromValue<'a, 'input> for Isolation {
+     }
+ }
+ 
++impl<'a, 'input: 'a> FromValue<'a, 'input> for VectorEffect {
++    fn parse(_: SvgNode, _: AId, value: &str) -> Option<Self> {
++        match value {
++            "none" => Some(VectorEffect::None),
++            "non-scaling-stroke" => Some(VectorEffect::NonScalingStroke),
++            _ => Some(VectorEffect::None),
++        }
++    }
++}
++
++impl<'a, 'input: 'a> FromValue<'a, 'input> for TransformBox {
++    fn parse(_: SvgNode, _: AId, value: &str) -> Option<Self> {
++        match value {
++            "view-box" => Some(TransformBox::ViewBox),
++            "fill-box" => Some(TransformBox::FillBox),
++            "stroke-box" => Some(TransformBox::StrokeBox),
++            "content-box" => Some(TransformBox::ContentBox),
++            "border-box" => Some(TransformBox::BorderBox),
++            _ => None,
++        }
++    }
++}
++
+ // TODO: explain
+ pub(crate) fn convert_group(
+     node: SvgNode,
+@@ -806,6 +830,10 @@ pub(crate) fn convert_group(
+     };
+ 
+     let transform = node.resolve_transform(AId::Transform, state);
++    let transform_box: TransformBox = node
++        .attribute::<TransformBox>(AId::TransformBox)
++        .unwrap_or_default()
++        .resolved();
+     let blend_mode: BlendMode = node.attribute(AId::MixBlendMode).unwrap_or_default();
+     let isolation: Isolation = node.attribute(AId::Isolation).unwrap_or_default();
+     let isolate = isolation == Isolation::Isolate;
+@@ -823,6 +851,7 @@ pub(crate) fn convert_group(
+     let mut g = Group {
+         id,
+         transform,
++        transform_box,
+         abs_transform,
+         opacity,
+         blend_mode,
+@@ -917,9 +946,141 @@ pub(crate) fn convert_group(
+     // Must be called after we set Group::filters
+     g.calculate_bounding_boxes();
+ 
++    if transform_box != TransformBox::ViewBox {
++        let reference = if transform_box == TransformBox::StrokeBox {
++            g.stroke_bounding_box
++        } else {
++            g.bounding_box
++        };
++
++        let rebuilt = match transform.invert() {
++            Some(inv) => {
++                let injected = inv.pre_concat(g.transform);
++                let reference = reference.transform(injected).unwrap_or(reference);
++                let in_box = node.resolve_transform_in_box(AId::Transform, state, Some(reference));
++                in_box.pre_concat(inv).pre_concat(g.transform)
++            }
++            None => g.transform,
++        };
++
++        if rebuilt != g.transform {
++            g.transform = rebuilt;
++            g.reset_abs_transforms(parent.abs_transform);
++            g.calculate_bounding_boxes();
++        }
++    }
++
+     Some(g)
+ }
+ 
++pub(crate) fn declared_length_scale(node: SvgNode, measured: f64) -> f32 {
++    let author: f32 = match node.attribute(AId::PathLength) {
++        Some(v) => v,
++        None => return 1.0,
++    };
++
++    if !author.is_finite() || author <= 0.0 || !measured.is_finite() || measured <= 0.0 {
++        return 1.0;
++    }
++
++    measured as f32 / author
++}
++
++pub(crate) fn path_length(path: &tiny_skia_path::Path) -> f64 {
++    let mut prev_mx = path.points()[0].x;
++    let mut prev_my = path.points()[0].y;
++    let mut prev_x = prev_mx;
++    let mut prev_y = prev_my;
++
++    fn create_curve_from_line(px: f32, py: f32, x: f32, y: f32) -> kurbo::CubicBez {
++        let line = kurbo::Line::new(
++            kurbo::Point::new(px as f64, py as f64),
++            kurbo::Point::new(x as f64, y as f64),
++        );
++        let p1 = line.eval(0.33);
++        let p2 = line.eval(0.66);
++        kurbo::CubicBez::new(line.p0, p1, p2, line.p1)
++    }
++
++    let mut length = 0.0;
++    for seg in path.segments() {
++        let curve = match seg {
++            tiny_skia_path::PathSegment::MoveTo(p) => {
++                prev_mx = p.x;
++                prev_my = p.y;
++                prev_x = p.x;
++                prev_y = p.y;
++                continue;
++            }
++            tiny_skia_path::PathSegment::LineTo(p) => {
++                create_curve_from_line(prev_x, prev_y, p.x, p.y)
++            }
++            tiny_skia_path::PathSegment::QuadTo(p1, p) => kurbo::QuadBez::new(
++                kurbo::Point::new(prev_x as f64, prev_y as f64),
++                kurbo::Point::new(p1.x as f64, p1.y as f64),
++                kurbo::Point::new(p.x as f64, p.y as f64),
++            )
++            .raise(),
++            tiny_skia_path::PathSegment::CubicTo(p1, p2, p) => kurbo::CubicBez::new(
++                kurbo::Point::new(prev_x as f64, prev_y as f64),
++                kurbo::Point::new(p1.x as f64, p1.y as f64),
++                kurbo::Point::new(p2.x as f64, p2.y as f64),
++                kurbo::Point::new(p.x as f64, p.y as f64),
++            ),
++            tiny_skia_path::PathSegment::Close => {
++                create_curve_from_line(prev_x, prev_y, prev_mx, prev_my)
++            }
++        };
++
++        length += curve.arclen(0.5);
++        prev_x = curve.p3.x as f32;
++        prev_y = curve.p3.y as f32;
++    }
++
++    length
++}
++
++fn apply_path_length(
++    node: SvgNode,
++    stroke: Option<Stroke>,
++    data: &Arc<tiny_skia_path::Path>,
++    vector_effect: VectorEffect,
++    abs_transform: Transform,
++) -> Option<Stroke> {
++    let mut stroke = stroke?;
++
++    if stroke.dasharray.is_none() && stroke.dashoffset == 0.0 {
++        return Some(stroke);
++    }
++
++    if node.attribute::<f32>(AId::PathLength).is_none() {
++        return Some(stroke);
++    }
++
++    let measured = if vector_effect == VectorEffect::NonScalingStroke {
++        match data.as_ref().clone().transform(abs_transform) {
++            Some(mapped) => path_length(&mapped),
++            None => return Some(stroke),
++        }
++    } else {
++        path_length(data)
++    };
++
++    let scale = declared_length_scale(node, measured);
++    if scale == 1.0 {
++        return Some(stroke);
++    }
++
++    if let Some(list) = stroke.dasharray.as_mut() {
++        for value in list.iter_mut() {
++            *value *= scale;
++        }
++    }
++    stroke.dashoffset *= scale;
++
++    Some(stroke)
++}
++
+ fn convert_path(
+     node: SvgNode,
+     tiny_skia_path: Arc<tiny_skia_path::Path>,
+@@ -940,6 +1101,7 @@ fn convert_path(
+     let rendering_mode: ShapeRendering = node
+         .find_attribute(AId::ShapeRendering)
+         .unwrap_or(state.opt.shape_rendering);
++    let vector_effect: VectorEffect = node.attribute(AId::VectorEffect).unwrap_or_default();
+ 
+     // TODO: handle `markers` before `stroke`
+     let raw_paint_order: svgtypes::PaintOrder =
+@@ -1030,6 +1192,8 @@ fn convert_path(
+         String::new()
+     };
+ 
++    let stroke = apply_path_length(node, stroke, &tiny_skia_path, vector_effect, path_transform);
++
+     let path = Path::new(
+         id,
+         visible,
+@@ -1037,6 +1201,7 @@ fn convert_path(
+         stroke,
+         paint_order,
+         rendering_mode,
++        vector_effect,
+         tiny_skia_path,
+         path_transform,
+     );
+@@ -1098,29 +1263,67 @@ pub fn svg_paint_order_to_usvg(order: svgtypes::PaintOrder) -> PaintOrder {
+ 
+ impl SvgNode<'_, '_> {
+     pub(crate) fn resolve_transform(&self, transform_aid: AId, state: &State) -> Transform {
++        self.resolve_transform_in_box(transform_aid, state, Some(state.view_box.to_rect()))
++    }
++
++    fn resolve_box_offset(&self, length: Length, aid: AId, size: f32, state: &State) -> f32 {
++        if length.unit == Unit::Percent {
++            (length.number as f32 / 100.0) * size
++        } else {
++            convert_length(length, *self, aid, Units::UserSpaceOnUse, state)
++        }
++    }
++
++    pub(crate) fn resolve_transform_in_box(
++        &self,
++        transform_aid: AId,
++        state: &State,
++        reference: Option<Rect>,
++    ) -> Transform {
+         let mut transform: Transform = self.attribute(transform_aid).unwrap_or_default();
+         let transform_origin: Option<TransformOrigin> = self.attribute(AId::TransformOrigin);
+ 
+-        if let Some(transform_origin) = transform_origin {
+-            let dx = convert_length(
+-                transform_origin.x_offset,
+-                *self,
+-                AId::Width,
+-                Units::UserSpaceOnUse,
+-                state,
+-            );
+-            let dy = convert_length(
+-                transform_origin.y_offset,
+-                *self,
+-                AId::Height,
+-                Units::UserSpaceOnUse,
+-                state,
+-            );
+-            transform = Transform::default()
+-                .pre_translate(dx, dy)
+-                .pre_concat(transform)
+-                .pre_translate(-dx, -dy);
+-        }
++        let (dx, dy) = match (transform_origin, reference) {
++            (Some(transform_origin), Some(reference)) => (
++                reference.x()
++                    + self.resolve_box_offset(
++                        transform_origin.x_offset,
++                        AId::Width,
++                        reference.width(),
++                        state,
++                    ),
++                reference.y()
++                    + self.resolve_box_offset(
++                        transform_origin.y_offset,
++                        AId::Height,
++                        reference.height(),
++                        state,
++                    ),
++            ),
++            (Some(transform_origin), None) => (
++                convert_length(
++                    transform_origin.x_offset,
++                    *self,
++                    AId::Width,
++                    Units::UserSpaceOnUse,
++                    state,
++                ),
++                convert_length(
++                    transform_origin.y_offset,
++                    *self,
++                    AId::Height,
++                    Units::UserSpaceOnUse,
++                    state,
++                ),
++            ),
++            (None, Some(reference)) => (reference.x(), reference.y()),
++            (None, None) => return transform,
++        };
++
++        transform = Transform::default()
++            .pre_translate(dx, dy)
++            .pre_concat(transform)
++            .pre_translate(-dx, -dy);
+ 
+         transform
+     }
+diff --git a/crates/usvg/src/parser/marker.rs b/crates/usvg/src/parser/marker.rs
+index dd9ab33..43bd1be 100644
+--- a/crates/usvg/src/parser/marker.rs
++++ b/crates/usvg/src/parser/marker.rs
+@@ -455,12 +455,57 @@ fn get_prev_vertex(segments: &[Segment], idx: usize) -> tiny_skia_path::Point {
+     }
+ }
+ 
++fn resolve_reference(
++    node: SvgNode,
++    aid: AId,
++    state: &converter::State,
++    viewport: Option<(f32, f32)>,
++    keywords: [&str; 3],
++) -> f32 {
++    if let Some(value) = node.attribute::<&str>(aid) {
++        if let Some((origin, size)) = viewport {
++            if value == keywords[0] {
++                return origin;
++            } else if value == keywords[1] {
++                return origin + size / 2.0;
++            } else if value == keywords[2] {
++                return origin + size;
++            }
++        }
++    }
++
++    node.convert_user_length(aid, state, Length::zero())
++}
++
+ fn convert_rect(node: SvgNode, state: &converter::State) -> Option<NonZeroRect> {
++    let width = node.convert_user_length(AId::MarkerWidth, state, Length::new_number(3.0));
++    let height = node.convert_user_length(AId::MarkerHeight, state, Length::new_number(3.0));
++
++    let view_box = node.parse_viewbox();
++    let horizontal = view_box
++        .map(|vb| (vb.x(), vb.width()))
++        .or(Some((0.0, width)));
++    let vertical = view_box
++        .map(|vb| (vb.y(), vb.height()))
++        .or(Some((0.0, height)));
++
+     NonZeroRect::from_xywh(
+-        node.convert_user_length(AId::RefX, state, Length::zero()),
+-        node.convert_user_length(AId::RefY, state, Length::zero()),
+-        node.convert_user_length(AId::MarkerWidth, state, Length::new_number(3.0)),
+-        node.convert_user_length(AId::MarkerHeight, state, Length::new_number(3.0)),
++        resolve_reference(
++            node,
++            AId::RefX,
++            state,
++            horizontal,
++            ["left", "center", "right"],
++        ),
++        resolve_reference(
++            node,
++            AId::RefY,
++            state,
++            vertical,
++            ["top", "center", "bottom"],
++        ),
++        width,
++        height,
+     )
+ }
+ 
+diff --git a/crates/usvg/src/parser/svgtree/mod.rs b/crates/usvg/src/parser/svgtree/mod.rs
+index 1618f32..ce25065 100644
+--- a/crates/usvg/src/parser/svgtree/mod.rs
++++ b/crates/usvg/src/parser/svgtree/mod.rs
+@@ -745,6 +745,7 @@ impl AId {
+                 | AId::TextOverflow
+                 | AId::TextRendering
+                 | AId::Transform
++                | AId::TransformBox
+                 | AId::TransformOrigin
+                 | AId::UnicodeBidi
+                 | AId::VectorEffect
+@@ -839,7 +840,9 @@ fn is_non_inheritable(id: AId) -> bool {
+             | AId::StopOpacity
+             | AId::TextDecoration
+             | AId::Transform
++            | AId::TransformBox
+             | AId::TransformOrigin
++            | AId::VectorEffect
+     )
+ }
+ 
+diff --git a/crates/usvg/src/parser/svgtree/parse.rs b/crates/usvg/src/parser/svgtree/parse.rs
+index 524654a..8d72d42 100644
+--- a/crates/usvg/src/parser/svgtree/parse.rs
++++ b/crates/usvg/src/parser/svgtree/parse.rs
+@@ -451,6 +451,21 @@ fn append_attribute<'input>(
+         return false;
+     }
+ 
++    let keywords: &[&str] = match aid {
++        AId::VectorEffect => &["none", "non-scaling-stroke"],
++        AId::TransformBox => &[
++            "view-box",
++            "fill-box",
++            "stroke-box",
++            "content-box",
++            "border-box",
++        ],
++        _ => &[],
++    };
++    if !keywords.is_empty() && !keywords.contains(&value.trim()) {
++        return false;
++    }
++
+     if aid.allows_inherit_value() && &*value == "inherit" {
+         return resolve_inherit(parent_id, aid, doc);
+     }
+diff --git a/crates/usvg/src/parser/text.rs b/crates/usvg/src/parser/text.rs
+index 1cac7a4..ec38175 100644
+--- a/crates/usvg/src/parser/text.rs
++++ b/crates/usvg/src/parser/text.rs
+@@ -3,7 +3,6 @@
+ 
+ use std::sync::Arc;
+ 
+-use kurbo::{ParamCurve, ParamCurveArclen};
+ use svgtypes::{FontFamily, Length, LengthUnit, parse_font_families};
+ 
+ use super::svgtree::{AId, EId, FromValue, SvgNode};
+@@ -122,9 +121,12 @@ pub(crate) fn convert(
+ 
+     let dummy = Rect::from_xywh(0.0, 0.0, 0.0, 0.0).unwrap();
+ 
++    let vector_effect: VectorEffect = text_node.attribute(AId::VectorEffect).unwrap_or_default();
++
+     let mut text = Text {
+         id,
+         rendering_mode,
++        vector_effect,
+         dx: pos_list.iter().map(|v| v.dx.unwrap_or(0.0)).collect(),
+         dy: pos_list.iter().map(|v| v.dy.unwrap_or(0.0)).collect(),
+         rotate: rotate_list,
+@@ -380,10 +382,15 @@ fn resolve_text_flow(node: SvgNode, state: &converter::State) -> Option<TextFlow
+     let start_offset = if start_offset.unit == LengthUnit::Percent {
+         // 'If a percentage is given, then the `startOffset` represents
+         // a percentage distance along the entire path.'
+-        let path_len = path_length(&path);
++        let path_len = super::converter::path_length(&path);
+         (path_len * (start_offset.number / 100.0)) as f32
+     } else {
+-        node.resolve_length(AId::StartOffset, state, 0.0)
++        let offset = node.resolve_length(AId::StartOffset, state, 0.0);
++        offset
++            * super::converter::declared_length_scale(
++                linked_node,
++                super::converter::path_length(&path),
++            )
+     };
+ 
+     let id = NonEmptyString::new(linked_node.element_id().to_string())?;
+@@ -908,57 +915,3 @@ fn convert_writing_mode(text_node: SvgNode) -> WritingMode {
+         WritingMode::LeftToRight
+     }
+ }
+-
+-fn path_length(path: &tiny_skia_path::Path) -> f64 {
+-    let mut prev_mx = path.points()[0].x;
+-    let mut prev_my = path.points()[0].y;
+-    let mut prev_x = prev_mx;
+-    let mut prev_y = prev_my;
+-
+-    fn create_curve_from_line(px: f32, py: f32, x: f32, y: f32) -> kurbo::CubicBez {
+-        let line = kurbo::Line::new(
+-            kurbo::Point::new(px as f64, py as f64),
+-            kurbo::Point::new(x as f64, y as f64),
+-        );
+-        let p1 = line.eval(0.33);
+-        let p2 = line.eval(0.66);
+-        kurbo::CubicBez::new(line.p0, p1, p2, line.p1)
+-    }
+-
+-    let mut length = 0.0;
+-    for seg in path.segments() {
+-        let curve = match seg {
+-            tiny_skia_path::PathSegment::MoveTo(p) => {
+-                prev_mx = p.x;
+-                prev_my = p.y;
+-                prev_x = p.x;
+-                prev_y = p.y;
+-                continue;
+-            }
+-            tiny_skia_path::PathSegment::LineTo(p) => {
+-                create_curve_from_line(prev_x, prev_y, p.x, p.y)
+-            }
+-            tiny_skia_path::PathSegment::QuadTo(p1, p) => kurbo::QuadBez::new(
+-                kurbo::Point::new(prev_x as f64, prev_y as f64),
+-                kurbo::Point::new(p1.x as f64, p1.y as f64),
+-                kurbo::Point::new(p.x as f64, p.y as f64),
+-            )
+-            .raise(),
+-            tiny_skia_path::PathSegment::CubicTo(p1, p2, p) => kurbo::CubicBez::new(
+-                kurbo::Point::new(prev_x as f64, prev_y as f64),
+-                kurbo::Point::new(p1.x as f64, p1.y as f64),
+-                kurbo::Point::new(p2.x as f64, p2.y as f64),
+-                kurbo::Point::new(p.x as f64, p.y as f64),
+-            ),
+-            tiny_skia_path::PathSegment::Close => {
+-                create_curve_from_line(prev_x, prev_y, prev_mx, prev_my)
+-            }
+-        };
+-
+-        length += curve.arclen(0.5);
+-        prev_x = curve.p3.x as f32;
+-        prev_y = curve.p3.y as f32;
+-    }
+-
+-    length
+-}
+diff --git a/crates/usvg/src/text/flatten.rs b/crates/usvg/src/text/flatten.rs
+index 101ca48..c7cb038 100644
+--- a/crates/usvg/src/text/flatten.rs
++++ b/crates/usvg/src/text/flatten.rs
+@@ -49,11 +49,25 @@ fn effective_variations(
+     variations
+ }
+ 
++fn apply_vector_effect(group: &mut Group, vector_effect: VectorEffect) {
++    for child in &mut group.children {
++        match child {
++            Node::Path(path) => {
++                path.vector_effect = vector_effect;
++                path.refresh_bounding_boxes();
++            }
++            Node::Group(inner) => apply_vector_effect(inner, vector_effect),
++            _ => {}
++        }
++    }
++}
++
+ fn push_outline_paths(
+     span: &layout::Span,
+     builder: &mut tiny_skia_path::PathBuilder,
+     new_children: &mut Vec<Node>,
+     rendering_mode: ShapeRendering,
++    vector_effect: VectorEffect,
+     abs_transform: Transform,
+ ) {
+     let builder = mem::replace(builder, tiny_skia_path::PathBuilder::new());
+@@ -66,6 +80,7 @@ fn push_outline_paths(
+             span.stroke.clone(),
+             span.paint_order,
+             rendering_mode,
++            vector_effect,
+             Arc::new(p),
+             abs_transform,
+         )
+@@ -79,17 +94,20 @@ pub(crate) fn flatten(text: &mut Text, cache: &mut Cache) -> Option<(Group, NonZ
+ 
+     let abs_transform = text.abs_transform;
+     let rendering_mode = resolve_rendering_mode(text);
++    let vector_effect = text.vector_effect;
+ 
+     for span in &text.layouted {
+         if let Some(path) = span.overline.as_ref() {
+             let mut path = path.clone();
+             path.rendering_mode = rendering_mode;
++            path.vector_effect = vector_effect;
+             new_children.push(Node::Path(Box::new(path)));
+         }
+ 
+         if let Some(path) = span.underline.as_ref() {
+             let mut path = path.clone();
+             path.rendering_mode = rendering_mode;
++            path.vector_effect = vector_effect;
+             new_children.push(Node::Path(Box::new(path)));
+         }
+ 
+@@ -112,7 +130,9 @@ pub(crate) fn flatten(text: &mut Text, cache: &mut Cache) -> Option<(Group, NonZ
+                 };
+                 // TODO: Probably need to update abs_transform of children? Same
+                 // for SVG and bitmap glyphs.
+-                group.children.push(Node::Group(Box::new(tree.root)));
++                let mut root = tree.root;
++                apply_vector_effect(&mut root, vector_effect);
++                group.children.push(Node::Group(Box::new(root)));
+                 group.calculate_bounding_boxes();
+ 
+                 new_children.push(Node::Group(Box::new(group)));
+@@ -124,6 +144,7 @@ pub(crate) fn flatten(text: &mut Text, cache: &mut Cache) -> Option<(Group, NonZ
+                     &mut span_builder,
+                     &mut new_children,
+                     rendering_mode,
++                    vector_effect,
+                     abs_transform,
+                 );
+ 
+@@ -131,6 +152,12 @@ pub(crate) fn flatten(text: &mut Text, cache: &mut Cache) -> Option<(Group, NonZ
+                     transform: glyph.svg_transform(),
+                     ..Group::empty()
+                 };
++                let mut node = node;
++                match &mut node {
++                    Node::Path(path) => path.vector_effect = vector_effect,
++                    Node::Group(inner) => apply_vector_effect(inner, vector_effect),
++                    _ => {}
++                }
+                 group.children.push(node);
+                 group.calculate_bounding_boxes();
+ 
+@@ -143,6 +170,7 @@ pub(crate) fn flatten(text: &mut Text, cache: &mut Cache) -> Option<(Group, NonZ
+                     &mut span_builder,
+                     &mut new_children,
+                     rendering_mode,
++                    vector_effect,
+                     abs_transform,
+                 );
+ 
+@@ -182,12 +210,14 @@ pub(crate) fn flatten(text: &mut Text, cache: &mut Cache) -> Option<(Group, NonZ
+             &mut span_builder,
+             &mut new_children,
+             rendering_mode,
++            vector_effect,
+             abs_transform,
+         );
+ 
+         if let Some(path) = span.line_through.as_ref() {
+             let mut path = path.clone();
+             path.rendering_mode = rendering_mode;
++            path.vector_effect = vector_effect;
+             new_children.push(Node::Path(Box::new(path)));
+         }
+     }
+diff --git a/crates/usvg/src/text/layout.rs b/crates/usvg/src/text/layout.rs
+index ae22028..9620c65 100644
+--- a/crates/usvg/src/text/layout.rs
++++ b/crates/usvg/src/text/layout.rs
+@@ -497,6 +497,7 @@ pub(crate) fn convert_decoration(
+         decoration.stroke.take(),
+         PaintOrder::default(),
+         ShapeRendering::default(),
++        crate::VectorEffect::default(),
+         Arc::new(path_data),
+         Transform::default(),
+     )
+diff --git a/crates/usvg/src/tree/mod.rs b/crates/usvg/src/tree/mod.rs
+index 6b204f5..47ded91 100644
+--- a/crates/usvg/src/tree/mod.rs
++++ b/crates/usvg/src/tree/mod.rs
+@@ -128,6 +128,42 @@ impl Default for ShapeRendering {
+     }
+ }
+ 
++/// A vector effect.
++///
++/// `vector-effect` attribute in the SVG.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++#[allow(missing_docs)]
++pub enum VectorEffect {
++    #[default]
++    None,
++    NonScalingStroke,
++}
++
++/// A reference box used to resolve `transform-origin`.
++///
++/// `transform-box` attribute in the SVG.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++#[allow(missing_docs)]
++pub enum TransformBox {
++    #[default]
++    ViewBox,
++    FillBox,
++    StrokeBox,
++    ContentBox,
++    BorderBox,
++}
++
++impl TransformBox {
++    /// Resolves the box aliases that SVG elements without a CSS layout box use.
++    pub fn resolved(self) -> Self {
++        match self {
++            TransformBox::ContentBox => TransformBox::FillBox,
++            TransformBox::BorderBox => TransformBox::StrokeBox,
++            _ => self,
++        }
++    }
++}
++
+ impl std::str::FromStr for ShapeRendering {
+     type Err = &'static str;
+ 
+@@ -1035,6 +1071,7 @@ impl Node {
+ pub struct Group {
+     pub(crate) id: String,
+     pub(crate) transform: Transform,
++    pub(crate) transform_box: TransformBox,
+     pub(crate) abs_transform: Transform,
+     pub(crate) opacity: Opacity,
+     pub(crate) blend_mode: BlendMode,
+@@ -1059,6 +1096,7 @@ impl Group {
+         Group {
+             id: String::new(),
+             transform: Transform::default(),
++            transform_box: TransformBox::default(),
+             abs_transform: Transform::default(),
+             opacity: Opacity::ONE,
+             blend_mode: BlendMode::Normal,
+@@ -1103,6 +1141,13 @@ impl Group {
+         self.abs_transform
+     }
+ 
++    /// Element's reference box for `transform-origin`.
++    ///
++    /// `transform-box` in SVG.
++    pub fn transform_box(&self) -> TransformBox {
++        self.transform_box
++    }
++
+     /// Group opacity.
+     ///
+     /// After the group is rendered we should combine
+@@ -1286,6 +1331,7 @@ pub struct Path {
+     pub(crate) stroke: Option<Stroke>,
+     pub(crate) paint_order: PaintOrder,
+     pub(crate) rendering_mode: ShapeRendering,
++    pub(crate) vector_effect: VectorEffect,
+     pub(crate) data: Arc<tiny_skia_path::Path>,
+     pub(crate) abs_transform: Transform,
+     pub(crate) bounding_box: Rect,
+@@ -1303,6 +1349,7 @@ impl Path {
+             None,
+             PaintOrder::default(),
+             ShapeRendering::default(),
++            VectorEffect::default(),
+             data,
+             Transform::default(),
+         )
+@@ -1315,27 +1362,19 @@ impl Path {
+         stroke: Option<Stroke>,
+         paint_order: PaintOrder,
+         rendering_mode: ShapeRendering,
++        vector_effect: VectorEffect,
+         data: Arc<tiny_skia_path::Path>,
+         abs_transform: Transform,
+     ) -> Option<Self> {
+         let bounding_box = data.compute_tight_bounds()?;
+-        let stroke_bounding_box =
+-            Path::calculate_stroke_bbox(stroke.as_ref(), &data).unwrap_or(bounding_box);
+-
+-        let abs_bounding_box: Rect;
+-        let abs_stroke_bounding_box: Rect;
+-        if abs_transform.has_skew() {
+-            // TODO: avoid re-alloc
+-            let path2 = data.as_ref().clone();
+-            let path2 = path2.transform(abs_transform)?;
+-            abs_bounding_box = path2.compute_tight_bounds()?;
+-            abs_stroke_bounding_box =
+-                Path::calculate_stroke_bbox(stroke.as_ref(), &path2).unwrap_or(abs_bounding_box);
+-        } else {
+-            // A transform without a skew can be performed just on a bbox.
+-            abs_bounding_box = bounding_box.transform(abs_transform)?;
+-            abs_stroke_bounding_box = stroke_bounding_box.transform(abs_transform)?;
+-        }
++        let (stroke_bounding_box, abs_bounding_box, abs_stroke_bounding_box) =
++            Path::compute_bounding_boxes(
++                stroke.as_ref(),
++                &data,
++                vector_effect,
++                abs_transform,
++                bounding_box,
++            )?;
+ 
+         Some(Path {
+             id,
+@@ -1344,6 +1383,7 @@ impl Path {
+             stroke,
+             paint_order,
+             rendering_mode,
++            vector_effect,
+             data,
+             abs_transform,
+             bounding_box,
+@@ -1394,6 +1434,13 @@ impl Path {
+         self.rendering_mode
+     }
+ 
++    /// Vector effect.
++    ///
++    /// `vector-effect` in SVG.
++    pub fn vector_effect(&self) -> VectorEffect {
++        self.vector_effect
++    }
++
+     // TODO: find a better name
+     /// Segments list.
+     ///
+@@ -1440,6 +1487,104 @@ impl Path {
+         self.abs_stroke_bounding_box
+     }
+ 
++    fn compute_bounding_boxes(
++        stroke: Option<&Stroke>,
++        data: &Arc<tiny_skia_path::Path>,
++        vector_effect: VectorEffect,
++        abs_transform: Transform,
++        bounding_box: Rect,
++    ) -> Option<(Rect, Rect, Rect)> {
++        let skewed = if abs_transform.has_skew() {
++            // TODO: avoid re-alloc
++            Some(data.as_ref().clone().transform(abs_transform)?)
++        } else {
++            None
++        };
++
++        let abs_bounding_box = if let Some(ref path) = skewed {
++            path.compute_tight_bounds()?
++        } else {
++            // A transform without a skew can be performed just on a bbox.
++            bounding_box.transform(abs_transform)?
++        };
++
++        let (stroke_bounding_box, abs_stroke_bounding_box) =
++            if vector_effect == VectorEffect::NonScalingStroke {
++                Path::calculate_non_scaling_stroke_bboxes(
++                    stroke,
++                    data,
++                    abs_transform,
++                    bounding_box,
++                    abs_bounding_box,
++                )
++            } else {
++                let local = Path::calculate_stroke_bbox(stroke, data).unwrap_or(bounding_box);
++                let abs = if let Some(ref path) = skewed {
++                    Path::calculate_stroke_bbox(stroke, path).unwrap_or(abs_bounding_box)
++                } else {
++                    local.transform(abs_transform)?
++                };
++                (local, abs)
++            };
++
++        Some((
++            stroke_bounding_box,
++            abs_bounding_box,
++            abs_stroke_bounding_box,
++        ))
++    }
++
++    pub(crate) fn refresh_bounding_boxes(&mut self) {
++        if let Some((stroke_bbox, abs_bbox, abs_stroke_bbox)) = Path::compute_bounding_boxes(
++            self.stroke.as_ref(),
++            &self.data,
++            self.vector_effect,
++            self.abs_transform,
++            self.bounding_box,
++        ) {
++            self.stroke_bounding_box = stroke_bbox;
++            self.abs_bounding_box = abs_bbox;
++            self.abs_stroke_bounding_box = abs_stroke_bbox;
++        }
++    }
++
++    fn calculate_non_scaling_stroke_bboxes(
++        stroke: Option<&Stroke>,
++        data: &Arc<tiny_skia_path::Path>,
++        abs_transform: Transform,
++        bounding_box: Rect,
++        abs_bounding_box: Rect,
++    ) -> (Rect, Rect) {
++        let mapped = match data.as_ref().clone().transform(abs_transform) {
++            Some(v) => v,
++            None => return (bounding_box, abs_bounding_box),
++        };
++
++        let mut tiny_stroke = match stroke {
++            Some(v) => v.to_tiny_skia(),
++            None => return (bounding_box, abs_bounding_box),
++        };
++        tiny_stroke.dash = None;
++
++        let stroked = match mapped.stroke(&tiny_stroke, 1.0) {
++            Some(v) => v,
++            None => return (bounding_box, abs_bounding_box),
++        };
++
++        let abs = match stroked.compute_tight_bounds() {
++            Some(v) => v,
++            None => return (bounding_box, abs_bounding_box),
++        };
++
++        let local = abs_transform
++            .invert()
++            .and_then(|ts| stroked.clone().transform(ts))
++            .and_then(|v| v.compute_tight_bounds())
++            .unwrap_or(bounding_box);
++
++        (local, abs)
++    }
++
+     fn calculate_stroke_bbox(stroke: Option<&Stroke>, path: &tiny_skia_path::Path) -> Option<Rect> {
+         let mut stroke = stroke?.to_tiny_skia();
+         // According to the spec, dash should not be accounted during bbox calculation.
+@@ -1863,6 +2008,44 @@ impl Group {
+         bbox.to_non_zero_rect()
+     }
+ 
++    pub(crate) fn reset_abs_transforms(&mut self, parent_abs: Transform) {
++        self.abs_transform = parent_abs.pre_concat(self.transform);
++
++        for child in &mut self.children {
++            match child {
++                Node::Group(group) => {
++                    group.reset_abs_transforms(self.abs_transform);
++                    group.calculate_bounding_boxes();
++                }
++                Node::Path(path) => {
++                    path.abs_transform = self.abs_transform;
++                    path.refresh_bounding_boxes();
++                }
++                Node::Image(image) => {
++                    image.abs_transform = self.abs_transform;
++                    if let Some(bbox) = image
++                        .size
++                        .to_non_zero_rect(0.0, 0.0)
++                        .transform(self.abs_transform)
++                    {
++                        image.abs_bounding_box = bbox;
++                    }
++                }
++                Node::Text(text) => {
++                    text.abs_transform = self.abs_transform;
++                    text.flattened.reset_abs_transforms(self.abs_transform);
++                    text.flattened.calculate_bounding_boxes();
++                    if let Some(bbox) = text.bounding_box.transform(self.abs_transform) {
++                        text.abs_bounding_box = bbox;
++                    }
++                    if let Some(bbox) = text.stroke_bounding_box.transform(self.abs_transform) {
++                        text.abs_stroke_bounding_box = bbox;
++                    }
++                }
++            }
++        }
++    }
++
+     pub(crate) fn calculate_bounding_boxes(&mut self) -> Option<()> {
+         let mut bbox = BBox::default();
+         let mut abs_bbox = BBox::default();
+diff --git a/crates/usvg/src/tree/text.rs b/crates/usvg/src/tree/text.rs
+index c1739b9..43ed6eb 100644
+--- a/crates/usvg/src/tree/text.rs
++++ b/crates/usvg/src/tree/text.rs
+@@ -576,6 +576,8 @@ pub enum WritingMode {
+ pub struct Text {
+     pub(crate) id: String,
+     pub(crate) rendering_mode: TextRendering,
++    #[cfg_attr(not(feature = "text"), allow(dead_code))]
++    pub(crate) vector_effect: crate::VectorEffect,
+     pub(crate) dx: Vec<f32>,
+     pub(crate) dy: Vec<f32>,
+     pub(crate) rotate: Vec<f32>,
+diff --git a/crates/usvg/src/writer.rs b/crates/usvg/src/writer.rs
+index e5dc9dd..e2875be 100644
+--- a/crates/usvg/src/writer.rs
++++ b/crates/usvg/src/writer.rs
+@@ -590,6 +590,7 @@ fn has_text_paths(parent: &Group) -> bool {
+                         None,
+                         PaintOrder::default(),
+                         ShapeRendering::default(),
++                        VectorEffect::default(),
+                         text_path.path.clone(),
+                         Transform::default(),
+                     );
+@@ -627,6 +628,7 @@ fn write_text_path_paths(parent: &Group, opt: &WriteOptions, xml: &mut XmlWriter
+                         None,
+                         PaintOrder::default(),
+                         ShapeRendering::default(),
++                        VectorEffect::default(),
+                         text_path.path.clone(),
+                         Transform::default(),
+                     );
+@@ -1205,6 +1207,10 @@ fn write_path(
+         xml.write_svg_attribute(AId::PaintOrder, "stroke");
+     }
+ 
++    if path.vector_effect == VectorEffect::NonScalingStroke {
++        xml.write_svg_attribute(AId::VectorEffect, "non-scaling-stroke");
++    }
++
+     match path.rendering_mode {
+         ShapeRendering::OptimizeSpeed => {
+             xml.write_svg_attribute(AId::ShapeRendering, "optimizeSpeed");

@@ -1,0 +1,3348 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..97deb99f
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,13 @@
++#!/bin/bash
++set -e
++
++MODE="${1:-new}"
++
++if [ "$MODE" = "base" ]; then
++  npx mocha --no-timeout --ignore test/tree.mjs --ignore test/cjs.js --ignore test/pathological.mjs
++elif [ "$MODE" = "new" ]; then
++  npx mocha --no-timeout test/tree.mjs
++else
++  echo "Usage: $0 {base|new}"
++  exit 1
++fi
+diff --git a/test/tree.mjs b/test/tree.mjs
+new file mode 100644
+index 00000000..123854a3
+--- /dev/null
++++ b/test/tree.mjs
+@@ -0,0 +1,3323 @@
++import { assert } from 'chai'
++import markdownit from '../index.mjs'
++import { AstNode, serializeTree, deserializeTree, cloneTree, queryTree, ancestors, nodesBetween, treeToTokens, renderTree, filterTree, mapTree, walkTree } from '../index.mjs'
++
++
++describe('AstNode', function () {
++  it('constructor sets expected defaults', function () {
++    const node = new AstNode('paragraph', 'p')
++    assert.strictEqual(node.type, 'paragraph')
++    assert.strictEqual(node.tag, 'p')
++    assert.strictEqual(node.attrs, null)
++    assert.strictEqual(node.content, '')
++    assert.strictEqual(node.markup, '')
++    assert.strictEqual(node.info, '')
++    assert.strictEqual(node.meta, null)
++    assert.strictEqual(node.map, null)
++    assert.strictEqual(node.level, 0)
++    assert.strictEqual(node.children, null)
++    assert.strictEqual(node.parent, null)
++    assert.strictEqual(node.hidden, false)
++    assert.strictEqual(node.block, false)
++  })
++
++  it('attrGet returns null when attrs is null', function () {
++    const node = new AstNode('text', '')
++    assert.strictEqual(node.attrGet('class'), null)
++  })
++
++  it('attrSet creates attrs object and sets value', function () {
++    const node = new AstNode('link', 'a')
++    node.attrSet('href', '/foo')
++    assert.deepEqual(node.attrs, { href: '/foo' })
++    assert.strictEqual(node.attrGet('href'), '/foo')
++  })
++
++  it('attrGet returns null for missing key when attrs exists', function () {
++    const node = new AstNode('link', 'a')
++    node.attrSet('href', '/foo')
++    assert.strictEqual(node.attrGet('missing'), null)
++  })
++
++  it('appendChild sets parent and adds to children', function () {
++    const parent = new AstNode('paragraph', 'p')
++    parent.children = []
++    const child = new AstNode('text', '')
++    parent.appendChild(child)
++    assert.strictEqual(child.parent, parent)
++    assert.strictEqual(parent.children.length, 1)
++    assert.strictEqual(parent.children[0], child)
++  })
++
++  it('appendChild returns the appended child', function () {
++    const parent = new AstNode('paragraph', 'p')
++    parent.children = []
++    const child = new AstNode('text', '')
++    var result = parent.appendChild(child)
++    assert.strictEqual(result, child)
++  })
++
++  it('appendChild creates children array if null', function () {
++    const parent = new AstNode('root', '')
++    const child = new AstNode('text', '')
++    parent.appendChild(child)
++    assert.isArray(parent.children)
++    assert.strictEqual(parent.children[0], child)
++  })
++})
++
++describe('parseTree - root', function () {
++  it('root node has type "root", empty tag, null parent', function () {
++    const md = markdownit()
++    const root = md.parseTree('')
++    assert.strictEqual(root.type, 'root')
++    assert.strictEqual(root.tag, '')
++    assert.strictEqual(root.parent, null)
++    assert.isArray(root.children)
++  })
++
++  it('empty input produces root with no children', function () {
++    const md = markdownit()
++    const root = md.parseTree('')
++    assert.deepEqual(root.children, [])
++  })
++})
++
++describe('parseTree - AstNode instances', function () {
++  it('root returned by parseTree is an AstNode instance', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    assert.instanceOf(root, AstNode)
++  })
++
++  it('block child nodes are AstNode instances', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    assert.instanceOf(root.children[0], AstNode)
++  })
++
++  it('inline wrapper and leaf nodes are AstNode instances', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const inline = root.children[0].children[0]
++    assert.instanceOf(inline, AstNode)
++    assert.instanceOf(inline.children[0], AstNode)
++  })
++
++  it('parseTree nodes expose AstNode helper methods', function () {
++    const md = markdownit()
++    const root = md.parseTree('[text](http://example.com)')
++    const link = root.children[0].children[0].children.find(n => n.type === 'link')
++    assert.isFunction(link.attrGet)
++    assert.isFunction(link.attrSet)
++    assert.isFunction(link.appendChild)
++    assert.strictEqual(link.attrGet('href'), 'http://example.com')
++  })
++})
++
++describe('parseTree - block tokens', function () {
++  it('paragraph produces a "paragraph" node', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello world')
++    assert.strictEqual(root.children.length, 1)
++    const para = root.children[0]
++    assert.strictEqual(para.type, 'paragraph')
++    assert.strictEqual(para.tag, 'p')
++    assert.isArray(para.children)
++  })
++
++  it('heading produces a "heading" node with correct tag', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Title')
++    const heading = root.children[0]
++    assert.strictEqual(heading.type, 'heading')
++    assert.strictEqual(heading.tag, 'h1')
++  })
++
++  it('fence becomes a leaf node with type "fence" and no children', function () {
++    const md = markdownit()
++    const root = md.parseTree('```js\nconsole.log(1)\n```')
++    const fence = root.children[0]
++    assert.strictEqual(fence.type, 'fence')
++    assert.strictEqual(fence.children, null)
++    assert.strictEqual(fence.content, 'console.log(1)\n')
++    assert.strictEqual(fence.info, 'js')
++  })
++
++  it('hr becomes a self-closing leaf with no children', function () {
++    const md = markdownit()
++    const root = md.parseTree('---')
++    const hr = root.children[0]
++    assert.strictEqual(hr.type, 'hr')
++    assert.strictEqual(hr.children, null)
++  })
++
++  it('code_block becomes a leaf node', function () {
++    const md = markdownit()
++    const root = md.parseTree('    let x = 1')
++    const code = root.children[0]
++    assert.strictEqual(code.type, 'code_block')
++    assert.strictEqual(code.children, null)
++    assert.strictEqual(code.content, 'let x = 1\n')
++  })
++
++  it('blockquote produces a "blockquote" container node', function () {
++    const md = markdownit()
++    const root = md.parseTree('> quoted')
++    const bq = root.children[0]
++    assert.strictEqual(bq.type, 'blockquote')
++    assert.isArray(bq.children)
++  })
++
++  it('bullet_list produces a container node with list_item children', function () {
++    const md = markdownit()
++    const root = md.parseTree('- a\n- b')
++    const list = root.children[0]
++    assert.strictEqual(list.type, 'bullet_list')
++    assert.isArray(list.children)
++    const item = list.children[0]
++    assert.strictEqual(item.type, 'list_item')
++  })
++
++  it('block-level map is copied from opening token', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const para = root.children[0]
++    assert.isArray(para.map)
++    assert.strictEqual(para.map.length, 2)
++  })
++})
++
++describe('parseTree - inline tokens', function () {
++  it('inline token becomes "inline" wrapper node with children array', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const para = root.children[0]
++    const inline = para.children[0]
++    assert.strictEqual(inline.type, 'inline')
++    assert.isArray(inline.children)
++  })
++
++  it('plain text inside inline becomes "text" leaf node', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const text = root.children[0].children[0].children[0]
++    assert.strictEqual(text.type, 'text')
++    assert.strictEqual(text.children, null)
++    assert.strictEqual(text.content, 'Hello')
++  })
++
++  it('strong produces a "strong" node', function () {
++    const md = markdownit()
++    const root = md.parseTree('**bold**')
++    const inlineChildren = root.children[0].children[0].children
++    const strong = inlineChildren.find(n => n.type === 'strong')
++    assert.ok(strong, 'strong node should exist')
++    assert.strictEqual(strong.tag, 'strong')
++    assert.isArray(strong.children)
++  })
++
++  it('em produces an "em" node', function () {
++    const md = markdownit()
++    const root = md.parseTree('*italic*')
++    const inlineChildren = root.children[0].children[0].children
++    const em = inlineChildren.find(n => n.type === 'em')
++    assert.ok(em)
++    assert.strictEqual(em.tag, 'em')
++    assert.isArray(em.children)
++  })
++
++  it('code_inline becomes a leaf with content', function () {
++    const md = markdownit()
++    const root = md.parseTree('`code`')
++    const inlineChildren = root.children[0].children[0].children
++    const code = inlineChildren.find(n => n.type === 'code_inline')
++    assert.ok(code)
++    assert.strictEqual(code.children, null)
++    assert.strictEqual(code.content, 'code')
++  })
++
++  it('softbreak becomes a leaf node', function () {
++    const md = markdownit()
++    const root = md.parseTree('a\nb')
++    const inlineChildren = root.children[0].children[0].children
++    const sb = inlineChildren.find(n => n.type === 'softbreak')
++    assert.ok(sb)
++    assert.strictEqual(sb.children, null)
++  })
++
++  it('link produces a "link" container node with href attr', function () {
++    const md = markdownit()
++    const root = md.parseTree('[text](http://example.com)')
++    const inlineChildren = root.children[0].children[0].children
++    const link = inlineChildren.find(n => n.type === 'link')
++    assert.ok(link)
++    assert.strictEqual(link.tag, 'a')
++    assert.isObject(link.attrs)
++    assert.strictEqual(link.attrs.href, 'http://example.com')
++    assert.isArray(link.children)
++  })
++
++  it('image becomes a node with children (alt text)', function () {
++    const md = markdownit()
++    const root = md.parseTree('![alt text](img.png)')
++    const inlineChildren = root.children[0].children[0].children
++    const img = inlineChildren.find(n => n.type === 'image')
++    assert.ok(img)
++    assert.isArray(img.children)
++    assert.strictEqual(img.attrs.src, 'img.png')
++    const altText = img.children.find(n => n.type === 'text')
++    assert.ok(altText, 'image should have a text child for alt content')
++    assert.strictEqual(altText.content, 'alt text')
++  })
++})
++
++describe('parseTree - attrs conversion', function () {
++  it('token attrs array is converted to plain object', function () {
++    const md = markdownit()
++    const root = md.parseTree('[text](http://example.com)')
++    const link = root.children[0].children[0].children.find(n => n.type === 'link')
++    assert.isObject(link.attrs)
++    assert.ok(!Array.isArray(link.attrs))
++  })
++
++  it('nodes with no attrs have attrs === null', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const para = root.children[0]
++    assert.strictEqual(para.attrs, null)
++  })
++})
++
++describe('parseTree - node field values', function () {
++  it('block nodes have block === true', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const para = root.children[0]
++    assert.strictEqual(para.block, true)
++  })
++
++  it('fence node carries markup and info from token', function () {
++    const md = markdownit()
++    const root = md.parseTree('```js\ncode\n```')
++    const fence = root.children[0]
++    assert.strictEqual(fence.info, 'js')
++    assert.strictEqual(fence.markup, '```')
++  })
++
++  it('block node level reflects nesting depth', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++    const bq = root.children[0]
++    assert.strictEqual(bq.level, 0)
++    const para = bq.children[0]
++    assert.strictEqual(para.level, 1)
++  })
++
++  it('hidden flag is false for normal nodes', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const para = root.children[0]
++    assert.strictEqual(para.hidden, false)
++  })
++
++  it('node meta is copied from token when set by a plugin', function () {
++    const md = markdownit()
++    md.core.ruler.push('set_meta', function (state) {
++      for (const token of state.tokens) {
++        if (token.type === 'paragraph_open') {
++          token.meta = { plugin: 'test' }
++        }
++      }
++    })
++    const root = md.parseTree('Hello')
++    const para = root.children[0]
++    assert.deepEqual(para.meta, { plugin: 'test' })
++  })
++})
++
++describe('parseTree - parent references', function () {
++  it('root parent is null', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    assert.strictEqual(root.parent, null)
++  })
++
++  it('block child parent points to root', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const para = root.children[0]
++    assert.strictEqual(para.parent, root)
++  })
++
++  it('inline wrapper parent points to block container', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const para = root.children[0]
++    const inline = para.children[0]
++    assert.strictEqual(inline.parent, para)
++  })
++
++  it('inline children parent points to inline wrapper', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const inline = root.children[0].children[0]
++    const text = inline.children[0]
++    assert.strictEqual(text.parent, inline)
++  })
++
++  it('collapsed inline node children have correct parent', function () {
++    const md = markdownit()
++    const root = md.parseTree('**bold text**')
++    const inlineChildren = root.children[0].children[0].children
++    const strong = inlineChildren.find(n => n.type === 'strong')
++    for (const child of strong.children) {
++      assert.strictEqual(child.parent, strong)
++    }
++  })
++})
++
++describe('serializeTree', function () {
++  it('output is JSON-serializable (no circular references)', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Hello\n\n**world**')
++    const serialized = serializeTree(root)
++    assert.doesNotThrow(() => JSON.stringify(serialized))
++  })
++
++  it('serialized output does not contain parent property', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const serialized = serializeTree(root)
++    const json = JSON.stringify(serialized)
++    assert.notInclude(json, '"parent"')
++  })
++
++  it('serialized root has correct type and tag', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const serialized = serializeTree(root)
++    assert.strictEqual(serialized.type, 'root')
++    assert.strictEqual(serialized.tag, '')
++  })
++
++  it('serialized children are recursively converted', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const serialized = serializeTree(root)
++    assert.isArray(serialized.children)
++    assert.strictEqual(serialized.children[0].type, 'paragraph')
++  })
++
++  it('leaf nodes have children === null in serialized form', function () {
++    const md = markdownit()
++    const root = md.parseTree('```\ncode\n```')
++    const serialized = serializeTree(root)
++    const fence = serialized.children[0]
++    assert.strictEqual(fence.type, 'fence')
++    assert.strictEqual(fence.children, null)
++  })
++
++  it('all expected properties are present in serialized node', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const serialized = serializeTree(root)
++    const para = serialized.children[0]
++    const expected = ['type', 'tag', 'attrs', 'map', 'level', 'content', 'markup', 'info', 'meta', 'block', 'hidden', 'children']
++    for (const key of expected) {
++      assert.property(para, key, `missing property: ${key}`)
++    }
++  })
++
++
++
++  it('parseTree passes env to the underlying parser without crashing', function () {
++    const md = markdownit()
++    const env = {}
++    assert.doesNotThrow(() => md.parseTree('hello', env))
++  })
++})
++
++describe('walkTree - sync', function () {
++  it('visits every node in a simple document', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **bold**')
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++    })
++    assert.include(visited, 'root')
++    assert.include(visited, 'paragraph')
++    assert.include(visited, 'inline')
++    assert.include(visited, 'text')
++    assert.include(visited, 'strong')
++  })
++
++  it('visits root first (pre-order)', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++    })
++    assert.strictEqual(visited[0], 'root')
++  })
++
++  it('parent is visited before its children', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++    })
++    const paraIdx = visited.indexOf('paragraph')
++    const inlineIdx = visited.indexOf('inline')
++    assert.isAbove(inlineIdx, paraIdx)
++  })
++
++  it('fn receives correct parent argument (null for root)', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const parents = []
++    md.walkTree(root, function (node, parent) {
++      parents.push(parent)
++    })
++    assert.strictEqual(parents[0], null)
++    assert.isObject(parents[1])
++  })
++
++  it('sync walk returns undefined', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, function () {})
++    assert.strictEqual(result, undefined)
++  })
++
++  it('visits all nodes in a multi-block document', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Heading\n\nParagraph\n\n---\n\n```js\ncode\n```')
++    const types = []
++    md.walkTree(root, function (node) { types.push(node.type) })
++    assert.include(types, 'heading')
++    assert.include(types, 'paragraph')
++    assert.include(types, 'hr')
++    assert.include(types, 'fence')
++  })
++
++  it('handles empty document (only root)', function () {
++    const md = markdownit()
++    const root = md.parseTree('')
++    const visited = []
++    md.walkTree(root, function (node) { visited.push(node.type) })
++    assert.deepEqual(visited, ['root'])
++  })
++
++  it('fn called with parent pointing to actual parent node', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const pairs = []
++    md.walkTree(root, function (node, parent) {
++      pairs.push({ node, parent })
++    })
++    const paraEntry = pairs.find(p => p.node.type === 'paragraph')
++    assert.strictEqual(paraEntry.parent, root)
++  })
++})
++
++describe('walkTree - async', function () {
++  it('returns a Promise when fn returns a Promise', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, async function () {})
++    assert.ok(result && typeof result.then === 'function')
++    await result
++  })
++
++  it('async walk visits all nodes', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **bold**')
++    const visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++    })
++    assert.include(visited, 'root')
++    assert.include(visited, 'paragraph')
++    assert.include(visited, 'inline')
++    assert.include(visited, 'strong')
++  })
++
++  it('async visitors are executed sequentially, not in parallel', async function () {
++    const md = markdownit()
++    const root = md.parseTree('a\n\nb\n\nc')
++    const order = []
++    let active = 0
++    let maxConcurrent = 0
++
++    await md.walkTree(root, async function (node) {
++      active++
++      maxConcurrent = Math.max(maxConcurrent, active)
++
++      await new Promise(resolve => setTimeout(resolve, 5))
++      order.push(node.type)
++      active--
++    })
++    assert.strictEqual(maxConcurrent, 1)
++  })
++
++  it('async walk result resolves to undefined', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = await md.walkTree(root, async function () {})
++    assert.strictEqual(result, undefined)
++  })
++
++  it('async walk preserves pre-order', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++    })
++    assert.strictEqual(visited[0], 'root')
++    const paraIdx = visited.indexOf('paragraph')
++    const inlineIdx = visited.indexOf('inline')
++    assert.isAbove(inlineIdx, paraIdx)
++  })
++})
++describe('AstNode - insertBefore', function () {
++  it('inserts a child before a reference child', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const c = new AstNode('c', '')
++    parent.appendChild(a)
++    parent.appendChild(c)
++    parent.insertBefore(c, b)
++    assert.deepEqual(parent.children.map(n => n.type), ['a', 'b', 'c'])
++  })
++
++  it('sets parent reference on inserted child', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    parent.appendChild(a)
++    parent.insertBefore(a, b)
++    assert.strictEqual(b.parent, parent)
++  })
++
++  it('inserts at position zero when reference is first child', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    parent.appendChild(a)
++    parent.insertBefore(a, b)
++    assert.strictEqual(parent.children[0].type, 'b')
++    assert.strictEqual(parent.children[1].type, 'a')
++  })
++
++  it('throws when referenceChild is not a child (null children)', function () {
++    const parent = new AstNode('root', '')
++    const fake = new AstNode('fake', '')
++    const newChild = new AstNode('new', '')
++    assert.throws(function () {
++      parent.insertBefore(fake, newChild)
++    }, /referenceChild is not a child/)
++  })
++
++  it('throws when referenceChild is not a child (non-empty children)', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const fake = new AstNode('fake', '')
++    const newChild = new AstNode('new', '')
++    parent.appendChild(a)
++    assert.throws(function () {
++      parent.insertBefore(fake, newChild)
++    }, /referenceChild is not a child/)
++  })
++
++  it('returns the inserted child', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    parent.appendChild(a)
++    const ret = parent.insertBefore(a, b)
++    assert.strictEqual(ret, b)
++  })
++})
++
++describe('AstNode - removeChild', function () {
++  it('removes a child from children', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    parent.appendChild(a)
++    parent.appendChild(b)
++    parent.removeChild(a)
++    assert.strictEqual(parent.children.length, 1)
++    assert.strictEqual(parent.children[0].type, 'b')
++  })
++
++  it('sets removed child parent to null', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    parent.appendChild(a)
++    parent.removeChild(a)
++    assert.strictEqual(a.parent, null)
++  })
++
++  it('throws when child is not found (null children)', function () {
++    const parent = new AstNode('root', '')
++    const fake = new AstNode('fake', '')
++    assert.throws(function () {
++      parent.removeChild(fake)
++    }, /child is not a child/)
++  })
++
++  it('throws when child is not found (non-empty children)', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const fake = new AstNode('fake', '')
++    parent.appendChild(a)
++    assert.throws(function () {
++      parent.removeChild(fake)
++    }, /child is not a child/)
++  })
++
++  it('returns the removed child', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    parent.appendChild(a)
++    const ret = parent.removeChild(a)
++    assert.strictEqual(ret, a)
++  })
++})
++
++describe('AstNode - replaceChild', function () {
++  it('replaces oldChild with newChild in-place', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const c = new AstNode('c', '')
++    parent.appendChild(a)
++    parent.appendChild(b)
++    parent.replaceChild(a, c)
++    assert.deepEqual(parent.children.map(n => n.type), ['c', 'b'])
++  })
++
++  it('sets newChild parent and nullifies oldChild parent', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    parent.appendChild(a)
++    parent.replaceChild(a, b)
++    assert.strictEqual(b.parent, parent)
++    assert.strictEqual(a.parent, null)
++  })
++
++  it('throws when oldChild is not found (null children)', function () {
++    const parent = new AstNode('root', '')
++    const fake = new AstNode('fake', '')
++    const newChild = new AstNode('new', '')
++    assert.throws(function () {
++      parent.replaceChild(fake, newChild)
++    }, /oldChild is not a child/)
++  })
++
++  it('throws when oldChild is not found (non-empty children)', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const fake = new AstNode('fake', '')
++    const newChild = new AstNode('new', '')
++    parent.appendChild(a)
++    assert.throws(function () {
++      parent.replaceChild(fake, newChild)
++    }, /oldChild is not a child/)
++  })
++
++  it('returns the removed oldChild', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    parent.appendChild(a)
++    const ret = parent.replaceChild(a, b)
++    assert.strictEqual(ret, a)
++  })
++
++  it('preserves position of replacement in children array', function () {
++    const parent = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const c = new AstNode('c', '')
++    const d = new AstNode('d', '')
++    parent.appendChild(a)
++    parent.appendChild(b)
++    parent.appendChild(c)
++    parent.replaceChild(b, d)
++    assert.deepEqual(parent.children.map(n => n.type), ['a', 'd', 'c'])
++  })
++})
++describe('walkTree - SKIP (sync)', function () {
++  it('SKIP prevents visiting children of the skipped node', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **world**')
++    const visited = []
++    const SKIP = md.walkTree.SKIP
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node.type === 'inline') { return SKIP }
++    })
++    assert.include(visited, 'inline')
++    assert.notInclude(visited, 'text')
++    assert.notInclude(visited, 'strong')
++  })
++
++  it('SKIP on root skips all children', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    const SKIP = md.walkTree.SKIP
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      return SKIP
++    })
++    assert.deepEqual(visited, ['root'])
++  })
++
++  it('SKIP only affects the node it is returned for', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Heading\n\nParagraph')
++    const visited = []
++    const SKIP = md.walkTree.SKIP
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node.type === 'heading') { return SKIP }
++    })
++    assert.include(visited, 'heading')
++    assert.include(visited, 'paragraph')
++
++    const headingIdx = visited.indexOf('heading')
++    const paraIdx = visited.indexOf('paragraph')
++
++    const inlineIdx = visited.indexOf('inline')
++    assert.isAbove(inlineIdx, paraIdx)
++  })
++
++  it('SKIP still returns undefined from walkTree', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, function () {
++      return md.walkTree.SKIP
++    })
++    assert.strictEqual(result, undefined)
++  })
++})
++
++describe('walkTree - STOP (sync)', function () {
++  it('STOP halts traversal immediately', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **world**')
++    const visited = []
++    const STOP = md.walkTree.STOP
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node.type === 'paragraph') { return STOP }
++    })
++    assert.deepEqual(visited, ['root', 'paragraph'])
++  })
++
++  it('STOP on root visits only root', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    const STOP = md.walkTree.STOP
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      return STOP
++    })
++    assert.deepEqual(visited, ['root'])
++  })
++
++  it('STOP returns undefined from walkTree', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, function () {
++      return md.walkTree.STOP
++    })
++    assert.strictEqual(result, undefined)
++  })
++})
++
++describe('walkTree - SKIP (async)', function () {
++  it('async SKIP prevents visiting children', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **world**')
++    const visited = []
++    const SKIP = md.walkTree.SKIP
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node.type === 'inline') { return SKIP }
++    })
++    assert.include(visited, 'inline')
++    assert.notInclude(visited, 'text')
++    assert.notInclude(visited, 'strong')
++  })
++
++  it('async SKIP on root skips all children', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    const SKIP = md.walkTree.SKIP
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      return SKIP
++    })
++    assert.deepEqual(visited, ['root'])
++  })
++})
++
++describe('walkTree - STOP (async)', function () {
++  it('async STOP halts traversal immediately', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **world**')
++    const visited = []
++    const STOP = md.walkTree.STOP
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node.type === 'paragraph') { return STOP }
++    })
++    assert.deepEqual(visited, ['root', 'paragraph'])
++  })
++
++  it('async STOP on root visits only root', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    const STOP = md.walkTree.STOP
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      return STOP
++    })
++    assert.deepEqual(visited, ['root'])
++  })
++
++  it('async STOP resolves to undefined', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const STOP = md.walkTree.STOP
++    const result = await md.walkTree(root, async function () {
++      return STOP
++    })
++    assert.strictEqual(result, undefined)
++  })
++})
++
++describe('walkTree - SKIP and STOP are symbols', function () {
++  it('SKIP is a Symbol', function () {
++    const md = markdownit()
++    assert.strictEqual(typeof md.walkTree.SKIP, 'symbol')
++  })
++
++  it('STOP is a Symbol', function () {
++    const md = markdownit()
++    assert.strictEqual(typeof md.walkTree.STOP, 'symbol')
++  })
++
++  it('SKIP and STOP are distinct', function () {
++    const md = markdownit()
++    assert.notStrictEqual(md.walkTree.SKIP, md.walkTree.STOP)
++  })
++})
++describe('deserializeTree', function () {
++  it('round-trip: serialize then deserialize produces equivalent tree', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **world**')
++    const serialized = serializeTree(root)
++    const restored = deserializeTree(serialized)
++    const reSerialized = serializeTree(restored)
++    assert.deepEqual(reSerialized, serialized)
++  })
++
++  it('deserialized nodes are instanceof AstNode', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const restored = deserializeTree(serializeTree(root))
++    assert.instanceOf(restored, AstNode)
++    assert.instanceOf(restored.children[0], AstNode)
++  })
++
++  it('deserialized nodes have correct parent references', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const restored = deserializeTree(serializeTree(root))
++    assert.strictEqual(restored.parent, null)
++    const para = restored.children[0]
++    assert.strictEqual(para.parent, restored)
++    const inline = para.children[0]
++    assert.strictEqual(inline.parent, para)
++  })
++
++  it('deserialized nodes expose AstNode helper methods', function () {
++    const md = markdownit()
++    const root = md.parseTree('[text](http://example.com)')
++    const restored = deserializeTree(serializeTree(root))
++    const link = restored.children[0].children[0].children.find(n => n.type === 'link')
++    assert.isFunction(link.attrGet)
++    assert.strictEqual(link.attrGet('href'), 'http://example.com')
++  })
++
++  it('leaf nodes have children === null after deserialization', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const restored = deserializeTree(serializeTree(root))
++    const text = restored.children[0].children[0].children[0]
++    assert.strictEqual(text.children, null)
++  })
++
++  it('preserves all fields through round-trip', function () {
++    const md = markdownit()
++    const root = md.parseTree('```js\ncode\n```')
++    const restored = deserializeTree(serializeTree(root))
++    const fence = restored.children[0]
++    assert.strictEqual(fence.type, 'fence')
++    assert.strictEqual(fence.markup, '```')
++    assert.strictEqual(fence.info, 'js')
++    assert.strictEqual(fence.block, true)
++  })
++
++  it('handles empty root children', function () {
++    const md = markdownit()
++    const root = md.parseTree('')
++    const restored = deserializeTree(serializeTree(root))
++    assert.isArray(restored.children)
++    assert.strictEqual(restored.children.length, 0)
++  })
++
++  it('preserves attrs through round-trip', function () {
++    const md = markdownit()
++    const root = md.parseTree('[text](http://example.com)')
++    const restored = deserializeTree(serializeTree(root))
++    const link = restored.children[0].children[0].children.find(n => n.type === 'link')
++    assert.isObject(link.attrs)
++    assert.strictEqual(link.attrs.href, 'http://example.com')
++  })
++
++
++})
++
++describe('mutation on parsed trees', function () {
++  it('insertBefore works on a parsed tree', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Heading\n\nParagraph')
++    const heading = root.children[0]
++    const para = root.children[1]
++    const newNode = new AstNode('hr', 'hr')
++    root.insertBefore(para, newNode)
++    assert.strictEqual(root.children.length, 3)
++    assert.strictEqual(root.children[1], newNode)
++    assert.strictEqual(newNode.parent, root)
++  })
++
++  it('removeChild works on a parsed tree', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Heading\n\nParagraph')
++    const heading = root.children[0]
++    root.removeChild(heading)
++    assert.strictEqual(root.children.length, 1)
++    assert.strictEqual(root.children[0].type, 'paragraph')
++    assert.strictEqual(heading.parent, null)
++  })
++
++  it('replaceChild works on a parsed tree', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Heading\n\nParagraph')
++    const heading = root.children[0]
++    const replacement = new AstNode('hr', 'hr')
++    root.replaceChild(heading, replacement)
++    assert.strictEqual(root.children[0], replacement)
++    assert.strictEqual(replacement.parent, root)
++    assert.strictEqual(heading.parent, null)
++  })
++
++  it('serialization works after mutation', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const newNode = new AstNode('hr', 'hr')
++    root.appendChild(newNode)
++    const serialized = serializeTree(root)
++    assert.strictEqual(serialized.children.length, 2)
++    assert.strictEqual(serialized.children[1].type, 'hr')
++  })
++
++  it('walkTree visits mutated tree structure', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const newNode = new AstNode('custom', '')
++    root.appendChild(newNode)
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++    })
++    assert.include(visited, 'custom')
++  })
++})
++describe('walkTree - live-tree (sync)', function () {
++  it('removing a not-yet-visited sibling prevents its visit', function () {
++    const md = markdownit()
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const c = new AstNode('c', '')
++    root.children = [a, b, c]
++    a.parent = root; b.parent = root; c.parent = root
++
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === a) { root.removeChild(b) }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'c'])
++  })
++
++  it('appending a child during visit causes it to be visited', function () {
++    const md = markdownit()
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    root.children = [a]
++    a.parent = root
++
++    const visited = []
++    let appended = false
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === a && !appended) {
++        appended = true
++        root.appendChild(new AstNode('b', ''))
++      }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'b'])
++  })
++
++  it('removing self during visit does not skip the next sibling', function () {
++    const md = markdownit()
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const c = new AstNode('c', '')
++    root.children = [a, b, c]
++    a.parent = root; b.parent = root; c.parent = root
++
++    const visited = []
++    md.walkTree(root, function (node, parent) {
++      visited.push(node.type)
++      if (node === b) { root.removeChild(b) }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'b', 'c'])
++  })
++
++  it('live removal combined with SKIP', function () {
++    const md = markdownit()
++    const SKIP = md.walkTree.SKIP
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const c = new AstNode('c', '')
++
++    const aChild = new AstNode('a_child', '')
++    a.children = [aChild]; aChild.parent = a
++    root.children = [a, b, c]
++    a.parent = root; b.parent = root; c.parent = root
++
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.removeChild(b)
++        return SKIP
++      }
++    })
++
++    assert.deepEqual(visited, ['root', 'a', 'c'])
++    assert.notInclude(visited, 'a_child')
++    assert.notInclude(visited, 'b')
++  })
++
++  it('live addition combined with STOP', function () {
++    const md = markdownit()
++    const STOP = md.walkTree.STOP
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    root.children = [a]; a.parent = root
++
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.appendChild(new AstNode('b', ''))
++        return STOP
++      }
++    })
++
++    assert.deepEqual(visited, ['root', 'a'])
++  })
++
++  it('replacing a sibling during visit - replacement is visited', function () {
++    const md = markdownit()
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.replaceChild(b, new AstNode('b2', ''))
++      }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'b2'])
++    assert.notInclude(visited, 'b')
++  })
++})
++
++describe('walkTree - live-tree (async)', function () {
++  it('async: removing next sibling prevents its visit', async function () {
++    const md = markdownit()
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const c = new AstNode('c', '')
++    root.children = [a, b, c]
++    a.parent = root; b.parent = root; c.parent = root
++
++    const visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a) { root.removeChild(b) }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'c'])
++  })
++
++  it('async: appending a child during visit causes it to be visited', async function () {
++    const md = markdownit()
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    root.children = [a]; a.parent = root
++
++    const visited = []
++    let appended = false
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a && !appended) {
++        appended = true
++        root.appendChild(new AstNode('b', ''))
++      }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'b'])
++  })
++
++  it('async: self-removal does not skip next sibling', async function () {
++    const md = markdownit()
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    const visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a) { root.removeChild(a) }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'b'])
++  })
++
++  it('async: live removal with SKIP', async function () {
++    const md = markdownit()
++    const SKIP = md.walkTree.SKIP
++    const root = new AstNode('root', '')
++    const a = new AstNode('a', '')
++    const b = new AstNode('b', '')
++    const aChild = new AstNode('a_child', '')
++    a.children = [aChild]; aChild.parent = a
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    const visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.removeChild(b)
++        return SKIP
++      }
++    })
++    assert.deepEqual(visited, ['root', 'a'])
++    assert.notInclude(visited, 'a_child')
++    assert.notInclude(visited, 'b')
++  })
++})
++describe('cloneTree', function () {
++  it('shallow clone produces a new AstNode instance', function () {
++    const node = new AstNode('paragraph', 'p')
++    node.content = 'hello'
++    const clone = cloneTree(node, false)
++    assert.instanceOf(clone, AstNode)
++    assert.notStrictEqual(clone, node)
++  })
++
++  it('shallow clone copies scalar fields', function () {
++    const node = new AstNode('paragraph', 'p')
++    node.content = 'hello'
++    node.level = 2
++    node.block = true
++    node.hidden = true
++    node.markup = '**'
++    node.info = 'js'
++    const clone = cloneTree(node, false)
++    assert.strictEqual(clone.type, 'paragraph')
++    assert.strictEqual(clone.tag, 'p')
++    assert.strictEqual(clone.content, 'hello')
++    assert.strictEqual(clone.level, 2)
++    assert.strictEqual(clone.block, true)
++    assert.strictEqual(clone.hidden, true)
++    assert.strictEqual(clone.markup, '**')
++    assert.strictEqual(clone.info, 'js')
++  })
++
++  it('shallow clone has children === null', function () {
++    const parent = new AstNode('root', '')
++    const child = new AstNode('a', '')
++    parent.appendChild(child)
++    const clone = cloneTree(parent, false)
++    assert.strictEqual(clone.children, null)
++  })
++
++  it('shallow clone has parent === null', function () {
++    const parent = new AstNode('root', '')
++    const child = new AstNode('a', '')
++    parent.appendChild(child)
++    const clone = cloneTree(child, false)
++    assert.strictEqual(clone.parent, null)
++  })
++
++  it('shallow clone creates a new attrs object (not shared reference)', function () {
++    const node = new AstNode('link', 'a')
++    node.attrSet('href', 'http://example.com')
++    const clone = cloneTree(node, false)
++    assert.deepEqual(clone.attrs, { href: 'http://example.com' })
++    clone.attrs.href = 'http://other.com'
++    assert.strictEqual(node.attrs.href, 'http://example.com')
++  })
++
++  it('shallow clone creates a new map array (not shared reference)', function () {
++    const node = new AstNode('paragraph', 'p')
++    node.map = [0, 2]
++    const clone = cloneTree(node, false)
++    assert.deepEqual(clone.map, [0, 2])
++    clone.map[0] = 99
++    assert.strictEqual(node.map[0], 0)
++  })
++
++  it('deep clone produces AstNode instances at every level', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello **world**')
++    const clone = cloneTree(root, true)
++    assert.instanceOf(clone, AstNode)
++    assert.instanceOf(clone.children[0], AstNode)
++    assert.instanceOf(clone.children[0].children[0], AstNode)
++  })
++
++  it('deep clone has correct parent references', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const clone = cloneTree(root, true)
++    assert.strictEqual(clone.parent, null)
++    assert.strictEqual(clone.children[0].parent, clone)
++    assert.strictEqual(clone.children[0].children[0].parent, clone.children[0])
++  })
++
++  it('deep clone does not share nodes with original', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const clone = cloneTree(root, true)
++    assert.notStrictEqual(clone, root)
++    assert.notStrictEqual(clone.children[0], root.children[0])
++    assert.notStrictEqual(clone.children[0].children[0], root.children[0].children[0])
++  })
++
++  it('deep clone attrs are independent from original', function () {
++    const md = markdownit()
++    const root = md.parseTree('[text](http://example.com)')
++    const clone = cloneTree(root, true)
++    const origLink = root.children[0].children[0].children.find(n => n.type === 'link')
++    const cloneLink = clone.children[0].children[0].children.find(n => n.type === 'link')
++    cloneLink.attrSet('href', 'http://changed.com')
++    assert.strictEqual(origLink.attrGet('href'), 'http://example.com')
++  })
++
++  it('deep clone serializes identically to original', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Heading\n\n> Quote\n\nParagraph')
++    const clone = cloneTree(root, true)
++    assert.deepEqual(serializeTree(clone), serializeTree(root))
++  })
++
++  it('mutating clone does not affect original', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Heading\n\nParagraph')
++    const clone = cloneTree(root, true)
++    clone.removeChild(clone.children[0])
++    assert.strictEqual(clone.children.length, 1)
++    assert.strictEqual(root.children.length, 2)
++  })
++
++  it('shallow clone with null attrs preserves null', function () {
++    const node = new AstNode('text', '')
++    const clone = cloneTree(node, false)
++    assert.strictEqual(clone.attrs, null)
++  })
++
++  it('deep clone map arrays are independent from original', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const clone = cloneTree(root, true)
++    const origPara = root.children[0]
++    const clonePara = clone.children[0]
++    assert.deepEqual(clonePara.map, origPara.map)
++    clonePara.map[0] = 999
++    assert.notStrictEqual(origPara.map[0], 999)
++  })
++
++
++})
++describe('queryTree', function () {
++  it('single type matches all nodes with that type', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const result = queryTree(root, 'paragraph')
++    assert.strictEqual(result.length, 2)
++    assert.isTrue(result.every(function (n) { return n.type === 'paragraph' }))
++  })
++
++  it('matches inline nodes', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const result = queryTree(root, 'inline')
++    assert.strictEqual(result.length, 2)
++    assert.isTrue(result.every(function (n) { return n.type === 'inline' }))
++  })
++
++  it('descendant combinator matches nested nodes', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello\n\nWorld')
++    const result = queryTree(root, 'blockquote paragraph')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].type, 'paragraph')
++
++    let ancestor = result[0].parent
++    let foundBlockquote = false
++    while (ancestor) {
++      if (ancestor.type === 'blockquote') { foundBlockquote = true; break }
++      ancestor = ancestor.parent
++    }
++    assert.isTrue(foundBlockquote)
++  })
++
++  it('descendant combinator does not match outside the ancestor', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Inside\n\nOutside')
++    const allParas = queryTree(root, 'paragraph')
++    const bqParas = queryTree(root, 'blockquote paragraph')
++    assert.strictEqual(allParas.length, 2)
++    assert.strictEqual(bqParas.length, 1)
++  })
++
++  it('direct child combinator matches immediate children only', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++    const result = queryTree(root, 'blockquote > paragraph')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].parent.type, 'blockquote')
++  })
++
++  it('direct child combinator does not match deep descendants', function () {
++    const md = markdownit()
++
++    const root = md.parseTree('> > Hello')
++    const outerDirect = queryTree(root, 'root > paragraph')
++    assert.strictEqual(outerDirect.length, 0)
++  })
++
++  it('returns empty array for non-matching type', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = queryTree(root, 'nonexistent')
++    assert.isArray(result)
++    assert.strictEqual(result.length, 0)
++  })
++
++  it('returns results in document order', function () {
++    const md = markdownit()
++    const root = md.parseTree('# First\n\nSecond\n\nThird')
++    const result = queryTree(root, 'inline')
++    assert.strictEqual(result.length, 3)
++    assert.strictEqual(result[0].content, 'First')
++    assert.strictEqual(result[1].content, 'Second')
++    assert.strictEqual(result[2].content, 'Third')
++  })
++
++  it('multi-level ancestor chain works', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++    const result = queryTree(root, 'root blockquote paragraph')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].type, 'paragraph')
++  })
++
++  it('mixed combinators: descendant then direct child', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++
++    const result = queryTree(root, 'root > blockquote > paragraph')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].type, 'paragraph')
++  })
++
++
++})
++describe('ancestors', function () {
++  it('root node has no ancestors', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = ancestors(root)
++    assert.isArray(result)
++    assert.strictEqual(result.length, 0)
++  })
++
++  it('direct child returns [root]', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const paragraph = root.children[0]
++    const result = ancestors(paragraph)
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0], root)
++  })
++
++  it('returns ancestors from nearest to farthest', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++
++    const bq = root.children[0]
++    const para = bq.children[0]
++    const inl = para.children[0]
++    const result = ancestors(inl)
++    assert.strictEqual(result.length, 3)
++    assert.strictEqual(result[0], para)
++    assert.strictEqual(result[1], bq)
++    assert.strictEqual(result[2], root)
++  })
++
++  it('ancestors after appendChild reflects new parent', function () {
++    const parent = new AstNode('div', 'div')
++    const child = new AstNode('span', 'span')
++    parent.appendChild(child)
++    const result = ancestors(child)
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0], parent)
++  })
++
++  it('ancestors of removed node returns empty', function () {
++    const parent = new AstNode('div', 'div')
++    const child = new AstNode('span', 'span')
++    parent.appendChild(child)
++    parent.removeChild(child)
++    const result = ancestors(child)
++    assert.strictEqual(result.length, 0)
++  })
++
++
++})
++describe('feature interactions', function () {
++  it('queryTree works on deserialized tree', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello\n\nWorld')
++    const serialized = serializeTree(root)
++    const restored = deserializeTree(serialized)
++    const result = queryTree(restored, 'blockquote paragraph')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].type, 'paragraph')
++  })
++
++  it('queryTree works on deep-cloned tree', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello\n\nWorld')
++    const cloned = cloneTree(root, true)
++    const result = queryTree(cloned, 'paragraph')
++    assert.strictEqual(result.length, 2)
++
++    assert.strictEqual(ancestors(result[0]).pop(), cloned)
++  })
++
++  it('ancestors works on deserialized tree', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++    const serialized = serializeTree(root)
++    const restored = deserializeTree(serialized)
++    const para = queryTree(restored, 'paragraph')[0]
++    const ancs = ancestors(para)
++    assert.strictEqual(ancs[ancs.length - 1].type, 'root')
++  })
++
++  it('serialize -> deserialize -> serialize produces identical output', function () {
++    const md = markdownit()
++    const root = md.parseTree('# Title\n\n> Quote\n\nParagraph')
++    const first = serializeTree(root)
++    const restored = deserializeTree(first)
++    const second = serializeTree(restored)
++    assert.deepEqual(first, second)
++  })
++
++  it('walkTree on a manually constructed single node', function () {
++    const md = markdownit()
++    const leaf = new AstNode('text', '')
++    const visited = []
++    md.walkTree(leaf, function (node) { visited.push(node.type) })
++    assert.deepEqual(visited, ['text'])
++  })
++
++  it('walkTree STOP on first node stops entire traversal', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      return md.walkTree.STOP
++    })
++    assert.deepEqual(visited, ['root'])
++  })
++})
++describe('queryTree wildcard', function () {
++  it('* matches all nodes in document order', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = queryTree(root, '*')
++    assert.isTrue(result.length >= 3)
++    assert.strictEqual(result[0], root)
++    assert.strictEqual(result[0].type, 'root')
++  })
++
++  it('* > paragraph matches paragraphs that are direct children of any node', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello\n\nWorld')
++    const result = queryTree(root, '* > paragraph')
++    assert.strictEqual(result.length, 2)
++  })
++
++  it('blockquote > * matches all direct children of blockquote', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++    const result = queryTree(root, 'blockquote > *')
++    assert.isTrue(result.length >= 1)
++    assert.isTrue(result.every(function (n) { return n.parent.type === 'blockquote' }))
++  })
++
++  it('queryTree matching root itself', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = queryTree(root, 'root')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0], root)
++  })
++})
++
++describe('walkTree return value', function () {
++  it('sync walkTree returns undefined even when STOP is used', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, function () { return md.walkTree.STOP })
++    assert.strictEqual(result, undefined)
++  })
++
++  it('async walkTree resolves to undefined even when STOP is used', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = await md.walkTree(root, async function () { return md.walkTree.STOP })
++    assert.strictEqual(result, undefined)
++  })
++
++  it('sync walkTree returns undefined on normal traversal', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, function () {})
++    assert.strictEqual(result, undefined)
++  })
++})
++
++describe('deeper selector chains', function () {
++  it('4-level all-direct selector works', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++
++    const result = queryTree(root, 'root > blockquote > paragraph > inline')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].type, 'inline')
++  })
++
++  it('mixed descendant and direct-child 3-level selector', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++
++    const result = queryTree(root, 'root paragraph > inline')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].type, 'inline')
++    assert.strictEqual(result[0].parent.type, 'paragraph')
++  })
++
++  it('selector chain that does not match returns empty', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++
++    const result = queryTree(root, 'inline > paragraph')
++    assert.strictEqual(result.length, 0)
++  })
++
++  it('descendant selector skipping levels matches', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++
++    const result = queryTree(root, 'root inline')
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0].type, 'inline')
++  })
++})
++describe('walkTree post-order', function () {
++  it('visits children before parent', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    md.walkTree(root, function (node) { visited.push(node.type) }, 'post')
++
++    const rootIdx = visited.indexOf('root')
++    const paraIdx = visited.indexOf('paragraph')
++    const inlineIdx = visited.indexOf('inline')
++    assert.isTrue(inlineIdx < paraIdx)
++    assert.isTrue(paraIdx < rootIdx)
++  })
++
++  it('visits nested structure in post-order', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello')
++    const visited = []
++    md.walkTree(root, function (node) { visited.push(node.type) }, 'post')
++
++    const inlineIdx = visited.indexOf('inline')
++    const paraIdx = visited.indexOf('paragraph')
++    const bqIdx = visited.indexOf('blockquote')
++    const rootIdx = visited.indexOf('root')
++    assert.isTrue(inlineIdx < paraIdx)
++    assert.isTrue(paraIdx < bqIdx)
++    assert.isTrue(bqIdx < rootIdx)
++  })
++
++  it('STOP halts traversal immediately in post-order', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node.type === 'paragraph') { return md.walkTree.STOP }
++    }, 'post')
++    assert.isTrue(visited.indexOf('root') === -1)
++    assert.isTrue(visited.length >= 2)
++  })
++
++  it('SKIP is ignored in post-order', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      return md.walkTree.SKIP
++    }, 'post')
++
++    assert.isTrue(visited.indexOf('root') !== -1)
++    assert.isTrue(visited.indexOf('paragraph') !== -1)
++  })
++
++  it('async post-order visits children before parent', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    await md.walkTree(root, async function (node) { visited.push(node.type) }, 'post')
++    const rootIdx = visited.indexOf('root')
++    const paraIdx = visited.indexOf('paragraph')
++    const inlineIdx = visited.indexOf('inline')
++    assert.isTrue(inlineIdx < paraIdx)
++    assert.isTrue(paraIdx < rootIdx)
++  })
++
++  it('async post-order STOP halts immediately', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node.type === 'paragraph') { return md.walkTree.STOP }
++    }, 'post')
++    assert.isTrue(visited.indexOf('root') === -1)
++  })
++
++  it('post-order on leaf node visits only that node', function () {
++    const md = markdownit()
++    const leaf = new AstNode('text', '')
++    const visited = []
++    md.walkTree(leaf, function (node) { visited.push(node.type) }, 'post')
++    assert.deepEqual(visited, ['text'])
++  })
++
++  it('post-order sync returns undefined', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, function () {}, 'post')
++    assert.strictEqual(result, undefined)
++  })
++
++  it('post-order with multiple siblings visits all in order', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const visited = []
++    md.walkTree(root, function (node) { visited.push(node.type) }, 'post')
++    assert.strictEqual(visited[visited.length - 1], 'root')
++
++  })
++
++  it('post-order async returns Promise that resolves to undefined', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, async function () {}, 'post')
++    assert.isTrue(result instanceof Promise)
++    const resolved = await result
++    assert.strictEqual(resolved, undefined)
++  })
++})
++describe('treeToTokens', function () {
++  it('simple paragraph produces same token types as parse', function () {
++    const md = markdownit()
++    const origTokens = md.parse('Hello')
++    const tree = md.parseTree('Hello')
++    const reconTokens = treeToTokens(tree)
++    assert.strictEqual(reconTokens.length, origTokens.length)
++    for (let i = 0; i < origTokens.length; i++) {
++      assert.strictEqual(reconTokens[i].type, origTokens[i].type)
++    }
++  })
++
++  it('block containers emit open/close with correct nesting', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const tokens = treeToTokens(tree)
++    assert.strictEqual(tokens[0].type, 'paragraph_open')
++    assert.strictEqual(tokens[0].nesting, 1)
++    assert.strictEqual(tokens[2].type, 'paragraph_close')
++    assert.strictEqual(tokens[2].nesting, -1)
++  })
++
++  it('inline token has children array of inline tokens', function () {
++    const md = markdownit()
++    const tree = md.parseTree('**bold** text')
++    const tokens = treeToTokens(tree)
++    const inl = tokens.find(function (t) { return t.type === 'inline' })
++    assert.isArray(inl.children)
++    const types = inl.children.map(function (c) { return c.type })
++    assert.include(types, 'strong_open')
++    assert.include(types, 'strong_close')
++    assert.include(types, 'text')
++  })
++
++  it('inline children have correct nesting values', function () {
++    const md = markdownit()
++    const tree = md.parseTree('**bold**')
++    const tokens = treeToTokens(tree)
++    const inl = tokens.find(function (t) { return t.type === 'inline' })
++    const strongOpen = inl.children.find(function (c) { return c.type === 'strong_open' })
++    const strongClose = inl.children.find(function (c) { return c.type === 'strong_close' })
++    assert.strictEqual(strongOpen.nesting, 1)
++    assert.strictEqual(strongClose.nesting, -1)
++  })
++
++  it('attrs are converted to array-of-pairs format', function () {
++    const md = markdownit()
++    const tree = md.parseTree('[link](http://example.com)')
++    const tokens = treeToTokens(tree)
++    const inl = tokens.find(function (t) { return t.type === 'inline' })
++    const linkOpen = inl.children.find(function (c) { return c.type === 'link_open' })
++    assert.isArray(linkOpen.attrs)
++    assert.isArray(linkOpen.attrs[0])
++    assert.strictEqual(linkOpen.attrs[0][0], 'href')
++    assert.strictEqual(linkOpen.attrs[0][1], 'http://example.com')
++  })
++
++  it('heading produces correct tokens', function () {
++    const md = markdownit()
++    const origTokens = md.parse('## Title')
++    const tree = md.parseTree('## Title')
++    const reconTokens = treeToTokens(tree)
++    assert.strictEqual(reconTokens.length, origTokens.length)
++    assert.strictEqual(reconTokens[0].type, 'heading_open')
++    assert.strictEqual(reconTokens[0].tag, 'h2')
++    assert.strictEqual(reconTokens[0].nesting, 1)
++    assert.strictEqual(reconTokens[reconTokens.length - 1].type, 'heading_close')
++  })
++
++  it('blockquote nesting produces correct token sequence', function () {
++    const md = markdownit()
++    const origTokens = md.parse('> Hello')
++    const tree = md.parseTree('> Hello')
++    const reconTokens = treeToTokens(tree)
++    const origTypes = origTokens.map(function (t) { return t.type })
++    const reconTypes = reconTokens.map(function (t) { return t.type })
++    assert.deepEqual(reconTypes, origTypes)
++  })
++
++  it('horizontal rule produces a self-closing token', function () {
++    const md = markdownit()
++    const tree = md.parseTree('---')
++    const tokens = treeToTokens(tree)
++    const hr = tokens.find(function (t) { return t.type === 'hr' })
++    assert.strictEqual(hr.nesting, 0)
++    assert.strictEqual(hr.tag, 'hr')
++  })
++
++  it('image with alt text has children in inline token', function () {
++    const md = markdownit()
++    const tree = md.parseTree('![alt](img.png)')
++    const tokens = treeToTokens(tree)
++    const inl = tokens.find(function (t) { return t.type === 'inline' })
++    const img = inl.children.find(function (c) { return c.type === 'image' })
++    assert.isArray(img.children)
++    assert.isTrue(img.children.length > 0)
++  })
++
++  it('empty tree produces empty token array', function () {
++    const md = markdownit()
++    const tree = md.parseTree('')
++    const tokens = treeToTokens(tree)
++    assert.isArray(tokens)
++    assert.strictEqual(tokens.length, 0)
++  })
++
++
++})
++
++describe('treeToTokens round-trip', function () {
++  function assertRoundTrip (src) {
++    const md = markdownit()
++    const origTokens = md.parse(src)
++    const reconTokens = treeToTokens(md.parseTree(src))
++    assert.strictEqual(reconTokens.length, origTokens.length,
++      'token count mismatch for: ' + JSON.stringify(src))
++    const origTypes = origTokens.map(function (t) { return t.type })
++    const reconTypes = reconTokens.map(function (t) { return t.type })
++    assert.deepEqual(reconTypes, origTypes,
++      'token types mismatch for: ' + JSON.stringify(src))
++  }
++
++  it('round-trip: simple paragraph', function () {
++    assertRoundTrip('Hello world')
++  })
++
++  it('round-trip: bold text', function () {
++    assertRoundTrip('**bold** text')
++  })
++
++  it('round-trip: blockquote', function () {
++    assertRoundTrip('> Hello')
++  })
++
++  it('round-trip: link with attrs', function () {
++    assertRoundTrip('[click](http://example.com)')
++  })
++
++  it('round-trip: heading', function () {
++    assertRoundTrip('## Title')
++  })
++
++  it('round-trip: multiple paragraphs', function () {
++    assertRoundTrip('Hello\n\nWorld')
++  })
++
++  it('round-trip: horizontal rule', function () {
++    assertRoundTrip('---')
++  })
++
++  it('round-trip: image', function () {
++    assertRoundTrip('![alt](img.png)')
++  })
++
++  it('round-trip: nested bold and italic', function () {
++    assertRoundTrip('**bold *italic* bold**')
++  })
++
++  it('round-trip: renders same HTML via treeToTokens as parse', function () {
++    const md = markdownit()
++    const src = '**bold *italic* bold**\n'
++    const origHtml = md.render(src)
++    const reconTokens = treeToTokens(md.parseTree(src))
++    const reconHtml = md.renderer.render(reconTokens, md.options, {})
++    assert.strictEqual(reconHtml, origHtml)
++  })
++})
++
++describe('parseTree nested inline containers', function () {
++  it('bold wrapping italic creates nested nodes', function () {
++    const md = markdownit()
++    const tree = md.parseTree('**bold *italic* bold**\n')
++    const inl = tree.children[0].children[0]
++    const strong = inl.children.find(function (c) { return c.type === 'strong' })
++    assert.isNotNull(strong)
++    const em = strong.children.find(function (c) { return c.type === 'em' })
++    assert.isNotNull(em)
++    assert.strictEqual(em.children[0].content, 'italic')
++  })
++
++  it('triple emphasis produces nested container nodes', function () {
++    const md = markdownit()
++    const tree = md.parseTree('***bold italic***\n')
++    const inl = tree.children[0].children[0]
++    const hasNested = inl.children.some(function (c) {
++      return c.children && c.children.some(function (gc) {
++        return gc.children && gc.children.length > 0
++      })
++    })
++    assert.isTrue(hasNested)
++  })
++
++  it('nested containers render correctly', function () {
++    const md = markdownit()
++    const src = '**bold *italic* bold**\n'
++    assert.strictEqual(
++      renderTree(md.parseTree(src), md.options, {}),
++      md.render(src)
++    )
++  })
++
++  it('deeply nested inline: link inside bold', function () {
++    const md = markdownit()
++    const tree = md.parseTree('**[link](url)**\n')
++    const inl = tree.children[0].children[0]
++    const strong = inl.children.find(function (c) { return c.type === 'strong' })
++    assert.isNotNull(strong)
++    const link = strong.children.find(function (c) { return c.type === 'link' })
++    assert.isNotNull(link)
++    assert.strictEqual(link.tag, 'a')
++  })
++})
++describe('renderTree', function () {
++  const md = markdownit()
++
++  function assertRender (src, msg) {
++    const tree = md.parseTree(src)
++    const expected = md.render(src)
++    const got = renderTree(tree, md.options, {})
++    assert.strictEqual(got, expected, msg || src)
++  }
++
++  it('renders a heading', function () {
++    assertRender('# Hello\n')
++  })
++
++  it('renders a paragraph', function () {
++    assertRender('Hello world\n')
++  })
++
++  it('renders bold and italic inline', function () {
++    assertRender('**bold** and *em*\n')
++  })
++
++  it('renders a link', function () {
++    assertRender('[click](http://example.com)\n')
++  })
++
++  it('renders a blockquote', function () {
++    assertRender('> quoted\n')
++  })
++
++  it('renders nested blockquotes', function () {
++    assertRender('> > deep\n')
++  })
++
++  it('renders an hr', function () {
++    assertRender('---\n')
++  })
++
++  it('renders a tight list', function () {
++    assertRender('- a\n- b\n')
++  })
++
++  it('renders a loose list', function () {
++    assertRender('- a\n\n- b\n')
++  })
++
++  it('renders an ordered list', function () {
++    assertRender('1. one\n2. two\n')
++  })
++
++  it('renders a fence with language', function () {
++    assertRender('```js\nconsole.log(1)\n```\n')
++  })
++
++  it('renders a fence without language', function () {
++    assertRender('```\nplain\n```\n')
++  })
++
++  it('renders a code block', function () {
++    assertRender('    indented code\n')
++  })
++
++  it('renders an image', function () {
++    assertRender('![alt text](img.png)\n')
++  })
++
++  it('renders an image with title', function () {
++    assertRender('![alt](img.png "my title")\n')
++  })
++
++  it('renders two paragraphs', function () {
++    assertRender('first\n\nsecond\n')
++  })
++
++  it('renders code_inline', function () {
++    assertRender('use `code` here\n')
++  })
++
++  it('renders empty input', function () {
++    assertRender('')
++  })
++
++  it('renders tight list with nested blockquote', function () {
++    assertRender('- item\n  > quote\n')
++  })
++
++  it('round-trip: complex document', function () {
++    const src = '# Title\n\nA paragraph with **bold** and *italic*.\n\n> A blockquote\n\n- item 1\n- item 2\n\n```js\nvar x = 1;\n```\n\n---\n\n![img](url)\n'
++    assertRender(src)
++  })
++
++  it('renders with xhtmlOut option', function () {
++    const xmd = markdownit({ xhtmlOut: true })
++    const src = '---\n'
++    const tree = xmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, xmd.options, {}), xmd.render(src))
++  })
++
++  it('renders hardbreak with xhtmlOut', function () {
++    const xmd = markdownit({ xhtmlOut: true })
++    const src = 'hard  \nbreak\n'
++    const tree = xmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, xmd.options, {}), xmd.render(src))
++  })
++
++  it('renders softbreak with breaks option', function () {
++    const bmd = markdownit({ breaks: true })
++    const src = 'a\nb\n'
++    const tree = bmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, bmd.options, {}), bmd.render(src))
++  })
++
++  it('renders html block when html enabled', function () {
++    const hmd = markdownit({ html: true })
++    const src = '<div>test</div>\n'
++    const tree = hmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, hmd.options, {}), hmd.render(src))
++  })
++
++  it('renders fence with custom highlight', function () {
++    const hmd = markdownit({
++      highlight: function (str, lang) {
++        if (lang === 'js') { return '<span class="hl">' + str + '</span>' }
++        return ''
++      }
++    })
++    const src = '```js\nvar x;\n```\n'
++    const tree = hmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, hmd.options, {}), hmd.render(src))
++  })
++
++  it('renders manually constructed tree', function () {
++    const root = new AstNode('root', '')
++    root.children = []
++    const p = new AstNode('paragraph', 'p')
++    p.block = true
++    p.children = []
++    p.parent = root
++    root.children.push(p)
++    const inl = new AstNode('inline', '')
++    inl.children = []
++    inl.parent = p
++    p.children.push(inl)
++    const txt = new AstNode('text', '')
++    txt.content = 'hello'
++    txt.parent = inl
++    inl.children.push(txt)
++    assert.strictEqual(renderTree(root, {}, {}), '<p>hello</p>\n')
++  })
++
++  it('renders manually constructed tree with link', function () {
++    const root = new AstNode('root', '')
++    root.children = []
++    const p = new AstNode('paragraph', 'p')
++    p.block = true
++    p.children = []
++    p.parent = root
++    root.children.push(p)
++    const inl = new AstNode('inline', '')
++    inl.children = []
++    inl.parent = p
++    p.children.push(inl)
++    const link = new AstNode('link', 'a')
++    link.attrs = { href: 'http://example.com' }
++    link.children = []
++    link.parent = inl
++    inl.children.push(link)
++    const txt = new AstNode('text', '')
++    txt.content = 'click'
++    txt.parent = link
++    link.children.push(txt)
++    assert.strictEqual(renderTree(root, {}, {}), '<p><a href="http://example.com">click</a></p>\n')
++  })
++
++  it('renders manually constructed hr', function () {
++    const root = new AstNode('root', '')
++    root.children = []
++    const hr = new AstNode('hr', 'hr')
++    hr.block = true
++    hr.markup = '---'
++    hr.parent = root
++    root.children.push(hr)
++    assert.strictEqual(renderTree(root, {}, {}), '<hr>\n')
++  })
++
++  it('renders manually constructed hr with xhtmlOut', function () {
++    const root = new AstNode('root', '')
++    root.children = []
++    const hr = new AstNode('hr', 'hr')
++    hr.block = true
++    hr.parent = root
++    root.children.push(hr)
++    assert.strictEqual(renderTree(root, { xhtmlOut: true }, {}), '<hr />\n')
++  })
++
++  it('escapes HTML entities in text', function () {
++    assertRender('a < b & c > d\n')
++  })
++
++
++
++  it('round-trip: heading levels', function () {
++    assertRender('## Level 2\n')
++    assertRender('### Level 3\n')
++    assertRender('#### Level 4\n')
++  })
++
++  it('round-trip: strikethrough with plugin', function () {
++    const src = 'Hello world\n\nparagraph **two**\n'
++    assertRender(src)
++  })
++
++  it('renders nested bold and italic inline', function () {
++    assertRender('**bold *italic* bold**\n')
++  })
++
++  it('renders bold wrapping link', function () {
++    assertRender('**[text](url)**\n')
++  })
++
++  it('renders inline HTML when html enabled', function () {
++    const hmd = markdownit({ html: true })
++    const src = 'text <em>inline</em> more\n'
++    const tree = hmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, hmd.options, {}), hmd.render(src))
++  })
++
++  it('renders softbreak without breaks option as newline', function () {
++    assertRender('line1\nline2\n')
++  })
++
++  it('renders fence with highlight returning empty string', function () {
++    const hmd = markdownit({
++      highlight: function () { return '' }
++    })
++    const src = '```\ncode\n```\n'
++    const tree = hmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, hmd.options, {}), hmd.render(src))
++  })
++
++  it('renders xhtmlOut with image', function () {
++    const xmd = markdownit({ xhtmlOut: true })
++    const src = '![alt](img.png)\n'
++    const tree = xmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, xmd.options, {}), xmd.render(src))
++  })
++
++  it('renders combined xhtmlOut and breaks', function () {
++    const xbmd = markdownit({ xhtmlOut: true, breaks: true })
++    const src = 'line1\nline2\n'
++    const tree = xbmd.parseTree(src)
++    assert.strictEqual(renderTree(tree, xbmd.options, {}), xbmd.render(src))
++  })
++
++  it('renders manually constructed inline with bold child', function () {
++    const root = new AstNode('root', '')
++    root.children = []
++    const p = new AstNode('paragraph', 'p')
++    p.block = true
++    p.children = []
++    p.parent = root
++    root.children.push(p)
++    const inl = new AstNode('inline', '')
++    inl.children = []
++    inl.parent = p
++    p.children.push(inl)
++    const bold = new AstNode('strong', 'strong')
++    bold.markup = '**'
++    bold.children = []
++    bold.parent = inl
++    inl.children.push(bold)
++    const txt = new AstNode('text', '')
++    txt.content = 'bold'
++    txt.parent = bold
++    bold.children.push(txt)
++    assert.strictEqual(renderTree(root, {}, {}), '<p><strong>bold</strong></p>\n')
++  })
++})
++
++describe('treeToTokens additional round-trips', function () {
++  function assertRoundTrip (src) {
++    const md = markdownit()
++    const origTokens = md.parse(src)
++    const reconTokens = treeToTokens(md.parseTree(src))
++    assert.strictEqual(reconTokens.length, origTokens.length,
++      'token count mismatch for: ' + JSON.stringify(src))
++    const origTypes = origTokens.map(function (t) { return t.type })
++    const reconTypes = reconTokens.map(function (t) { return t.type })
++    assert.deepEqual(reconTypes, origTypes,
++      'token types mismatch for: ' + JSON.stringify(src))
++  }
++
++  it('round-trip: nested blockquote', function () {
++    assertRoundTrip('> > deep\n')
++  })
++
++  it('round-trip: list items', function () {
++    assertRoundTrip('- a\n- b\n')
++  })
++
++  it('round-trip: fence block', function () {
++    assertRoundTrip('```js\nvar x;\n```\n')
++  })
++
++  it('round-trip: inline code', function () {
++    assertRoundTrip('use `code` here\n')
++  })
++
++  it('round-trip: hardbreak', function () {
++    assertRoundTrip('hard  \nbreak\n')
++  })
++
++  it('round-trip: complex mixed content', function () {
++    assertRoundTrip('# Title\n\n> a **bold** quote\n\n- item\n\n---\n')
++  })
++})
++
++describe('cross-feature interactions', function () {
++  it('renderTree on cloned tree matches original rendering', function () {
++    const md = markdownit()
++    const src = '**bold** and [link](url)\n'
++    const tree = md.parseTree(src)
++    const cloned = cloneTree(tree, true)
++    assert.strictEqual(renderTree(cloned, md.options, {}), md.render(src))
++  })
++
++  it('treeToTokens on mutated tree produces valid token stream', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld\n')
++    root.children[0].removeChild(root.children[0].children[0])
++    const tokens = treeToTokens(root)
++    assert.isTrue(tokens.length > 0)
++    assert.isTrue(tokens.every(function (t) { return typeof t.type === 'string' }))
++  })
++
++  it('walkTree async on cloned tree visits correct nodes', async function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello\n')
++    const cloned = cloneTree(root, true)
++    const visited = []
++    await md.walkTree(cloned, async function (node) { visited.push(node.type) })
++    assert.isTrue(visited.indexOf('root') >= 0)
++    assert.isTrue(visited.indexOf('blockquote') >= 0)
++  })
++
++  it('queryTree on serialize-deserialize with multi-level selector', function () {
++    const md = markdownit()
++    const root = md.parseTree('> **bold**\n')
++    const restored = deserializeTree(serializeTree(root))
++    const result = queryTree(restored, 'blockquote paragraph')
++    assert.strictEqual(result.length, 1)
++  })
++
++  it('async walkTree returns a Promise', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = md.walkTree(root, async function () {})
++    assert.isTrue(result instanceof Promise)
++  })
++})
++
++describe('queryTree additional selectors', function () {
++  it('root > * > * matches grandchildren of root', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n')
++    const result = queryTree(root, 'root > * > *')
++    assert.isTrue(result.length >= 1)
++    assert.isTrue(result.every(function (n) {
++      return ancestors(n).length >= 2
++    }))
++  })
++
++  it('* > * matches nodes with at least one ancestor', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n')
++    const result = queryTree(root, '* > *')
++    assert.isTrue(result.length >= 1)
++    assert.isTrue(result.every(function (n) { return n.parent !== null }))
++  })
++})
++
++describe('walkTree live-tree replaceChild', function () {
++  it('replaceChild during walk replaces the node in-place', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld\n')
++    const visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node.type === 'paragraph' && node.children && node.children[0] &&
++          node.children[0].children && node.children[0].children[0] &&
++          node.children[0].children[0].content === 'Hello') {
++        var newInl = new AstNode('inline', '')
++        newInl.children = []
++        var txt = new AstNode('text', '')
++        txt.content = 'Replaced'
++        txt.parent = newInl
++        newInl.children.push(txt)
++        node.replaceChild(node.children[0], newInl)
++      }
++    })
++    assert.isTrue(visited.indexOf('root') >= 0)
++    assert.isTrue(visited.indexOf('paragraph') >= 0)
++  })
++
++  it('async walkTree with self-removal does not skip next sibling', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld\n')
++    const visited = []
++    await md.walkTree(root, async function (node, parent) {
++      visited.push(node.type)
++      if (node.type === 'paragraph' && parent && parent.children.indexOf(node) === 0) {
++        parent.removeChild(node)
++      }
++    })
++    var paragraphCount = visited.filter(function (t) { return t === 'paragraph' }).length
++    assert.strictEqual(paragraphCount, 2)
++  })
++})
++
++describe('cross-feature pipelines', function () {
++  it('serialize -> deserialize -> treeToTokens -> render matches md.render', function () {
++    const md = markdownit()
++    const src = '**bold** and *italic* [link](http://example.com)\n'
++    var html = md.renderer.render(treeToTokens(deserializeTree(serializeTree(md.parseTree(src)))), md.options, {})
++    assert.strictEqual(html, md.render(src))
++  })
++
++  it('deep clone mutation does not affect original renderTree output', function () {
++    const md = markdownit()
++    const src = 'Hello world\n'
++    const tree = md.parseTree(src)
++    const origHtml = renderTree(tree, md.options, {})
++    var clone = cloneTree(tree, true)
++    queryTree(clone, 'text')[0].content = 'Changed'
++    assert.strictEqual(renderTree(tree, md.options, {}), origHtml)
++    assert.notStrictEqual(renderTree(clone, md.options, {}), origHtml)
++  })
++
++  it('deserializeTree -> renderTree matches original renderTree', function () {
++    const md = markdownit()
++    const src = '> **quoted** `code` text\n'
++    var origHtml = renderTree(md.parseTree(src), md.options, {})
++    assert.strictEqual(renderTree(deserializeTree(serializeTree(md.parseTree(src))), md.options, {}), origHtml)
++  })
++
++  it('treeToTokens from parsed tree matches token count and render output', function () {
++    const md = markdownit()
++    const src = '**bold** text\n\n> blockquote\n\n---\n'
++    var origTokens = md.parse(src, {})
++    var reconTokens = treeToTokens(md.parseTree(src))
++    assert.strictEqual(reconTokens.length, origTokens.length)
++    assert.strictEqual(md.renderer.render(reconTokens, md.options, {}), md.render(src))
++  })
++
++  it('walkTree SKIP on first sibling then STOP on second halts correctly', function () {
++    const md = markdownit()
++    const root = md.parseTree('aaa\n\nbbb\n\nccc\n')
++    var paragraphs = root.children.filter(function (c) { return c.type === 'paragraph' })
++    var visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === paragraphs[0]) { return md.walkTree.SKIP }
++      if (node === paragraphs[1]) { return md.walkTree.STOP }
++    })
++    assert.notInclude(visited, 'inline')
++    var pCount = visited.filter(function (t) { return t === 'paragraph' }).length
++    assert.strictEqual(pCount, 2)
++  })
++
++  it('walkTree modification is reflected in queryTree results', function () {
++    const md = markdownit()
++    var root = md.parseTree('aaa\n\nbbb\n')
++    md.walkTree(root, function (node) {
++      if (node.type === 'text' && node.content === 'aaa') { node.content = 'modified' }
++    })
++    var texts = queryTree(root, 'text')
++    var contents = texts.map(function (t) { return t.content })
++    assert.include(contents, 'modified')
++    assert.notInclude(contents, 'aaa')
++  })
++})
++
++describe('walkTree standalone export', function () {
++  it('walkTree is exported as a named export', function () {
++    assert.isFunction(walkTree)
++  })
++
++  it('walkTree has SKIP symbol property', function () {
++    assert.strictEqual(typeof walkTree.SKIP, 'symbol')
++  })
++
++  it('walkTree has STOP symbol property', function () {
++    assert.strictEqual(typeof walkTree.STOP, 'symbol')
++  })
++
++  it('SKIP and STOP are distinct symbols', function () {
++    assert.notStrictEqual(walkTree.SKIP, walkTree.STOP)
++  })
++
++  it('md.walkTree.SKIP is the same as walkTree.SKIP', function () {
++    const md = markdownit()
++    assert.strictEqual(md.walkTree.SKIP, walkTree.SKIP)
++  })
++
++  it('md.walkTree.STOP is the same as walkTree.STOP', function () {
++    const md = markdownit()
++    assert.strictEqual(md.walkTree.STOP, walkTree.STOP)
++  })
++
++  it('walkTree standalone visits all nodes depth-first', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    walkTree(root, function (node) { visited.push(node.type) })
++    assert.include(visited, 'root')
++    assert.include(visited, 'paragraph')
++    assert.include(visited, 'inline')
++    assert.include(visited, 'text')
++  })
++
++  it('walkTree standalone SKIP works', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node.type === 'paragraph') { return walkTree.SKIP }
++    })
++    assert.include(visited, 'root')
++    assert.include(visited, 'paragraph')
++    assert.notInclude(visited, 'inline')
++  })
++
++  it('walkTree standalone STOP works', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    const visited = []
++    walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node.type === 'paragraph') { return walkTree.STOP }
++    })
++    assert.strictEqual(visited.length, 2)
++  })
++
++  it('walkTree standalone async returns a Promise', async function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const result = walkTree(root, async function () {})
++    assert.isTrue(result instanceof Promise)
++    await result
++  })
++
++  it('walkTree standalone post-order works', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    const visited = []
++    walkTree(root, function (node) { visited.push(node.type) }, 'post')
++    assert.strictEqual(visited[visited.length - 1], 'root')
++  })
++
++
++})
++
++describe('filterTree', function () {
++  it('is exported as a named export', function () {
++    assert.isFunction(filterTree)
++  })
++
++  it('root is always kept', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = filterTree(tree, function () { return false })
++    assert.strictEqual(result.type, 'root')
++    assert.isArray(result.children)
++    assert.strictEqual(result.children.length, 0)
++  })
++
++  it('keeps matching nodes', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = filterTree(tree, function (node) { return node.type === 'paragraph' })
++    assert.strictEqual(result.children.length, 1)
++    assert.strictEqual(result.children[0].type, 'paragraph')
++  })
++
++  it('promotes children when parent is filtered out', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = filterTree(tree, function (node) {
++      return node.type !== 'paragraph'
++    })
++    var types = result.children.map(function (c) { return c.type })
++    assert.include(types, 'inline')
++  })
++
++  it('parent references are correct after filtering', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = filterTree(tree, function (node) { return node.type === 'paragraph' })
++    assert.strictEqual(result.children[0].parent, result)
++  })
++
++  it('returns a deep clone, not original nodes', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = filterTree(tree, function () { return true })
++    assert.notStrictEqual(result, tree)
++    assert.strictEqual(result.type, tree.type)
++  })
++
++  it('filtered nodes are AstNode instances', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = filterTree(tree, function () { return true })
++    assert.isTrue(result instanceof AstNode)
++    if (result.children.length > 0) {
++      assert.isTrue(result.children[0] instanceof AstNode)
++    }
++  })
++
++  it('handles empty tree', function () {
++    const md = markdownit()
++    const tree = md.parseTree('')
++    const result = filterTree(tree, function () { return true })
++    assert.strictEqual(result.type, 'root')
++    assert.deepEqual(result.children, [])
++  })
++
++  it('nested filtering preserves deep descendants', function () {
++    const md = markdownit()
++    const tree = md.parseTree('**bold** text')
++    const result = filterTree(tree, function (node) {
++      return node.type === 'text' || node.type === 'paragraph' || node.type === 'inline'
++    })
++    var texts = queryTree(result, 'text')
++    assert.isTrue(texts.length > 0)
++  })
++
++  it('keeps only headings and their content', function () {
++    const md = markdownit()
++    const tree = md.parseTree('# Title\n\nParagraph\n')
++    const result = filterTree(tree, function (node) {
++      return node.type === 'heading' || node.type === 'inline' || node.type === 'text'
++    })
++    var types = queryTree(result, '*').map(function (n) { return n.type })
++    assert.include(types, 'heading')
++    assert.notInclude(types, 'paragraph')
++  })
++
++
++})
++
++describe('mapTree', function () {
++  it('is exported as a named export', function () {
++    assert.isFunction(mapTree)
++  })
++
++  it('identity map produces equivalent tree', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = mapTree(tree, function (node) { return node })
++    assert.strictEqual(result.type, 'root')
++    assert.strictEqual(result.children.length, tree.children.length)
++  })
++
++  it('maps node types', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = mapTree(tree, function (node) {
++      if (node.type === 'text') { node.content = 'MAPPED' }
++      return node
++    })
++    var texts = queryTree(result, 'text')
++    assert.strictEqual(texts[0].content, 'MAPPED')
++  })
++
++  it('null return removes node and descendants', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello\n\nWorld')
++    var count = 0
++    const result = mapTree(tree, function (node) {
++      if (node.type === 'paragraph') {
++        count++
++        if (count === 1) { return null }
++      }
++      return node
++    })
++    var paragraphs = queryTree(result, 'paragraph')
++    assert.strictEqual(paragraphs.length, 1)
++  })
++
++  it('parent references are correct', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = mapTree(tree, function (node) { return node })
++    if (result.children.length > 0) {
++      assert.strictEqual(result.children[0].parent, result)
++    }
++  })
++
++  it('returns deep clone, not originals', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = mapTree(tree, function (node) { return node })
++    assert.notStrictEqual(result, tree)
++  })
++
++  it('fn receives node with independent attrs copy', function () {
++    const md = markdownit()
++    const tree = md.parseTree('[link](url)')
++    var origLink = queryTree(tree, 'link')[0]
++    var receivedAttrs = null
++    mapTree(tree, function (node) {
++      if (node.type === 'link') { receivedAttrs = node.attrs }
++      return node
++    })
++    if (origLink.attrs && receivedAttrs) {
++      assert.notStrictEqual(receivedAttrs, origLink.attrs)
++      assert.deepEqual(receivedAttrs, origLink.attrs)
++    }
++  })
++
++  it('fn receives node with independent map copy', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    var origPara = queryTree(tree, 'paragraph')[0]
++    var receivedMap = null
++    mapTree(tree, function (node) {
++      if (node.type === 'paragraph') { receivedMap = node.map }
++      return node
++    })
++    if (origPara.map && receivedMap) {
++      assert.notStrictEqual(receivedMap, origPara.map)
++      assert.deepEqual(receivedMap, origPara.map)
++    }
++  })
++
++  it('mapped nodes are AstNode instances', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = mapTree(tree, function (node) { return node })
++    assert.isTrue(result instanceof AstNode)
++  })
++
++  it('handles empty tree', function () {
++    const md = markdownit()
++    const tree = md.parseTree('')
++    const result = mapTree(tree, function (node) { return node })
++    assert.strictEqual(result.type, 'root')
++    assert.deepEqual(result.children, [])
++  })
++
++  it('root is always kept even if fn returns null for root', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const result = mapTree(tree, function () { return null })
++    assert.strictEqual(result.type, 'root')
++  })
++
++
++})
++
++describe('nodesBetween', function () {
++  it('is exported as a named export', function () {
++    assert.isFunction(nodesBetween)
++  })
++
++  it('returns all nodes between start and end inclusive', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    var allNodes = queryTree(root, '*')
++    var first = allNodes[0]
++    var last = allNodes[allNodes.length - 1]
++    var result = nodesBetween(root, first, last)
++    assert.strictEqual(result.length, allNodes.length)
++  })
++
++  it('returns empty array when start is after end', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello\n\nWorld')
++    var allNodes = queryTree(root, '*')
++    var first = allNodes[0]
++    var last = allNodes[allNodes.length - 1]
++    var result = nodesBetween(root, last, first)
++    assert.deepEqual(result, [])
++  })
++
++  it('throws when node is not a descendant of root', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    var orphan = new AstNode('text', '')
++    assert.throws(function () {
++      nodesBetween(root, orphan, root)
++    }, /node is not a descendant of root/)
++  })
++
++  it('start and end can be the same node', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    var paragraphs = queryTree(root, 'paragraph')
++    var result = nodesBetween(root, paragraphs[0], paragraphs[0])
++    assert.strictEqual(result.length, 1)
++    assert.strictEqual(result[0], paragraphs[0])
++  })
++
++  it('nodes at different depths work correctly', function () {
++    const md = markdownit()
++    const root = md.parseTree('> Hello\n\nWorld')
++    var allNodes = queryTree(root, '*')
++    var deepNode = allNodes.find(function (n) { return n.type === 'text' && n.content === 'Hello' })
++    var shallowNode = allNodes.filter(function (n) { return n.type === 'paragraph' })
++    var lastParagraph = shallowNode[shallowNode.length - 1]
++    if (deepNode && lastParagraph) {
++      var result = nodesBetween(root, deepNode, lastParagraph)
++      assert.isTrue(result.length > 0)
++      assert.strictEqual(result[0], deepNode)
++    }
++  })
++
++  it('root itself can be start node', function () {
++    const md = markdownit()
++    const root = md.parseTree('Hello')
++    var texts = queryTree(root, 'text')
++    var result = nodesBetween(root, root, texts[0])
++    assert.isTrue(result.length > 1)
++    assert.strictEqual(result[0], root)
++  })
++
++
++})
++
++describe('cross-feature: new functions integration', function () {
++  it('filterTree result renders correctly via renderTree', function () {
++    const md = markdownit()
++    const tree = md.parseTree('# Title\n\nParagraph\n')
++    const filtered = filterTree(tree, function (node) {
++      return node.type === 'heading' || node.type === 'inline' || node.type === 'text'
++    })
++    var html = renderTree(filtered, md.options, {})
++    assert.include(html, 'Title')
++    var headingCount = queryTree(filtered, 'heading').length
++    var paragraphCount = queryTree(filtered, 'paragraph').length
++    assert.strictEqual(headingCount, 1)
++    assert.strictEqual(paragraphCount, 0)
++  })
++
++  it('mapTree result serializes and deserializes correctly', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello')
++    const mapped = mapTree(tree, function (node) {
++      if (node.type === 'text') { node.content = 'Mapped' }
++      return node
++    })
++    var roundTripped = deserializeTree(serializeTree(mapped))
++    var texts = queryTree(roundTripped, 'text')
++    assert.strictEqual(texts[0].content, 'Mapped')
++  })
++
++  it('nodesBetween works on cloned tree', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello\n\nWorld')
++    const cloned = cloneTree(tree, true)
++    var allNodes = queryTree(cloned, '*')
++    var result = nodesBetween(cloned, allNodes[0], allNodes[allNodes.length - 1])
++    assert.strictEqual(result.length, allNodes.length)
++  })
++
++  it('walkTree standalone on filterTree result works', function () {
++    const md = markdownit()
++    const tree = md.parseTree('**bold** text')
++    const filtered = filterTree(tree, function (node) {
++      return node.type !== 'strong'
++    })
++    var visited = []
++    walkTree(filtered, function (node) { visited.push(node.type) })
++    assert.notInclude(visited, 'strong')
++    assert.include(visited, 'root')
++  })
++
++  it('mapTree then treeToTokens produces valid tokens', function () {
++    const md = markdownit()
++    const tree = md.parseTree('Hello world')
++    const mapped = mapTree(tree, function (node) {
++      if (node.type === 'text') { node.content = 'Modified' }
++      return node
++    })
++    var tokens = treeToTokens(mapped)
++    assert.isTrue(tokens.length > 0)
++    assert.isTrue(tokens.every(function (t) { return typeof t.type === 'string' }))
++  })
++})
++
++
++describe('treeToTokens field fidelity', function () {
++  it('block open token preserves markup field', function () {
++    var md = markdownit()
++    var origTokens = md.parse('> Hello')
++    var reconTokens = treeToTokens(md.parseTree('> Hello'))
++    var origOpen = origTokens.find(function (t) { return t.type === 'blockquote_open' })
++    var reconOpen = reconTokens.find(function (t) { return t.type === 'blockquote_open' })
++    assert.strictEqual(reconOpen.markup, origOpen.markup)
++  })
++
++  it('fence token preserves info field', function () {
++    var md = markdownit()
++    var origTokens = md.parse('```javascript\nvar x;\n```')
++    var reconTokens = treeToTokens(md.parseTree('```javascript\nvar x;\n```'))
++    var origFence = origTokens.find(function (t) { return t.type === 'fence' })
++    var reconFence = reconTokens.find(function (t) { return t.type === 'fence' })
++    assert.strictEqual(reconFence.info, origFence.info)
++    assert.strictEqual(reconFence.content, origFence.content)
++    assert.strictEqual(reconFence.markup, origFence.markup)
++  })
++
++  it('heading token preserves markup and tag', function () {
++    var md = markdownit()
++    var origTokens = md.parse('### Title')
++    var reconTokens = treeToTokens(md.parseTree('### Title'))
++    var origOpen = origTokens.find(function (t) { return t.type === 'heading_open' })
++    var reconOpen = reconTokens.find(function (t) { return t.type === 'heading_open' })
++    assert.strictEqual(reconOpen.markup, origOpen.markup)
++    assert.strictEqual(reconOpen.tag, origOpen.tag)
++  })
++
++  it('inline strong tokens preserve markup field', function () {
++    var md = markdownit()
++    var origTokens = md.parse('**bold**')
++    var reconTokens = treeToTokens(md.parseTree('**bold**'))
++    var origInl = origTokens.find(function (t) { return t.type === 'inline' })
++    var reconInl = reconTokens.find(function (t) { return t.type === 'inline' })
++    var origStrong = origInl.children.find(function (c) { return c.type === 'strong_open' })
++    var reconStrong = reconInl.children.find(function (c) { return c.type === 'strong_open' })
++    assert.strictEqual(reconStrong.markup, origStrong.markup)
++  })
++
++  it('list item tokens preserve markup on open and close', function () {
++    var md = markdownit()
++    var origTokens = md.parse('- item1\n- item2')
++    var reconTokens = treeToTokens(md.parseTree('- item1\n- item2'))
++    var origOpen = origTokens.find(function (t) { return t.type === 'bullet_list_open' })
++    var reconOpen = reconTokens.find(function (t) { return t.type === 'bullet_list_open' })
++    assert.strictEqual(reconOpen.markup, origOpen.markup)
++    var origClose = origTokens.find(function (t) { return t.type === 'bullet_list_close' })
++    var reconClose = reconTokens.find(function (t) { return t.type === 'bullet_list_close' })
++    assert.strictEqual(reconClose.markup, origClose.markup)
++  })
++
++  it('tight list paragraph tokens have hidden=true on both open and close', function () {
++    var md = markdownit()
++    var origTokens = md.parse('- a\n- b')
++    var reconTokens = treeToTokens(md.parseTree('- a\n- b'))
++    var origPOpen = origTokens.filter(function (t) { return t.type === 'paragraph_open' })
++    var reconPOpen = reconTokens.filter(function (t) { return t.type === 'paragraph_open' })
++    for (var i = 0; i < origPOpen.length; i++) {
++      assert.strictEqual(reconPOpen[i].hidden, origPOpen[i].hidden,
++        'paragraph_open[' + i + '] hidden mismatch')
++    }
++    var origPClose = origTokens.filter(function (t) { return t.type === 'paragraph_close' })
++    var reconPClose = reconTokens.filter(function (t) { return t.type === 'paragraph_close' })
++    for (var j = 0; j < origPClose.length; j++) {
++      assert.strictEqual(reconPClose[j].hidden, origPClose[j].hidden,
++        'paragraph_close[' + j + '] hidden mismatch')
++    }
++  })
++
++  it('close tokens have correct block field', function () {
++    var md = markdownit()
++    var origTokens = md.parse('> Hello')
++    var reconTokens = treeToTokens(md.parseTree('> Hello'))
++    var origClose = origTokens.filter(function (t) { return t.nesting === -1 })
++    var reconClose = reconTokens.filter(function (t) { return t.nesting === -1 })
++    for (var i = 0; i < origClose.length; i++) {
++      assert.strictEqual(reconClose[i].block, origClose[i].block,
++        origClose[i].type + ' block field mismatch')
++    }
++  })
++
++  it('all tokens have matching level values', function () {
++    var md = markdownit()
++    var origTokens = md.parse('> - **text**\n')
++    var reconTokens = treeToTokens(md.parseTree('> - **text**\n'))
++    assert.strictEqual(reconTokens.length, origTokens.length)
++    for (var i = 0; i < origTokens.length; i++) {
++      assert.strictEqual(reconTokens[i].level, origTokens[i].level,
++        'level mismatch at token[' + i + '] type=' + origTokens[i].type)
++    }
++  })
++})
++
++describe('renderTree complex round-trip', function () {
++  function assertRenderMatch (src, opts) {
++    var md = markdownit(opts || {})
++    var tree = md.parseTree(src)
++    var reconHtml = renderTree(tree, md.options, {})
++    var origHtml = md.render(src)
++    assert.strictEqual(reconHtml, origHtml,
++      'render mismatch for: ' + JSON.stringify(src))
++  }
++
++  it('tight list renders same HTML', function () {
++    assertRenderMatch('- alpha\n- beta\n- gamma\n')
++  })
++
++  it('ordered tight list renders same HTML', function () {
++    assertRenderMatch('1. first\n2. second\n3. third\n')
++  })
++
++  it('tight list inside blockquote renders same HTML', function () {
++    assertRenderMatch('> - a\n> - b\n')
++  })
++
++  it('complex document with tight list renders same HTML', function () {
++    assertRenderMatch('# Title\n\n> hello\n\n- a\n- b\n\n---\n\n```js\nvar x\n```\n')
++  })
++
++  it('nested blockquote with emphasis renders same HTML', function () {
++    assertRenderMatch('> > **deep *nested* bold**\n')
++  })
++
++  it('link with title renders same HTML', function () {
++    assertRenderMatch('[text](http://url "title")\n')
++  })
++})
++
++describe('walkTree - async live-tree advanced', function () {
++  it('async: replaceChild during traversal - replacement is visited', async function () {
++    var md = markdownit()
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    var b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    var visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.replaceChild(b, new AstNode('b2', ''))
++      }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'b2'])
++    assert.notInclude(visited, 'b')
++  })
++
++  it('async: insertBefore unvisited sibling is visited', async function () {
++    var md = markdownit()
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    var b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    var visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.insertBefore(b, new AstNode('a2', ''))
++      }
++    })
++    assert.include(visited, 'a2')
++    assert.include(visited, 'b')
++  })
++
++  it('async: multiple mutations in single callback', async function () {
++    var md = markdownit()
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    var b = new AstNode('b', '')
++    var c = new AstNode('c', '')
++    root.children = [a, b, c]
++    a.parent = root; b.parent = root; c.parent = root
++
++    var visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.removeChild(b)
++        root.appendChild(new AstNode('d', ''))
++      }
++    })
++    assert.deepEqual(visited, ['root', 'a', 'c', 'd'])
++    assert.notInclude(visited, 'b')
++  })
++
++  it('async: STOP halts after current node', async function () {
++    var md = markdownit()
++    var STOP = md.walkTree.STOP
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    var b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    var visited = []
++    await md.walkTree(root, async function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.appendChild(new AstNode('c', ''))
++        return STOP
++      }
++    })
++    assert.deepEqual(visited, ['root', 'a'])
++  })
++})
++
++describe('walkTree mixed sync/async per-call', function () {
++  it('sync callback then async callback in same traversal', async function () {
++    var md = markdownit()
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    var b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    var visited = []
++    var callCount = 0
++    var result = md.walkTree(root, function (node) {
++      visited.push(node.type)
++      callCount++
++      if (callCount === 3) {
++        return new Promise(function (resolve) {
++          setTimeout(function () { resolve() }, 1)
++        })
++      }
++    })
++    if (result && typeof result.then === 'function') {
++      await result
++    }
++    assert.deepEqual(visited, ['root', 'a', 'b'])
++  })
++
++  it('first call returns promise - whole walk is async', async function () {
++    var md = markdownit()
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    root.children = [a]; a.parent = root
++
++    var visited = []
++    var result = md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === root) {
++        return Promise.resolve()
++      }
++    })
++    assert.isTrue(result !== undefined && typeof result.then === 'function',
++      'should return a Promise when root callback returns a Promise')
++    await result
++    assert.deepEqual(visited, ['root', 'a'])
++  })
++})
++
++describe('renderTree standalone with manual trees', function () {
++  it('renders manually constructed paragraph', function () {
++    var root = new AstNode('root', '')
++    var p = new AstNode('paragraph', 'p')
++    root.appendChild(p)
++    var inl = new AstNode('inline', '')
++    p.appendChild(inl)
++    var text = new AstNode('text', '')
++    text.content = 'Hello manual'
++    inl.appendChild(text)
++
++    var html = renderTree(root, {}, {})
++    assert.include(html, 'Hello manual')
++    assert.include(html, '<p>')
++    assert.include(html, '</p>')
++  })
++
++  it('renders manually constructed heading with attrs', function () {
++    var root = new AstNode('root', '')
++    var h = new AstNode('heading', 'h2')
++    h.attrs = { id: 'my-heading' }
++    root.appendChild(h)
++    var inl = new AstNode('inline', '')
++    h.appendChild(inl)
++    var text = new AstNode('text', '')
++    text.content = 'Title'
++    inl.appendChild(text)
++
++    var html = renderTree(root, {}, {})
++    assert.include(html, '<h2')
++    assert.include(html, 'id="my-heading"')
++    assert.include(html, 'Title')
++    assert.include(html, '</h2>')
++  })
++
++  it('renders self-closing hr node', function () {
++    var root = new AstNode('root', '')
++    var hr = new AstNode('hr', 'hr')
++    root.appendChild(hr)
++
++    var html = renderTree(root, {}, {})
++    assert.include(html, '<hr>')
++  })
++
++  it('renders self-closing hr with xhtmlOut', function () {
++    var root = new AstNode('root', '')
++    var hr = new AstNode('hr', 'hr')
++    root.appendChild(hr)
++
++    var html = renderTree(root, { xhtmlOut: true }, {})
++    assert.include(html, '<hr />')
++  })
++
++  it('renders manually constructed blockquote with nested paragraph', function () {
++    var root = new AstNode('root', '')
++    var bq = new AstNode('blockquote', 'blockquote')
++    root.appendChild(bq)
++    var p = new AstNode('paragraph', 'p')
++    bq.appendChild(p)
++    var inl = new AstNode('inline', '')
++    p.appendChild(inl)
++    var text = new AstNode('text', '')
++    text.content = 'Quoted'
++    inl.appendChild(text)
++
++    var html = renderTree(root, {}, {})
++    assert.include(html, '<blockquote>')
++    assert.include(html, '<p>')
++    assert.include(html, 'Quoted')
++    assert.include(html, '</p>')
++    assert.include(html, '</blockquote>')
++  })
++
++  it('renders inline emphasis in manual tree', function () {
++    var root = new AstNode('root', '')
++    var p = new AstNode('paragraph', 'p')
++    root.appendChild(p)
++    var inl = new AstNode('inline', '')
++    p.appendChild(inl)
++    var em = new AstNode('em', 'em')
++    inl.appendChild(em)
++    var text = new AstNode('text', '')
++    text.content = 'italic'
++    em.appendChild(text)
++
++    var html = renderTree(root, {}, {})
++    assert.include(html, '<em>')
++    assert.include(html, 'italic')
++    assert.include(html, '</em>')
++  })
++})
++
++describe('renderTree tight list HTML parity', function () {
++  it('tight list matches md.render exactly', function () {
++    var md = markdownit()
++    var src = '- a\n- b\n- c\n'
++    var tree = md.parseTree(src)
++    assert.strictEqual(renderTree(tree, md.options, {}), md.render(src))
++  })
++
++  it('ordered tight list matches md.render exactly', function () {
++    var md = markdownit()
++    var src = '1. one\n2. two\n'
++    var tree = md.parseTree(src)
++    assert.strictEqual(renderTree(tree, md.options, {}), md.render(src))
++  })
++
++  it('nested tight list matches md.render', function () {
++    var md = markdownit()
++    var src = '- a\n  - b\n  - c\n- d\n'
++    var tree = md.parseTree(src)
++    assert.strictEqual(renderTree(tree, md.options, {}), md.render(src))
++  })
++
++  it('tight list with inline code matches md.render', function () {
++    var md = markdownit()
++    var src = '- `code`\n- text\n'
++    var tree = md.parseTree(src)
++    assert.strictEqual(renderTree(tree, md.options, {}), md.render(src))
++  })
++})
++
++describe('sync walkTree live-tree insertBefore', function () {
++  it('insertBefore unvisited sibling is visited', function () {
++    var md = markdownit()
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    var b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    var visited = []
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === a) {
++        root.insertBefore(b, new AstNode('a2', ''))
++      }
++    })
++    assert.include(visited, 'a2')
++    assert.include(visited, 'b')
++  })
++
++  it('multiple insertBefore during walk all get visited', function () {
++    var md = markdownit()
++    var root = new AstNode('root', '')
++    var a = new AstNode('a', '')
++    var b = new AstNode('b', '')
++    root.children = [a, b]; a.parent = root; b.parent = root
++
++    var visited = []
++    var inserted = false
++    md.walkTree(root, function (node) {
++      visited.push(node.type)
++      if (node === a && !inserted) {
++        inserted = true
++        root.insertBefore(b, new AstNode('x', ''))
++        root.insertBefore(b, new AstNode('y', ''))
++      }
++    })
++    assert.include(visited, 'x')
++    assert.include(visited, 'y')
++    assert.include(visited, 'b')
++  })
++})
++
++

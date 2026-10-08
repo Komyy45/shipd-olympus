@@ -1,0 +1,673 @@
+diff --git a/lib/dialects/cockroachdb/crdb-querycompiler.js b/lib/dialects/cockroachdb/crdb-querycompiler.js
+index 0a9cf105..4917622b 100644
+--- a/lib/dialects/cockroachdb/crdb-querycompiler.js
++++ b/lib/dialects/cockroachdb/crdb-querycompiler.js
+@@ -117,6 +117,14 @@ class QueryCompiler_CRDB extends QueryCompiler_PG {
+       ')'
+     );
+   }
++
++  get _supportedFTSModes() {
++    return ['plain'];
++  }
++
++  get _supportedFTSOptions() {
++    return ['mode', 'language', 'alias'];
++  }
+ }
+ 
+ module.exports = QueryCompiler_CRDB;
+diff --git a/lib/dialects/mssql/query/mssql-querycompiler.js b/lib/dialects/mssql/query/mssql-querycompiler.js
+index 74c9b8ae..b6b6e2d3 100644
+--- a/lib/dialects/mssql/query/mssql-querycompiler.js
++++ b/lib/dialects/mssql/query/mssql-querycompiler.js
+@@ -334,6 +334,8 @@ class QueryCompiler_MSSQL extends QueryCompiler {
+           sql.push(this.analytic(stmt));
+         } else if (stmt.type === 'json') {
+           sql.push(this.json(stmt));
++        } else if (stmt.type === 'fullTextRank') {
++          sql.push(this._compileFullTextRank(stmt));
+         } else if (stmt.value && stmt.value.length > 0) {
+           sql.push(this.formatter.columnize(stmt.value));
+         }
+@@ -594,6 +596,69 @@ class QueryCompiler_MSSQL extends QueryCompiler {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('JSON_VALUE', clause);
+   }
++
++  get _supportedFTSModes() {
++    return ['contains', 'freetext'];
++  }
++
++  get _supportedFTSOptions() {
++    return ['mode', 'language', 'alias'];
++  }
++
++  _compileFullTextWhere(fts) {
++    this._validateFTSMode(fts.options.mode);
++    const mode = (fts.options.mode || 'contains').toLowerCase();
++    const columns = fts.columns
++      .map((col) =>
++        columnize_(col, this.builder, this.client, this.bindingsHolder)
++      )
++      .join(', ');
++    const query = this.client.parameter(
++      fts.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    const fn = mode === 'freetext' ? 'freetext' : 'contains';
++    if (fts.options.language) {
++      const lang = this.client.parameter(
++        fts.options.language,
++        this.builder,
++        this.bindingsHolder
++      );
++      return `${fn}((${columns}), ${query}, language ${lang})`;
++    }
++    return `${fn}((${columns}), ${query})`;
++  }
++
++  _compileFullTextRank(stmt) {
++    this._validateFTSMode(stmt.options.mode);
++    const mode = (stmt.options.mode || 'contains').toLowerCase();
++    const columns = stmt.columns
++      .map((col) =>
++        columnize_(col, this.builder, this.client, this.bindingsHolder)
++      )
++      .join(', ');
++    const query = this.client.parameter(
++      stmt.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    const fn = mode === 'freetext' ? 'freetext' : 'contains';
++    const alias = stmt.options.alias || 'rank';
++    if (stmt.options.language) {
++      const lang = this.client.parameter(
++        stmt.options.language,
++        this.builder,
++        this.bindingsHolder
++      );
++      return `cast(case when ${fn}((${columns}), ${query}, language ${lang}) then 1 else 0 end as int) as ${this.formatter.wrap(
++        alias
++      )}`;
++    }
++    return `cast(case when ${fn}((${columns}), ${query}) then 1 else 0 end as int) as ${this.formatter.wrap(
++      alias
++    )}`;
++  }
+ }
+ 
+ // Set the QueryBuilder & QueryCompiler on the client object,
+diff --git a/lib/dialects/mysql/query/mysql-querycompiler.js b/lib/dialects/mysql/query/mysql-querycompiler.js
+index e694c994..617349b9 100644
+--- a/lib/dialects/mysql/query/mysql-querycompiler.js
++++ b/lib/dialects/mysql/query/mysql-querycompiler.js
+@@ -285,6 +285,62 @@ class QueryCompiler_MySQL extends QueryCompiler {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('json_extract', clause);
+   }
++
++  get _supportedFTSModes() {
++    return ['boolean', 'natural', 'expansion'];
++  }
++
++  get _supportedFTSOptions() {
++    return ['mode', 'alias'];
++  }
++
++  _mysqlModifier(mode) {
++    if (!mode) return '';
++    const m = mode.toLowerCase();
++    if (m === 'boolean') return ' in boolean mode';
++    if (m === 'natural') return ' in natural language mode';
++    if (m === 'expansion') return ' in natural language mode with query expansion';
++    return '';
++  }
++
++  _compileFullTextWhere(fts) {
++    this._validateFTSMode(fts.options.mode);
++    const columns = fts.columns
++      .map((col) =>
++        wrap_(col, undefined, this.builder, this.client, this.bindingsHolder)
++      )
++      .join(', ');
++    const query = this.client.parameter(
++      fts.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    const modifier = this._mysqlModifier(fts.options.mode);
++    return `match(${columns}) against(${query}${modifier})`;
++  }
++
++  _compileFullTextRank(stmt) {
++    this._validateFTSMode(stmt.options.mode);
++    const columns = stmt.columns
++      .map((col) =>
++        wrap_(col, undefined, this.builder, this.client, this.bindingsHolder)
++      )
++      .join(', ');
++    const query = this.client.parameter(
++      stmt.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    const modifier = this._mysqlModifier(stmt.options.mode);
++    const alias = stmt.options.alias || 'rank';
++    return `match(${columns}) against(${query}${modifier}) as ${wrap_(
++      alias,
++      undefined,
++      this.builder,
++      this.client,
++      this.bindingsHolder
++    )}`;
++  }
+ }
+ 
+ // Set the QueryBuilder & QueryCompiler on the client object,
+diff --git a/lib/dialects/oracle/index.js b/lib/dialects/oracle/index.js
+index af669f93..7041e263 100644
+--- a/lib/dialects/oracle/index.js
++++ b/lib/dialects/oracle/index.js
+@@ -7,11 +7,16 @@ const SchemaCompiler = require('./schema/oracle-compiler');
+ const ColumnBuilder = require('./schema/oracle-columnbuilder');
+ const ColumnCompiler = require('./schema/oracle-columncompiler');
+ const TableCompiler = require('./schema/oracle-tablecompiler');
++const QueryCompiler = require('./query/oracle-querycompiler');
+ 
+ // Always initialize with the "QueryBuilder" and "QueryCompiler"
+ // objects, which extend the base 'lib/query/builder' and
+ // 'lib/query/compiler', respectively.
+ class Client_Oracle extends Client {
++  queryCompiler(builder) {
++    return new QueryCompiler(this, builder);
++  }
++
+   schemaCompiler() {
+     return new SchemaCompiler(this, ...arguments);
+   }
+diff --git a/lib/dialects/oracle/query/oracle-querycompiler.js b/lib/dialects/oracle/query/oracle-querycompiler.js
+index ee934cb4..a88527dd 100644
+--- a/lib/dialects/oracle/query/oracle-querycompiler.js
++++ b/lib/dialects/oracle/query/oracle-querycompiler.js
+@@ -338,6 +338,41 @@ class QueryCompiler_Oracle extends QueryCompiler {
+       this._getValueOrParameterFromAttribute('offset', offset)
+     );
+   }
++
++  get _supportedFTSModes() {
++    return ['contains', 'catsearch'];
++  }
++
++  get _supportedFTSOptions() {
++    return ['mode', 'label', 'alias'];
++  }
++
++  _compileFullTextWhere(fts) {
++    this._validateFTSMode(fts.options.mode);
++    const mode = (fts.options.mode || 'contains').toLowerCase();
++    const label = fts.options.label || 1;
++    const col = fts.columns[0];
++    const column = this.formatter.wrap(col);
++    const query = this.client.parameter(
++      fts.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    if (mode === 'catsearch') {
++      return `catsearch(${column}, ${query}, null) > 0`;
++    }
++    return `contains(${column}, ${query}, ${label}) > 0`;
++  }
++
++  _compileFullTextRank(stmt) {
++    const label = stmt.options.label || 1;
++    const alias = stmt.options.alias || 'rank';
++    return this.client.alias(
++      `score(${label})`,
++      this.formatter.wrap(alias)
++    );
++  }
+ }
+ 
+ module.exports = QueryCompiler_Oracle;
++
+diff --git a/lib/dialects/postgres/query/pg-querycompiler.js b/lib/dialects/postgres/query/pg-querycompiler.js
+index 137486f7..fb5f3065 100644
+--- a/lib/dialects/postgres/query/pg-querycompiler.js
++++ b/lib/dialects/postgres/query/pg-querycompiler.js
+@@ -395,6 +395,96 @@ class QueryCompiler_PG extends QueryCompiler {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('jsonb_path_query_first', clause);
+   }
++
++  get _supportedFTSModes() {
++    return ['plain', 'phrase', 'websearch', 'raw'];
++  }
++
++  get _supportedFTSOptions() {
++    return ['mode', 'language', 'rankFunction', 'rankNormalization', 'alias'];
++  }
++
++  _pgQueryFunction(mode) {
++    if (!mode) return 'plainto_tsquery';
++    const m = mode.toLowerCase();
++    if (m === 'plain') return 'plainto_tsquery';
++    if (m === 'phrase') return 'phraseto_tsquery';
++    if (m === 'websearch') return 'websearch_to_tsquery';
++    if (m === 'raw') return 'to_tsquery';
++    return 'plainto_tsquery';
++  }
++
++  _compileFullTextWhere(fts) {
++    this._validateFTSMode(fts.options.mode);
++    const language = fts.options.language || 'english';
++    const queryFn = this._pgQueryFunction(fts.options.mode);
++    const columns = fts.columns
++      .map((col) =>
++        wrap_(col, undefined, this.builder, this.client, this.bindingsHolder)
++      )
++      .join(' || \' \' || ');
++    const langParam1 = this.client.parameter(
++      language,
++      this.builder,
++      this.bindingsHolder
++    );
++    const langParam2 = this.client.parameter(
++      language,
++      this.builder,
++      this.bindingsHolder
++    );
++    const queryParam = this.client.parameter(
++      fts.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    return `to_tsvector(${langParam1}, ${columns}) @@ ${queryFn}(${langParam2}, ${queryParam})`;
++  }
++
++  _compileFullTextRank(stmt) {
++    this._validateFTSMode(stmt.options.mode);
++    const language = stmt.options.language || 'english';
++    const queryFn = this._pgQueryFunction(stmt.options.mode);
++    const rankFn = stmt.options.rankFunction === 'cd' ? 'ts_rank_cd' : 'ts_rank';
++    const columns = stmt.columns
++      .map((col) =>
++        wrap_(col, undefined, this.builder, this.client, this.bindingsHolder)
++      )
++      .join(' || \' \' || ');
++    const langParam1 = this.client.parameter(
++      language,
++      this.builder,
++      this.bindingsHolder
++    );
++    const langParam2 = this.client.parameter(
++      language,
++      this.builder,
++      this.bindingsHolder
++    );
++    const queryParam = this.client.parameter(
++      stmt.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    let rankExpr = `${rankFn}(to_tsvector(${langParam1}, ${columns}), ${queryFn}(${langParam2}, ${queryParam})`;
++    if (stmt.options.rankNormalization !== undefined) {
++      rankExpr += `, ${this.client.parameter(
++        stmt.options.rankNormalization,
++        this.builder,
++        this.bindingsHolder
++      )}`;
++    }
++    rankExpr += ')';
++    const alias = stmt.options.alias || 'rank';
++    return `${rankExpr} as ${wrap_(
++      alias,
++      undefined,
++      this.builder,
++      this.client,
++      this.bindingsHolder
++    )}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler_PG;
++
+diff --git a/lib/dialects/redshift/query/redshift-querycompiler.js b/lib/dialects/redshift/query/redshift-querycompiler.js
+index 6687b80c..fafc3f31 100644
+--- a/lib/dialects/redshift/query/redshift-querycompiler.js
++++ b/lib/dialects/redshift/query/redshift-querycompiler.js
+@@ -158,6 +158,15 @@ class QueryCompiler_Redshift extends QueryCompiler_PG {
+   onJsonPathEquals(clause) {
+     return this._onJsonPathEquals('json_extract_path_text', clause);
+   }
++
++  _compileFullTextWhere(fts) {
++    throw new Error('Full text search is not supported by Redshift');
++  }
++
++  _compileFullTextRank(stmt) {
++    throw new Error('Full text search ranking is not supported by Redshift');
++  }
+ }
+ 
+ module.exports = QueryCompiler_Redshift;
++
+diff --git a/lib/dialects/sqlite3/query/sqlite-querycompiler.js b/lib/dialects/sqlite3/query/sqlite-querycompiler.js
+index 0d853976..68e40565 100644
+--- a/lib/dialects/sqlite3/query/sqlite-querycompiler.js
++++ b/lib/dialects/sqlite3/query/sqlite-querycompiler.js
+@@ -336,6 +336,67 @@ class QueryCompiler_SQLite3 extends QueryCompiler {
+       'like '
+     )}${this._valueClause(statement)}`;
+   }
++
++  get _supportedFTSModes() {
++    return [];
++  }
++
++  get _supportedFTSOptions() {
++    return ['mode', 'rankFunction', 'alias', 'highlightTags'];
++  }
++
++  _compileFullTextWhere(fts) {
++    this._validateFTSMode(fts.options.mode);
++    const tableName = this.single.table;
++    const query = this.client.parameter(
++      fts.query,
++      this.builder,
++      this.bindingsHolder
++    );
++    return `${this.formatter.wrap(tableName)} match ${query}`;
++  }
++
++  _compileFullTextRank(stmt) {
++    const rankFn = stmt.options.rankFunction || 'bm25';
++    const tableName = this.single.table;
++    const alias = stmt.options.alias || 'rank';
++    let rankExpr;
++    if (rankFn === 'highlight') {
++      const tags = stmt.options.highlightTags || ['<b>', '</b>'];
++      const openTag = this.client.parameter(
++        tags[0],
++        this.builder,
++        this.bindingsHolder
++      );
++      const closeTag = this.client.parameter(
++        tags[1],
++        this.builder,
++        this.bindingsHolder
++      );
++      rankExpr = `highlight(${this.formatter.wrap(tableName)}, 0, ${openTag}, ${closeTag})`;
++    } else if (rankFn === 'snippet') {
++      const tags = stmt.options.highlightTags || ['<b>', '</b>'];
++      const openTag = this.client.parameter(
++        tags[0],
++        this.builder,
++        this.bindingsHolder
++      );
++      const closeTag = this.client.parameter(
++        tags[1],
++        this.builder,
++        this.bindingsHolder
++      );
++      rankExpr = `snippet(${this.formatter.wrap(tableName)}, 0, ${openTag}, ${closeTag}, ${this.client.parameter(
++        '...',
++        this.builder,
++        this.bindingsHolder
++      )}, 64)`;
++    } else {
++      rankExpr = `bm25(${this.formatter.wrap(tableName)})`;
++    }
++    return `${rankExpr} as ${this.formatter.wrap(alias)}`;
++  }
+ }
+ 
+ module.exports = QueryCompiler_SQLite3;
++
+diff --git a/lib/query/querybuilder.js b/lib/query/querybuilder.js
+index 0d3cff51..65d3dca2 100644
+--- a/lib/query/querybuilder.js
++++ b/lib/query/querybuilder.js
+@@ -73,6 +73,7 @@ class Builder extends EventEmitter {
+     this._boolFlag = 'and';
+     this._notFlag = false;
+     this._asColumnFlag = false;
++    this._fullTextSearch = null;
+   }
+ 
+   toString() {
+@@ -92,6 +93,9 @@ class Builder extends EventEmitter {
+     cloned._comments = clone(this._comments);
+     cloned._statements = clone(this._statements);
+     cloned._debug = this._debug;
++    cloned._fullTextSearch = this._fullTextSearch
++      ? clone(this._fullTextSearch)
++      : null;
+ 
+     // `_option` is assigned by the `Interface` mixin.
+     if (this._options !== undefined) {
+@@ -118,6 +122,56 @@ class Builder extends EventEmitter {
+     return this;
+   }
+ 
++  fullTextSearch(columns, query, options = {}) {
++    if (!columns) {
++      throw new TypeError('fullTextSearch requires columns');
++    }
++    if (typeof query !== 'string') {
++      throw new TypeError('fullTextSearch query must be a string');
++    }
++    const cols = Array.isArray(columns) ? columns : [columns];
++    if (cols.length === 0) {
++      throw new TypeError('fullTextSearch requires at least one column');
++    }
++    this._fullTextSearch = {
++      columns: cols,
++      query: query,
++      options: this._filterFTSOptions(options),
++    };
++    return this;
++  }
++
++  fullTextRank(columns, query, options = {}) {
++    if (!columns) {
++      throw new TypeError('fullTextRank requires columns');
++    }
++    if (typeof query !== 'string') {
++      throw new TypeError('fullTextRank query must be a string');
++    }
++    const cols = Array.isArray(columns) ? columns : [columns];
++    this._statements.push({
++      grouping: 'columns',
++      type: 'fullTextRank',
++      columns: cols,
++      query: query,
++      options: this._filterFTSOptions(options),
++    });
++    return this;
++  }
++
++  _filterFTSOptions(options) {
++    const opts = {};
++    const keys = Object.keys(options);
++    for (let i = 0; i < keys.length; i++) {
++      const key = keys[i];
++      const val = options[key];
++      if (val !== undefined && val !== null) {
++        opts[key] = val;
++      }
++    }
++    return opts;
++  }
++
+   // With
+   // ------
+   isValidStatementArg(statement) {
+diff --git a/lib/query/querycompiler.js b/lib/query/querycompiler.js
+index b18abcba..d7635968 100644
+--- a/lib/query/querycompiler.js
++++ b/lib/query/querycompiler.js
+@@ -67,6 +67,7 @@ class QueryCompiler {
+     this.cancelOnTimeout = builder._cancelOnTimeout || false;
+     this.grouped = groupBy(builder._statements, 'grouping');
+     this.formatter = client.formatter(builder);
++    this._fullTextSearch = builder._fullTextSearch || null;
+     // Used when the insert call is empty.
+     this._emptyInsertValue = 'default values';
+     this.first = this.select;
+@@ -146,6 +147,13 @@ class QueryCompiler {
+       assign(query, val);
+     }
+ 
++    if (this._fullTextSearch) {
++      query.fullTextSearch = true;
++      query.fullTextSearchOptions = this._normalizeFullTextSearchOptions(
++        this._fullTextSearch
++      );
++    }
++
+     if (method === 'select' || method === 'first') {
+       if (this.single.as) {
+         query.as = this.single.as;
+@@ -342,6 +350,8 @@ class QueryCompiler {
+           sql.push(this.analytic(stmt));
+         } else if (stmt.type === 'json') {
+           sql.push(this.json(stmt));
++        } else if (stmt.type === 'fullTextRank') {
++          sql.push(this._compileFullTextRank(stmt));
+         } else if (stmt.value && stmt.value.length > 0) {
+           sql.push(
+             columnize_(
+@@ -614,26 +624,38 @@ class QueryCompiler {
+   // Compiles all `where` statements on the query.
+   where() {
+     const wheres = this.grouped.where;
+-    if (!wheres) return;
+     const sql = [];
+-    let i = -1;
+-    while (++i < wheres.length) {
+-      const stmt = wheres[i];
+-      if (
+-        Object.prototype.hasOwnProperty.call(stmt, 'value') &&
+-        helpers.containsUndefined(stmt.value)
+-      ) {
+-        this.undefinedBindingsInfo.push(stmt.column);
+-        this._undefinedInWhereClause = true;
++    if (wheres) {
++      let i = -1;
++      while (++i < wheres.length) {
++        const stmt = wheres[i];
++        if (
++          Object.prototype.hasOwnProperty.call(stmt, 'value') &&
++          helpers.containsUndefined(stmt.value)
++        ) {
++          this.undefinedBindingsInfo.push(stmt.column);
++          this._undefinedInWhereClause = true;
++        }
++        const val = this[stmt.type](stmt);
++        if (val) {
++          if (sql.length === 0) {
++            sql[0] = 'where';
++          } else {
++            sql.push(stmt.bool);
++          }
++          sql.push(val);
++        }
+       }
+-      const val = this[stmt.type](stmt);
+-      if (val) {
++    }
++    if (this._fullTextSearch) {
++      const ftsWhere = this._compileFullTextWhere(this._fullTextSearch);
++      if (ftsWhere) {
+         if (sql.length === 0) {
+           sql[0] = 'where';
+         } else {
+-          sql.push(stmt.bool);
++          sql.push('and');
+         }
+-        sql.push(val);
++        sql.push(ftsWhere);
+       }
+     }
+     return sql.length > 1 ? sql.join(' ') : '';
+@@ -1629,6 +1651,64 @@ class QueryCompiler {
+       ')'
+     );
+   }
++
++  get _supportedFTSModes() {
++    return null;
++  }
++
++  get _supportedFTSOptions() {
++    return [];
++  }
++
++  _validateFTSMode(mode) {
++    if (!mode) return;
++    if (typeof mode !== 'string') {
++      throw new TypeError(
++        `Expected string for full text search mode, got ${typeof mode}`
++      );
++    }
++    const supported = this._supportedFTSModes;
++    if (!supported) return;
++    if (!supported.includes(mode.toLowerCase())) {
++      throw new TypeError(
++        `Unsupported full text search mode '${mode}' for ${this.client.dialect}. Supported modes: ${supported.join(', ')}`
++      );
++    }
++  }
++
++  _normalizeFullTextSearchOptions(fts) {
++    const supported = this._supportedFTSOptions;
++    if (!supported || supported.length === 0) {
++      return {
++        columns: fts.columns,
++        query: fts.query,
++      };
++    }
++    const normalized = {
++      columns: fts.columns,
++      query: fts.query,
++    };
++    const keys = Object.keys(fts.options);
++    for (let i = 0; i < keys.length; i++) {
++      const key = keys[i];
++      if (supported.includes(key)) {
++        normalized[key] = fts.options[key];
++      }
++    }
++    return normalized;
++  }
++
++  _compileFullTextWhere(fts) {
++    throw new Error(
++      `Full text search is not supported by ${this.client.dialect}`
++    );
++  }
++
++  _compileFullTextRank(stmt) {
++    throw new Error(
++      `Full text search ranking is not supported by ${this.client.dialect}`
++    );
++  }
+ }
+ 
+ module.exports = QueryCompiler;
+diff --git a/package.json b/package.json
+index fd159f76..1c11f198 100644
+--- a/package.json
++++ b/package.json
+@@ -144,6 +144,7 @@
+     "JSONStream": "^1.3.5",
+     "lint-staged": "^16.2.7",
+     "mocha": "^10.0.0",
++    "mocha-junit-reporter": "^2.2.1",
+     "mock-fs": "^5.1.4",
+     "mysql": "^2.18.1",
+     "mysql2": "^3.2.0",

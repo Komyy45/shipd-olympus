@@ -1,0 +1,866 @@
+diff --git a/gpxinfo b/gpxinfo
+index 4cbb6e4..235ccb1 100755
+--- a/gpxinfo
++++ b/gpxinfo
+@@ -51,6 +51,23 @@ def format_speed(speed: float) -> str:
+         return f'{speed:.2f}m/s = {speed * 3600. / 1000.:.2f}km/h'
+ 
+ 
++def format_split(split: mod_gpx.TrackSplit) -> str:
++    return (f'{format_long_length(split.start_distance)} - {format_long_length(split.end_distance)}: '
++            f'{format_time(split.duration or 0)} (moving {format_time(split.moving_time)}), '
++            f'uphill {format_short_length(split.uphill)}, downhill {format_short_length(split.downhill)}')
++
++
++def print_splits(gpx_part: Union[mod_gpx.GPX, mod_gpx.GPXTrack, mod_gpx.GPXTrackSegment], indentation: str) -> None:
++    split_length = args.splits * 1000. / (KM_TO_MILES if args.miles else 1.)
++    for split_no, split in enumerate(gpx_part.get_splits(split_length), 1):
++        print(f'{indentation}Split #{split_no}: {format_split(split)}')
++
++    fastest = gpx_part.get_fastest_effort(split_length)
++    if fastest:
++        print(f'{indentation}Fastest split: {format_long_length(fastest.start_distance)} - '
++              f'{format_long_length(fastest.end_distance)} in {format_time(fastest.duration)}')
++
++
+ def print_gpx_part_info(gpx_part: Union[mod_gpx.GPX, mod_gpx.GPXTrack, mod_gpx.GPXTrackSegment], indentation: str='    ') -> None:
+     """
+     gpx_part may be a track or segment.
+@@ -89,6 +106,9 @@ def print_gpx_part_info(gpx_part: Union[mod_gpx.GPX, mod_gpx.GPXTrack, mod_gpx.G
+             previous_point = point
+         print(f'{indentation}Avg distance between points: {format_short_length(sum(distances) / len(list(gpx_part.walk())))}')
+ 
++    if args.splits:
++        print_splits(gpx_part, indentation)
++
+     print('')
+ 
+ 
+@@ -128,7 +148,7 @@ def run(gpx_files: List[str]) -> None:
+ 
+ 
+ def make_parser() -> mod_argparse.ArgumentParser:
+-    parser = mod_argparse.ArgumentParser(usage='%(prog)s [-s] [-m] [-d] [file ...]',
++    parser = mod_argparse.ArgumentParser(usage='%(prog)s [-s] [-m] [-d] [--splits LENGTH] [file ...]',
+         description='Command line utility to extract basic statistics from gpx file(s)')
+     parser.add_argument('-s', '--seconds', action='store_true',
+                         help='print times as N seconds, rather than HH:MM:SS')
+@@ -136,6 +156,8 @@ def make_parser() -> mod_argparse.ArgumentParser:
+                         help='print distances and speeds using miles and feet')
+     parser.add_argument('-d', '--debug', action='store_true',
+                         help='show detailed logging')
++    parser.add_argument('--splits', type=float, metavar='LENGTH',
++                        help='print splits of LENGTH kilometers (miles with -m) and the fastest one')
+     return parser
+ 
+ if __name__ == '__main__':
+diff --git a/gpxpy/geo.py b/gpxpy/geo.py
+index 5ba4fdc..345aa3b 100644
+--- a/gpxpy/geo.py
++++ b/gpxpy/geo.py
+@@ -207,33 +207,38 @@ def calculate_uphill_downhill(elevations: List[Optional[float]]) -> Tuple[float,
+     if not elevations:
+         return 0, 0
+ 
+-    elevations = list(filter(lambda e: e is not None, elevations))
+-    size = len(elevations)
+-
+-    def __filter(n: int) -> float:
+-        current_ele = elevations[n]
+-        if current_ele is None:
+-            return False
+-        if 0 < n < size - 1:
+-            previous_ele = elevations[n-1]
+-            next_ele = elevations[n+1]
+-            if previous_ele is not None and current_ele is not None and next_ele is not None:
+-                return previous_ele*.3 + current_ele*.4 + next_ele*.3
+-        return current_ele
+-
+-    smoothed_elevations = list(map(__filter, range(size)))
++    smoothed_elevations = smooth_elevations([e for e in elevations if e is not None])
+ 
+     uphill, downhill = 0., 0.
+     for prev, cur in zip(smoothed_elevations, smoothed_elevations[1:]):
+-        if prev is not None and cur is not None:
+-            d = cur - prev
+-            if d > 0:
+-                uphill += d
+-            else:
+-                downhill -= d
++        d = cur - prev
++        if d > 0:
++            uphill += d
++        else:
++            downhill -= d
+     return uphill, downhill
+ 
+ 
++def smooth_elevations(elevations: List[float]) -> List[float]:
++    """
++    Smoothens a list of elevations: every elevation except the first and the
++    last one is averaged with its neighbours (weights .3, .4 and .3).
++
++    Parameters
++    ----------
++    elevations: list
++        Elevations of consecutive points (without missing values).
++
++    Returns
++    ----------
++    smoothed_elevations: list
++        List of smoothed elevations, the same size as the input.
++    """
++    size = len(elevations)
++    return [elevations[n-1]*.3 + elevation*.4 + elevations[n+1]*.3 if 0 < n < size - 1 else elevation
++            for n, elevation in enumerate(elevations)]
++
++
+ def distance(latitude_1: float, longitude_1: float, elevation_1: Optional[float],
+             latitude_2: float, longitude_2: float, elevation_2: Optional[float],
+             haversine: bool=False) -> float:
+diff --git a/gpxpy/gpx.py b/gpxpy/gpx.py
+index 8eea6cb..8fcb2a7 100644
+--- a/gpxpy/gpx.py
++++ b/gpxpy/gpx.py
+@@ -25,6 +25,7 @@ import datetime as mod_datetime
+ from . import utils as mod_utils
+ from . import geo as mod_geo
+ from . import gpxfield as mod_gpxfield
++from . import profile as mod_profile
+ 
+ from typing import *
+ 
+@@ -138,6 +139,9 @@ class PointData(NamedTuple):
+     track_no: int
+     segment_no: int
+     point_no: int
++TrackSplit = mod_profile.TrackSplit
++TrackEffort = mod_profile.TrackEffort
++TrackPause = mod_profile.TrackPause
+ 
+ 
+ class GPXException(Exception):
+@@ -684,6 +688,32 @@ class GPXTrackPoint(mod_geo.Location):
+     def __str__(self) -> str:
+         return f'[trkpt:{self.latitude},{self.longitude}@{self.elevation}@{self.time}]'
+ 
++def _point_at_distance(segments: List[List[GPXTrackPoint]], distance: float) -> Optional[GPXTrackPoint]:
++    moment = mod_profile.TrackProfile(segments).moment_at(mod_profile.DISTANCE, distance)
++    if not moment:
++        return None
++    return GPXTrackPoint(moment.latitude, moment.longitude, moment.elevation, moment.time)
++
++
++def _point_at_time(segments: List[List[GPXTrackPoint]], time: mod_datetime.datetime) -> Optional[GPXTrackPoint]:
++    moment = mod_profile.TrackProfile(segments).moment_at_time(time)
++    if not moment:
++        return None
++    return GPXTrackPoint(moment.latitude, moment.longitude, moment.elevation, moment.time)
++
++
++def _pauses(segments: List[List[GPXTrackPoint]], min_duration: float,
++            stopped_speed_threshold: Optional[float]) -> List[TrackPause]:
++    return mod_profile.TrackProfile(segments).pauses(min_duration,
++                                                        stopped_speed_threshold or DEFAULT_STOPPED_SPEED_THRESHOLD)
++
++
++def _splits(segments: List[List[GPXTrackPoint]], axis: str, step: float,
++            stopped_speed_threshold: Optional[float]) -> List[TrackSplit]:
++    return mod_profile.TrackProfile(segments).splits(axis, step,
++                                                        stopped_speed_threshold or DEFAULT_STOPPED_SPEED_THRESHOLD)
++
++
+ class GPXTrackSegment:
+     gpx_10_fields = [
+             mod_gpxfield.GPXComplexField('points', tag='trkpt', classs=GPXTrackPoint, is_list=True),
+@@ -895,32 +925,16 @@ class GPXTrackSegment:
+         speeds_and_distances = []
+ 
+         for previous, point in zip(self.points, self.points[1:]):
+-
+-            # Won't compute max_speed for first and last because of common GPS
+-            # recording errors, and because smoothing don't work well for those
+-            # points:
+-            if point.time and previous.time:
+-                timedelta = point.time - previous.time
+-
+-                if point.elevation is not None and previous.elevation is not None:
+-                    distance = point.distance_3d(previous)
++            movement = mod_profile.classify_pair(previous, point, stopped_speed_threshold)
++            if movement:
++                if movement.moving:
++                    moving_time += movement.seconds
++                    moving_distance += movement.distance
+                 else:
+-                    distance = point.distance_2d(previous)
+-
+-                seconds = mod_utils.total_seconds(timedelta)
+-                speed_kmh: float = 0
+-                if seconds > 0 and distance is not None:
+-                    # TODO: compute threshold in m/s instead this to kmh every time:
+-                    speed_kmh = (distance / 1000) / (seconds / 60 ** 2)
+-                    if distance:
+-                        if speed_kmh <= stopped_speed_threshold:
+-                            stopped_time += seconds
+-                            stopped_distance += distance
+-                        else:
+-                            moving_time += seconds
+-                            moving_distance += distance
+-                        if moving_time:
+-                            speeds_and_distances.append((distance / seconds, distance, ))
++                    stopped_time += movement.seconds
++                    stopped_distance += movement.distance
++                if moving_time:
++                    speeds_and_distances.append((movement.distance / movement.seconds, movement.distance, ))
+ 
+         max_speed = None
+         if speeds_and_distances:
+@@ -1225,6 +1239,132 @@ class GPXTrackSegment:
+                    ,key=lambda x: x.location.distance_2d(location) if x is not None else mod_math.inf
+                    ,default=None)
+ 
++    def get_point_at_distance(self, distance: float) -> Optional[GPXTrackPoint]:
++        """
++        Gets the location reached after the given horizontal (2D) distance
++        from the start of the segment. Latitude, longitude, elevation and time
++        are interpolated between the neighbouring points in proportion to the
++        distance. If the track stood still at that distance, the first moment
++        it got there is used.
++
++        Parameters
++        ----------
++        distance : float
++            Distance (meters) from the start of the segment
++
++        Returns
++        ----------
++        point : GPXTrackPoint
++            A new point, or None if the distance is outside the segment
++        """
++        return _point_at_distance([self.points], distance)
++
++    def get_splits(self, split_length: float, stopped_speed_threshold: Optional[float]=None) -> List[TrackSplit]:
++        """
++        Divides the segment into consecutive splits of the given horizontal
++        (2D) distance (the last one may be shorter).
++
++        Parameters
++        ----------
++        split_length : float
++            Length (meters) of every split but the last one
++        stopped_speed_threshold : float
++            Same as in get_moving_data()
++
++        Returns
++        ----------
++        splits : list of TrackSplit named tuples
++        """
++        return _splits([self.points], mod_profile.DISTANCE, split_length, stopped_speed_threshold)
++
++    def get_time_splits(self, split_duration: float, stopped_speed_threshold: Optional[float]=None) -> List[TrackSplit]:
++        """
++        Divides the segment into consecutive splits of the given elapsed time
++        (the last one may be shorter). Empty if any point has no time.
++
++        Parameters
++        ----------
++        split_duration : float
++            Duration (seconds) of every split but the last one
++        stopped_speed_threshold : float
++            Same as in get_moving_data()
++
++        Returns
++        ----------
++        splits : list of TrackSplit named tuples
++        """
++        return _splits([self.points], mod_profile.ELAPSED, split_duration, stopped_speed_threshold)
++
++    def get_fastest_effort(self, distance: float) -> Optional[TrackEffort]:
++        """
++        Finds the stretch of the given horizontal (2D) distance which was
++        covered in the shortest time.
++
++        Parameters
++        ----------
++        distance : float
++            Length (meters) of the stretch
++
++        Returns
++        ----------
++        effort : TrackEffort named tuple
++            None if the segment is shorter or has no times
++        """
++        return mod_profile.TrackProfile([self.points]).fastest_effort(distance)
++
++    def get_point_at_time(self, time: mod_datetime.datetime) -> Optional[GPXTrackPoint]:
++        """
++        Gets the location at the given time, interpolated between the two
++        consecutive points (both with a time) around it. If the track stood
++        still, the first point with that time is used.
++
++        Parameters
++        ----------
++        time : datetime.datetime
++
++        Returns
++        ----------
++        point : GPXTrackPoint
++            A new point, or None if the segment has no location at that time
++        """
++        return _point_at_time([self.points], time)
++
++    def get_farthest_effort(self, duration: float) -> Optional[TrackEffort]:
++        """
++        Finds the stretch of the given elapsed time which covered the longest
++        horizontal (2D) distance.
++
++        Parameters
++        ----------
++        duration : float
++            Duration (seconds) of the stretch
++
++        Returns
++        ----------
++        effort : TrackEffort named tuple
++            None if the segment is shorter or any point has no time
++        """
++        return mod_profile.TrackProfile([self.points]).farthest_effort(duration)
++
++    def get_pauses(self, min_duration: float=0., stopped_speed_threshold: Optional[float]=None) -> List[TrackPause]:
++        """
++        Finds the stretches where the track was standing still: consecutive
++        pairs of points which get_moving_data() counts as stopped, or which
++        are at the very same place.
++
++        Parameters
++        ----------
++        min_duration : float
++            Shorter pauses (seconds) are not reported
++        stopped_speed_threshold : float
++            Same as in get_moving_data()
++
++        Returns
++        ----------
++        pauses : list of TrackPause named tuples
++        """
++        return _pauses([self.points], min_duration, stopped_speed_threshold)
++
+     def smooth(self, vertical: bool=True, horizontal: bool=False, remove_extremes: bool=False) -> None:
+         """ "Smooths" the elevation graph. Can be called multiple times. """
+         if len(self.points) <= 3:
+@@ -1902,6 +2042,36 @@ class GPXTrack:
+         return min((NearestLocationData(pt, -1, seg, pt_no) for (pt, seg, pt_no) in self.walk()) # type: ignore
+                    ,key=lambda x: x.location.distance_2d(location) if x is not None else mod_math.inf
+                    ,default=None)
++
++    def get_point_at_distance(self, distance: float) -> Optional[GPXTrackPoint]:
++        """ See: GPXTrackSegment.get_point_at_distance() """
++        return _point_at_distance([segment.points for segment in self.segments], distance)
++
++    def get_splits(self, split_length: float, stopped_speed_threshold: Optional[float]=None) -> List[TrackSplit]:
++        """ See: GPXTrackSegment.get_splits() """
++        return _splits([segment.points for segment in self.segments], mod_profile.DISTANCE, split_length,
++                       stopped_speed_threshold)
++
++    def get_time_splits(self, split_duration: float, stopped_speed_threshold: Optional[float]=None) -> List[TrackSplit]:
++        """ See: GPXTrackSegment.get_time_splits() """
++        return _splits([segment.points for segment in self.segments], mod_profile.ELAPSED, split_duration,
++                       stopped_speed_threshold)
++
++    def get_fastest_effort(self, distance: float) -> Optional[TrackEffort]:
++        """ See: GPXTrackSegment.get_fastest_effort() """
++        return mod_profile.TrackProfile([segment.points for segment in self.segments]).fastest_effort(distance)
++
++    def get_point_at_time(self, time: mod_datetime.datetime) -> Optional[GPXTrackPoint]:
++        """ See: GPXTrackSegment.get_point_at_time() """
++        return _point_at_time([segment.points for segment in self.segments], time)
++
++    def get_farthest_effort(self, duration: float) -> Optional[TrackEffort]:
++        """ See: GPXTrackSegment.get_farthest_effort() """
++        return mod_profile.TrackProfile([segment.points for segment in self.segments]).farthest_effort(duration)
++
++    def get_pauses(self, min_duration: float=0., stopped_speed_threshold: Optional[float]=None) -> List[TrackPause]:
++        """ See: GPXTrackSegment.get_pauses() """
++        return _pauses([segment.points for segment in self.segments], min_duration, stopped_speed_threshold)
+         
+     def clone(self) -> "GPXTrack":
+         return mod_copy.deepcopy(self)
+@@ -2519,6 +2689,37 @@ class GPX:
+                    ,key=lambda x: x.location.distance_2d(location) if x is not None else mod_math.inf
+                    ,default=None)
+ 
++    def _segments_points(self) -> List[List[GPXTrackPoint]]:
++        return [segment.points for track in self.tracks for segment in track.segments]
++
++    def get_point_at_distance(self, distance: float) -> Optional[GPXTrackPoint]:
++        """ See: GPXTrackSegment.get_point_at_distance() """
++        return _point_at_distance(self._segments_points(), distance)
++
++    def get_splits(self, split_length: float, stopped_speed_threshold: Optional[float]=None) -> List[TrackSplit]:
++        """ See: GPXTrackSegment.get_splits() """
++        return _splits(self._segments_points(), mod_profile.DISTANCE, split_length, stopped_speed_threshold)
++
++    def get_time_splits(self, split_duration: float, stopped_speed_threshold: Optional[float]=None) -> List[TrackSplit]:
++        """ See: GPXTrackSegment.get_time_splits() """
++        return _splits(self._segments_points(), mod_profile.ELAPSED, split_duration, stopped_speed_threshold)
++
++    def get_fastest_effort(self, distance: float) -> Optional[TrackEffort]:
++        """ See: GPXTrackSegment.get_fastest_effort() """
++        return mod_profile.TrackProfile(self._segments_points()).fastest_effort(distance)
++
++    def get_point_at_time(self, time: mod_datetime.datetime) -> Optional[GPXTrackPoint]:
++        """ See: GPXTrackSegment.get_point_at_time() """
++        return _point_at_time(self._segments_points(), time)
++
++    def get_farthest_effort(self, duration: float) -> Optional[TrackEffort]:
++        """ See: GPXTrackSegment.get_farthest_effort() """
++        return mod_profile.TrackProfile(self._segments_points()).farthest_effort(duration)
++
++    def get_pauses(self, min_duration: float=0., stopped_speed_threshold: Optional[float]=None) -> List[TrackPause]:
++        """ See: GPXTrackSegment.get_pauses() """
++        return _pauses(self._segments_points(), min_duration, stopped_speed_threshold)
++
+     def add_elevation(self, delta: float) -> None:
+         """
+         Adjusts elevation data of GPX data.
+diff --git a/gpxpy/profile.py b/gpxpy/profile.py
+new file mode 100644
+index 0000000..6160fa1
+--- /dev/null
++++ b/gpxpy/profile.py
+@@ -0,0 +1,435 @@
++# Copyright 2011 Tomo Krajina
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""
++Track segments laid out along the distance travelled and the time spent
++"""
++
++import bisect as mod_bisect
++import datetime as mod_datetime
++
++from . import geo as mod_geo
++from . import utils as mod_utils
++
++from typing import *
++
++DISTANCE = 'distance'
++ELAPSED = 'elapsed'
++
++TIED_SECONDS = 0.001
++TIED_METERS = 0.001
++
++
++class ProfilePoint(Protocol):
++    latitude: float
++    longitude: float
++    elevation: Optional[float]
++    time: Optional[mod_datetime.datetime]
++
++    def distance_2d(self, location: Any) -> Optional[float]: ...
++
++    def distance_3d(self, location: Any) -> Optional[float]: ...
++
++
++class TrackSplit(NamedTuple):
++    start_distance: float
++    end_distance: float
++    start_time: Optional[mod_datetime.datetime]
++    end_time: Optional[mod_datetime.datetime]
++    duration: Optional[float]
++    moving_time: float
++    stopped_time: float
++    moving_distance: float
++    stopped_distance: float
++    uphill: float
++    downhill: float
++
++
++class TrackEffort(NamedTuple):
++    start_distance: float
++    end_distance: float
++    start_time: mod_datetime.datetime
++    end_time: mod_datetime.datetime
++    duration: float
++
++
++class TrackPause(NamedTuple):
++    start_distance: float
++    end_distance: float
++    start_time: mod_datetime.datetime
++    end_time: mod_datetime.datetime
++    duration: float
++
++
++class PairMovement(NamedTuple):
++    seconds: float
++    distance: float
++    moving: bool
++
++
++class Moment(NamedTuple):
++    latitude: float
++    longitude: float
++    elevation: Optional[float]
++    time: Optional[mod_datetime.datetime]
++    distance: float
++
++
++def pair_distance(previous: ProfilePoint, point: ProfilePoint) -> Optional[float]:
++    """
++    Distance between consecutive points as get_moving_data() measures it:
++    3D when both points have an elevation, 2D otherwise.
++    """
++    if point.elevation is not None and previous.elevation is not None:
++        return point.distance_3d(previous)
++    return point.distance_2d(previous)
++
++
++def classify_pair(previous: ProfilePoint, point: ProfilePoint, stopped_speed_threshold: float) -> Optional[PairMovement]:
++    """
++    Classifies the time between two consecutive points as moving or stopped.
++
++    Returns None when the pair does not count at all: one of the points has
++    no time, no time passed between them, or they are at the same place.
++    """
++    if not point.time or not previous.time:
++        return None
++    distance = pair_distance(previous, point)
++    seconds = mod_utils.total_seconds(point.time - previous.time)
++    if seconds <= 0 or not distance:
++        return None
++    speed_kmh = (distance / 1000) / (seconds / 60 ** 2)
++    return PairMovement(seconds, distance, not speed_kmh <= stopped_speed_threshold)
++
++
++def _interpolate(first: Optional[float], second: Optional[float], ratio: float) -> Optional[float]:
++    if first is None or second is None:
++        return None
++    return first + (second - first) * ratio
++
++
++def _interpolate_time(first: Optional[mod_datetime.datetime], second: Optional[mod_datetime.datetime],
++                      ratio: float) -> Optional[mod_datetime.datetime]:
++    if first is None or second is None:
++        return None
++    return first + (second - first) * ratio
++
++
++def _seconds_between(first: Optional[mod_datetime.datetime], second: Optional[mod_datetime.datetime]) -> Optional[float]:
++    if first is None or second is None:
++        return None
++    return mod_utils.total_seconds(second - first)
++
++
++def _spread(start: float, end: float, amount: float, boundaries: List[float], totals: List[float]) -> None:
++    """
++    Shares the amount between the splits proportionally to the part of
++    [start, end] lying in each of them. Something happening at a single
++    position goes to the split which starts there.
++    """
++    first = min(mod_bisect.bisect_right(boundaries, start) - 1, len(totals) - 1)
++    if end <= start:
++        totals[first] += amount
++        return
++    for index in range(first, len(totals)):
++        low, high = boundaries[index], boundaries[index + 1]
++        if low >= end:
++            break
++        overlap = min(end, high) - max(start, low)
++        if overlap > 0:
++            totals[index] += amount * overlap / (end - start)
++
++
++def _boundaries(length: float, step: float) -> List[float]:
++    result = [0.]
++    while len(result) * step < length:
++        result.append(len(result) * step)
++    result.append(length)
++    return result
++
++
++class SegmentProfile:
++    """
++    One track segment positioned on the distance and elapsed time axes,
++    both of which start at the given offsets (what the preceding segments
++    covered).
++    """
++
++    def __init__(self, points: Sequence[ProfilePoint], distance_offset: float, elapsed_offset: Optional[float]) -> None:
++        self.points = points
++        self.distances: List[float] = [distance_offset]
++        for previous, point in zip(points, points[1:]):
++            self.distances.append(self.distances[-1] + (point.distance_2d(previous) or 0.))
++        self.elapsed: Optional[List[float]] = None
++        steps = [_seconds_between(previous.time, point.time) for previous, point in zip(points, points[1:])]
++        if elapsed_offset is not None and points[0].time and all(step is not None and step >= 0 for step in steps):
++            self.elapsed = [elapsed_offset]
++            for step in steps:
++                self.elapsed.append(self.elapsed[-1] + cast(float, step))
++
++    def positions(self, axis: str) -> List[float]:
++        if axis == DISTANCE:
++            return self.distances
++        assert self.elapsed is not None
++        return self.elapsed
++
++    def contains(self, axis: str, position: float) -> bool:
++        positions = self.positions(axis)
++        return positions[0] <= position <= positions[-1]
++
++    def locate(self, axis: str, position: float, last: bool) -> Tuple[int, float]:
++        """
++        Index of the point at (or just before) the position with the ratio
++        of the way to the next point. The first or the last point at that
++        position is used when several points share it.
++        """
++        positions = self.positions(axis)
++        if last:
++            index = mod_bisect.bisect_right(positions, position) - 1
++        else:
++            index = mod_bisect.bisect_left(positions, position)
++            if positions[index] > position:
++                index -= 1
++        if index >= len(positions) - 1 or positions[index] == position:
++            return index, 0.
++        return index, (position - positions[index]) / (positions[index + 1] - positions[index])
++
++    def moment(self, index: int, ratio: float) -> Moment:
++        point = self.points[index]
++        if not ratio:
++            return Moment(point.latitude, point.longitude, point.elevation, point.time, self.distances[index])
++        following = self.points[index + 1]
++        return Moment(point.latitude + (following.latitude - point.latitude) * ratio,
++                      point.longitude + (following.longitude - point.longitude) * ratio,
++                      _interpolate(point.elevation, following.elevation, ratio),
++                      _interpolate_time(point.time, following.time, ratio),
++                      self.distances[index] + (self.distances[index + 1] - self.distances[index]) * ratio)
++
++    def moment_at(self, axis: str, position: float, last: bool=False) -> Moment:
++        return self.moment(*self.locate(axis, position, last))
++
++    def moment_at_time(self, time: mod_datetime.datetime) -> Optional[Moment]:
++        for index, point in enumerate(self.points):
++            if point.time == time:
++                return self.moment(index, 0.)
++            following = self.points[index + 1] if index + 1 < len(self.points) else None
++            if point.time and following and following.time:
++                earlier, later = sorted((point.time, following.time))
++                if earlier < time < later:
++                    return self.moment(index, cast(float, _seconds_between(point.time, time))
++                                       / cast(float, _seconds_between(point.time, following.time)))
++        return None
++
++    def time_between(self, start: float, end: float, cut_start: bool, cut_end: bool, depart: bool) -> Optional[float]:
++        first = self.locate(DISTANCE, start, depart) if cut_start else (0, 0.)
++        last = self.locate(DISTANCE, end, False) if cut_end else (len(self.points) - 1, 0.)
++        if first == last:
++            return 0.
++        return _seconds_between(self.moment(*first).time, self.moment(*last).time)
++
++    def movements(self, stopped_speed_threshold: float) -> Iterator[Tuple[int, PairMovement]]:
++        for index in range(1, len(self.points)):
++            movement = classify_pair(self.points[index - 1], self.points[index], stopped_speed_threshold)
++            if movement:
++                yield index, movement
++
++    def standing_still(self, index: int, stopped_speed_threshold: float) -> bool:
++        previous, point = self.points[index - 1], self.points[index]
++        if not previous.time or not point.time or point.time < previous.time:
++            return False
++        movement = classify_pair(previous, point, stopped_speed_threshold)
++        if movement:
++            return not movement.moving
++        return not pair_distance(previous, point)
++
++    def pauses(self, min_duration: float, stopped_speed_threshold: float) -> Iterator[TrackPause]:
++        first: Optional[int] = None
++        for index in range(1, len(self.points) + 1):
++            if index < len(self.points) and self.standing_still(index, stopped_speed_threshold):
++                if first is None:
++                    first = index - 1
++                continue
++            if first is not None:
++                start, end = self.points[first], self.points[index - 1]
++                duration = cast(float, _seconds_between(start.time, end.time))
++                if duration > 0 and duration >= min_duration:
++                    yield TrackPause(self.distances[first], self.distances[index - 1],
++                                     cast(mod_datetime.datetime, start.time), cast(mod_datetime.datetime, end.time),
++                                     duration)
++                first = None
++
++    def elevation_changes(self) -> Iterator[Tuple[int, int, float]]:
++        anchors = [index for index, point in enumerate(self.points) if point.elevation is not None]
++        smoothed = mod_geo.smooth_elevations([cast(float, self.points[index].elevation) for index in anchors])
++        for position in range(1, len(anchors)):
++            change = smoothed[position] - smoothed[position - 1]
++            if change:
++                yield anchors[position - 1], anchors[position], change
++
++
++class TrackProfile:
++    """
++    Consecutive track segments laid out along common axes. The axes keep
++    counting from the end of one segment into the next one, but the jump
++    between two segments (both its distance and its time) adds nothing.
++    """
++
++    def __init__(self, segments: Iterable[Sequence[ProfilePoint]]) -> None:
++        self.segments: List[SegmentProfile] = []
++        distance: float = 0.
++        elapsed: Optional[float] = 0.
++        for points in segments:
++            if points:
++                segment = SegmentProfile(points, distance, elapsed)
++                self.segments.append(segment)
++                distance = segment.distances[-1]
++                elapsed = segment.elapsed[-1] if segment.elapsed else None
++
++    @property
++    def timed(self) -> bool:
++        if not self.segments or any(segment.elapsed is None for segment in self.segments):
++            return False
++        return all(cast(mod_datetime.datetime, earlier.points[-1].time) <= cast(mod_datetime.datetime,
++                                                                                later.points[0].time)
++                   for earlier, later in zip(self.segments, self.segments[1:]))
++
++    def length(self, axis: str) -> float:
++        return self.segments[-1].positions(axis)[-1] if self.segments else 0.
++
++    def moment_at(self, axis: str, position: float, last: bool=False) -> Optional[Moment]:
++        segments = reversed(self.segments) if last else self.segments
++        for segment in segments:
++            if segment.contains(axis, position):
++                return segment.moment_at(axis, position, last)
++        return None
++
++    def moment_at_time(self, time: mod_datetime.datetime) -> Optional[Moment]:
++        for segment in self.segments:
++            moment = segment.moment_at_time(time)
++            if moment:
++                return moment
++        return None
++
++    def time_between(self, start: float, end: float, depart: bool, to_last_point: bool) -> Optional[float]:
++        """
++        Seconds spent between the two distances, leaving out the time
++        between the end of one segment and the start of the next one.
++        """
++        total = 0.
++        for segment in self.segments:
++            if segment.distances[-1] < start or segment.distances[0] > end:
++                continue
++            portion_start = max(start, segment.distances[0])
++            portion_end = min(end, segment.distances[-1])
++            cut_end = portion_end == end and not (to_last_point and portion_end == segment.distances[-1])
++            seconds = segment.time_between(portion_start, portion_end, portion_start == start, cut_end, depart)
++            if seconds is None:
++                return None
++            total += seconds
++        return total
++
++    def _figures(self, axis: str, boundaries: List[float], stopped_speed_threshold: float) -> Dict[str, List[float]]:
++        figures = {name: [0.] * (len(boundaries) - 1) for name in TrackSplit._fields[5:]}
++        for segment in self.segments:
++            positions = segment.positions(axis)
++            for index, movement in segment.movements(stopped_speed_threshold):
++                kind = 'moving' if movement.moving else 'stopped'
++                _spread(positions[index - 1], positions[index], movement.seconds, boundaries, figures[kind + '_time'])
++                _spread(positions[index - 1], positions[index], movement.distance, boundaries,
++                        figures[kind + '_distance'])
++            for first, second, change in segment.elevation_changes():
++                _spread(positions[first], positions[second], abs(change), boundaries,
++                        figures['uphill' if change > 0 else 'downhill'])
++        return figures
++
++    def splits(self, axis: str, step: float, stopped_speed_threshold: float) -> List[TrackSplit]:
++        if not step > 0:
++            raise ValueError(f'Split size must be positive, got {step}')
++        if not self.segments or (axis == ELAPSED and not self.timed):
++            return []
++
++        boundaries = _boundaries(self.length(axis), step)
++        figures = self._figures(axis, boundaries, stopped_speed_threshold)
++        last_point = self.segments[-1].points[-1]
++
++        result = []
++        for index in range(len(boundaries) - 1):
++            low, high = boundaries[index], boundaries[index + 1]
++            final = index == len(boundaries) - 2
++            start = self.moment_at(axis, low)
++            end = self.moment_at(axis, high, last=final)
++            assert start and end
++            duration: Optional[float]
++            if axis == DISTANCE:
++                start_distance, end_distance = low, high
++                duration = self.time_between(low, high, False, final)
++            else:
++                start_distance, end_distance = start.distance, end.distance
++                duration = high - low
++            result.append(TrackSplit(start_distance, end_distance, start.time,
++                                     last_point.time if final else end.time, duration,
++                                     *(figures[name][index] for name in TrackSplit._fields[5:])))
++        return result
++
++    def pauses(self, min_duration: float, stopped_speed_threshold: float) -> List[TrackPause]:
++        return [pause for segment in self.segments for pause in segment.pauses(min_duration, stopped_speed_threshold)]
++
++    def windows(self, axis: str, size: float) -> List[Tuple[float, float]]:
++        """
++        Stretches of the given size that start or end on a point, the only
++        places where the best stretch can be. A stretch ending on a point ends
++        exactly there, so it keeps whatever happens at that point.
++        """
++        length = self.length(axis)
++        found: Set[Tuple[float, float]] = set()
++        for segment in self.segments:
++            for position in segment.positions(axis):
++                if position <= length - size:
++                    found.add((position, min(position + size, length)))
++                if position >= size:
++                    found.add((position - size, position))
++        return sorted(found)
++
++    def fastest_effort(self, distance: float) -> Optional[TrackEffort]:
++        if not distance > 0:
++            raise ValueError(f'Effort distance must be positive, got {distance}')
++        if not self.timed or self.length(DISTANCE) < distance:
++            return None
++
++        efforts: List[TrackEffort] = []
++        for start, end in self.windows(DISTANCE, distance):
++            duration = self.time_between(start, end, True, False)
++            start_moment = self.moment_at(DISTANCE, start, last=True)
++            end_moment = self.moment_at(DISTANCE, end)
++            assert duration is not None and start_moment and end_moment and start_moment.time and end_moment.time
++            efforts.append(TrackEffort(start, end, start_moment.time, end_moment.time, duration))
++        quickest = min(effort.duration for effort in efforts)
++        return next(effort for effort in efforts if effort.duration < quickest + TIED_SECONDS)
++
++    def farthest_effort(self, duration: float) -> Optional[TrackEffort]:
++        if not duration > 0:
++            raise ValueError(f'Effort duration must be positive, got {duration}')
++        if not self.timed or self.length(ELAPSED) < duration:
++            return None
++
++        efforts: List[TrackEffort] = []
++        for start, end in self.windows(ELAPSED, duration):
++            start_moment = self.moment_at(ELAPSED, start)
++            end_moment = self.moment_at(ELAPSED, end, last=True)
++            assert start_moment and end_moment and start_moment.time and end_moment.time
++            efforts.append(TrackEffort(start_moment.distance, end_moment.distance, start_moment.time,
++                                       end_moment.time, duration))
++        farthest = max(effort.end_distance - effort.start_distance for effort in efforts)
++        return next(effort for effort in efforts
++                    if effort.end_distance - effort.start_distance > farthest - TIED_METERS)

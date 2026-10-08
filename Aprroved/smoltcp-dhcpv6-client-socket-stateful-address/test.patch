@@ -1,0 +1,3034 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..0e9d9c8
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,170 @@
++#!/bin/sh
++set -u
++
++MODE=""
++OUTPUT_PATH=""
++
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")"
++fi
++
++NEW_TEST=dhcpv6_client_4c81ab
++LOG=$(mktemp)
++XML=$(mktemp)
++
++# Newlines become character references so that every test case stays on one line and the
++# final sort cannot interleave the parts of a multi-line diagnostic.
++AWK_ESC='
++function esc(s) {
++  gsub(/\r/, "", s)
++  gsub(/&/, "\\&amp;", s)
++  gsub(/</, "\\&lt;", s)
++  gsub(/>/, "\\&gt;", s)
++  gsub(/"/, "\\&quot;", s)
++  gsub(/\n/, "\\&#10;", s)
++  return s
++}
++'
++
++collect_results() {
++  awk "$AWK_ESC"'
++    NR == FNR {
++      if ($0 ~ /^---- .+ ----$/) {
++        cur = $0
++        sub(/^---- /, "", cur)
++        sub(/ ----$/, "", cur)
++        sub(/ stdout$/, "", cur)
++        next
++      }
++      if (cur != "") {
++        if ($0 ~ /^failures:$/ || $0 ~ /^test result:/) { cur = ""; next }
++        if (msg[cur] == "" && $0 ~ /[^ \t]/) msg[cur] = $0
++        if (length(body[cur]) < 3000) body[cur] = body[cur] $0 "\n"
++      }
++      next
++    }
++    /^test .* \.\.\. / {
++      line = $0
++      sub(/^test /, "", line)
++      idx = index(line, " ... ")
++      name = substr(line, 1, idx - 1)
++      status = substr(line, idx + 5)
++      sub(/ .*$/, "", status)
++      if (status == "ok" || status == "ignored") {
++        printf "<testcase name=\"%s\" classname=\"smoltcp\"/>\n", esc(name)
++      } else {
++        m = msg[name]
++        b = body[name]
++        if (m == "") m = "test failed"
++        if (b == "") b = "cargo reported: " status
++        printf "<testcase name=\"%s\" classname=\"smoltcp\"><failure message=\"%s\">%s</failure></testcase>\n", esc(name), esc(m), esc(b)
++      }
++    }
++  ' "$LOG" "$LOG" >> "$XML"
++}
++
++# A compilation failure produces no per-test lines at all, so write one failing case per
++# test function instead, otherwise the run looks like it had no tests. Each carries the
++# compiler output that stopped the build.
++synthesize_failures() {
++  awk "$AWK_ESC"'
++    NR == FNR {
++      if ($0 ~ /^error/ && first == "") { first = $0; keep = 1 }
++      if (keep && length(build) < 3000) build = build $0 "\n"
++      if (!keep && length(preamble) < 3000) preamble = preamble $0 "\n"
++      next
++    }
++    /^#\[test\]/ { want = 1; next }
++    want && /^fn / {
++      name = $0
++      sub(/^fn /, "", name)
++      sub(/\(.*$/, "", name)
++      if (first == "") first = "no test ran: the test binary did not build or ran no tests"
++      if (build == "") build = preamble
++      printf "<testcase name=\"%s\" classname=\"smoltcp\"><failure message=\"%s\">%s</failure></testcase>\n", esc(name), esc(first), esc(build)
++      want = 0
++    }
++  ' "$LOG" "$1" >> "$XML"
++}
++
++# One failing case carrying the runner output, for when nothing ran at all.
++emit_build_failure() {
++  awk -v case_name="$1" "$AWK_ESC"'
++    {
++      if ($0 ~ /^error/ && first == "") { first = $0; keep = 1 }
++      if (keep && length(build) < 3000) build = build $0 "\n"
++      if (!keep && length(preamble) < 3000) preamble = preamble $0 "\n"
++    }
++    END {
++      if (first == "") first = "the test binary did not build"
++      if (build == "") build = preamble
++      printf "<testcase name=\"%s\" classname=\"smoltcp\"><failure message=\"%s\">%s</failure></testcase>\n", esc(case_name), esc(first), esc(build)
++    }
++  ' "$LOG" >> "$XML"
++}
++
++run_suite() {
++  before=$(grep -c '<testcase' "$XML")
++  cargo test --offline --test "$1" > "$LOG" 2>&1
++  code=$?
++  cat "$LOG"
++  collect_results
++  if [ "$(grep -c '<testcase' "$XML")" -eq "$before" ]; then
++    synthesize_failures "tests/$1.rs"
++    code=1
++  fi
++  return $code
++}
++
++: > "$XML"
++
++if [ "$MODE" = new ]; then
++  EXIT_CODE=0
++  run_suite "$NEW_TEST" || EXIT_CODE=1
++else
++  # The library's own unit tests, which cover the wire, socket and interface layers this
++  # task touches. Two suites are deliberately left out:
++  #
++  # - Doc tests. Rustdoc names them after the line the example starts on, so inserting a
++  #   single line anywhere above one renames it, and a regression check keyed on test
++  #   names would read that rename as a failure no matter what the code does.
++  # - tests/netsim.rs, the one integration test the repo ships, which is behind the
++  #   `_netsim` feature and is not built by default.
++  cargo test --offline --lib > "$LOG" 2>&1
++  EXIT_CODE=$?
++  cat "$LOG"
++  collect_results
++  if ! grep -q '<testcase' "$XML"; then
++    emit_build_failure build
++    EXIT_CODE=1
++  fi
++fi
++
++if [ -n "$OUTPUT_PATH" ]; then
++  TOTAL=$(grep -c '<testcase' "$XML")
++  FAILURES=$(grep -c '<failure' "$XML")
++  {
++    printf '<?xml version="1.0" encoding="UTF-8"?>\n'
++    printf '<testsuites name="smoltcp" tests="%s" failures="%s" errors="0" time="0">\n' "$TOTAL" "$FAILURES"
++    printf '<testsuite name="smoltcp" tests="%s" failures="%s" errors="0" time="0">\n' "$TOTAL" "$FAILURES"
++    sort "$XML"
++    printf '</testsuite>\n</testsuites>\n'
++  } > "$OUTPUT_PATH" || {
++    echo "cannot write JUnit XML to $OUTPUT_PATH" >&2
++    rm -f "$LOG" "$XML"
++    exit 1
++  }
++fi
++
++rm -f "$LOG" "$XML"
++exit "$EXIT_CODE"
+diff --git a/tests/dhcpv6_client_4c81ab.rs b/tests/dhcpv6_client_4c81ab.rs
+new file mode 100644
+index 0000000..2b62a90
+--- /dev/null
++++ b/tests/dhcpv6_client_4c81ab.rs
+@@ -0,0 +1,2852 @@
++use std::collections::VecDeque;
++
++use smoltcp::iface::{Config, Interface, SocketSet};
++use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
++use smoltcp::socket::dhcpv6;
++use smoltcp::time::{Duration, Instant};
++use smoltcp::wire::{
++    EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, HardwareAddress, IpCidr,
++    IpProtocol, Ipv6Address, Ipv6Cidr, Ipv6Packet, Ipv6Repr, UdpPacket, UdpRepr,
++};
++
++const CLIENT_PORT: u16 = 546;
++const SERVER_PORT: u16 = 547;
++const ALL_SERVERS: Ipv6Address = Ipv6Address::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
++
++const CLIENT_MAC: EthernetAddress = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
++const SERVER_MAC: EthernetAddress = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
++
++const CLIENT_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
++const CLIENT_GLOBAL: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x99);
++const SERVER_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2);
++const OTHER_LL: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 3);
++
++const OFFERED: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10);
++const OTHER_OFFERED: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20);
++const THIRD_OFFERED: Ipv6Address = Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x30);
++
++const SERVER_DUID: &[u8] = &[0x00, 0x03, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0x02];
++const OTHER_DUID: &[u8] = &[0x00, 0x03, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0x03];
++/// DUID-LL for `CLIENT_MAC`: type 3, hardware type 1, then the address.
++const CLIENT_DUID: &[u8] = &[0x00, 0x03, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0x01];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Kind {
++    Solicit,
++    Advertise,
++    Request,
++    Renew,
++    Rebind,
++    Reply,
++    Other(u8),
++}
++
++impl Kind {
++    fn code(self) -> u8 {
++        match self {
++            Kind::Solicit => 1,
++            Kind::Advertise => 2,
++            Kind::Request => 3,
++            Kind::Renew => 5,
++            Kind::Rebind => 6,
++            Kind::Reply => 7,
++            Kind::Other(code) => code,
++        }
++    }
++
++    fn from_code(code: u8) -> Self {
++        match code {
++            1 => Kind::Solicit,
++            2 => Kind::Advertise,
++            3 => Kind::Request,
++            5 => Kind::Renew,
++            6 => Kind::Rebind,
++            7 => Kind::Reply,
++            code => Kind::Other(code),
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Status {
++    Success,
++    UnspecFail,
++    NoAddrsAvail,
++    NoBinding,
++    NotOnLink,
++    UseMulticast,
++    Other(u16),
++}
++
++impl Status {
++    fn code(self) -> u16 {
++        match self {
++            Status::Success => 0,
++            Status::UnspecFail => 1,
++            Status::NoAddrsAvail => 2,
++            Status::NoBinding => 3,
++            Status::NotOnLink => 4,
++            Status::UseMulticast => 5,
++            Status::Other(code) => code,
++        }
++    }
++
++    fn from_code(code: u16) -> Self {
++        match code {
++            0 => Status::Success,
++            1 => Status::UnspecFail,
++            2 => Status::NoAddrsAvail,
++            3 => Status::NoBinding,
++            4 => Status::NotOnLink,
++            5 => Status::UseMulticast,
++            code => Status::Other(code),
++        }
++    }
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct IaAddr {
++    address: Ipv6Address,
++    preferred_lifetime: u32,
++    valid_lifetime: u32,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct IaNa {
++    iaid: u32,
++    t1: u32,
++    t2: u32,
++    address: Option<IaAddr>,
++    status: Option<Status>,
++}
++
++/// A DHCPv6 message as the tests build and read it, independent of the crate's own types.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Message {
++    message_type: Kind,
++    transaction_id: u32,
++    client_id: Option<Vec<u8>>,
++    server_id: Option<Vec<u8>>,
++    ia_na: Option<IaNa>,
++    elapsed_time: u16,
++    status: Option<Status>,
++}
++
++fn put_option(out: &mut Vec<u8>, code: u16, value: &[u8]) {
++    out.extend_from_slice(&code.to_be_bytes());
++    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
++    out.extend_from_slice(value);
++}
++
++fn be32(bytes: &[u8]) -> u32 {
++    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
++}
++
++impl Message {
++    /// Encode the message the way a server sends it, options in ascending code order.
++    fn encode(&self) -> Vec<u8> {
++        let mut out = vec![self.message_type.code()];
++        out.extend_from_slice(&self.transaction_id.to_be_bytes()[1..]);
++        if let Some(id) = &self.client_id {
++            put_option(&mut out, 1, id);
++        }
++        if let Some(id) = &self.server_id {
++            put_option(&mut out, 2, id);
++        }
++        if let Some(ia) = &self.ia_na {
++            let mut value = Vec::new();
++            value.extend_from_slice(&ia.iaid.to_be_bytes());
++            value.extend_from_slice(&ia.t1.to_be_bytes());
++            value.extend_from_slice(&ia.t2.to_be_bytes());
++            if let Some(addr) = &ia.address {
++                let mut inner = addr.address.octets().to_vec();
++                inner.extend_from_slice(&addr.preferred_lifetime.to_be_bytes());
++                inner.extend_from_slice(&addr.valid_lifetime.to_be_bytes());
++                put_option(&mut value, 5, &inner);
++            }
++            if let Some(status) = ia.status {
++                put_option(&mut value, 13, &status.code().to_be_bytes());
++            }
++            put_option(&mut out, 3, &value);
++        }
++        if let Some(status) = self.status {
++            put_option(&mut out, 13, &status.code().to_be_bytes());
++        }
++        out
++    }
++}
++
++/// Walk an option area, yielding (code, value) pairs.
++fn walk_options(area: &[u8]) -> Vec<(u16, Vec<u8>)> {
++    let mut out = Vec::new();
++    let mut rest = area;
++    while rest.len() >= 4 {
++        let code = u16::from_be_bytes([rest[0], rest[1]]);
++        let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
++        if rest.len() < 4 + len {
++            break;
++        }
++        out.push((code, rest[4..4 + len].to_vec()));
++        rest = &rest[4 + len..];
++    }
++    out
++}
++
++/// Walk the option area of a raw message, yielding (code, value) pairs.
++fn options(payload: &[u8]) -> Vec<(u16, Vec<u8>)> {
++    walk_options(&payload[4..])
++}
++
++fn parse_ia_na(value: &[u8]) -> IaNa {
++    let mut ia = IaNa {
++        iaid: be32(&value[0..]),
++        t1: be32(&value[4..]),
++        t2: be32(&value[8..]),
++        address: None,
++        status: None,
++    };
++    for (code, inner) in walk_options(&value[12..]) {
++        match code {
++            5 => {
++                let mut octets = [0u8; 16];
++                octets.copy_from_slice(&inner[..16]);
++                ia.address = Some(IaAddr {
++                    address: Ipv6Address::from(octets),
++                    preferred_lifetime: be32(&inner[16..]),
++                    valid_lifetime: be32(&inner[20..]),
++                });
++            }
++            13 => ia.status = Some(Status::from_code(u16::from_be_bytes([inner[0], inner[1]]))),
++            _ => {}
++        }
++    }
++    ia
++}
++
++/// Read a message the client sent.
++fn parse(payload: &[u8]) -> Message {
++    let mut message = Message {
++        message_type: Kind::from_code(payload[0]),
++        transaction_id: u32::from_be_bytes([0, payload[1], payload[2], payload[3]]),
++        client_id: None,
++        server_id: None,
++        ia_na: None,
++        elapsed_time: 0,
++        status: None,
++    };
++    for (code, value) in options(payload) {
++        match code {
++            1 => message.client_id = Some(value),
++            2 => message.server_id = Some(value),
++            3 => message.ia_na = Some(parse_ia_na(&value)),
++            8 => message.elapsed_time = u16::from_be_bytes([value[0], value[1]]),
++            13 => message.status = Some(Status::from_code(u16::from_be_bytes([value[0], value[1]]))),
++            _ => {}
++        }
++    }
++    message
++}
++
++struct TestDevice {
++    rx: VecDeque<Vec<u8>>,
++    tx: VecDeque<Vec<u8>>,
++}
++
++impl TestDevice {
++    fn new() -> Self {
++        Self {
++            rx: VecDeque::new(),
++            tx: VecDeque::new(),
++        }
++    }
++}
++
++impl Device for TestDevice {
++    type RxToken<'a> = RxToken;
++    type TxToken<'a> = TxToken<'a>;
++
++    fn capabilities(&self) -> DeviceCapabilities {
++        let mut caps = DeviceCapabilities::default();
++        caps.max_transmission_unit = 1500;
++        caps.medium = Medium::Ethernet;
++        caps.checksum = ChecksumCapabilities::default();
++        caps
++    }
++
++    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
++        let buffer = self.rx.pop_front()?;
++        Some((RxToken { buffer }, TxToken { queue: &mut self.tx }))
++    }
++
++    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
++        Some(TxToken { queue: &mut self.tx })
++    }
++}
++
++struct RxToken {
++    buffer: Vec<u8>,
++}
++
++impl phy::RxToken for RxToken {
++    fn consume<R, F>(self, f: F) -> R
++    where
++        F: FnOnce(&[u8]) -> R,
++    {
++        f(&self.buffer)
++    }
++}
++
++struct TxToken<'a> {
++    queue: &'a mut VecDeque<Vec<u8>>,
++}
++
++impl phy::TxToken for TxToken<'_> {
++    fn consume<R, F>(self, len: usize, f: F) -> R
++    where
++        F: FnOnce(&mut [u8]) -> R,
++    {
++        let mut buffer = vec![0; len];
++        let result = f(&mut buffer);
++        self.queue.push_back(buffer);
++        result
++    }
++}
++
++struct Harness {
++    iface: Interface,
++    sockets: SocketSet<'static>,
++    device: TestDevice,
++    handle: smoltcp::iface::SocketHandle,
++    now: Instant,
++}
++
++impl Harness {
++    fn new() -> Self {
++        Harness::with_mac(CLIENT_MAC)
++    }
++
++    fn with_mac(mac: EthernetAddress) -> Self {
++        let mut device = TestDevice::new();
++        let mut config = Config::new(HardwareAddress::Ethernet(mac));
++        config.random_seed = 0x2b1e_5f11;
++        let now = Instant::from_millis(0);
++        let mut iface = Interface::new(config, &mut device, now);
++        iface.update_ip_addrs(|addrs| {
++            addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(CLIENT_LL, 64))).unwrap();
++        });
++        let mut sockets = SocketSet::new(vec![]);
++        let handle = sockets.add(dhcpv6::Socket::new());
++        Harness {
++            iface,
++            sockets,
++            device,
++            handle,
++            now,
++        }
++    }
++
++    fn reset(&mut self) {
++        self.sockets
++            .get_mut::<dhcpv6::Socket>(self.handle)
++            .reset();
++    }
++
++    fn poll(&mut self) {
++        self.iface.poll(self.now, &mut self.device, &mut self.sockets);
++    }
++
++    fn advance(&mut self, duration: Duration) {
++        self.now += duration;
++    }
++
++    fn event(&mut self) -> Option<dhcpv6::Event> {
++        self.sockets.get_mut::<dhcpv6::Socket>(self.handle).poll()
++    }
++
++    /// Take every DHCPv6 message the client sent, as (message type, raw payload).
++    fn sent(&mut self) -> Vec<(Kind, Vec<u8>)> {
++        let mut out = Vec::new();
++        while let Some(frame) = self.device.tx.pop_front() {
++            if let Some(payload) = dhcpv6_payload(&frame) {
++                out.push((Kind::from_code(payload[0]), payload));
++            }
++        }
++        out
++    }
++
++    /// Take exactly one DHCPv6 message, failing if the client sent a different number.
++    fn sent_one(&mut self) -> (Kind, Vec<u8>) {
++        let mut sent = self.sent();
++        assert_eq!(sent.len(), 1, "expected exactly one DHCPv6 message");
++        sent.pop().unwrap()
++    }
++
++    fn receive(&mut self, src_ll: Ipv6Address, repr: &Message) {
++        self.device.rx.push_back(build_frame(src_ll, repr));
++    }
++}
++
++/// Extract the DHCPv6 payload of a frame the client sent to the server port.
++fn dhcpv6_payload(frame: &[u8]) -> Option<Vec<u8>> {
++    let eth = EthernetFrame::new_checked(frame).ok()?;
++    if eth.ethertype() != EthernetProtocol::Ipv6 {
++        return None;
++    }
++    let ipv6 = Ipv6Packet::new_checked(eth.payload()).ok()?;
++    if ipv6.next_header() != IpProtocol::Udp {
++        return None;
++    }
++    let udp = UdpPacket::new_checked(ipv6.payload()).ok()?;
++    if udp.dst_port() != SERVER_PORT {
++        return None;
++    }
++    Some(udp.payload().to_vec())
++}
++
++fn build_frame(src_ll: Ipv6Address, repr: &Message) -> Vec<u8> {
++    let payload = repr.encode();
++    let udp_repr = UdpRepr {
++        src_port: SERVER_PORT,
++        dst_port: CLIENT_PORT,
++    };
++    let ipv6_repr = Ipv6Repr {
++        src_addr: src_ll,
++        dst_addr: CLIENT_LL,
++        next_header: IpProtocol::Udp,
++        payload_len: 8 + payload.len(),
++        hop_limit: 64,
++    };
++    let eth_repr = EthernetRepr {
++        src_addr: SERVER_MAC,
++        dst_addr: CLIENT_MAC,
++        ethertype: EthernetProtocol::Ipv6,
++    };
++    let len = eth_repr.buffer_len() + ipv6_repr.buffer_len() + ipv6_repr.payload_len;
++    let mut buffer = vec![0u8; len];
++    let mut frame = EthernetFrame::new_unchecked(&mut buffer[..]);
++    eth_repr.emit(&mut frame);
++    let mut packet = Ipv6Packet::new_unchecked(frame.payload_mut());
++    ipv6_repr.emit(&mut packet);
++    let checksum = ChecksumCapabilities::default();
++    udp_repr.emit(
++        &mut UdpPacket::new_unchecked(packet.payload_mut()),
++        &ipv6_repr.src_addr.into(),
++        &ipv6_repr.dst_addr.into(),
++        payload.len(),
++        |buf| buf.copy_from_slice(&payload),
++        &checksum,
++    );
++    buffer
++}
++
++fn ia_na(address: Option<Ipv6Address>, t1: u32, t2: u32, preferred: u32, valid: u32) -> IaNa {
++    IaNa {
++        iaid: 1,
++        t1,
++        t2,
++        address: address.map(|address| IaAddr {
++            address,
++            preferred_lifetime: preferred,
++            valid_lifetime: valid,
++        }),
++        status: None,
++    }
++}
++
++fn server_message(kind: Kind, transaction_id: u32, server_duid: &[u8], ia: Option<IaNa>) -> Message {
++    Message {
++        message_type: kind,
++        transaction_id,
++        client_id: Some(CLIENT_DUID.to_vec()),
++        server_id: Some(server_duid.to_vec()),
++        ia_na: ia,
++        elapsed_time: 0,
++        status: None,
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++struct Lease {
++    address: Ipv6Address,
++    t1: u32,
++    t2: u32,
++    preferred: u32,
++    valid: u32,
++}
++
++const LEASES: [Lease; 3] = [
++    Lease {
++        address: OFFERED,
++        t1: 50,
++        t2: 80,
++        preferred: 100,
++        valid: 200,
++    },
++    Lease {
++        address: OTHER_OFFERED,
++        t1: 17,
++        t2: 29,
++        preferred: 41,
++        valid: 63,
++    },
++    Lease {
++        address: THIRD_OFFERED,
++        t1: 120,
++        t2: 200,
++        preferred: 300,
++        valid: 450,
++    },
++];
++
++/// Bind the given lease and hand back the live harness.
++fn bind_with(lease: Lease) -> (Harness, dhcpv6::Config) {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let ia = || ia_na(
++        Some(lease.address),
++        lease.t1,
++        lease.t2,
++        lease.preferred,
++        lease.valid,
++    );
++    h.receive(
++        SERVER_LL,
++        &server_message(Kind::Advertise, xid, SERVER_DUID, Some(ia())),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    let xid = parse(&sent[0].1).transaction_id;
++
++    h.receive(
++        SERVER_LL,
++        &server_message(Kind::Reply, xid, SERVER_DUID, Some(ia())),
++    );
++    h.poll();
++    let config = match h.event() {
++        Some(dhcpv6::Event::Configured(config)) => config,
++        other => panic!("expected Configured, got {:?}", other),
++    };
++    (h, config)
++}
++
++/// Drive the client from its first Solicit to a bound configuration.
++fn bind(h: &mut Harness) -> dhcpv6::Config {
++    h.poll();
++    let (ty, solicit) = h.sent_one();
++    assert_eq!(ty, Kind::Solicit);
++    let xid = parse(&solicit).transaction_id;
++
++    let advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let (ty, request) = h.sent_one();
++    assert_eq!(ty, Kind::Request);
++    let xid = parse(&request).transaction_id;
++
++    let reply = server_message(
++        Kind::Reply,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &reply);
++    h.poll();
++    match h.event() {
++        Some(dhcpv6::Event::Configured(config)) => config,
++        other => panic!("expected Configured, got {:?}", other),
++    }
++}
++
++/// Take every DHCPv6 frame the client sent, as (message type, whole ethernet frame).
++fn sent_frames(h: &mut Harness) -> Vec<(Kind, Vec<u8>)> {
++    let mut out = Vec::new();
++    while let Some(frame) = h.device.tx.pop_front() {
++        if let Some(payload) = dhcpv6_payload(&frame) {
++            out.push((Kind::from_code(payload[0]), frame));
++        }
++    }
++    out
++}
++
++/// Assert the envelope and the identity that every client message must carry.
++fn assert_envelope(ty: Kind, frame: &[u8]) {
++    let eth = EthernetFrame::new_checked(frame).unwrap();
++    let ipv6 = Ipv6Packet::new_checked(eth.payload()).unwrap();
++    let ipv6_repr = Ipv6Repr::parse(&ipv6).unwrap();
++    assert_eq!(ipv6_repr.src_addr, CLIENT_LL, "{:?} source address", ty);
++    assert_eq!(
++        ipv6_repr.dst_addr, ALL_SERVERS,
++        "{:?} destination address", ty
++    );
++    let udp = UdpPacket::new_checked(ipv6.payload()).unwrap();
++    assert_eq!(udp.src_port(), CLIENT_PORT, "{:?} source port", ty);
++    assert_eq!(udp.dst_port(), SERVER_PORT, "{:?} destination port", ty);
++    let opts = options(udp.payload());
++    let client_id = opts
++        .iter()
++        .find(|(code, _)| *code == 1)
++        .map(|(_, value)| value.clone());
++    assert_eq!(
++        client_id.as_deref(),
++        Some(CLIENT_DUID),
++        "{:?} client identifier", ty
++    );
++    let ia = opts
++        .iter()
++        .find(|(code, _)| *code == 3)
++        .map(|(_, value)| value.clone())
++        .unwrap_or_else(|| panic!("{:?} carries no association", ty));
++    let elapsed = opts
++        .iter()
++        .find(|(code, _)| *code == 8)
++        .map(|(_, value)| value.len());
++    assert_eq!(elapsed, Some(2), "{:?} elapsed time option", ty);
++    assert_eq!(
++        u32::from_be_bytes([ia[0], ia[1], ia[2], ia[3]]),
++        1,
++        "{:?} association identifier", ty
++    );
++}
++
++/// Advance to just before a deadline, assert silence, then to it and return what was sent.
++fn step_to_deadline(h: &mut Harness, gap: Duration) -> Vec<(Kind, Vec<u8>)> {
++    h.advance(gap - Duration::from_millis(1));
++    h.poll();
++    let early: Vec<Kind> = h.sent().into_iter().map(|(ty, _)| ty).collect();
++    assert!(early.is_empty(), "sent {:?} before the deadline", early);
++    h.advance(Duration::from_millis(1));
++    h.poll();
++    h.sent()
++}
++
++/// Drive a Solicit exchange through five retransmissions, then a Request exchange through
++/// five more, and return every DHCPv6 frame the client sent, in order.
++fn frames_across_both_exchanges() -> Vec<(Kind, Vec<u8>)> {
++    let mut h = Harness::new();
++    let mut frames = Vec::new();
++    h.poll();
++    frames.extend(sent_frames(&mut h));
++    for _ in 0..5 {
++        h.advance(Duration::from_secs(1));
++        h.poll();
++        frames.extend(sent_frames(&mut h));
++    }
++    let xid = parse(&dhcpv6_payload(&frames.last().unwrap().1).unwrap()).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    frames.extend(sent_frames(&mut h));
++    for _ in 0..5 {
++        h.advance(Duration::from_secs(1));
++        h.poll();
++        frames.extend(sent_frames(&mut h));
++    }
++
++    let kinds: Vec<Kind> = frames.iter().map(|(ty, _)| *ty).collect();
++    let mut expected = vec![Kind::Solicit; 6];
++    expected.extend(vec![Kind::Request; 6]);
++    assert_eq!(kinds, expected, "six Solicits then six Requests");
++    frames
++}
++
++/// The IPv6 and UDP headers of one captured frame.
++fn headers(frame: &[u8]) -> (Ipv6Repr, u16, u16) {
++    let eth = EthernetFrame::new_checked(frame).unwrap();
++    let ipv6 = Ipv6Packet::new_checked(eth.payload()).unwrap();
++    let repr = Ipv6Repr::parse(&ipv6).unwrap();
++    let udp = UdpPacket::new_checked(ipv6.payload()).unwrap();
++    (repr, udp.src_port(), udp.dst_port())
++}
++
++#[test]
++fn every_message_goes_from_link_local_to_the_all_servers_group() {
++    for (i, (ty, frame)) in frames_across_both_exchanges().iter().enumerate() {
++        let (ipv6, _, _) = headers(frame);
++        assert_eq!(ipv6.src_addr, CLIENT_LL, "message {} ({:?}) source", i, ty);
++        assert_eq!(ipv6.dst_addr, ALL_SERVERS, "message {} ({:?}) destination", i, ty);
++    }
++}
++
++#[test]
++fn a_fresh_socket_reports_that_it_has_no_configuration() {
++    let mut h = Harness::new();
++    assert_eq!(h.event(), Some(dhcpv6::Event::Deconfigured));
++    assert_eq!(h.event(), None);
++}
++
++#[test]
++fn solicit_carries_client_id_and_empty_association() {
++    let mut h = Harness::new();
++    h.poll();
++    let (ty, payload) = h.sent_one();
++    assert_eq!(ty, Kind::Solicit);
++    let repr = parse(&payload);
++    assert_eq!(repr.client_id.unwrap().as_slice(), CLIENT_DUID);
++    assert!(repr.server_id.is_none());
++    let ia = repr.ia_na.expect("an association is present");
++    assert_eq!(ia.iaid, 1);
++    assert!(ia.address.is_none());
++    assert_eq!(repr.elapsed_time, 0);
++}
++
++#[test]
++fn full_exchange_configures_the_offered_address() {
++    for lease in LEASES {
++        let (_, config) = bind_with(lease);
++        assert_eq!(config.address, Ipv6Cidr::new(lease.address, 128), "{:?}", lease);
++        assert_eq!(config.server.address, SERVER_LL, "{:?}", lease);
++        let identifier: heapless::Vec<u8, 20> = config.server.identifier.clone();
++        assert_eq!(&identifier[..], SERVER_DUID, "{:?}", lease);
++    }
++}
++
++#[test]
++fn advertise_without_addresses_is_not_a_candidate() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++
++    let mut refused = server_message(Kind::Advertise, xid, SERVER_DUID, None);
++    refused.status = Some(Status::NoAddrsAvail);
++    h.receive(SERVER_LL, &refused);
++    h.poll();
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn a_reply_to_a_solicit_is_ignored() {
++    let mut h = Harness::new();
++    let _ = h.event();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let reply = server_message(
++        Kind::Reply,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &reply);
++    h.poll();
++    assert_eq!(h.event(), None);
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Solicit);
++    assert_eq!(
++        parse(&sent[0].1).transaction_id,
++        xid,
++        "the solicit exchange carries on unchanged"
++    );
++}
++
++#[test]
++fn a_reply_to_the_solicit_is_ignored_even_behind_its_advertise() {
++    let mut h = Harness::new();
++    let _ = h.event();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Reply,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    assert_eq!(h.event(), None, "the Reply answers the Solicit");
++    let sent: Vec<Kind> = h.sent().into_iter().map(|(ty, _)| ty).collect();
++    assert_eq!(sent, vec![Kind::Request]);
++}
++
++#[test]
++fn a_reply_for_another_exchange_is_ignored() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let advertise = server_message(
++        Kind::Advertise,
++        xid ^ 0x0f,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn elapsed_time_counts_from_the_start_of_the_exchange() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, first) = h.sent_one();
++    assert_eq!(parse(&first).elapsed_time, 0);
++
++    for hundredths in [100u16, 200, 300, 400] {
++        let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++        assert_eq!(sent.len(), 1);
++        assert_eq!(
++            parse(&sent[0].1).elapsed_time,
++            hundredths,
++            "{} hundredths into the exchange",
++            hundredths
++        );
++    }
++}
++
++#[test]
++fn every_solicit_retransmission_keeps_the_transaction_id() {
++    let frames = frames_across_both_exchanges();
++    let xids: Vec<u32> = frames[..6]
++        .iter()
++        .map(|(_, frame)| parse(&dhcpv6_payload(frame).unwrap()).transaction_id)
++        .collect();
++    assert!(
++        xids.iter().all(|xid| *xid == xids[0]),
++        "Solicit identifiers {:?}",
++        xids
++    );
++}
++
++#[test]
++fn the_client_identifier_is_a_link_layer_duid() {
++    for mac in [
++        CLIENT_MAC,
++        EthernetAddress([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]),
++        EthernetAddress([0xfe, 0x00, 0x00, 0x00, 0x00, 0xff]),
++    ] {
++        let mut h = Harness::with_mac(mac);
++        h.poll();
++        let (_, solicit) = h.sent_one();
++        let duid = parse(&solicit).client_id.unwrap();
++        assert_eq!(duid.as_slice()[0..2], [0x00, 0x03], "{:?}", mac);
++        assert_eq!(duid.as_slice()[2..4], [0x00, 0x01], "{:?}", mac);
++        assert_eq!(&duid.as_slice()[4..], &mac.as_bytes()[..], "{:?}", mac);
++    }
++}
++
++#[test]
++fn every_message_goes_from_the_client_port_to_the_server_port() {
++    for (i, (ty, frame)) in frames_across_both_exchanges().iter().enumerate() {
++        let (_, src_port, dst_port) = headers(frame);
++        assert_eq!(src_port, CLIENT_PORT, "message {} ({:?}) source port", i, ty);
++        assert_eq!(dst_port, SERVER_PORT, "message {} ({:?}) destination port", i, ty);
++    }
++}
++
++#[test]
++fn an_advertise_without_a_server_id_is_ignored() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let mut advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    advertise.server_id = None;
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn an_advertise_for_another_client_is_ignored() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let mut advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    advertise.client_id = Some(OTHER_DUID.to_vec());
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn an_advertise_whose_association_reports_a_failure_is_not_a_candidate() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let mut ia = ia_na(Some(OFFERED), 50, 80, 100, 200);
++    ia.status = Some(Status::NoAddrsAvail);
++    let advertise = server_message(Kind::Advertise, xid, SERVER_DUID, Some(ia));
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn an_advertise_without_an_address_is_not_a_candidate() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(None, 50, 80, 0, 0)),
++    );
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn a_request_echoes_the_offered_address() {
++    for lease in LEASES {
++        let mut h = Harness::new();
++        h.poll();
++        let (_, solicit) = h.sent_one();
++        let xid = parse(&solicit).transaction_id;
++        let ia = ia_na(
++            Some(lease.address),
++            lease.t1,
++            lease.t2,
++            lease.preferred,
++            lease.valid,
++        );
++        h.receive(
++            SERVER_LL,
++            &server_message(Kind::Advertise, xid, SERVER_DUID, Some(ia)),
++        );
++        h.poll();
++        let sent = h.sent();
++        assert_eq!(sent[0].0, Kind::Request);
++        let repr = parse(&sent[0].1);
++        assert_eq!(
++            repr.ia_na.unwrap().address.unwrap().address,
++            lease.address,
++            "{:?}",
++            lease
++        );
++    }
++}
++
++#[test]
++fn a_request_uses_a_new_transaction_id() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let solicit_xid = parse(&solicit).transaction_id;
++    let advertise = server_message(
++        Kind::Advertise,
++        solicit_xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let (_, request) = h.sent_one();
++    assert_ne!(parse(&request).transaction_id, solicit_xid);
++}
++
++#[test]
++fn every_request_retransmission_keeps_the_transaction_id() {
++    let frames = frames_across_both_exchanges();
++    let solicit_xid = parse(&dhcpv6_payload(&frames[0].1).unwrap()).transaction_id;
++    let xids: Vec<u32> = frames[6..]
++        .iter()
++        .map(|(_, frame)| parse(&dhcpv6_payload(frame).unwrap()).transaction_id)
++        .collect();
++    assert!(
++        xids.iter().all(|xid| *xid == xids[0]),
++        "Request identifiers {:?}",
++        xids
++    );
++    assert_ne!(xids[0], solicit_xid, "the Request exchange has its own identifier");
++}
++
++#[test]
++fn a_reply_refusing_the_request_starts_over() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let (_, request) = h.sent_one();
++    let xid = parse(&request).transaction_id;
++
++    let mut ia = ia_na(None, 0, 0, 0, 0);
++    ia.status = Some(Status::NoAddrsAvail);
++    let reply = server_message(Kind::Reply, xid, SERVER_DUID, Some(ia));
++    h.receive(SERVER_LL, &reply);
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn a_reply_without_an_association_starts_over() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let (_, request) = h.sent_one();
++    let xid = parse(&request).transaction_id;
++
++    let reply = server_message(Kind::Reply, xid, SERVER_DUID, None);
++    h.receive(SERVER_LL, &reply);
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn reset_forgets_the_configuration() {
++    let mut h = Harness::new();
++    bind(&mut h);
++    let _ = h.event();
++    let _ = h.sent();
++
++    h.reset();
++    assert_eq!(h.event(), Some(dhcpv6::Event::Deconfigured));
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn the_configuration_is_reported_once() {
++    let mut h = Harness::new();
++    bind(&mut h);
++    assert_eq!(h.event(), None);
++}
++
++#[test]
++fn every_message_carries_association_identifier_one() {
++    for (i, (ty, frame)) in frames_across_both_exchanges().iter().enumerate() {
++        let payload = dhcpv6_payload(frame).unwrap();
++        let ia = parse(&payload).ia_na.expect("an association is present");
++        assert_eq!(ia.iaid, 1, "message {} ({:?})", i, ty);
++    }
++}
++
++#[test]
++fn elapsed_time_saturates_at_the_field_width() {
++    let mut h = Harness::new();
++    h.poll();
++    let _ = h.sent();
++
++    let mut last = None;
++    for _ in 0..20 {
++        h.advance(Duration::from_secs(120));
++        h.poll();
++        if let Some((_, payload)) = h.sent().pop() {
++            last = Some(payload);
++        }
++    }
++    let payload = last.expect("the client keeps soliciting");
++    assert_eq!(parse(&payload).elapsed_time, u16::MAX);
++}
++
++#[test]
++fn an_advertise_with_an_address_but_a_message_level_failure_is_not_a_candidate() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let mut advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    advertise.status = Some(Status::UnspecFail);
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(
++        sent[0].0,
++        Kind::Solicit,
++        "a server reporting a failure must not be chosen"
++    );
++}
++
++#[test]
++fn a_reply_with_an_address_but_a_message_level_failure_starts_over() {
++    let mut h = Harness::new();
++    h.poll();
++    assert!(matches!(h.event(), Some(dhcpv6::Event::Deconfigured)));
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    let xid = parse(&sent[0].1).transaction_id;
++
++    let mut reply = server_message(
++        Kind::Reply,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    reply.status = Some(Status::UnspecFail);
++    h.receive(SERVER_LL, &reply);
++    h.poll();
++    assert!(h.event().is_none(), "a refused Reply configures nothing");
++    let sent = h.sent();
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn a_reply_whose_association_carries_no_address_starts_over() {
++    let mut h = Harness::new();
++    h.poll();
++    assert!(matches!(h.event(), Some(dhcpv6::Event::Deconfigured)));
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    let xid = parse(&sent[0].1).transaction_id;
++
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Reply,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(None, 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    assert!(h.event().is_none(), "an empty association configures nothing");
++    let sent = h.sent();
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn both_message_kinds_carry_the_same_identity_and_envelope() {
++    let mut h = Harness::new();
++    h.poll();
++    let frames = sent_frames(&mut h);
++    assert_eq!(frames.len(), 1);
++    assert_eq!(frames[0].0, Kind::Solicit);
++    assert_envelope(frames[0].0, &frames[0].1);
++    let xid = parse(&dhcpv6_payload(&frames[0].1).unwrap()).transaction_id;
++
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let frames = sent_frames(&mut h);
++    assert_eq!(frames.len(), 1);
++    assert_eq!(frames[0].0, Kind::Request);
++    assert_envelope(frames[0].0, &frames[0].1);
++}
++
++#[test]
++fn elapsed_time_restarts_with_the_request_exchange() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    assert_eq!(parse(&solicit).elapsed_time, 0);
++    let xid = parse(&solicit).transaction_id;
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(parse(&sent[0].1).elapsed_time, 100);
++
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++
++    let sent = h.sent();
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Request);
++    assert_eq!(
++        parse(&sent[0].1).elapsed_time,
++        0,
++        "a fresh Request exchange starts at zero"
++    );
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(
++        parse(&sent[0].1).elapsed_time,
++        100,
++        "and then counts from its own start"
++    );
++}
++
++#[test]
++fn a_solicit_after_a_reset_starts_its_elapsed_time_at_zero() {
++    let mut h = Harness::new();
++    let _ = bind(&mut h);
++    h.advance(Duration::from_secs(1000));
++    h.poll();
++    let _ = h.sent();
++
++    h.reset();
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Solicit);
++    assert_eq!(parse(&sent[0].1).elapsed_time, 0);
++}
++
++#[test]
++fn a_reply_with_the_wrong_identity_is_ignored_while_requesting() {
++    let mut h = Harness::new();
++    h.poll();
++    assert!(matches!(h.event(), Some(dhcpv6::Event::Deconfigured)));
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    let xid = parse(&sent[0].1).transaction_id;
++
++    let ia = || ia_na(Some(OFFERED), 50, 80, 100, 200);
++
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Reply,
++            xid ^ 0x00ff_ffff,
++            SERVER_DUID,
++            Some(ia()),
++        ),
++    );
++    h.poll();
++    assert!(h.event().is_none(), "another exchange is not ours");
++
++    let mut wrong_client =
++        server_message(Kind::Reply, xid, SERVER_DUID, Some(ia()));
++    wrong_client.client_id = Some(OTHER_DUID.to_vec());
++    h.receive(SERVER_LL, &wrong_client);
++    h.poll();
++    assert!(h.event().is_none(), "another client is not us");
++
++    let mut no_client = server_message(Kind::Reply, xid, SERVER_DUID, Some(ia()));
++    no_client.client_id = None;
++    h.receive(SERVER_LL, &no_client);
++    h.poll();
++    assert!(h.event().is_none(), "a message naming no client is ignored");
++
++    let mut no_server = server_message(Kind::Reply, xid, SERVER_DUID, Some(ia()));
++    no_server.server_id = None;
++    h.receive(SERVER_LL, &no_server);
++    h.poll();
++    assert!(h.event().is_none(), "a message with no server identifier is ignored");
++
++    h.receive(
++        SERVER_LL,
++        &server_message(Kind::Reply, xid, SERVER_DUID, Some(ia())),
++    );
++    h.poll();
++    match h.event() {
++        Some(dhcpv6::Event::Configured(config)) => {
++            assert_eq!(config.address, Ipv6Cidr::new(OFFERED, 128))
++        }
++        other => panic!("expected Configured, got {:?}", other),
++    }
++}
++
++/// Offer one Advertise with the given statuses and report whether it was selected.
++fn advertise_is_a_candidate(
++    message_status: Option<Status>,
++    ia_status: Option<Status>,
++) -> bool {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let mut ia = ia_na(Some(OFFERED), 50, 80, 100, 200);
++    ia.status = ia_status;
++    let mut advertise = server_message(Kind::Advertise, xid, SERVER_DUID, Some(ia));
++    advertise.status = message_status;
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    h.sent()
++        .iter()
++        .any(|(ty, _)| *ty == Kind::Request)
++}
++
++#[test]
++fn every_failure_status_refuses_an_advertise_and_success_does_not() {
++    for status in [
++        Status::UnspecFail,
++        Status::NoAddrsAvail,
++        Status::NoBinding,
++        Status::NotOnLink,
++        Status::UseMulticast,
++        Status::Other(900),
++    ] {
++        assert!(
++            !advertise_is_a_candidate(Some(status), None),
++            "message level {:?}",
++            status
++        );
++        assert!(
++            !advertise_is_a_candidate(None, Some(status)),
++            "association level {:?}",
++            status
++        );
++    }
++
++    assert!(advertise_is_a_candidate(None, None));
++    assert!(advertise_is_a_candidate(
++        Some(Status::Success),
++        Some(Status::Success)
++    ));
++}
++
++/// Elapsed time carried by the first Solicit retransmission when it goes out at `offset`.
++fn solicit_retransmission_elapsed(offset: Duration) -> u16 {
++    let mut h = Harness::new();
++    h.poll();
++    let first = h.sent();
++    assert_eq!(parse(&first[0].1).elapsed_time, 0);
++    h.advance(offset);
++    h.poll();
++    let (_, second) = h.sent_one();
++    parse(&second).elapsed_time
++}
++
++#[test]
++fn elapsed_time_is_measured_in_hundredths_of_a_second() {
++    for (millis, hundredths) in [
++        (1000u64, 100u16),
++        (1234, 123),
++        (3569, 356),
++        (3570, 357),
++        (9999, 999),
++    ] {
++        assert_eq!(
++            solicit_retransmission_elapsed(Duration::from_millis(millis)),
++            hundredths,
++            "{} ms",
++            millis
++        );
++    }
++}
++
++/// Answer the Request with the given statuses; report whether the client bound and
++/// what it sent afterwards.
++fn request_reply(
++    message_status: Option<Status>,
++    ia_status: Option<Status>,
++) -> (bool, Vec<Kind>) {
++    let mut h = Harness::new();
++    h.poll();
++    assert!(matches!(h.event(), Some(dhcpv6::Event::Deconfigured)));
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    let xid = parse(&sent[0].1).transaction_id;
++
++    let mut ia = ia_na(Some(OFFERED), 50, 80, 100, 200);
++    ia.status = ia_status;
++    let mut reply = server_message(Kind::Reply, xid, SERVER_DUID, Some(ia));
++    reply.status = message_status;
++    h.receive(SERVER_LL, &reply);
++    h.poll();
++    let bound = matches!(h.event(), Some(dhcpv6::Event::Configured(_)));
++    let went_out = h.sent().into_iter().map(|(ty, _)| ty).collect();
++    (bound, went_out)
++}
++
++#[test]
++fn every_failure_status_in_a_request_reply_restarts_acquisition() {
++    for status in [
++        Status::UnspecFail,
++        Status::NoAddrsAvail,
++        Status::NoBinding,
++        Status::NotOnLink,
++        Status::UseMulticast,
++        Status::Other(900),
++    ] {
++        let (bound, went_out) = request_reply(Some(status), None);
++        assert!(!bound, "message level {:?}", status);
++        assert_eq!(
++            went_out,
++            vec![Kind::Solicit],
++            "message level {:?}",
++            status
++        );
++
++        let (bound, went_out) = request_reply(None, Some(status));
++        assert!(!bound, "association level {:?}", status);
++        assert_eq!(
++            went_out,
++            vec![Kind::Solicit],
++            "association level {:?}",
++            status
++        );
++    }
++
++    let (bound, went_out) = request_reply(None, None);
++    assert!(bound);
++    assert!(went_out.is_empty());
++
++    let (bound, _) = request_reply(
++        Some(Status::Success),
++        Some(Status::Success),
++    );
++    assert!(bound);
++}
++
++#[test]
++fn every_acquisition_uses_fresh_transaction_identifiers() {
++    let mut h = Harness::new();
++    let mut request_ids: Vec<u32> = Vec::new();
++    let mut solicit_ids: Vec<u32> = Vec::new();
++
++    for _ in 0..4 {
++        h.poll();
++        let sent = h.sent();
++        let solicit = sent
++            .iter()
++            .find(|(ty, _)| *ty == Kind::Solicit)
++            .expect("a Solicit");
++        let xid = parse(&solicit.1).transaction_id;
++        solicit_ids.push(xid);
++
++        h.receive(
++            SERVER_LL,
++            &server_message(
++                Kind::Advertise,
++                xid,
++                SERVER_DUID,
++                Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++            ),
++        );
++        h.poll();
++        let sent = h.sent();
++        assert_eq!(sent[0].0, Kind::Request);
++        let xid = parse(&sent[0].1).transaction_id;
++        request_ids.push(xid);
++
++        let mut reply = server_message(
++            Kind::Reply,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        );
++        reply.status = Some(Status::UnspecFail);
++        h.receive(SERVER_LL, &reply);
++        h.poll();
++    }
++
++    for (i, a) in request_ids.iter().enumerate() {
++        for b in request_ids.iter().skip(i + 1) {
++            assert_ne!(a, b, "two acquisitions reused a Request identifier");
++        }
++        assert!(
++            !solicit_ids.contains(a),
++            "a Request reused a Solicit identifier"
++        );
++    }
++    for (i, a) in solicit_ids.iter().enumerate() {
++        for b in solicit_ids.iter().skip(i + 1) {
++            assert_ne!(a, b, "two soliciting phases reused a transaction identifier");
++        }
++    }
++}
++
++#[test]
++fn the_client_identifier_is_stable_across_retransmissions() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, first) = h.sent_one();
++    let duid = parse(&first).client_id.unwrap().as_slice().to_vec();
++
++    let mut last_solicit = first;
++    for round in 1..=3 {
++        let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++        assert_eq!(sent[0].0, Kind::Solicit);
++        assert_eq!(
++            parse(&sent[0].1).client_id.unwrap().as_slice(),
++            &duid[..],
++            "solicit retransmission {}",
++            round
++        );
++        last_solicit = sent[0].1.clone();
++    }
++
++    let xid = parse(&last_solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    assert_eq!(parse(&sent[0].1).client_id.unwrap().as_slice(), &duid[..]);
++
++    for round in 1..=2 {
++        let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++        assert_eq!(sent[0].0, Kind::Request);
++        assert_eq!(
++            parse(&sent[0].1).client_id.unwrap().as_slice(),
++            &duid[..],
++            "request retransmission {}",
++            round
++        );
++    }
++}
++
++#[test]
++fn elapsed_time_floors_to_hundredths_in_a_request_exchange() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    assert_eq!(parse(&sent[0].1).elapsed_time, 0);
++
++    h.advance(Duration::from_millis(1234));
++    h.poll();
++    let (ty, second) = h.sent_one();
++    assert_eq!(ty, Kind::Request);
++    assert_eq!(parse(&second).elapsed_time, 123);
++
++    h.advance(Duration::from_millis(2345));
++    h.poll();
++    let (ty, third) = h.sent_one();
++    assert_eq!(ty, Kind::Request);
++    assert_eq!(parse(&third).elapsed_time, 357);
++}
++
++#[test]
++fn a_solicit_is_retransmitted_every_second() {
++    let mut h = Harness::new();
++    h.poll();
++    let first = h.sent();
++    assert_eq!(first.len(), 1);
++    assert_eq!(first[0].0, Kind::Solicit);
++
++    for round in 1..=5 {
++        let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++        assert_eq!(sent.len(), 1, "retransmission {}", round);
++        assert_eq!(
++            sent[0].0,
++            Kind::Solicit,
++            "retransmission {}",
++            round
++        );
++    }
++}
++
++#[test]
++fn a_request_is_retransmitted_every_second() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++
++    for round in 1..=5 {
++        let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++        assert_eq!(sent.len(), 1, "retransmission {}", round);
++        assert_eq!(
++            sent[0].0,
++            Kind::Request,
++            "retransmission {}",
++            round
++        );
++    }
++}
++
++#[test]
++fn the_first_advertise_that_counts_is_the_one_asked() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++
++    let mut refused = server_message(
++        Kind::Advertise,
++        xid,
++        OTHER_DUID,
++        Some(ia_na(Some(OTHER_OFFERED), 50, 80, 100, 200)),
++    );
++    refused.status = Some(Status::NoAddrsAvail);
++    let first = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    let second = server_message(
++        Kind::Advertise,
++        xid,
++        OTHER_DUID,
++        Some(ia_na(Some(OTHER_OFFERED), 50, 80, 100, 200)),
++    );
++
++    h.receive(SERVER_LL, &refused);
++    h.receive(SERVER_LL, &first);
++    h.receive(SERVER_LL, &second);
++    h.poll();
++
++    let sent = h.sent();
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Request);
++    let repr = parse(&sent[0].1);
++    assert_eq!(repr.server_id.unwrap().as_slice(), SERVER_DUID);
++    assert_eq!(repr.ia_na.unwrap().address.unwrap().address, OFFERED);
++}
++
++#[test]
++fn the_client_identifier_survives_a_restart() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let duid = parse(&solicit).client_id.unwrap().as_slice().to_vec();
++    let xid = parse(&solicit).transaction_id;
++
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    assert_eq!(
++        parse(&sent[0].1).client_id.unwrap().as_slice(),
++        &duid[..],
++        "within the first exchange"
++    );
++    let xid = parse(&sent[0].1).transaction_id;
++
++    let mut refused = server_message(
++        Kind::Reply,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    refused.status = Some(Status::UnspecFail);
++    h.receive(SERVER_LL, &refused);
++    h.poll();
++
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Solicit);
++    assert_eq!(
++        parse(&sent[0].1).client_id.unwrap().as_slice(),
++        &duid[..],
++        "after a refused Reply restarts the exchange"
++    );
++
++    h.reset();
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Solicit);
++    assert_eq!(
++        parse(&sent[0].1).client_id.unwrap().as_slice(),
++        &duid[..],
++        "after an explicit reset"
++    );
++}
++
++#[test]
++fn elapsed_time_saturates_in_a_long_request_exchange() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    assert_eq!(parse(&sent[0].1).elapsed_time, 0);
++
++    let mut last = None;
++    for _ in 0..8 {
++        h.advance(Duration::from_secs(100));
++        h.poll();
++        for (ty, payload) in h.sent() {
++            if ty == Kind::Request {
++                last = Some(parse(&payload).elapsed_time);
++            }
++        }
++    }
++    assert_eq!(
++        last,
++        Some(u16::MAX),
++        "a long Request exchange saturates the field too"
++    );
++}
++
++#[test]
++fn a_reply_granting_another_address_configures_that_address() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    assert_eq!(
++        parse(&sent[0].1).ia_na.unwrap().address.unwrap().address,
++        OFFERED,
++        "the Request asks for the address that was offered"
++    );
++    let xid = parse(&sent[0].1).transaction_id;
++
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Reply,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OTHER_OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    match h.event() {
++        Some(dhcpv6::Event::Configured(config)) => assert_eq!(
++            config.address,
++            Ipv6Cidr::new(OTHER_OFFERED, 128),
++            "the address the Reply granted is the one configured"
++        ),
++        other => panic!("expected Configured, got {:?}", other),
++    }
++    assert!(h.sent().is_empty(), "the exchange is over");
++}
++
++#[test]
++fn an_advertise_naming_no_client_is_ignored() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let mut advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    advertise.client_id = None;
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(sent[0].0, Kind::Solicit);
++}
++
++#[test]
++fn every_message_leaves_the_link_local_address_even_with_a_global_one_listed_first() {
++    let mut h = Harness::new();
++    h.iface.update_ip_addrs(|addrs| {
++        addrs.clear();
++        addrs
++            .push(IpCidr::Ipv6(Ipv6Cidr::new(CLIENT_GLOBAL, 64)))
++            .unwrap();
++        addrs.push(IpCidr::Ipv6(Ipv6Cidr::new(CLIENT_LL, 64))).unwrap();
++    });
++
++    h.poll();
++    let frames = sent_frames(&mut h);
++    assert_eq!(frames.len(), 1);
++    assert_eq!(frames[0].0, Kind::Solicit);
++    assert_envelope(frames[0].0, &frames[0].1);
++    let xid = parse(&dhcpv6_payload(&frames[0].1).unwrap()).transaction_id;
++
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let frames = sent_frames(&mut h);
++    assert_eq!(frames.len(), 1);
++    assert_eq!(frames[0].0, Kind::Request);
++    assert_envelope(frames[0].0, &frames[0].1);
++}
++
++#[test]
++fn elapsed_time_starts_again_when_soliciting_starts_over() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    let xid = parse(&sent[0].1).transaction_id;
++
++    for _ in 0..3 {
++        let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++        assert_eq!(sent[0].0, Kind::Request);
++    }
++
++    let mut refused = server_message(
++        Kind::Reply,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    refused.status = Some(Status::UnspecFail);
++    h.receive(SERVER_LL, &refused);
++    h.poll();
++
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Solicit);
++    assert_eq!(
++        parse(&sent[0].1).elapsed_time,
++        0,
++        "a new soliciting phase is a new exchange"
++    );
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1));
++    assert_eq!(parse(&sent[0].1).elapsed_time, 100);
++}
++
++#[test]
++fn a_reset_during_a_request_solicits_afresh_and_reports_nothing() {
++    let mut h = Harness::new();
++    h.poll();
++    assert!(matches!(h.event(), Some(dhcpv6::Event::Deconfigured)));
++    let (_, solicit) = h.sent_one();
++    let solicit_xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            solicit_xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    let request_xid = parse(&sent[0].1).transaction_id;
++
++    h.reset();
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Solicit);
++    let xid = parse(&sent[0].1).transaction_id;
++    assert_ne!(xid, request_xid, "soliciting starts under a fresh identifier");
++    assert_ne!(xid, solicit_xid, "soliciting starts under a fresh identifier");
++    assert_eq!(h.event(), None, "no address was held, so nothing changed");
++}
++
++#[test]
++fn config_comes_from_the_granting_reply() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++
++    let advertise = server_message(
++        Kind::Advertise,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(SERVER_LL, &advertise);
++    h.poll();
++    let sent = h.sent();
++    assert_eq!(sent[0].0, Kind::Request);
++    let xid = parse(&sent[0].1).transaction_id;
++
++    let reply = server_message(
++        Kind::Reply,
++        xid,
++        OTHER_DUID,
++        Some(ia_na(Some(OTHER_OFFERED), 50, 80, 100, 200)),
++    );
++    h.receive(OTHER_LL, &reply);
++    h.poll();
++
++    match h.event() {
++        Some(dhcpv6::Event::Configured(config)) => {
++            assert_eq!(config.server.address, OTHER_LL, "the address the Reply came from");
++            assert_eq!(
++                &config.server.identifier[..],
++                OTHER_DUID,
++                "the identifier the Reply carried"
++            );
++            assert_eq!(config.address, Ipv6Cidr::new(OTHER_OFFERED, 128));
++        }
++        other => panic!("expected Configured, got {:?}", other),
++    }
++}
++
++/// Bind the default lease (t1 50, t2 80, preferred 100, valid 200) and run to its first Renew.
++fn run_to_renew(h: &mut Harness) -> Vec<u8> {
++    let _ = bind(h);
++    let _ = h.sent();
++    let sent = step_to_deadline(h, Duration::from_secs(50));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Renew);
++    sent[0].1.clone()
++}
++
++/// Continue from the first Renew to the Rebind at t2.
++fn run_to_rebind(h: &mut Harness) -> Vec<u8> {
++    let _ = run_to_renew(h);
++    let sent = step_to_deadline(h, Duration::from_secs(30));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Rebind);
++    sent[0].1.clone()
++}
++
++/// Deliver a Reply and report the event it caused and what the client sent next.
++fn answer(
++    h: &mut Harness,
++    from: Ipv6Address,
++    reply: &Message,
++) -> (Option<dhcpv6::Event>, Vec<Kind>) {
++    h.receive(from, reply);
++    h.poll();
++    let event = h.event();
++    let went_out = h.sent().into_iter().map(|(ty, _)| ty).collect();
++    (event, went_out)
++}
++
++/// Bind with both timers left at zero, so the client has to derive them.
++fn bind_with_zero_timers(preferred: u32) -> Harness {
++    let lease = Lease {
++        address: OFFERED,
++        t1: 0,
++        t2: 0,
++        preferred,
++        valid: preferred * 2,
++    };
++    let (h, _) = bind_with(lease);
++    h
++}
++
++#[test]
++fn nothing_is_sent_before_t1() {
++    let mut h = Harness::new();
++    let _ = bind(&mut h);
++    let _ = h.sent();
++    for step in [1u64, 1, 1, 5, 20] {
++        h.advance(Duration::from_secs(step));
++        h.poll();
++        assert!(h.sent().is_empty(), "a message went out before t1");
++        assert_eq!(h.event(), None, "nothing changed before t1");
++    }
++    let sent = step_to_deadline(&mut h, Duration::from_secs(50 - 28));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Renew);
++}
++
++#[test]
++fn explicit_lease_timers_are_honoured_exactly() {
++    for lease in LEASES {
++        let (mut h, _) = bind_with(lease);
++        let _ = h.sent();
++
++        let sent = step_to_deadline(&mut h, Duration::from_secs(u64::from(lease.t1)));
++        assert_eq!(sent[0].0, Kind::Renew, "{:?}", lease);
++
++        h.advance(Duration::from_millis(u64::from(lease.t2 - lease.t1) * 1000 - 1));
++        h.poll();
++        assert!(
++            h.sent()
++                .iter()
++                .all(|(ty, _)| *ty != Kind::Rebind),
++            "{:?} rebound early",
++            lease
++        );
++        h.advance(Duration::from_millis(1));
++        h.poll();
++        assert!(
++            h.sent()
++                .iter()
++                .any(|(ty, _)| *ty == Kind::Rebind),
++            "{:?} did not rebind at t2",
++            lease
++        );
++
++        h.advance(Duration::from_millis(u64::from(lease.valid - lease.t2) * 1000 - 1));
++        h.poll();
++        let _ = h.sent();
++        assert_eq!(h.event(), None, "{:?} ran out early", lease);
++        h.advance(Duration::from_millis(1));
++        h.poll();
++        assert_eq!(h.event(), Some(dhcpv6::Event::Deconfigured), "{:?}", lease);
++        let sent = h.sent();
++        assert_eq!(sent.last().unwrap().0, Kind::Solicit, "{:?}", lease);
++    }
++}
++
++#[test]
++fn zero_timers_are_derived_from_the_preferred_lifetime() {
++    for preferred in [100u32, 99, 77, 61, 1000] {
++        let t1 = u64::from(preferred) / 2;
++        let t2 = u64::from(preferred) * 8 / 10;
++        let mut h = bind_with_zero_timers(preferred);
++        let _ = h.sent();
++
++        h.advance(Duration::from_millis(t1 * 1000 - 1));
++        h.poll();
++        assert!(h.sent().is_empty(), "preferred {} renewed early", preferred);
++        h.advance(Duration::from_millis(1));
++        h.poll();
++        assert_eq!(h.sent_one().0, Kind::Renew, "preferred {}", preferred);
++
++        h.advance(Duration::from_millis((t2 - t1) * 1000 - 1));
++        h.poll();
++        assert!(
++            h.sent()
++                .iter()
++                .all(|(ty, _)| *ty != Kind::Rebind),
++            "preferred {} rebound early",
++            preferred
++        );
++        h.advance(Duration::from_millis(1));
++        h.poll();
++        assert!(
++            h.sent()
++                .iter()
++                .any(|(ty, _)| *ty == Kind::Rebind),
++            "preferred {} never rebound",
++            preferred
++        );
++    }
++}
++
++#[test]
++fn a_zero_t1_and_a_zero_t2_are_derived_independently() {
++    let given_t2 = Lease {
++        address: OFFERED,
++        t1: 0,
++        t2: 90,
++        preferred: 100,
++        valid: 200,
++    };
++    let (mut h, _) = bind_with(given_t2);
++    let _ = h.sent();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(50));
++    assert_eq!(sent[0].0, Kind::Renew, "a zero t1 is half of 100");
++    let sent = step_to_deadline(&mut h, Duration::from_secs(40));
++    assert_eq!(sent[0].0, Kind::Rebind, "the given t2 of 90 stands");
++
++    let given_t1 = Lease {
++        address: OFFERED,
++        t1: 20,
++        t2: 0,
++        preferred: 100,
++        valid: 200,
++    };
++    let (mut h, _) = bind_with(given_t1);
++    let _ = h.sent();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(20));
++    assert_eq!(sent[0].0, Kind::Renew, "the given t1 of 20 stands");
++    h.advance(Duration::from_millis(60 * 1000 - 1));
++    h.poll();
++    assert!(
++        h.sent()
++            .iter()
++            .all(|(ty, _)| *ty != Kind::Rebind),
++        "rebound before eight tenths of 100"
++    );
++    h.advance(Duration::from_millis(1));
++    h.poll();
++    assert!(
++        h.sent()
++            .iter()
++            .any(|(ty, _)| *ty == Kind::Rebind)
++    );
++}
++
++#[test]
++fn a_renew_names_the_granting_server_and_a_rebind_names_none() {
++    let mut h = Harness::new();
++    let renew = run_to_renew(&mut h);
++    let repr = parse(&renew);
++    assert_eq!(repr.server_id.unwrap().as_slice(), SERVER_DUID);
++    assert_eq!(repr.ia_na.unwrap().address.unwrap().address, OFFERED);
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(30));
++    assert_eq!(sent[0].0, Kind::Rebind);
++    let repr = parse(&sent[0].1);
++    assert!(repr.server_id.is_none(), "a Rebind names no server");
++    assert_eq!(repr.ia_na.unwrap().address.unwrap().address, OFFERED);
++}
++
++#[test]
++fn renew_and_rebind_carry_the_client_envelope() {
++    let mut h = Harness::new();
++    let _ = bind(&mut h);
++    let _ = h.sent();
++    h.advance(Duration::from_secs(50));
++    h.poll();
++    let frames = sent_frames(&mut h);
++    assert_eq!(frames.len(), 1);
++    assert_eq!(frames[0].0, Kind::Renew);
++    assert_envelope(frames[0].0, &frames[0].1);
++
++    h.advance(Duration::from_secs(30));
++    h.poll();
++    let frames = sent_frames(&mut h);
++    assert_eq!(frames.len(), 1);
++    assert_eq!(frames[0].0, Kind::Rebind);
++    assert_envelope(frames[0].0, &frames[0].1);
++}
++
++#[test]
++fn renew_and_rebind_each_start_a_new_exchange() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let sent = h.sent();
++    let request_xid = parse(&sent[0].1).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Reply,
++            request_xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let _ = h.event();
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(50));
++    let renew = parse(&sent[0].1);
++    assert_eq!(sent[0].0, Kind::Renew);
++    assert_ne!(renew.transaction_id, request_xid, "a Renew is a new exchange");
++    assert_eq!(renew.elapsed_time, 0, "and starts at zero");
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(30));
++    let rebind = parse(&sent[0].1);
++    assert_eq!(sent[0].0, Kind::Rebind);
++    assert_ne!(rebind.transaction_id, renew.transaction_id, "a Rebind is a new exchange");
++    assert_ne!(rebind.transaction_id, request_xid);
++    assert_eq!(rebind.elapsed_time, 0, "and starts at zero");
++}
++
++#[test]
++fn a_renew_is_retransmitted_halfway_to_t2_but_not_within_a_minute() {
++    let lease = Lease {
++        address: OFFERED,
++        t1: 100,
++        t2: 400,
++        preferred: 500,
++        valid: 1000,
++    };
++    let (mut h, _) = bind_with(lease);
++    let _ = h.sent();
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(100));
++    assert_eq!(sent[0].0, Kind::Renew);
++    let xid = parse(&sent[0].1).transaction_id;
++
++    for (gap_ms, elapsed) in [(150_000u64, 15_000u16), (75_000, 22_500), (60_000, 28_500)] {
++        let sent = step_to_deadline(&mut h, Duration::from_millis(gap_ms));
++        assert_eq!(sent.len(), 1, "a Renew {} ms after the last", gap_ms);
++        assert_eq!(sent[0].0, Kind::Renew);
++        let repr = parse(&sent[0].1);
++        assert_eq!(repr.transaction_id, xid, "the same exchange");
++        assert_eq!(repr.elapsed_time, elapsed);
++    }
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(15));
++    assert_eq!(sent[0].0, Kind::Rebind, "t2 arrives before the next Renew");
++}
++
++#[test]
++fn a_rebind_is_retransmitted_halfway_to_the_end_of_the_lease_but_not_within_a_minute() {
++    let lease = Lease {
++        address: OFFERED,
++        t1: 100,
++        t2: 400,
++        preferred: 500,
++        valid: 1000,
++    };
++    let (mut h, _) = bind_with(lease);
++    let _ = h.sent();
++    h.advance(Duration::from_secs(400));
++    h.poll();
++    let sent = h.sent();
++    let rebind = sent
++        .iter()
++        .find(|(ty, _)| *ty == Kind::Rebind)
++        .expect("a Rebind at t2");
++    let xid = parse(&rebind.1).transaction_id;
++
++    for gap_ms in [300_000u64, 150_000, 75_000, 60_000] {
++        let sent = step_to_deadline(&mut h, Duration::from_millis(gap_ms));
++        assert_eq!(sent.len(), 1, "a Rebind {} ms after the last", gap_ms);
++        assert_eq!(sent[0].0, Kind::Rebind);
++        assert_eq!(parse(&sent[0].1).transaction_id, xid, "the same exchange");
++    }
++
++    assert_eq!(h.event(), None);
++    let sent = step_to_deadline(&mut h, Duration::from_secs(15));
++    assert_eq!(h.event(), Some(dhcpv6::Event::Deconfigured), "the lease ran out");
++    assert_eq!(sent.last().unwrap().0, Kind::Solicit);
++}
++
++#[test]
++fn a_reply_to_a_renew_refreshes_the_lease_and_restarts_the_timers() {
++    let mut h = Harness::new();
++    let renew = run_to_renew(&mut h);
++    let xid = parse(&renew).transaction_id;
++
++    let reply = server_message(
++        Kind::Reply,
++        xid,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    let (event, went_out) = answer(&mut h, SERVER_LL, &reply);
++    assert_eq!(event, None, "nothing about the configuration changed");
++    assert!(went_out.is_empty());
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(50));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Renew, "t1 counts again from the refresh");
++    let next = parse(&sent[0].1);
++    assert_ne!(next.transaction_id, xid, "a fresh Renew exchange");
++    assert_eq!(next.elapsed_time, 0);
++}
++
++#[test]
++fn a_refresh_takes_the_timers_of_the_new_reply() {
++    let mut h = Harness::new();
++    let renew = run_to_renew(&mut h);
++    let reply = server_message(
++        Kind::Reply,
++        parse(&renew).transaction_id,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 30, 70, 90, 110)),
++    );
++    let (event, went_out) = answer(&mut h, SERVER_LL, &reply);
++    assert_eq!(event, None, "the configuration is unchanged");
++    assert!(went_out.is_empty());
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(30));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Renew, "the new t1");
++    let sent = step_to_deadline(&mut h, Duration::from_secs(40));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Rebind, "the new t2");
++
++    h.advance(Duration::from_millis(40_000 - 1));
++    h.poll();
++    assert!(h.sent().is_empty());
++    assert_eq!(h.event(), None, "the new valid lifetime has not run out");
++    h.advance(Duration::from_millis(1));
++    h.poll();
++    assert_eq!(h.event(), Some(dhcpv6::Event::Deconfigured), "the new valid lifetime");
++    assert_eq!(h.sent().last().unwrap().0, Kind::Solicit);
++}
++
++fn owned_copy<T: Clone + core::fmt::Debug + PartialEq + 'static>(value: &T) -> T {
++    value.clone()
++}
++
++#[test]
++fn events_and_configurations_are_owned_comparable_values() {
++    let mut h = Harness::new();
++    let config = bind(&mut h);
++    let copy = owned_copy(&config);
++    assert_eq!(copy, config);
++    let server = owned_copy(&config.server);
++    assert_eq!(server, config.server);
++    assert_eq!(format!("{:?}", server), format!("{:?}", config.server));
++    let event = dhcpv6::Event::Configured(copy);
++    assert_eq!(owned_copy(&event), event);
++    assert_ne!(event, dhcpv6::Event::Deconfigured);
++}
++
++#[test]
++fn a_refresh_is_reported_only_when_the_configuration_changes() {
++    let refresh = |address: Ipv6Address, from: Ipv6Address, duid: &[u8]| {
++        let mut h = Harness::new();
++        let renew = run_to_renew(&mut h);
++        let reply = server_message(
++            Kind::Reply,
++            parse(&renew).transaction_id,
++            duid,
++            Some(ia_na(Some(address), 50, 80, 100, 200)),
++        );
++        answer(&mut h, from, &reply).0
++    };
++
++    assert_eq!(refresh(OFFERED, SERVER_LL, SERVER_DUID), None);
++    match refresh(OFFERED, OTHER_LL, OTHER_DUID) {
++        Some(dhcpv6::Event::Configured(config)) => {
++            assert_eq!(config.server.address, OTHER_LL, "a new server");
++            assert_eq!(&config.server.identifier[..], OTHER_DUID);
++            assert_eq!(config.address, Ipv6Cidr::new(OFFERED, 128));
++        }
++        other => panic!("expected Configured, got {:?}", other),
++    }
++    match refresh(OTHER_OFFERED, SERVER_LL, SERVER_DUID) {
++        Some(dhcpv6::Event::Configured(config)) => {
++            assert_eq!(config.address, Ipv6Cidr::new(OTHER_OFFERED, 128), "a new address")
++        }
++        other => panic!("expected Configured, got {:?}", other),
++    }
++}
++
++#[test]
++fn every_failure_while_renewing_drops_the_address_and_solicits() {
++    let refused = |message: Option<Status>, ia: Option<Status>| {
++        let mut h = Harness::new();
++        let renew = run_to_renew(&mut h);
++        let mut association = ia_na(Some(OFFERED), 50, 80, 100, 200);
++        association.status = ia;
++        let mut reply = server_message(
++            Kind::Reply,
++            parse(&renew).transaction_id,
++            SERVER_DUID,
++            Some(association),
++        );
++        reply.status = message;
++        answer(&mut h, SERVER_LL, &reply)
++    };
++
++    for status in [
++        Status::UnspecFail,
++        Status::NoAddrsAvail,
++        Status::NoBinding,
++        Status::NotOnLink,
++        Status::UseMulticast,
++        Status::Other(900),
++    ] {
++        for (message, ia) in [(Some(status), None), (None, Some(status))] {
++            let (event, went_out) = refused(message, ia);
++            assert_eq!(event, Some(dhcpv6::Event::Deconfigured), "{:?} {:?}", message, ia);
++            assert_eq!(went_out, vec![Kind::Solicit], "{:?} {:?}", message, ia);
++        }
++    }
++
++    for association in [Some(ia_na(None, 50, 80, 100, 200)), None] {
++        let mut h = Harness::new();
++        let renew = run_to_renew(&mut h);
++        let (event, went_out) = answer(
++            &mut h,
++            SERVER_LL,
++            &server_message(Kind::Reply, parse(&renew).transaction_id, SERVER_DUID, association),
++        );
++        assert_eq!(event, Some(dhcpv6::Event::Deconfigured), "{:?}", association);
++        assert_eq!(went_out, vec![Kind::Solicit], "{:?}", association);
++    }
++}
++
++#[test]
++fn every_failure_while_rebinding_drops_the_address_and_solicits() {
++    let refused = |message: Option<Status>, ia: Option<Status>| {
++        let mut h = Harness::new();
++        let rebind = run_to_rebind(&mut h);
++        let mut association = ia_na(Some(OFFERED), 50, 80, 100, 200);
++        association.status = ia;
++        let mut reply = server_message(
++            Kind::Reply,
++            parse(&rebind).transaction_id,
++            OTHER_DUID,
++            Some(association),
++        );
++        reply.status = message;
++        answer(&mut h, OTHER_LL, &reply)
++    };
++
++    for status in [
++        Status::UnspecFail,
++        Status::NoAddrsAvail,
++        Status::NoBinding,
++        Status::NotOnLink,
++        Status::UseMulticast,
++        Status::Other(900),
++    ] {
++        for (message, ia) in [(Some(status), None), (None, Some(status))] {
++            let (event, went_out) = refused(message, ia);
++            assert_eq!(event, Some(dhcpv6::Event::Deconfigured), "{:?} {:?}", message, ia);
++            assert_eq!(went_out, vec![Kind::Solicit], "{:?} {:?}", message, ia);
++        }
++    }
++
++    for association in [Some(ia_na(None, 50, 80, 100, 200)), None] {
++        let mut h = Harness::new();
++        let rebind = run_to_rebind(&mut h);
++        let (event, went_out) = answer(
++            &mut h,
++            OTHER_LL,
++            &server_message(Kind::Reply, parse(&rebind).transaction_id, OTHER_DUID, association),
++        );
++        assert_eq!(event, Some(dhcpv6::Event::Deconfigured), "{:?}", association);
++        assert_eq!(went_out, vec![Kind::Solicit], "{:?}", association);
++    }
++}
++
++#[test]
++fn a_rebind_may_be_answered_by_any_server_and_the_next_renew_names_it() {
++    let mut h = Harness::new();
++    let rebind = run_to_rebind(&mut h);
++    let reply = server_message(
++        Kind::Reply,
++        parse(&rebind).transaction_id,
++        OTHER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    let (event, went_out) = answer(&mut h, OTHER_LL, &reply);
++    match event {
++        Some(dhcpv6::Event::Configured(config)) => {
++            assert_eq!(config.server.address, OTHER_LL);
++            assert_eq!(&config.server.identifier[..], OTHER_DUID);
++        }
++        other => panic!("expected Configured, got {:?}", other),
++    }
++    assert!(went_out.is_empty());
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(50));
++    assert_eq!(sent[0].0, Kind::Renew);
++    assert_eq!(parse(&sent[0].1).server_id.unwrap().as_slice(), OTHER_DUID);
++}
++
++#[test]
++fn a_reply_with_the_wrong_identity_is_ignored_while_renewing_or_rebinding() {
++    for rebinding in [false, true] {
++        let mut h = Harness::new();
++        let sent = if rebinding {
++            run_to_rebind(&mut h)
++        } else {
++            run_to_renew(&mut h)
++        };
++        let xid = parse(&sent).transaction_id;
++        let fresh = || {
++            server_message(
++                Kind::Reply,
++                xid,
++                SERVER_DUID,
++                Some(ia_na(Some(OTHER_OFFERED), 50, 80, 100, 200)),
++            )
++        };
++
++        let mut wrong_xid = fresh();
++        wrong_xid.transaction_id = xid ^ 0x00ff_ffff;
++        let mut wrong_client = fresh();
++        wrong_client.client_id = Some(OTHER_DUID.to_vec());
++        let mut no_client = fresh();
++        no_client.client_id = None;
++        let mut no_server = fresh();
++        no_server.server_id = None;
++
++        for (label, reply) in [
++            ("another exchange", wrong_xid),
++            ("another client", wrong_client),
++            ("no client", no_client),
++            ("no server", no_server),
++        ] {
++            let (event, _) = answer(&mut h, SERVER_LL, &reply);
++            assert_eq!(event, None, "rebinding {}: {} is ignored", rebinding, label);
++        }
++
++        match answer(&mut h, SERVER_LL, &fresh()).0 {
++            Some(dhcpv6::Event::Configured(config)) => {
++                assert_eq!(config.address, Ipv6Cidr::new(OTHER_OFFERED, 128))
++            }
++            other => panic!("rebinding {}: expected Configured, got {:?}", rebinding, other),
++        }
++    }
++}
++
++#[test]
++fn a_reply_arriving_at_t2_does_not_hold_off_the_rebind() {
++    let mut h = Harness::new();
++    let renew = run_to_renew(&mut h);
++    h.advance(Duration::from_secs(30));
++    let reply = server_message(
++        Kind::Reply,
++        parse(&renew).transaction_id,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    let (event, went_out) = answer(&mut h, SERVER_LL, &reply);
++    assert_eq!(event, None);
++    assert_eq!(went_out, vec![Kind::Rebind], "t2 comes before the Reply");
++}
++
++#[test]
++fn a_reply_arriving_as_the_lease_runs_out_does_not_save_it() {
++    let mut h = Harness::new();
++    let rebind = run_to_rebind(&mut h);
++    let sent = step_to_deadline(&mut h, Duration::from_secs(60));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Rebind);
++    h.advance(Duration::from_secs(60));
++    let reply = server_message(
++        Kind::Reply,
++        parse(&rebind).transaction_id,
++        SERVER_DUID,
++        Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++    );
++    let (event, went_out) = answer(&mut h, SERVER_LL, &reply);
++    assert_eq!(event, Some(dhcpv6::Event::Deconfigured), "the end of the valid lifetime comes first");
++    assert_eq!(went_out, vec![Kind::Solicit]);
++}
++
++#[test]
++fn a_reply_while_no_renew_or_rebind_is_in_flight_is_ignored() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    h.receive(
++        SERVER_LL,
++        &server_message(
++            Kind::Advertise,
++            xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        ),
++    );
++    h.poll();
++    let request_xid = parse(&h.sent()[0].1).transaction_id;
++    let grant = || {
++        server_message(
++            Kind::Reply,
++            request_xid,
++            SERVER_DUID,
++            Some(ia_na(Some(OFFERED), 50, 80, 100, 200)),
++        )
++    };
++    h.receive(SERVER_LL, &grant());
++    h.poll();
++    assert!(matches!(h.event(), Some(dhcpv6::Event::Configured(_))));
++
++    h.advance(Duration::from_secs(10));
++    let mut another_address = grant();
++    another_address.ia_na = Some(ia_na(Some(OTHER_OFFERED), 50, 80, 100, 200));
++    let mut refused = grant();
++    refused.status = Some(Status::NoBinding);
++    let mut association_refused = grant();
++    association_refused.ia_na = Some(IaNa {
++        status: Some(Status::NoAddrsAvail),
++        ..ia_na(Some(OFFERED), 50, 80, 100, 200)
++    });
++    let mut addressless = grant();
++    addressless.ia_na = Some(ia_na(None, 50, 80, 100, 200));
++    let mut no_association = grant();
++    no_association.ia_na = None;
++    for (label, stray) in [
++        ("another address", another_address),
++        ("a failure", refused),
++        ("a failed association", association_refused),
++        ("no address", addressless),
++        ("no association", no_association),
++    ] {
++        let (event, went_out) = answer(&mut h, SERVER_LL, &stray);
++        assert_eq!(event, None, "a stray Reply with {} is ignored", label);
++        assert!(went_out.is_empty(), "a stray Reply with {} sends nothing", label);
++    }
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(40));
++    assert_eq!(sent[0].0, Kind::Renew, "the lease is untouched");
++    assert_eq!(
++        parse(&sent[0].1).ia_na.unwrap().address.unwrap().address,
++        OFFERED
++    );
++}
++
++#[test]
++fn the_first_lease_timers_run_from_the_granting_reply() {
++    let mut h = Harness::new();
++    h.poll();
++    let (_, solicit) = h.sent_one();
++    let xid = parse(&solicit).transaction_id;
++    let offer = || Some(ia_na(Some(OFFERED), 50, 80, 100, 200));
++
++    h.advance(Duration::from_millis(2_370));
++    h.receive(SERVER_LL, &server_message(Kind::Advertise, xid, SERVER_DUID, offer()));
++    h.poll();
++    let sent = h.sent();
++    let request = sent
++        .iter()
++        .find(|(ty, _)| *ty == Kind::Request)
++        .expect("a Request");
++    let request_xid = parse(&request.1).transaction_id;
++
++    h.advance(Duration::from_millis(1_290));
++    h.receive(SERVER_LL, &server_message(Kind::Reply, request_xid, SERVER_DUID, offer()));
++    h.poll();
++    assert!(matches!(h.event(), Some(dhcpv6::Event::Configured(_))));
++    let _ = h.sent();
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(50));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Renew, "t1 after the Reply");
++    let sent = step_to_deadline(&mut h, Duration::from_secs(30));
++    assert_eq!(sent.len(), 1);
++    assert_eq!(sent[0].0, Kind::Rebind, "t2 after the Reply");
++
++    h.advance(Duration::from_millis(120_000 - 1));
++    h.poll();
++    let _ = h.sent();
++    assert_eq!(h.event(), None, "the valid lifetime counts from the Reply");
++    h.advance(Duration::from_millis(1));
++    h.poll();
++    assert_eq!(h.event(), Some(dhcpv6::Event::Deconfigured));
++    assert_eq!(h.sent().last().unwrap().0, Kind::Solicit);
++}
++
++#[test]
++fn renew_and_rebind_elapsed_times_floor_to_hundredths() {
++    let lease = Lease {
++        address: OFFERED,
++        t1: 100,
++        t2: 581,
++        preferred: 1000,
++        valid: 1062,
++    };
++    let (mut h, _) = bind_with(lease);
++    let _ = h.sent();
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(100));
++    assert_eq!(sent[0].0, Kind::Renew);
++    assert_eq!(parse(&sent[0].1).elapsed_time, 0);
++    for (gap_ms, elapsed) in [(240_500u64, 24_050u16), (120_250, 36_075), (60_125, 42_087), (60_000, 48_087)] {
++        let sent = step_to_deadline(&mut h, Duration::from_millis(gap_ms));
++        assert_eq!(sent.len(), 1, "a Renew {} ms after the last", gap_ms);
++        assert_eq!(sent[0].0, Kind::Renew);
++        assert_eq!(parse(&sent[0].1).elapsed_time, elapsed, "Renew {} ms after the last", gap_ms);
++    }
++
++    let sent = step_to_deadline(&mut h, Duration::from_millis(125));
++    assert_eq!(sent[0].0, Kind::Rebind);
++    assert_eq!(parse(&sent[0].1).elapsed_time, 0);
++    for (gap_ms, elapsed) in [(240_500u64, 24_050u16), (120_250, 36_075), (60_125, 42_087), (60_000, 48_087)] {
++        let sent = step_to_deadline(&mut h, Duration::from_millis(gap_ms));
++        assert_eq!(sent.len(), 1, "a Rebind {} ms after the last", gap_ms);
++        assert_eq!(sent[0].0, Kind::Rebind);
++        assert_eq!(parse(&sent[0].1).elapsed_time, elapsed, "Rebind {} ms after the last", gap_ms);
++    }
++
++    let _ = step_to_deadline(&mut h, Duration::from_millis(125));
++    assert_eq!(h.event(), Some(dhcpv6::Event::Deconfigured));
++}
++
++#[test]
++fn elapsed_time_saturates_in_a_long_renew_exchange() {
++    let lease = Lease {
++        address: OFFERED,
++        t1: 10,
++        t2: 2010,
++        preferred: 3000,
++        valid: 4000,
++    };
++    let (mut h, _) = bind_with(lease);
++    let _ = h.sent();
++    let sent = step_to_deadline(&mut h, Duration::from_secs(10));
++    assert_eq!(sent[0].0, Kind::Renew);
++    assert_eq!(parse(&sent[0].1).elapsed_time, 0);
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(1000));
++    assert_eq!(sent[0].0, Kind::Renew);
++    assert_eq!(parse(&sent[0].1).elapsed_time, u16::MAX, "saturates");
++}
++
++#[test]
++fn elapsed_time_saturates_in_a_long_rebind_exchange() {
++    let lease = Lease {
++        address: OFFERED,
++        t1: 10,
++        t2: 20,
++        preferred: 100_000,
++        valid: 200_000,
++    };
++    let (mut h, _) = bind_with(lease);
++    let _ = h.sent();
++    h.advance(Duration::from_secs(20));
++    h.poll();
++    let sent = h.sent();
++    let rebind = sent
++        .iter()
++        .find(|(ty, _)| *ty == Kind::Rebind)
++        .expect("a Rebind at t2");
++    assert_eq!(parse(&rebind.1).elapsed_time, 0);
++
++    let sent = step_to_deadline(&mut h, Duration::from_secs(99_990));
++    assert_eq!(sent[0].0, Kind::Rebind);
++    assert_eq!(parse(&sent[0].1).elapsed_time, u16::MAX, "saturates");
++}

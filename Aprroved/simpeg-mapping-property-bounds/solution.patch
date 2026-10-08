@@ -1,0 +1,2558 @@
+diff --git a/simpeg/maps/_base.py b/simpeg/maps/_base.py
+index 33d7044..dca8075 100644
+--- a/simpeg/maps/_base.py
++++ b/simpeg/maps/_base.py
+@@ -11,6 +11,18 @@ from discretize.tests import check_derivative
+ from discretize.utils import Zero, Identity, mkvc, volume_average
+ import uuid
+ 
++from ._bounds import (
++    affine_model_bounds,
++    as_sparse,
++    check_feasible,
++    forward_range,
++    gather_model_bounds,
++    intersect_bounds,
++    scaled_model_bounds,
++    settle_endpoints,
++    unbounded,
++    validate_property_bounds,
++)
+ from ..utils import (
+     mat_utils,
+     validate_type,
+@@ -180,6 +192,300 @@ class IdentityMap:
+             return sp.identity(self.nP)
+         return Identity()
+ 
++    def _produced_count(self):
++        """Number of values the mapping produces, when that is fixed.
++
++        A mapping that acts on a vector of any length answers ``None``, since
++        only the bounds it is handed, or the model itself, can say how many
++        values it produces.
++        """
++        n_values = self.shape[0]
++        if isinstance(n_values, (int, np.integer)):
++            return int(n_values)
++        return None
++
++    def _bounds_size(self, lower, upper):
++        """Number of values the mapping produces for a call to :meth:`model_bounds`."""
++        n_values = self._produced_count()
++        if n_values is not None:
++            return n_values
++        for value in (lower, upper):
++            value = np.asarray(value)
++            if value.ndim > 0:
++                return int(value.size)
++        raise ValueError(
++            "{} does not produce a fixed number of values, so at least one bound "
++            "must be given as an array.".format(type(self).__name__)
++        )
++
++    def _produced_range(self, n_values):
++        """Lowest and highest values this mapping is able to produce.
++
++        A mapping that can produce anything answers with infinities. One whose
++        values are confined to a range says so, which is what lets the mapping
++        outside it in a combination rule out a branch it could never reach.
++
++        Parameters
++        ----------
++        n_values : int
++            Number of values the mapping produces.
++
++        Returns
++        -------
++        (n_values) numpy.ndarray, (n_values) numpy.ndarray
++            Lowest and highest producible value for each of them.
++        """
++        return unbounded(n_values)
++
++    def _range_from(self, lower, upper, n_values):
++        """Range of values produced when the values consumed span a range.
++
++        A mapping that transforms its input answers with the range it can produce
++        at all, which ignores the incoming range and is therefore always safe. One
++        that merely copies values passes the incoming range straight through, and
++        that is what lets a range survive an identity or a projection sitting
++        between a mapping that limits it and one that needs the limit.
++        """
++        if type(self) is IdentityMap and np.shape(lower) == (n_values,):
++            return lower, upper
++        n_param = self.shape[1]
++        if isinstance(n_param, (int, np.integer)) and np.shape(lower) == (
++            int(n_param),
++        ):
++            representation = self._bounds_representation(int(n_param))
++            if representation is not None:
++                carried = forward_range(representation, lower, upper, n_values)
++                if carried is not None:
++                    return carried
++        return self._produced_range(n_values)
++
++    def _model_bounds_within(self, lower, upper, domain_lower, domain_upper):
++        """Model bounds when the values this mapping consumes are themselves limited.
++
++        Most mappings gain nothing from knowing that, so the limits are ignored
++        unless a mapping says otherwise.
++        """
++        return self.model_bounds(lower, upper)
++
++    def _clear_of_zero(self, lower, upper, model_lower, model_upper):
++        """Move a model bound of exactly zero inward when zero leaves the request.
++
++        A closed pair of floats cannot say "up to but not including zero", and the
++        sign of zero says nothing an ordinary comparison can read. So an endpoint
++        that lands on zero is put to the mapping itself: it is evaluated there at
++        both signs of zero, and the endpoint moves one representable step inward
++        only if a sign produces a value the request does not contain. A mapping
++        that really does attain its bound at zero keeps it.
++        """
++        at_low = model_lower == 0.0
++        at_high = model_upper == 0.0
++        if not (at_low.any() or at_high.any()):
++            return model_lower, model_upper
++
++        def outside(produced):
++            return ~((produced >= lower) & (produced <= upper))
++
++        def admits(endpoint, at_zero, inward):
++            probe = np.where(np.isfinite(endpoint), endpoint, 0.0)
++
++            def produced_at(value):
++                try:
++                    with np.errstate(divide="ignore", invalid="ignore"):
++                        values = np.asarray(self * np.where(at_zero, value, probe))
++                except Exception:
++                    return None
++                values = np.asarray(values, dtype=float)
++                return values if values.shape == lower.shape else False
++
++            # One step inside the endpoint says what the rest of the model is
++            # already doing. A value that leaves the request there is not the
++            # zero's doing, and an inversion that rounds in its last place must
++            # not move an endpoint belonging to a different parameter.
++            settled = produced_at(inward)
++            ambient = outside(settled) if isinstance(settled, np.ndarray) else False
++            for zero in (0.0, -0.0):
++                produced = produced_at(zero)
++                if produced is None:
++                    return False
++                if produced is False:
++                    return True
++                if np.any(outside(produced) & ~ambient):
++                    return False
++            return True
++
++        step_in, step_down = np.nextafter(0.0, 1.0), np.nextafter(0.0, -1.0)
++        if at_low.any() and not admits(model_lower, at_low, step_in):
++            model_lower = np.where(at_low, step_in, model_lower)
++        if at_high.any() and not admits(model_upper, at_high, step_down):
++            model_upper = np.where(at_high, step_down, model_upper)
++        if np.any(model_lower > model_upper):
++            # Both ends moved past each other, so the only model left was the zero
++            # the mapping has just refused.
++            raise ValueError(
++                "No model satisfies the requested property bounds for {}.".format(
++                    type(self).__name__
++                )
++            )
++        return model_lower, model_upper
++
++    def _gather_index(self):
++        """Model entry each value is copied from, for a mapping that only copies.
++
++        A mapping that reorders, repeats or drops entries without changing any of
++        them answers with one index per value produced. Every other mapping answers
++        ``None``, a mapping that copies and then scales included, because a scaling
++        is not a copy.
++
++        Returns
++        -------
++        None or numpy.ndarray
++        """
++        return None
++
++    @property
++    def _maps_value_by_value(self):
++        """Whether the mapping turns each parameter into one value in place.
++
++        Where a whole chain does this, the value at a position belongs to the
++        parameter at that position, which is what lets an endpoint be checked
++        against the value it produces without knowing anything else about the
++        chain.
++
++        Returns
++        -------
++        bool
++        """
++        return type(self) is IdentityMap
++
++    def _elementwise_size(self, lower, upper):
++        """Number of values for a mapping that works value by value.
++
++        Such a mapping produces exactly one value per parameter. The base class
++        allows a mesh and a parameter count to disagree, which gives a shape that
++        describes no value-by-value mapping at all, and bounds indexed by model
++        parameter cannot be built from it.
++
++        Returns
++        -------
++        int
++        """
++        produced, consumed = self.shape[0], self.shape[1]
++        if (
++            isinstance(produced, (int, np.integer))
++            and isinstance(consumed, (int, np.integer))
++            and int(produced) != int(consumed)
++        ):
++            raise NotImplementedError(
++                "{} declares {} values from {} parameters, so it does not work "
++                "value by value and has no widest set of model bounds.".format(
++                    type(self).__name__, int(produced), int(consumed)
++                )
++            )
++        return self._bounds_size(lower, upper)
++
++    def _bounds_representation(self, n_param):
++        """Constant matrix and offset describing the mapping, or ``None``.
++
++        Returns ``None`` when the mapping cannot be written as a constant matrix
++        acting on the model plus a constant, which is the case for every mapping
++        whose output does not vary linearly with its input and for mappings whose
++        values are complex.
++
++        Parameters
++        ----------
++        n_param : int
++            Number of model parameters, which a mapping that accepts a vector of
++            any length only learns from the bounds it was handed.
++
++        Returns
++        -------
++        None or tuple
++            The matrix of the mapping and the values it produces for a zero model.
++        """
++        if not self.is_linear:
++            return None
++        zeros = np.zeros(n_param)
++        offset = np.asarray(self * zeros)
++        own = getattr(self, "nP", None)
++        if isinstance(own, (int, np.integer)):
++            matrix = self.deriv(zeros)
++        else:
++            # A mapping that accepts a vector of any length cannot build its own
++            # derivative unasked, so it is handed the identity of the size the
++            # bounds established.
++            matrix = self.deriv(zeros, v=sp.identity(n_param))
++        if isinstance(matrix, Identity):
++            # The mapping says its derivative is the identity without building it,
++            # which spares a large mapping from ever holding a dense one.
++            matrix = sp.identity(n_param)
++        elif not sp.issparse(matrix) and np.ndim(matrix) == 1:
++            # A sum of mappings that each scale their input answers with the
++            # diagonal alone, which describes one produced value per parameter.
++            diagonal = np.asarray(matrix)
++            if diagonal.shape[0] != n_param:
++                return None
++            matrix = sp.diags(diagonal)
++        if np.iscomplexobj(offset) or np.iscomplexobj(matrix):
++            return None
++        return "affine", matrix, offset
++
++    def model_bounds(self, lower, upper):
++        """Largest bounds on the model that keep the mapping inside given bounds.
++
++        Parameters
++        ----------
++        lower, upper : float or numpy.ndarray
++            Bounds on the values this mapping produces. A scalar applies to every
++            value, an array must have one entry per value.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            The widest lower and upper bounds on the model parameters for which
++            every model between them is mapped to values within *lower* and
++            *upper*. A parameter that no value depends on is unbounded on both
++            sides.
++
++        Raises
++        ------
++        ValueError
++            If the bounds are malformed, or no model at all satisfies them.
++        NotImplementedError
++            If the mapping admits no widest set of model bounds.
++        """
++        name = type(self).__name__
++        if type(self) is IdentityMap:
++            n_values = self._elementwise_size(lower, upper)
++        else:
++            n_values = self._bounds_size(lower, upper)
++        lower, upper = validate_property_bounds(lower, upper, n_values, name)
++        n_param = self.nP
++        if not isinstance(n_param, (int, np.integer)):
++            n_columns = self.shape[1]
++            if isinstance(n_columns, (int, np.integer)):
++                n_param = int(n_columns)
++            elif n_columns == "*":
++                n_param = n_values
++            else:
++                raise NotImplementedError(
++                    "{} does not have a widest set of model bounds.".format(name)
++                )
++        representation = self._bounds_representation(int(n_param))
++        if representation is None:
++            raise NotImplementedError(
++                "{} does not have a widest set of model bounds.".format(name)
++            )
++        kind, description, offset = representation
++        if kind == "scale":
++            return scaled_model_bounds(description, offset, lower, upper, name)
++        if kind == "gather":
++            return gather_model_bounds(
++                description, offset, lower, upper, int(n_param), name
++            )
++        return affine_model_bounds(
++            description, offset, lower, upper, int(n_param), name
++        )
++
+     def test(self, m=None, num=4, random_seed: RandomSeed | None = None, **kwargs):
+         """Derivative test for the mapping.
+ 
+@@ -354,6 +660,46 @@ class IdentityMap:
+         return True
+ 
+ 
++def _composed_range(mappings, n_values, lower=None, upper=None):
++    """Range of values a chain of mappings can produce, innermost outward.
++
++    Parameters
++    ----------
++    mappings : list of IdentityMap
++        The chain, ordered as a combination is, outermost first.
++    n_values : int
++        Number of values the chain produces.
++    lower, upper : numpy.ndarray, optional
++        Range reaching the innermost mapping, as many entries as that mapping
++        consumes. A chain nested inside another is handed the range its own model
++        already lies in, rather than losing it.
++
++    Returns
++    -------
++    (n_values) numpy.ndarray, (n_values) numpy.ndarray
++    """
++
++    def width(reported, fallback):
++        """A reported dimension, or the fallback when the mapping takes any."""
++        if isinstance(reported, (int, np.integer)):
++            return int(reported)
++        return fallback
++
++    if not mappings:
++        if lower is None or upper is None or np.shape(lower) != (n_values,):
++            return unbounded(n_values)
++        return lower, upper
++    consumed = width(mappings[-1].shape[1], n_values)
++    if lower is None or upper is None or np.shape(lower) != (consumed,):
++        lower, upper = unbounded(consumed)
++    for mapping in reversed(mappings):
++        produced = width(mapping.shape[0], np.shape(lower)[0])
++        lower, upper = mapping._range_from(lower, upper, produced)
++    if np.shape(lower) != (n_values,):
++        return unbounded(n_values)
++    return lower, upper
++
++
+ class ComboMap(IdentityMap):
+     r"""Combination mapping constructed by joining a set of other mappings.
+ 
+@@ -533,6 +879,463 @@ class ComboMap(IdentityMap):
+             mi = map_i * mi
+         return deriv
+ 
++    def _produced_count(self):
++        """Number of values the combination produces.
++
++        A mapping that acts on a vector of any length takes its size from the
++        mapping that follows it, so the first member with a fixed number of
++        values sets the size of the whole combination, whatever the shape of the
++        combination itself reports.
++        """
++        for map_i in self.maps:
++            n_values = map_i._produced_count()
++            if n_values is not None:
++                return n_values
++        return None
++
++    def _range_from(self, lower, upper, n_values):
++        """A combination produces whatever its own chain of mappings can."""
++        return _composed_range(self.maps, n_values, lower, upper)
++
++    def model_bounds(self, lower, upper):
++        """Largest bounds on the model that keep the combination inside given bounds.
++
++        The bounds are handed to the mapping that acts last and travel inwards
++        along the combination, so each mapping receives bounds on the values it
++        produces and returns bounds on the values it consumes.
++
++        Parameters
++        ----------
++        lower, upper : float or numpy.ndarray
++            Bounds on the values this mapping produces.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            Lower and upper bounds on the model parameters.
++        """
++        size = self._bounds_size(lower, upper)
++        lower, upper = validate_property_bounds(lower, upper, size, type(self).__name__)
++        model_lower, model_upper = self._clear_of_zero(
++            lower, upper, *self._model_bounds_within(lower, upper, *unbounded(size))
++        )
++        owner = self._row_owner(size, model_lower.shape[0])
++        if owner is None:
++            return model_lower, model_upper
++
++        # A parameter no produced value reads is unbounded, whatever the members
++        # would say about it on their own. A step can restrict its own domain, as a
++        # logarithm does, and a step above it can then discard the value that
++        # restriction was about, which leaves the parameter free.
++        read = np.zeros(model_lower.shape[0], dtype=bool)
++        read[owner] = True
++        model_lower = np.where(read, model_lower, -np.inf)
++        model_upper = np.where(read, model_upper, np.inf)
++
++        # Each step rounds, and a step that saturates rounds a long way: the
++        # logarithm of a model just under one is a zero whose reciprocal is an
++        # infinity, so the endpoint the inverses give back can be a model the
++        # request excludes.
++        def forward(model):
++            return self * model
++
++        def per_param(inside):
++            # Each value came from one parameter, so a value the request does not
++            # hold condemns that parameter and no other. A parameter no value reads
++            # is unbounded, and nothing measured here concerns it.
++            settled = np.ones(model_lower.shape[0], dtype=bool)
++            np.logical_and.at(settled, owner, inside)
++            return settled
++
++        model_lower, model_upper = settle_endpoints(
++            forward,
++            lower,
++            upper,
++            model_lower,
++            model_upper,
++            per_param,
++            name=type(self).__name__,
++        )
++        self._check_monotone_between(forward, lower, upper, model_lower, model_upper)
++        return model_lower, model_upper
++
++    def _check_monotone_between(self, forward, lower, upper, model_lower, model_upper):
++        """Refuse a box whose inside leaves the request, however its ends behave.
++
++        A chain of members that each work value by value can still turn back on
++        itself: two reciprocals put a sign change between them, and the values
++        produced run out to an infinity in the middle of a box whose two ends are
++        both perfectly good. There is no widest box then, only two separate ones,
++        and the contract says as much for a mapping that is not monotone in its
++        parameter.
++        """
++        span_low = np.where(
++            np.isfinite(model_lower),
++            model_lower,
++            np.where(np.isfinite(model_upper), model_upper - 20.0, -20.0),
++        )
++        span_high = np.where(
++            np.isfinite(model_upper),
++            model_upper,
++            np.where(np.isfinite(model_lower), model_lower + 20.0, 20.0),
++        )
++        # Room for the rounding the steps themselves carry, taken from the size of
++        # whichever bounds are finite. An open side needs none: nothing can pass it.
++        finite_lower = np.where(np.isfinite(lower), np.abs(lower), 0.0)
++        finite_upper = np.where(np.isfinite(upper), np.abs(upper), 0.0)
++        room = 1e-9 * np.maximum(np.maximum(finite_lower, finite_upper), 1.0)
++        for part in (0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9):
++            inside = np.clip(
++                span_low + part * (span_high - span_low), model_lower, model_upper
++            )
++            if not np.all(np.isfinite(inside)):
++                continue
++            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
++                produced = np.asarray(forward(inside), dtype=float)
++            if produced.shape != lower.shape:
++                return
++            if np.any(np.isnan(produced)) or np.any(
++                (produced < lower - room) | (produced > upper + room)
++            ):
++                raise NotImplementedError(
++                    "{} does not move monotonically between the bounds it derives, "
++                    "so no widest set of model bounds exists.".format(
++                        type(self).__name__
++                    )
++                )
++
++    def _model_bounds_within(self, lower, upper, domain_lower, domain_upper):
++        """Bounds for the combination when its own model lies in a known range."""
++        name = type(self).__name__
++        size = self._bounds_size(lower, upper)
++        lower, upper = validate_property_bounds(lower, upper, size, name)
++        consumed = self.shape[1]
++        if not isinstance(consumed, (int, np.integer)):
++            # The innermost member takes a vector of any length, so the width comes
++            # from whatever sits outside it, and only a chain that is wildcard all
++            # the way through has to fall back on the number of bounds.
++            consumed = self._consumed_count()
++        if consumed is None:
++            consumed = size
++        composed = self._composed_matrix(int(consumed))
++        if composed is not None:
++            # Every member is a constant matrix, so the chain is their product and
++            # that is what settles how many parameters a produced value depends on.
++            return affine_model_bounds(
++                composed[0], composed[1], lower, upper, int(consumed), name
++            )
++        for position, map_i in enumerate(self.maps):
++            consumed = map_i.shape[1]
++            if not isinstance(consumed, (int, np.integer)):
++                consumed = lower.shape[0]
++            domain = _composed_range(
++                self.maps[position + 1 :], int(consumed), domain_lower, domain_upper
++            )
++            if np.any(np.isnan(domain[0])) or np.any(np.isnan(domain[1])):
++                # The chain inside produces a value fixed at nan, which no request
++                # contains, open sides included, so nothing satisfies the bounds.
++                raise ValueError(
++                    "No model satisfies the requested property bounds for "
++                    "{}.".format(name)
++                )
++            try:
++                lower, upper = map_i._model_bounds_within(lower, upper, *domain)
++            except NotImplementedError:
++                narrowed = self._domain_from_settled_rows(
++                    map_i, position, lower, upper, domain
++                )
++                if narrowed is None:
++                    raise
++                lower, upper = map_i._model_bounds_within(lower, upper, *narrowed)
++        return lower, upper
++
++    def _row_owner(self, n_values, n_param):
++        """Model parameter each produced value reads, or ``None`` if a step mixes.
++
++        A step that works in place leaves a value where it is, and a step that only
++        copies moves it to a position it names, so composing the copies from the
++        outermost step inwards says which parameter each value came from. A step
++        that draws one value from two parameters has no such answer, and nor has a
++        chain holding one.
++
++        Parameters
++        ----------
++        n_values : int
++            Number of values the chain produces.
++        n_param : int
++            Number of model parameters it consumes.
++
++        Returns
++        -------
++        None or numpy.ndarray
++        """
++        owner = np.arange(int(n_values))
++        for mapping in self._flat_members():
++            index = mapping._gather_index()
++            if index is not None:
++                if owner.size and (owner.max() >= index.size or owner.min() < 0):
++                    return None
++                owner = index[owner]
++            elif not mapping._maps_value_by_value:
++                return None
++        if owner.size and (owner.min() < 0 or owner.max() >= int(n_param)):
++            # A copy of something that is not a model entry is a constant, and a
++            # constant belongs to no parameter.
++            return None
++        return owner
++
++    def _consumed_count(self):
++        """Number of values the chain consumes, when its members settle it.
++
++        A member that accepts a vector of any length passes its width through, so
++        the chain consumes whatever the first member with a fixed width consumes,
++        counting from the innermost outward.
++        """
++        for mapping in reversed(self._flat_members()):
++            consumed = mapping.shape[1]
++            if isinstance(consumed, (int, np.integer)):
++                return int(consumed)
++        return None
++
++    def _composed_matrix(self, n_param):
++        """The whole chain as one constant matrix and offset, or ``None``.
++
++        A chain of mappings that each describe themselves as a constant matrix is
++        itself one constant matrix, and the product is what says how many
++        parameters a produced value really depends on. Judging the members one at
++        a time can refuse a row that only looks like it mixes: a matrix row with
++        two nonzeros over a projection that copies one parameter into both of
++        them produces a single scaled parameter.
++
++        The members are composed from the innermost outward, each step carrying
++        the offset through the matrix that follows it.
++
++        Parameters
++        ----------
++        n_param : int
++            Number of model parameters the chain consumes.
++
++        Returns
++        -------
++        None or tuple
++            The product and the values it produces for a zero model, or ``None``
++            when any member is not a constant matrix.
++        """
++        matrix = sp.identity(int(n_param), format="csr")
++        offset = np.zeros(int(n_param))
++        for mapping in reversed(self._flat_members()):
++            consumed = matrix.shape[0]
++            if isinstance(mapping, SumMap):
++                # A sum can aggregate to an ordinary row while one summand still
++                # reads two parameters, and only the sum can see that, so it is
++                # asked before its total is folded into the product.
++                mapping._check_members_are_scales(int(consumed))
++            representation = mapping._bounds_representation(int(consumed))
++            if representation is None:
++                return None
++            kind, description, own_offset = representation
++            carried = None
++            if kind == "scale":
++                scale = np.broadcast_to(
++                    np.asarray(description, dtype=float), (int(consumed),)
++                )
++                step = sp.diags(scale)
++                carried = scale * offset
++            elif kind == "gather":
++                index = np.asarray(description, dtype=int).reshape(-1)
++                rows = np.flatnonzero(index >= 0)
++                step = sp.csr_matrix(
++                    (np.ones(rows.size), (rows, index[rows])),
++                    shape=(index.shape[0], int(consumed)),
++                )
++                carried = np.where(index >= 0, offset[np.maximum(index, 0)], 0.0)
++            else:
++                step = as_sparse(description, int(consumed)).tocsr()
++            produced = step.shape[0]
++            own_offset = np.broadcast_to(
++                np.asarray(own_offset, dtype=float), (int(produced),)
++            )
++            matrix = (step @ matrix).tocsr()
++            if carried is None:
++                # A matrix step multiplies densely, where zero times nan is nan, and
++                # a dense row sums over every column, so one nan among the values
++                # consumed makes every value produced nan. Sparse algebra would drop
++                # the stored zero and lose that.
++                if np.any(np.isnan(offset)):
++                    carried = np.full(step.shape[0], np.nan)
++                else:
++                    carried = step @ offset
++            offset = carried + own_offset
++        if np.iscomplexobj(offset):
++            return None
++        return matrix, offset
++
++    def _flat_members(self):
++        """The members of the chain, outermost first, with nested chains opened.
++
++        A combination of combinations is the same chain, and a mapping that
++        copies parameters can sit inside either one, so the nesting is opened
++        before the rows are followed. A sum is left alone: its members act
++        beside one another rather than in sequence.
++        """
++        return self._flatten(self.maps)
++
++    @staticmethod
++    def _flatten(mappings):
++        """The given members with nested chains opened, in the same order."""
++        members = []
++        for mapping in mappings:
++            if isinstance(mapping, ComboMap) and not isinstance(mapping, SumMap):
++                members.extend(mapping._flat_members())
++            else:
++                members.append(mapping)
++        return members
++
++    def _shared_rows(self, size, mappings=None):
++        """Groups of produced values that come from one model parameter.
++
++        The mapping that acts last works on its rows one at a time, so the rows
++        it is handed are the rows of the whole combination. Which parameter each
++        of those rows comes from is settled by the mappings inside it, and a
++        mapping that copies parameters need not be the innermost one: anything
++        between only passes rows along. The walk therefore runs from the model
++        outwards through every inner mapping, and gives up on the first one whose
++        rows it cannot follow.
++
++        Returns
++        -------
++        None or list of numpy.ndarray
++            The rows of each group of more than one, or ``None`` when no row is
++            shared or the chain cannot be followed.
++        """
++        if mappings is None:
++            mappings = self._flat_members()[1:]
++        index = None
++        for mapping in reversed(mappings):
++            consumed = mapping.shape[1]
++            if not isinstance(consumed, (int, np.integer)):
++                # A mapping that accepts a vector of any length neither adds nor
++                # removes values, so it consumes exactly what the chain inside it
++                # produced, and the walk can carry on through it. Only the innermost
++                # position has nothing to take that width from.
++                if index is None:
++                    return None
++                consumed = index.shape[0]
++            consumed = int(consumed)
++            if index is None:
++                index = np.arange(consumed)
++            representation = mapping._bounds_representation(consumed)
++            if representation is None:
++                # A mapping that works value by value hands every row on
++                # unchanged, so it settles nothing about where a row comes from.
++                # Where a row's constraint may then be used is settled per row, by
++                # carrying it down to the model rather than by comparing rows.
++                produced = mapping.shape[0]
++                if not isinstance(produced, (int, np.integer)):
++                    produced = consumed
++                if produced != consumed:
++                    return None
++                continue
++            kind, description = representation[0], representation[1]
++            if kind == "scale":
++                continue
++            if kind == "gather":
++                taken = np.asarray(description, dtype=int).reshape(-1)
++                index = np.where(taken >= 0, index[np.maximum(taken, 0)], -1)
++                continue
++            matrix = as_sparse(description, consumed).tocsr()
++            per_row = np.diff(matrix.indptr)
++            if np.any(per_row > 1):
++                return None
++            columns = np.full(matrix.shape[0], -1)
++            varying = per_row == 1
++            columns[varying] = matrix.indices
++            index = np.where(varying, index[np.maximum(columns, 0)], -1)
++        if index is None or index.shape[0] != size:
++            return None
++        groups = []
++        for parameter in np.unique(index[index >= 0]):
++            (rows,) = np.nonzero(index == parameter)
++            if rows.size > 1:
++                groups.append(rows)
++        return groups or None
++
++    def _domain_from_settled_rows(self, mapping, position, lower, upper, domain):
++        """A tighter domain for one mapping, taken from the rows it can answer.
++
++        A mapping that cannot tell which branch a row belongs to may still be
++        able to answer a row whose bounds leave it no choice. That answer is
++        carried down the rest of the chain to the model, where rows that share a
++        parameter meet, and then back out as the range of values the mapping
++        actually consumes. Nothing is admitted that the request did not already
++        require, so the narrower domain only removes branches.
++
++        Parameters
++        ----------
++        mapping : IdentityMap
++            The member that could not answer.
++        position : int
++            Where it sits in the chain, so the rest of the chain is known.
++        lower, upper : (n_values) numpy.ndarray
++            Bounds on the values the whole combination produces.
++        domain : tuple
++            The range the mapping's own input is known to lie in.
++
++        Returns
++        -------
++        None or tuple
++            The narrowed domain, or ``None`` when no row settles anything.
++        """
++        inner = self.maps[position + 1 :]
++        # Only the chain BELOW the member that failed settles where its rows come
++        # from. Tracing the whole combination would carry in mappings outside it,
++        # whose row count is not the one being grouped.
++        below = self._flatten(inner)
++        if not inner or not self._shared_rows(lower.shape[0], below):
++            return None
++        widest_lower, widest_upper = unbounded(lower.shape[0])
++        model_lower, model_upper = None, None
++        for row in range(lower.shape[0]):
++            one_row_lower, one_row_upper = widest_lower.copy(), widest_upper.copy()
++            one_row_lower[row], one_row_upper[row] = lower[row], upper[row]
++            try:
++                consumed_bounds = mapping._model_bounds_within(
++                    one_row_lower, one_row_upper, *domain
++                )
++            except NotImplementedError:
++                continue
++            reached = self._descend(inner, *consumed_bounds)
++            if reached is None:
++                continue
++            if model_lower is None:
++                model_lower, model_upper = reached
++            else:
++                model_lower, model_upper = intersect_bounds(
++                    model_lower, model_upper, *reached
++                )
++        if model_lower is None:
++            return None
++        consumed = mapping.shape[1]
++        if not isinstance(consumed, (int, np.integer)):
++            consumed = lower.shape[0]
++        produced = _composed_range(inner, int(consumed), model_lower, model_upper)
++        return intersect_bounds(domain[0], domain[1], *produced)
++
++    def _descend(self, mappings, lower, upper):
++        """Bounds on the model that keep a chain's values within given bounds."""
++        for index, mapping in enumerate(mappings):
++            consumed = mapping.shape[1]
++            if not isinstance(consumed, (int, np.integer)):
++                consumed = lower.shape[0]
++            domain = _composed_range(
++                mappings[index + 1 :], int(consumed), *unbounded(int(consumed))
++            )
++            try:
++                lower, upper = mapping._model_bounds_within(lower, upper, *domain)
++            except NotImplementedError:
++                return None
++        return lower, upper
++
+     def __str__(self):
+         return "ComboMap[{0!s}]({1!s},{2!s})".format(
+             " * ".join([m.__str__() for m in self.maps]), self.shape[0], self.shape[1]
+@@ -702,6 +1505,14 @@ class Projection(IdentityMap):
+         """
+         return self._shape
+ 
++    def _bounds_representation(self, n_param):
++        """Describe the projection as the model entry each value is copied from."""
++        return "gather", np.asarray(self.index, dtype=int), 0.0
++
++    def _gather_index(self):
++        """The model entry each value is copied from."""
++        return np.asarray(self.index, dtype=int)
++
+     def deriv(self, m, v=None):
+         r"""Derivative of the mapping with respect to the input parameters.
+ 
+@@ -860,6 +1671,106 @@ class SumMap(ComboMap):
+ 
+         return sumDeriv
+ 
++    def _produced_range(self, n_values):
++        """Range of values the sum can produce, which is the members' added.
++
++        Each member sees the same values and their results are added, so the
++        lowest the sum reaches is the sum of the lowest each reaches, and likewise
++        for the highest.
++        """
++        produced_low, produced_high = np.zeros(n_values), np.zeros(n_values)
++        for mapping in self.maps:
++            member_low, member_high = mapping._produced_range(n_values)
++            produced_low = produced_low + member_low
++            produced_high = produced_high + member_high
++        return produced_low, produced_high
++
++    def _range_from(self, lower, upper, n_values):
++        """Range of values the sum produces from a range it consumes.
++
++        A sum of linear mappings describes itself as one matrix, in which members
++        that pull in opposite directions have already cancelled, so that
++        description is a tighter answer than adding the members' ranges. Anything
++        else falls back to what the members can produce at all.
++        """
++        return IdentityMap._range_from(self, lower, upper, n_values)
++
++    def _model_bounds_within(self, lower, upper, domain_lower, domain_upper):
++        """Bounds on a sum, which its own method derives or declines to.
++
++        A sum gains nothing from knowing the range of the values it consumes, and
++        must not be walked as though its members were stages of a chain.
++        """
++        return self.model_bounds(lower, upper)
++
++    def model_bounds(self, lower, upper):
++        """Largest bounds on the model that keep the sum inside given bounds.
++
++        Parameters
++        ----------
++        lower, upper : float or numpy.ndarray
++            Bounds on the values this mapping produces.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            Lower and upper bounds on the model parameters.
++        """
++        consumed = self.shape[1]
++        if not isinstance(consumed, (int, np.integer)):
++            # A sum of scales consumes as many values as it produces, which the
++            # bounds establish when the members do not say.
++            consumed = self._bounds_size(lower, upper)
++        self._check_members_are_scales(int(consumed))
++        return IdentityMap.model_bounds(self, lower, upper)
++
++    def _check_members_are_scales(self, n_param):
++        """Refuse a sum whose members do not each scale the parameter they read.
++
++        The summed matrix cannot answer this: a member that reads two parameters
++        leaves no trace once another member cancels the extra term, so every
++        member is examined on its own, at the size the bounds established.
++        """
++        for mapping in self.maps:
++            self._check_scales_within(mapping, n_param)
++
++    def _check_scales_within(self, mapping, n_param):
++        """Refuse unless every mapping this summand is built from is a scale.
++
++        A summand may be a sum, or a chain, or a chain of sums, and each of those
++        reports a total that shows nothing of what it was built from. The check
++        therefore descends to the mappings that do the work, and reads the rows
++        of those, before any total is formed.
++        """
++        name = type(self).__name__
++        if isinstance(mapping, SumMap):
++            for member in mapping.maps:
++                self._check_scales_within(member, n_param)
++            return
++        if isinstance(mapping, ComboMap):
++            for member in mapping.maps:
++                consumed = member.shape[1]
++                if not isinstance(consumed, (int, np.integer)):
++                    consumed = n_param
++                self._check_scales_within(member, int(consumed))
++            return
++        representation = mapping._bounds_representation(int(n_param))
++        if representation is None:
++            raise NotImplementedError(
++                "{} holds a member that does not scale its input, so no "
++                "widest set of model bounds exists.".format(name)
++            )
++        kind, description = representation[0], representation[1]
++        if kind in ("scale", "gather"):
++            return
++        matrix = as_sparse(description, int(n_param))
++        counts = np.diff(matrix.tocsr().indptr)
++        if np.any(counts > 1):
++            raise NotImplementedError(
++                "{} holds a member that draws one value from several model "
++                "parameters, so no widest set of model bounds exists.".format(name)
++            )
++
+ 
+ class SphericalSystem(IdentityMap):
+     r"""Mapping vectors from spherical to Cartesian coordinates.
+@@ -1165,6 +2076,48 @@ class Wires(object):
+             split += [w * val]
+         return self._tuple(*split)
+ 
++    def model_bounds(self, **wire_bounds):
++        """Largest bounds on the model that keep each wire inside given bounds.
++
++        Parameters
++        ----------
++        **wire_bounds
++            Keyword arguments named after wires of this object, each a lower and
++            an upper bound on the values that wire carries.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            Lower and upper bounds on the model parameters. A wire that is not
++            named leaves its own parameters unbounded.
++
++        Raises
++        ------
++        ValueError
++            If a name is not a wire, if a pair of bounds is malformed, or if no
++            model at all satisfies them.
++        """
++        known = dict(self.maps)
++        model_lower, model_upper = unbounded(self.nP)
++        for name, bounds in wire_bounds.items():
++            if name not in known:
++                raise ValueError(
++                    "'{}' is not a wire, choose from: ['{}']".format(
++                        name, "', '".join(sorted(known))
++                    )
++                )
++            try:
++                lower, upper = bounds
++            except (TypeError, ValueError) as err:
++                raise ValueError(
++                    "The bounds for '{}' must be a lower and an upper "
++                    "bound.".format(name)
++                ) from err
++            model_lower, model_upper = intersect_bounds(
++                model_lower, model_upper, *known[name].model_bounds(lower, upper)
++            )
++        return check_feasible(model_lower, model_upper, "Wires")
++
+     @property
+     def nP(self):
+         r"""Number of parameters the mapping acts on.
+diff --git a/simpeg/maps/_bounds.py b/simpeg/maps/_bounds.py
+new file mode 100644
+index 0000000..4fe72e5
+--- /dev/null
++++ b/simpeg/maps/_bounds.py
+@@ -0,0 +1,690 @@
++"""
++Helpers for deriving model bounds from physical property bounds.
++"""
++
++import numpy as np
++import scipy.sparse as sp
++
++
++def unbounded(n_param):
++    """Return bounds that constrain nothing.
++
++    Parameters
++    ----------
++    n_param : int
++        Number of model parameters.
++
++    Returns
++    -------
++    (n_param) numpy.ndarray, (n_param) numpy.ndarray
++        Lower and upper bounds filled with negative and positive infinity.
++    """
++    return np.full(n_param, -np.inf), np.full(n_param, np.inf)
++
++
++def validate_property_bounds(lower, upper, n_data, name="mapping"):
++    """Broadcast and check a pair of physical property bounds.
++
++    Parameters
++    ----------
++    lower, upper : None, float or numpy.ndarray
++        Bounds on the values the mapping produces. Scalars are broadcast and
++        ``None`` leaves that side unconstrained. Anything that is not a real
++        number, or an array of them of the right length, is malformed.
++    n_data : int
++        Number of values the mapping produces.
++    name : str
++        Used in error messages.
++
++    Returns
++    -------
++    (n_data) numpy.ndarray, (n_data) numpy.ndarray
++        The broadcast bounds as floating point arrays.
++    """
++    bounds = []
++    for label, value, open_side in (
++        ("lower", lower, -np.inf),
++        ("upper", upper, np.inf),
++    ):
++        if value is None:
++            value = open_side
++        if np.asarray(value).dtype.kind not in "iuf":
++            raise ValueError(
++                "The '{}' bound for {} must be a real number or an array of "
++                "them.".format(label, name)
++            )
++        array = np.asarray(value, dtype=float)
++        if array.ndim == 0:
++            array = np.full(n_data, array[()])
++        else:
++            if array.ndim > 1:
++                raise ValueError(
++                    "The '{}' bound for {} must be a scalar or a one dimensional "
++                    "array, got shape {}.".format(label, name, tuple(array.shape))
++                )
++            if array.shape[0] != n_data:
++                raise ValueError(
++                    "The '{}' bound for {} must be a scalar or have length {}, "
++                    "got length {}.".format(label, name, n_data, array.shape[0])
++                )
++        if np.any(np.isnan(array)):
++            raise ValueError(
++                "The '{}' bound for {} must not contain nan.".format(label, name)
++            )
++        bounds.append(array)
++    lower, upper = bounds
++    if np.any(lower > upper):
++        raise ValueError(
++            "Every lower bound for {} must be at or below its upper bound.".format(name)
++        )
++    return lower, upper
++
++
++def expand_open_bounds(lower, upper, n_values):
++    """Give scalar and open bounds a length, so a size-agnostic mapping can use them.
++
++    A mapping that accepts a vector of any length reads its size from the bounds it
++    is handed. A caller that knows how long the model is can supply that length
++    here, which is what lets a scalar bound reach such a mapping at all.
++
++    Parameters
++    ----------
++    lower, upper : None, float or numpy.ndarray
++        Bounds on the values the mapping produces.
++    n_values : int
++        Number of values the mapping produces.
++
++    Returns
++    -------
++    tuple
++        The pair with each scalar or open side widened to ``n_values`` entries.
++        Anything already carrying a length, and anything that is not a number at
++        all, is handed back untouched for the validator to judge.
++    """
++    return (
++        _with_length(lower, n_values, -np.inf),
++        _with_length(upper, n_values, np.inf),
++    )
++
++
++def _with_length(bound, n_values, open_side):
++    """One side of :func:`expand_open_bounds`."""
++    if bound is None:
++        return np.full(n_values, open_side)
++    if np.asarray(bound).dtype.kind not in "iuf":
++        # Giving a length to something that is not a number would cast it on the
++        # way, and a bound that is not a number is for the validator to refuse.
++        return bound
++    array = np.asarray(bound, dtype=float)
++    if array.ndim == 0:
++        return np.full(n_values, array[()])
++    return bound
++
++
++def intersect_bounds(lower, upper, other_lower, other_upper):
++    """Combine two sets of model bounds by keeping the tighter of each side."""
++    return np.maximum(lower, other_lower), np.minimum(upper, other_upper)
++
++
++SIGN_BIT = np.int64(-(1 << 63))
++SWEEP = 64
++BITS = 64
++
++
++def _ulp_index(values):
++    """Doubles as integers that keep their order, so endpoints can be bisected.
++
++    Consecutive representable values differ by one in this index, which makes
++    "the next value the machine can hold" an ordinary arithmetic step. The two
++    zeros share an index, because they are one value under every comparison, which
++    is why a bound landing on zero is settled by evaluating the mapping at both
++    signs rather than by searching indices.
++    """
++    bits = np.asarray(values, dtype=np.float64).view(np.int64)
++    return np.where(bits < 0, -(bits & ~SIGN_BIT), bits)
++
++
++def _from_ulp_index(index):
++    """The double an ordered index names."""
++    index = np.asarray(index, dtype=np.int64)
++    magnitude = np.abs(index)
++    return np.where(index < 0, magnitude | SIGN_BIT, magnitude).view(np.float64)
++
++
++def _midpoint(left, right):
++    """Index halfway between two, without the subtraction that would overflow.
++
++    Two endpoints can sit at opposite ends of the representable numbers, and their
++    indices then differ by more than an integer of this width can hold.
++    """
++    return (left & right) + ((left ^ right) >> np.int64(1))
++
++
++def _between(left, right, step, of):
++    """The index ``step`` parts of ``of`` along from one index to another."""
++    half = _midpoint(left, right)
++    if step * 2 == of:
++        return half
++    if step * 2 < of:
++        return _between(left, half, step * 2, of)
++    return _between(half, right, step * 2 - of, of)
++
++
++def settle_endpoints(
++    forward,
++    lower,
++    upper,
++    model_lower,
++    model_upper,
++    per_param=None,
++    name="mapping",
++    may_widen=False,
++    widen_flat=False,
++):
++    """Move a derived endpoint in until the value produced there is inside the request.
++
++    An inverse taken in floating point can land outside the bounds it was built
++    from, and by much more than a rounding: ``exp`` underflows a finite lower bound
++    to zero, whose logarithm is an infinity, and overflows a finite upper bound to
++    an infinity, whose logarithm is larger than the bound. Either leaves a box
++    holding a model the request forbids, and a wide enough request misses at both
++    ends at once, so the two endpoints cannot be used to check each other.
++
++    Each mapping that uses this is monotone in every parameter, so the models whose
++    value lands inside the request form one unbroken run. One model taken from that
++    run anchors both ends: between the anchor and an endpoint that misses there is a
++    first representable model that lands inside, and bisecting the ordered indices
++    between the two finds it in a fixed sixty four evaluations, whether the mapping
++    rises or falls. An endpoint is only ever moved inward, so a bound the inverse
++    already delivers exactly is left exactly where it is.
++
++    The anchor is looked for at the endpoints first, then at their immediate
++    neighbours, where a request only a few representable numbers wide would hide,
++    and then along the indices between them, which is a geometric sweep of the
++    magnitudes in range. The search stops as soon as every parameter has an anchor,
++    so a pair that is already right costs two evaluations and no search at all.
++
++    Parameters
++    ----------
++    forward : callable
++        Evaluates the mapping on a vector of model parameters.
++    lower, upper : numpy.ndarray
++        The requested bounds on the values produced.
++    model_lower, model_upper : numpy.ndarray
++        Endpoints derived by inverting those bounds.
++    per_param : callable, optional
++        Turns a flag per value produced into a flag per model parameter, for a
++        mapping whose values are not one per parameter. Every value depends on a
++        single parameter wherever this is reached, so the reduction loses nothing.
++        Left out, the values and the parameters are taken to line up.
++    name : str
++        Used in error messages.
++    may_widen : bool
++        Whether an endpoint the inverse returned as an infinity pointing the wrong
++        way may be looked for along the whole line. Only a mapping monotone over all
++        of it can allow that. A reciprocal cannot: its two branches meet at zero,
++        and a zero carries a sign no comparison reads, so a search across would
++        accept a model whose value sits on the other branch.
++
++    Returns
++    -------
++    (n) numpy.ndarray, (n) numpy.ndarray
++    """
++
++    def admits(index):
++        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
++            values = np.asarray(forward(_from_ulp_index(index)), dtype=float)
++        inside = (values >= lower) & (values <= upper)
++        return inside if per_param is None else per_param(inside)
++
++    low_index, high_index = _ulp_index(model_lower), _ulp_index(model_upper)
++    at_low, at_high = admits(low_index), admits(high_index)
++    turned_in = may_widen and (
++        np.any(model_lower == np.inf) or np.any(model_upper == -np.inf)
++    )
++    # Endpoints that are already admitted settle nothing when the question is
++    # whether they are the LAST admitted, so a step that may widen across a flat
++    # forward cannot take this shortcut.
++    if np.all(at_low & at_high) and not turned_in and not widen_flat:
++        # The ordinary case: both ends hold and neither is an infinity the inverse
++        # could not express, so there is nothing to look for.
++        return model_lower, model_upper
++
++    anchor, found = _anchor_inside(admits, low_index, high_index, at_low, at_high)
++    if not np.all(found):
++        # Nothing at the endpoints, at either neighbour of them, or anywhere along
++        # the magnitudes between them produces a value the request holds, so the
++        # request asks for a range narrower than the numbers can express.
++        raise ValueError(
++            "No model satisfies the requested property bounds for {}.".format(name)
++        )
++    # An inverse hands back an infinity pointing the wrong way, a lower bound of
++    # positive infinity or an upper bound of negative infinity, when the bound it
++    # inverted is one the mapping only reaches by saturating: the logarithm of zero
++    # is minus infinity however near zero the mapping actually gets. An infinity is
++    # not a model, so such an end is looked for along the whole line. An endpoint
++    # the inverse gives as a finite number is never pushed outward.
++    open_low, open_high = low_index, high_index
++    if may_widen:
++        # An inverse hands back an infinity pointing the wrong way when the bound
++        # is one the mapping only reaches by saturating: the logarithm of zero is
++        # minus infinity however near zero the mapping actually gets. An infinity
++        # is not a model, so that end is looked for along the whole line, while an
++        # endpoint the inverse gives as a finite number is trusted.
++        open_low = np.where(model_lower == np.inf, _ulp_index(-np.inf), low_index)
++        open_high = np.where(model_upper == -np.inf, _ulp_index(np.inf), high_index)
++    if widen_flat:
++        # A step that takes the constant off the bound and divides by the
++        # coefficient loses what the forward sum then cannot recover: with a
++        # dominant constant, or a tiny coefficient, the sum is FLAT at the bound
++        # over a wide range of models, so the quotient names AN admissible model
++        # rather than the LAST one. Both ends are looked for. Where the forward is
++        # strictly monotone the search returns the endpoint it was given, so this
++        # costs nothing there, and only a step whose own arithmetic is the linear
++        # one asks for it: a nonlinear inverse is exact and is never pushed out.
++        open_low = np.full(low_index.shape, _ulp_index(-np.inf))
++        open_high = np.full(high_index.shape, _ulp_index(np.inf))
++    return (
++        _from_ulp_index(_reach(admits, anchor, open_low)),
++        _from_ulp_index(_reach(admits, anchor, open_high)),
++    )
++
++
++def _anchor_inside(admits, low_index, high_index, at_low, at_high):
++    """A model per parameter whose value the request holds, and whether there is one.
++
++    The endpoints come first, then their immediate neighbours, where a request only a
++    few representable numbers wide would hide, and then the indices between them,
++    which is a geometric sweep of the magnitudes in range. The search stops as soon
++    as every parameter has an anchor.
++
++    Returns
++    -------
++    (n) numpy.ndarray of int, (n) numpy.ndarray of bool
++    """
++    one = np.int64(1)
++    anchor = np.where(at_low, low_index, high_index)
++    found = at_low | at_high
++
++    def candidates():
++        yield low_index + one
++        yield high_index - one
++        for step in range(1, SWEEP):
++            yield _between(low_index, high_index, step, SWEEP)
++
++    for trial in candidates():
++        if np.all(found):
++            break
++        inside = admits(trial)
++        anchor = np.where(~found & inside, trial, anchor)
++        found |= inside
++    return anchor, found
++
++
++def _reach(admits, anchor, edge):
++    """The model closest to ``edge`` whose value the request still holds.
++
++    The models the request holds form one unbroken run of indices containing the
++    anchor, so the far end of that run toward ``edge`` is found by halving the
++    indices between the two. Each halving settles one bit, and it stops when the
++    halves meet.
++
++    Returns
++    -------
++    (n) numpy.ndarray of int
++    """
++    at_edge = admits(edge)
++    walking = ~at_edge
++    if not np.any(walking):
++        return edge
++    outside, inside = np.where(walking, edge, anchor), anchor
++    for _ in range(BITS):
++        middle = _midpoint(outside, inside)
++        if np.array_equal(middle, inside) or np.array_equal(middle, outside):
++            break
++        holds = admits(np.where(walking, middle, anchor))
++        outside = np.where(walking & ~holds, middle, outside)
++        inside = np.where(walking & holds, middle, inside)
++    return np.where(at_edge, edge, inside)
++
++
++def check_feasible(lower, upper, name="mapping"):
++    """Raise when no model can satisfy the derived bounds.
++
++    A derived endpoint of ``nan`` means the mapping produces no real value there,
++    so nothing satisfies the request, and the pair is not an interval at all.
++    """
++    if np.any(np.isnan(lower)) or np.any(np.isnan(upper)):
++        raise ValueError(
++            "No model satisfies the requested property bounds for {}.".format(name)
++        )
++    if np.any(lower > upper):
++        raise ValueError(
++            "No model satisfies the requested property bounds for {}.".format(name)
++        )
++    return lower, upper
++
++
++def check_constant_rows(values, lower, upper, name="mapping"):
++    """Raise when a value the mapping always produces falls outside the bounds."""
++    if values.size and not np.all((values >= lower) & (values <= upper)):
++        raise ValueError(
++            "{} always produces values outside the requested property "
++            "bounds.".format(name)
++        )
++
++
++def gather_model_bounds(index, offset, lower, upper, n_param, name="mapping"):
++    """Model bounds for a mapping that copies one model parameter per value.
++
++    Parameters
++    ----------
++    index : (n_data) numpy.ndarray of int
++        For every produced value, the model parameter it is copied from. A
++        negative entry marks a value the model does not reach, which is then
++        constant and has to lie within the bounds on its own.
++    offset : float or (n_data) numpy.ndarray
++        Constant added to each produced value.
++    lower, upper : (n_data) numpy.ndarray
++        Bounds on the produced values.
++    n_param : int
++        Number of model parameters.
++    name : str
++        Used in error messages.
++
++    Returns
++    -------
++    (n_param) numpy.ndarray, (n_param) numpy.ndarray
++        Lower and upper bounds on the model parameters.
++    """
++    index = np.asarray(index, dtype=int).reshape(-1)
++    offset = np.broadcast_to(np.asarray(offset, dtype=float), index.shape)
++    constant = index < 0
++    check_constant_rows(offset[constant], lower[constant], upper[constant], name)
++    varying = ~constant
++    model_lower, model_upper = unbounded(n_param)
++    np.maximum.at(model_lower, index[varying], lower[varying] - offset[varying])
++    np.minimum.at(model_upper, index[varying], upper[varying] - offset[varying])
++
++    def per_param(inside):
++        # Taking the constant off a bound rounds, so a copied parameter can come
++        # back the far side of the bound it was derived from. Each value copies one
++        # parameter, so a value outside condemns the parameter it copies.
++        settled = np.ones(n_param, dtype=bool)
++        np.logical_and.at(settled, index[varying], inside[varying])
++        return settled
++
++    model_lower, model_upper = settle_endpoints(
++        lambda model: np.where(constant, 0.0, model[np.maximum(index, 0)]) + offset,
++        lower,
++        upper,
++        model_lower,
++        model_upper,
++        per_param,
++        name,
++        # This step's own arithmetic is the linear one, so its endpoint may be
++        # short wherever the sum is flat at the bound.
++        widen_flat=True,
++    )
++    return check_feasible(model_lower, model_upper, name)
++
++
++def scaled_model_bounds(scale, offset, lower, upper, name="mapping"):
++    """Model bounds for a mapping that scales and shifts each parameter in place.
++
++    Parameters
++    ----------
++    scale : float or (n_param) numpy.ndarray
++        Factor each model parameter is multiplied by.
++    offset : float or (n_param) numpy.ndarray
++        Constant added after scaling.
++    lower, upper : (n_param) numpy.ndarray
++        Bounds on the produced values.
++    name : str
++        Used in error messages.
++
++    Returns
++    -------
++    (n_param) numpy.ndarray, (n_param) numpy.ndarray
++        Lower and upper bounds on the model parameters.
++    """
++    n_param = lower.shape[0]
++    scale = np.broadcast_to(np.asarray(scale, dtype=float), (n_param,))
++    offset = np.broadcast_to(np.asarray(offset, dtype=float), (n_param,))
++    frozen = scale == 0.0
++    check_constant_rows(offset[frozen], lower[frozen], upper[frozen], name)
++    safe = np.where(frozen, 1.0, scale)
++    with np.errstate(invalid="ignore"):
++        low_side = (lower - offset) / safe
++        high_side = (upper - offset) / safe
++    flipped = scale < 0.0
++    model_lower = np.where(flipped, high_side, low_side)
++    model_upper = np.where(flipped, low_side, high_side)
++    model_lower[frozen] = -np.inf
++    model_upper[frozen] = np.inf
++    model_lower, model_upper = settle_endpoints(
++        lambda model: scale * model + offset,
++        lower,
++        upper,
++        model_lower,
++        model_upper,
++        # A parameter nothing is scaled by is unbounded, and evaluating the mapping
++        # at that infinity says nothing about it, so it is left where it is.
++        lambda inside: inside | frozen,
++        name,
++        # This step's own arithmetic is the linear one, so its endpoint may be
++        # short wherever the sum is flat at the bound.
++        widen_flat=True,
++    )
++    return check_feasible(model_lower, model_upper, name)
++
++
++def as_sparse(matrix, n_param):
++    """Return the mapping's matrix in sparse form.
++
++    An operator that only knows how to multiply is materialised one column at a
++    time, which is how a mapping built on such an operator becomes readable here.
++
++    Parameters
++    ----------
++    matrix : scipy.sparse.spmatrix, numpy.ndarray or object with ``__matmul__``
++        The constant matrix of the mapping.
++    n_param : int
++        Number of model parameters.
++
++    Returns
++    -------
++    scipy.sparse.csr_matrix
++    """
++    if sp.issparse(matrix) or isinstance(matrix, np.ndarray):
++        return sp.csr_matrix(matrix, copy=True)
++    basis = np.zeros(n_param)
++    rows, columns, values = [], [], []
++    for position in range(n_param):
++        basis[position] = 1.0
++        produced = np.asarray(matrix @ basis, dtype=float).reshape(-1)
++        basis[position] = 0.0
++        (found,) = np.nonzero(produced)
++        rows.append(found)
++        columns.append(np.full(found.size, position))
++        values.append(produced[found])
++    n_values = int(matrix.shape[0])
++    return sp.csr_matrix(
++        (
++            np.concatenate(values) if values else np.zeros(0),
++            (
++                np.concatenate(rows) if rows else np.zeros(0, dtype=int),
++                np.concatenate(columns) if columns else np.zeros(0, dtype=int),
++            ),
++        ),
++        shape=(n_values, n_param),
++    )
++
++
++def affine_model_bounds(matrix, offset, lower, upper, n_param, name="mapping"):
++    """Model bounds for a mapping written as a matrix product plus a constant.
++
++    Every produced value may depend on at most one model parameter, otherwise no
++    largest box of model values exists and ``NotImplementedError`` is raised.
++
++    Parameters
++    ----------
++    matrix : scipy.sparse.spmatrix or numpy.ndarray
++        The constant matrix of the mapping.
++    offset : (n_data) numpy.ndarray
++        Constant added to each produced value.
++    lower, upper : (n_data) numpy.ndarray
++        Bounds on the produced values.
++    n_param : int
++        Number of model parameters.
++    name : str
++        Used in error messages.
++
++    Returns
++    -------
++    (n_param) numpy.ndarray, (n_param) numpy.ndarray
++        Lower and upper bounds on the model parameters.
++    """
++    matrix = as_sparse(matrix, n_param)
++    matrix.sum_duplicates()
++    matrix.eliminate_zeros()
++    offset = np.broadcast_to(np.asarray(offset, dtype=float), (matrix.shape[0],))
++    per_row = np.diff(matrix.indptr)
++    if np.any(per_row > 1):
++        raise NotImplementedError(
++            "{} produces values that depend on more than one model parameter, "
++            "so no largest set of model bounds exists.".format(name)
++        )
++    constant = per_row == 0
++    check_constant_rows(offset[constant], lower[constant], upper[constant], name)
++    varying = ~constant
++    coefficients = matrix.data
++    with np.errstate(invalid="ignore"):
++        low_side = (lower[varying] - offset[varying]) / coefficients
++        high_side = (upper[varying] - offset[varying]) / coefficients
++    flipped = coefficients < 0.0
++    model_lower, model_upper = unbounded(n_param)
++    np.maximum.at(model_lower, matrix.indices, np.where(flipped, high_side, low_side))
++    np.minimum.at(model_upper, matrix.indices, np.where(flipped, low_side, high_side))
++
++    def per_param(inside):
++        # Dividing a bound by a coefficient rounds, and for a small enough bound it
++        # underflows, so the quotient can name a model the coefficient sends back
++        # outside. Each row reads one parameter here, so a row that lands outside
++        # condemns exactly the parameter it reads.
++        settled = np.ones(n_param, dtype=bool)
++        np.logical_and.at(settled, matrix.indices, inside[varying])
++        return settled
++
++    model_lower, model_upper = settle_endpoints(
++        lambda model: matrix @ model + offset,
++        lower,
++        upper,
++        model_lower,
++        model_upper,
++        per_param,
++        name,
++        # This step's own arithmetic is the linear one, so its endpoint may be
++        # short wherever the sum is flat at the bound.
++        widen_flat=True,
++    )
++    return check_feasible(model_lower, model_upper, name)
++
++
++def forward_range(representation, lower, upper, n_values):
++    """Range of values a described mapping produces from a range it consumes.
++
++    Parameters
++    ----------
++    representation : tuple
++        The kind, description and offset from a mapping's bounds representation.
++    lower, upper : (n_param) numpy.ndarray
++        Range of the values the mapping consumes.
++    n_values : int
++        Number of values the mapping produces.
++
++    Returns
++    -------
++    None or tuple
++        The range produced, or ``None`` when the description does not say.
++    """
++    kind, description, offset = representation
++    offset = np.broadcast_to(np.asarray(offset, dtype=float), (n_values,))
++    if kind == "scale":
++        scale = np.broadcast_to(np.asarray(description, dtype=float), (n_values,))
++        with np.errstate(invalid="ignore"):
++            ends = np.stack([scale * lower, scale * upper])
++        ends = np.where(np.isnan(ends), offset - offset, ends)
++        return np.min(ends, axis=0) + offset, np.max(ends, axis=0) + offset
++    if kind == "gather":
++        index = np.asarray(description)
++        taken = index >= 0
++        produced_low = np.where(taken, lower[np.maximum(index, 0)], 0.0) + offset
++        produced_high = np.where(taken, upper[np.maximum(index, 0)], 0.0) + offset
++        return produced_low, produced_high
++    if kind == "affine":
++        # The matrix may be an operator that only knows how to multiply, which
++        # is what a mapping built on one hands over, so materialise it the same
++        # way the reverse direction does.
++        matrix = as_sparse(description, int(np.shape(lower)[0]))
++        matrix.sum_duplicates()
++        matrix.eliminate_zeros()
++        per_row = np.diff(matrix.indptr)
++        produced_low, produced_high = unbounded(n_values)
++        constant = per_row == 0
++        produced_low = np.where(constant, offset, produced_low)
++        produced_high = np.where(constant, offset, produced_high)
++        rows = np.flatnonzero(per_row == 1)
++        if rows.size:
++            drawn = matrix.indices[matrix.indptr[rows]]
++            scale = matrix.data[matrix.indptr[rows]]
++            with np.errstate(invalid="ignore"):
++                ends = np.stack([scale * lower[drawn], scale * upper[drawn]])
++            ends = np.where(np.isnan(ends), 0.0, ends)
++            produced_low[rows] = np.min(ends, axis=0) + offset[rows]
++            produced_high[rows] = np.max(ends, axis=0) + offset[rows]
++        return produced_low, produced_high
++    return None
++
++
++def check_single_branch(lower, upper, name="mapping"):
++    """Classify bounds for a mapping whose values keep the sign of the model.
++
++    Parameters
++    ----------
++    lower, upper : (n_param) numpy.ndarray
++        Bounds on the produced values.
++    name : str
++        Used in error messages.
++
++    Returns
++    -------
++    (n_param) numpy.ndarray of bool
++        Entries whose bounds place no constraint on the model at all. A bound of
++        zero is the unattained limit of one branch rather than a crossing into
++        the other, so it selects a single branch like any other bound.
++
++    Raises
++    ------
++    ValueError
++        If an entry cannot be produced at all.
++    NotImplementedError
++        If an entry is reached from two separate ranges of model values, so that
++        no widest set of model bounds exists.
++    """
++    unconstrained = np.isneginf(lower) & np.isposinf(upper)
++    positive = (lower >= 0.0) & ~unconstrained
++    # An open lower end is safe here: the endpoint the derivation produces is
++    # negative zero, whose reciprocal is minus infinity, which such a request
++    # contains. Only a request that spans zero leaves the branch undecided.
++    negative = (upper <= 0.0) & (lower < 0.0)
++    if not np.all(positive | negative | unconstrained):
++        raise NotImplementedError(
++            "{} reaches the requested bounds from two separate ranges of model "
++            "values, so no widest set of model bounds exists.".format(name)
++        )
++    if np.any(positive & (upper <= 0.0)):
++        raise ValueError(
++            "No model satisfies the requested property bounds for {}.".format(name)
++        )
++    return unconstrained
+diff --git a/simpeg/maps/_injection.py b/simpeg/maps/_injection.py
+index 68c02c2..67949aa 100644
+--- a/simpeg/maps/_injection.py
++++ b/simpeg/maps/_injection.py
+@@ -271,6 +271,12 @@ class InjectActiveCells(IdentityMap):
+             return self.P * m + self.value_inactive[:, None]
+         return self.P * m + self.value_inactive
+ 
++    def _bounds_representation(self, n_param):
++        """Active cells carry a model parameter, inactive cells stay constant."""
++        index = np.full(self.nC, -1, dtype=int)
++        index[self.active_cells] = np.arange(self.nP)
++        return "gather", index, self.value_inactive
++
+     def inverse(self, u):
+         r"""Recover the model parameters (active cells) from a set of physical
+         property values defined on the entire mesh.
+diff --git a/simpeg/maps/_property_maps.py b/simpeg/maps/_property_maps.py
+index 44c3eb1..37ce91b 100644
+--- a/simpeg/maps/_property_maps.py
++++ b/simpeg/maps/_property_maps.py
+@@ -11,6 +11,13 @@ from scipy.special import expit, logit
+ from discretize.utils import mkvc, sdiag, rotation_matrix_from_normals
+ 
+ from ._base import IdentityMap
++from ._bounds import (
++    check_feasible,
++    check_single_branch,
++    settle_endpoints,
++    unbounded,
++    validate_property_bounds,
++)
+ 
+ from ..utils import validate_integer, validate_direction, validate_float, validate_type
+ 
+@@ -41,6 +48,10 @@ class ExpMap(IdentityMap):
+         is not equal to the number of cells in a mesh.
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, mesh=None, nP=None, **kwargs):
+         super().__init__(mesh=mesh, nP=nP, **kwargs)
+ 
+@@ -71,6 +82,59 @@ class ExpMap(IdentityMap):
+         """
+         return np.log(mkvc(D))
+ 
++    def _produced_range(self, n_values):
++        """An exponential is always positive."""
++        _, widest_upper = unbounded(n_values)
++        return np.zeros(n_values), widest_upper
++
++    def _range_from(self, lower, upper, n_values):
++        """Range of exponentials of a range of values.
++
++        The exponential is increasing everywhere, so the ends carry straight over,
++        and an open end is already the limit it approaches there.
++        """
++        if np.shape(lower) != (n_values,):
++            return self._produced_range(n_values)
++        with np.errstate(over="ignore"):
++            return np.exp(lower), np.exp(upper)
++
++    def model_bounds(self, lower, upper):
++        """Largest bounds on the model whose exponentials stay inside given bounds.
++
++        Parameters
++        ----------
++        lower, upper : float or numpy.ndarray
++            Bounds on the values this mapping produces.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            Lower and upper bounds on the model parameters.
++        """
++        name = type(self).__name__
++        lower, upper = validate_property_bounds(
++            lower, upper, self._elementwise_size(lower, upper), name
++        )
++        if np.any(upper < 0.0):
++            # An upper bound of zero is not empty: the exponential of a model far
++            # enough below zero underflows to zero exactly, so models satisfy it.
++            raise ValueError(
++                "No model satisfies the requested property bounds for {}.".format(name)
++            )
++        with np.errstate(divide="ignore"):
++            model_lower = np.log(np.maximum(lower, 0.0))
++            model_upper = np.log(upper)
++        model_lower, model_upper = settle_endpoints(
++            lambda model: self * model,
++            lower,
++            upper,
++            model_lower,
++            model_upper,
++            name=name,
++            may_widen=True,
++        )
++        return check_feasible(model_lower, model_upper, name)
++
+     def deriv(self, m, v=None):
+         r"""Derivative of mapping with respect to the input parameters.
+ 
+@@ -134,6 +198,10 @@ class ReciprocalMap(IdentityMap):
+         is not equal to the number of cells in a mesh.
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, mesh=None, nP=None, **kwargs):
+         super().__init__(mesh=mesh, nP=nP, **kwargs)
+ 
+@@ -164,6 +232,151 @@ class ReciprocalMap(IdentityMap):
+         """
+         return 1.0 / mkvc(D)
+ 
++    @staticmethod
++    def _reciprocals(lower, upper):
++        """Reciprocals of a pair of ends, swapped, with zero sent to an infinity.
++
++        A reciprocal is decreasing wherever it is defined, so the reciprocal of the
++        upper end is the lower of the pair. An end at zero has no reciprocal, and
++        the limit approaching it from the side in question is the infinity that
++        keeps the pair ordered.
++
++        Parameters
++        ----------
++        lower, upper : (n) numpy.ndarray
++            The ends of a range that does not span zero.
++
++        Returns
++        -------
++        (n) numpy.ndarray, (n) numpy.ndarray
++        """
++        with np.errstate(divide="ignore"):
++            return (
++                np.where(upper == 0.0, -np.inf, 1.0 / upper),
++                np.where(lower == 0.0, np.inf, 1.0 / lower),
++            )
++
++    def _range_from(self, lower, upper, n_values):
++        """Range of reciprocals of a range of values.
++
++        A reciprocal is decreasing on each side of zero, so the two ends simply
++        swap. Values spanning zero produce arbitrarily large reciprocals of either
++        sign, and nothing useful can be said about them.
++        """
++        if np.shape(lower) != (n_values,):
++            return self._produced_range(n_values)
++        widest_lower, widest_upper = unbounded(n_values)
++        from_upper, from_lower = self._reciprocals(lower, upper)
++        one_sided = (lower >= 0.0) | (upper <= 0.0)
++        return (
++            np.where(one_sided, from_upper, widest_lower),
++            np.where(one_sided, from_lower, widest_upper),
++        )
++
++    def _model_bounds_within(self, lower, upper, domain_lower, domain_upper):
++        """Drop the branch the values this mapping consumes can never reach.
++
++        A reciprocal has a positive and a negative branch, and bounds spanning
++        both leave no widest interval. When the values handed to it cannot change
++        sign, only one branch is live and the other side of the request is idle,
++        so it can be tightened to zero and the ambiguity disappears.
++        """
++        name = type(self).__name__
++        size = self._elementwise_size(lower, upper)
++        lower, upper = validate_property_bounds(lower, upper, size, name)
++        domain_lower = np.broadcast_to(np.asarray(domain_lower, dtype=float), (size,))
++        domain_upper = np.broadcast_to(np.asarray(domain_upper, dtype=float), (size,))
++        lower = np.where(domain_lower >= 0.0, np.maximum(lower, 0.0), lower)
++        upper = np.where(domain_upper <= 0.0, np.minimum(upper, 0.0), upper)
++        return self._bounds_for(lower, upper)
++
++    def model_bounds(self, lower, upper):
++        """Largest bounds on the model whose reciprocals stay inside given bounds.
++
++        Parameters
++        ----------
++        lower, upper : float or numpy.ndarray
++            Bounds on the values this mapping produces.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            Lower and upper bounds on the model parameters.
++        """
++        lower, upper = validate_property_bounds(
++            lower, upper, self._elementwise_size(lower, upper), type(self).__name__
++        )
++        if np.any(np.isneginf(lower) & np.isposinf(upper)):
++            # Asked directly, a request that names no sign names no branch either.
++            # Inside a combination the values this mapping consumes can still settle
++            # one, and that is folded into the bounds before they arrive here.
++            raise NotImplementedError(
++                "{} reaches the requested bounds from two separate ranges of model "
++                "values, so no widest set of model bounds exists.".format(
++                    type(self).__name__
++                )
++            )
++        model_lower, model_upper = self._off_zero(
++            lower, upper, *self._bounds_for(lower, upper)
++        )
++        # Dividing into a bound overflows for a small enough one, so an endpoint can
++        # name a model whose reciprocal is back outside the request. Settled only
++        # here, where the pair IS the model: inside a combination it is a range a
++        # further mapping still has to produce, which is the same reason
++        # :meth:`_off_zero` is confined to this entry.
++        open_both = np.isneginf(model_lower) & np.isposinf(model_upper)
++        return settle_endpoints(
++            lambda model: np.divide(
++                1.0, model, out=np.full(model.shape, np.inf), where=model != 0.0
++            ),
++            lower,
++            upper,
++            model_lower,
++            model_upper,
++            lambda inside: inside | open_both,
++            type(self).__name__,
++        )
++
++    def _bounds_for(self, lower, upper):
++        """Model bounds from validated property bounds and what is known of the sign.
++
++        The bounds have already been clipped by whatever is known of the sign of
++        the values this mapping consumes, which is what leaves one branch live.
++        """
++        name = type(self).__name__
++        unconstrained = check_single_branch(lower, upper, name)
++        widest_lower, widest_upper = unbounded(lower.shape[0])
++        from_upper, from_lower = self._reciprocals(lower, upper)
++        model_lower = np.where(unconstrained, widest_lower, from_upper)
++        model_upper = np.where(unconstrained, widest_upper, from_lower)
++        # A reciprocal never produces zero, so an endpoint that lands there is the
++        # open end of the branch it belongs to. Zero itself cannot stand for it: a
++        # sign carries no weight in a comparison, so the other sign of zero would be
++        # admitted and its reciprocal is an infinity on the wrong side. Both ends
++        # move to the nearest value on the side the request selected, which is the
++        # same side for both, since the branch is what the sign belongs to.
++        return check_feasible(model_lower, model_upper, name)
++
++    @staticmethod
++    def _off_zero(lower, upper, model_lower, model_upper):
++        """Move an endpoint of zero to the nearest value on its own branch.
++
++        A reciprocal never produces zero, so a model endpoint that lands there is
++        the open end of the branch the request selected. Zero itself cannot stand
++        for it: a sign carries no weight in a comparison, so the other sign of zero
++        would be admitted, and its reciprocal is an infinity on the wrong side.
++
++        Only the pair that IS the model is moved. A combination leaves it alone,
++        because there the pair is a range some further mapping still has to invert,
++        and an endpoint taken off zero would arrive as a finite constraint where the
++        limit itself was what the request allowed.
++        """
++        toward = np.where(lower >= 0.0, np.nextafter(0.0, 1.0), np.nextafter(0.0, -1.0))
++        return (
++            np.where(model_lower == 0.0, toward, model_lower),
++            np.where(model_upper == 0.0, toward, model_upper),
++        )
++
+     def deriv(self, m, v=None):
+         r"""Derivative of mapping with respect to the input parameters.
+ 
+@@ -226,6 +439,10 @@ class LogMap(IdentityMap):
+         is not equal to the number of cells in a mesh.
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, mesh=None, nP=None, **kwargs):
+         super().__init__(mesh=mesh, nP=nP, **kwargs)
+ 
+@@ -296,6 +513,48 @@ class LogMap(IdentityMap):
+         """
+         return np.exp(mkvc(m))
+ 
++    def model_bounds(self, lower, upper):
++        """Largest bounds on the model whose logarithms stay inside given bounds.
++
++        Parameters
++        ----------
++        lower, upper : float or numpy.ndarray
++            Bounds on the values this mapping produces.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            Lower and upper bounds on the model parameters.
++        """
++        name = type(self).__name__
++        lower, upper = validate_property_bounds(
++            lower, upper, self._elementwise_size(lower, upper), name
++        )
++        model_lower, model_upper = settle_endpoints(
++            lambda model: self * model, lower, upper, np.exp(lower), np.exp(upper)
++        )
++        return check_feasible(model_lower, model_upper, name)
++
++    def _range_from(self, lower, upper, n_values):
++        """Range of logarithms of a range of values.
++
++        The logarithm is increasing where it is defined, so the ends carry over, and
++        an end at or below zero gives the infinity the limit approaches. A range
++        that reaches no positive value has no logarithm at all, and the widest range
++        is then the only honest answer.
++        """
++        if np.shape(lower) != (n_values,):
++            return self._produced_range(n_values)
++        widest_lower, widest_upper = unbounded(n_values)
++        defined = upper > 0.0
++        with np.errstate(divide="ignore"):
++            from_lower = np.log(np.maximum(lower, 0.0))
++            from_upper = np.log(np.maximum(upper, 0.0))
++        return (
++            np.where(defined, from_lower, widest_lower),
++            np.where(defined, from_upper, widest_upper),
++        )
++
+     @property
+     def is_linear(self):
+         return False
+@@ -334,6 +593,10 @@ class LogisticSigmoidMap(IdentityMap):
+ 
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, mesh=None, nP=None, lower_bound=0, upper_bound=1, **kwargs):
+         super().__init__(mesh=mesh, nP=nP, **kwargs)
+         lower_bound = np.atleast_1d(lower_bound)
+@@ -424,6 +687,88 @@ class LogisticSigmoidMap(IdentityMap):
+             (mkvc(m) - self.lower_bound) / (self.upper_bound - self.lower_bound)
+         )
+ 
++    def _produced_range(self, n_values):
++        """A sigmoid stays between the two bounds it was given."""
++        low = np.minimum(self.lower_bound, self.upper_bound)
++        high = np.maximum(self.lower_bound, self.upper_bound)
++        return (
++            np.broadcast_to(low, (n_values,)).astype(float),
++            np.broadcast_to(high, (n_values,)).astype(float),
++        )
++
++    def _range_from(self, lower, upper, n_values):
++        """Range of sigmoids of a range of values.
++
++        A sigmoid is monotone between the two bounds it was given, increasing when
++        they are given in order and decreasing when they are not, so the ends either
++        carry over or swap. An open end is the bound the sigmoid approaches there.
++        """
++        if np.shape(lower) != (n_values,):
++            return self._produced_range(n_values)
++        produced_low, produced_high = self._produced_range(n_values)
++        increasing = np.broadcast_to(
++            np.asarray(self.upper_bound) >= np.asarray(self.lower_bound),
++            (n_values,),
++        )
++        ends = []
++        for bound, approached in (
++            (lower, np.where(increasing, produced_low, produced_high)),
++            (upper, np.where(increasing, produced_high, produced_low)),
++        ):
++            finite = np.isfinite(bound)
++            mapped = np.asarray(
++                self._transform(np.where(finite, bound, 0.0)), dtype=float
++            )
++            ends.append(np.where(finite, mapped, approached))
++        at_lower, at_upper = ends
++        return np.minimum(at_lower, at_upper), np.maximum(at_lower, at_upper)
++
++    def model_bounds(self, lower, upper):
++        """Largest bounds on the model whose sigmoids stay inside given bounds.
++
++        Parameters
++        ----------
++        lower, upper : float or numpy.ndarray
++            Bounds on the values this mapping produces.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            Lower and upper bounds on the model parameters.
++        """
++        name = type(self).__name__
++        lower, upper = validate_property_bounds(
++            lower, upper, self._elementwise_size(lower, upper), name
++        )
++        span = self.upper_bound - self.lower_bound
++        reachable_low = np.minimum(self.lower_bound, self.upper_bound)
++        reachable_high = np.maximum(self.lower_bound, self.upper_bound)
++        if np.any(upper < reachable_low) or np.any(lower > reachable_high):
++            # The sigmoid reaches neither end of its span in exact arithmetic, but
++            # it saturates onto both in floating point, so a bound sitting on an
++            # end is satisfied by any model far enough out.
++            raise ValueError(
++                "No model satisfies the requested property bounds for {}.".format(name)
++            )
++        reach_low = np.clip((lower - self.lower_bound) / span, 0.0, 1.0)
++        reach_high = np.clip((upper - self.lower_bound) / span, 0.0, 1.0)
++        with np.errstate(divide="ignore"):
++            from_lower = logit(reach_low)
++            from_upper = logit(reach_high)
++        rising = np.broadcast_to(span > 0.0, from_lower.shape)
++        model_lower = np.where(rising, from_lower, from_upper)
++        model_upper = np.where(rising, from_upper, from_lower)
++        model_lower, model_upper = settle_endpoints(
++            lambda model: self * model,
++            lower,
++            upper,
++            model_lower,
++            model_upper,
++            name=name,
++            may_widen=True,
++        )
++        return check_feasible(model_lower, model_upper, name)
++
+     def deriv(self, m, v=None):
+         r"""Derivative of mapping with respect to the input parameters.
+ 
+@@ -483,12 +828,20 @@ class ChiMap(IdentityMap):
+         is not equal to the number of cells in a mesh.
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, mesh=None, nP=None, **kwargs):
+         super().__init__(mesh=mesh, nP=nP, **kwargs)
+ 
+     def _transform(self, m):
+         return mu_0 * (1 + m)
+ 
++    def _bounds_representation(self, n_param):
++        """Susceptibility is shifted by one and scaled by the free space value."""
++        return "scale", mu_0, mu_0
++
+     def deriv(self, m, v=None):
+         r"""Derivative of mapping with respect to the input parameters.
+ 
+@@ -579,6 +932,10 @@ class EffectiveSusceptibilityMap(IdentityMap):
+     :math:`\lVert \mathbf{B}_0 \rVert` is the magnitude of the ambient field in nT.
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, ambient_field_magnitude, mesh=None, nP=None, **kwargs):
+         super().__init__(mesh=mesh, nP=nP, **kwargs)
+         if not isinstance(ambient_field_magnitude, Real):
+@@ -590,6 +947,10 @@ class EffectiveSusceptibilityMap(IdentityMap):
+     def _transform(self, m):
+         return m * self.ambient_field_magnitude
+ 
++    def _bounds_representation(self, n_param):
++        """The ambient field magnitude scales every parameter and may be negative."""
++        return "scale", self.ambient_field_magnitude, 0.0
++
+     def deriv(self, m, v=None):
+         if v is not None:
+             return self.ambient_field_magnitude * v
+@@ -623,12 +984,20 @@ class MuRelative(IdentityMap):
+         is not equal to the number of cells in a mesh.
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, mesh=None, nP=None, **kwargs):
+         super().__init__(mesh=mesh, nP=nP, **kwargs)
+ 
+     def _transform(self, m):
+         return mu_0 * m
+ 
++    def _bounds_representation(self, n_param):
++        """Relative permeability is scaled by the free space value."""
++        return "scale", mu_0, 0.0
++
+     def deriv(self, m, v=None):
+         r"""Derivative of mapping with respect to the input parameters.
+ 
+@@ -721,6 +1090,10 @@ class Weighting(IdentityMap):
+         to *1*.
+     """
+ 
++    @property
++    def _maps_value_by_value(self):
++        return True
++
+     def __init__(self, mesh=None, nP=None, weights=None, **kwargs):
+         if "nC" in kwargs:
+             raise TypeError(
+@@ -768,6 +1141,10 @@ class Weighting(IdentityMap):
+     def _transform(self, m):
+         return self.weights * m
+ 
++    def _bounds_representation(self, n_param):
++        """Each parameter has its own weight, whose sign may flip the bounds."""
++        return "scale", self.weights, 0.0
++
+     def inverse(self, D):
+         r"""Apply the inverse of the weighting mapping to an array.
+ 
+diff --git a/simpeg/maps/_surjection.py b/simpeg/maps/_surjection.py
+index edcfa1f..30d5afc 100644
+--- a/simpeg/maps/_surjection.py
++++ b/simpeg/maps/_surjection.py
+@@ -58,6 +58,10 @@ class SurjectFull(IdentityMap):
+         """
+         return np.ones(self.mesh.nC) * m
+ 
++    def _bounds_representation(self, n_param):
++        """Every cell carries the single model parameter."""
++        return "gather", np.zeros(self.mesh.nC, dtype=int), 0.0
++
+     def deriv(self, m, v=None):
+         r"""Derivative of the mapping with respect to the input parameters.
+ 
+@@ -177,6 +181,11 @@ class SurjectVertical1D(IdentityMap):
+         repNum = np.prod(self.mesh.vnC[: self.mesh.dim - 1])
+         return mkvc(m).repeat(repNum)
+ 
++    def _bounds_representation(self, n_param):
++        """Each layer parameter is repeated across the cells of that layer."""
++        repeats = int(np.prod(self.mesh.vnC[: self.mesh.dim - 1]))
++        return "gather", np.arange(self.nP).repeat(repeats), 0.0
++
+     def deriv(self, m, v=None):
+         r"""Derivative of the mapping with respect to the model paramters.
+ 
+@@ -333,6 +342,10 @@ class Surject2Dto3D(IdentityMap):
+         elif self.normal == "x":
+             return self.mesh.shape_cells[1] * self.mesh.shape_cells[2]
+ 
++    def _bounds_representation(self, n_param):
++        """Each slice parameter is repeated along the normal direction."""
++        return "gather", self._transform(np.arange(self.nP)).astype(int), 0.0
++
+     def _transform(self, m):
+         m = mkvc(m)
+         if self.normal == "z":
+diff --git a/simpeg/props.py b/simpeg/props.py
+index ee9ac01..1aa9e2c 100644
+--- a/simpeg/props.py
++++ b/simpeg/props.py
+@@ -4,6 +4,12 @@ import numpy as np
+ 
+ from simpeg.utils import deprecate_property
+ from .maps import IdentityMap, ReciprocalMap
++from .maps._bounds import (
++    check_feasible,
++    expand_open_bounds,
++    intersect_bounds,
++    validate_property_bounds,
++)
+ from .utils import Zero, validate_type, validate_ndarray_with_shape
+ 
+ 
+@@ -325,14 +331,45 @@ class PhysicalPropertyMetaclass(type):
+             classdict[key] = value.get_property()
+             nested_modelers.add(key)
+ 
++        mapped_properties = dict(classdict.get("_mapped_properties", {}))
++        property_reciprocals = dict(classdict.get("_property_reciprocals", {}))
++        dropped_reciprocals = set()
++        for key, value in property_dict.items():
++            mapped_properties[key] = (
++                value.mapping.name if value.mapping is not None else None
++            )
++            if value.reciprocal is not None:
++                property_reciprocals[key] = value.reciprocal.name
++            else:
++                # Redeclared without one, so whatever a base paired it with no
++                # longer applies and the property answers for itself.
++                dropped_reciprocals.add(key)
++
+         newcls = super().__new__(mcs, name, bases, classdict)
+ 
++        # What this class declares has to survive the merge. The class itself is in
++        # its own mro, and its registries are not assigned yet, so reading them
++        # back here would resolve to a base's and overwrite a property the subclass
++        # has just redeclared with a different mapping. Bases merge first, and what
++        # was collected above is applied last.
++        declared_properties = dict(mapped_properties)
++        declared_reciprocals = dict(property_reciprocals)
+         for parent in reversed(newcls.__mro__):
++            if parent is newcls:
++                continue
+             map_names.update(getattr(parent, "_all_map_names", set()))
+             nested_modelers.update(getattr(parent, "_nested_modelers", set()))
++            mapped_properties.update(getattr(parent, "_mapped_properties", {}))
++            property_reciprocals.update(getattr(parent, "_property_reciprocals", {}))
++        mapped_properties.update(declared_properties)
++        property_reciprocals.update(declared_reciprocals)
++        for key in dropped_reciprocals:
++            property_reciprocals.pop(key, None)
+ 
+         newcls._all_map_names = map_names
+         newcls._nested_modelers = nested_modelers
++        newcls._mapped_properties = mapped_properties
++        newcls._property_reciprocals = property_reciprocals
+ 
+         return newcls
+ 
+@@ -359,6 +396,239 @@ class HasModel(BaseSimPEG, metaclass=PhysicalPropertyMetaclass):
+     def _has_nested_models(self):
+         return len(self._nested_modelers) > 0
+ 
++    def _nested_owners(self):
++        """The nested modelers that share this object's model."""
++        owners = []
++        for modeler_name in sorted(self._nested_modelers):
++            modeler = getattr(self, modeler_name, None)
++            if isinstance(modeler, HasModel):
++                owners.append(modeler)
++        return owners
++
++    def _nested_carriers(self):
++        """Objects whose properties bound this object's model, and how each is reached.
++
++        Each entry pairs an object that declares physical properties with the mapping
++        that builds its model from this one, or with ``None`` where the two share a
++        model. A nested modeler shares it. An object that holds other modelled
++        objects, such as a simulation composed of several, reaches each of them
++        through a mapping and says so by extending this list.
++
++        Returns
++        -------
++        list of tuple
++            Pairs of the carrier and the mapping that reaches it.
++        """
++        return [(modeler, None) for modeler in self._nested_owners()]
++
++    def _bounded_property_names(self):
++        """Names of the physical properties this object can bound the model with."""
++        names = set(self._mapped_properties)
++        for carrier, _reach in self._nested_carriers():
++            names.update(carrier._bounded_property_names())
++        return names
++
++    def _own_mapping(self, name):
++        """Mapping declared for the named property on this object, if any."""
++        mapping_name = self._mapped_properties.get(name)
++        if mapping_name is None:
++            return None
++        return getattr(self, mapping_name, None)
++
++    def _resolve_properties(self, name):
++        """Every object holding the named property, each with its own mapping.
++
++        One name can belong to several nested modelers, and a bound on it applies
++        to all of them, so each is returned and the caller intersects what they
++        give. Nested modelers are visited in name order, since they are held in a
++        set and any answer that depended on their order would be unrepeatable.
++
++        Returns
++        -------
++        list of tuple
++            Pairs of the owning object and its mapping, the mapping being ``None``
++            where that owner holds the property at fixed values.
++        """
++        found = []
++        if name in self._mapped_properties:
++            found.append(self._resolve_own_property(name))
++        for carrier, reach in self._nested_carriers():
++            if name not in carrier._bounded_property_names():
++                continue
++            for owner, mapping in carrier._resolve_properties(name):
++                if reach is not None and mapping is not None:
++                    # The property is made from the carrier's model, which this
++                    # object builds from its own, so the bound travels back through
++                    # both mappings in turn.
++                    mapping = mapping * reach
++                found.append((owner, mapping))
++        if found:
++            return found
++        raise ValueError(
++            "'{}' is not a physical property of {}, choose from: "
++            "['{}']".format(
++                name,
++                type(self).__name__,
++                "', '".join(sorted(self._bounded_property_names())),
++            )
++        )
++
++    def _resolve_own_property(self, name):
++        """This object and the mapping that makes one of its own properties.
++
++        The name is one this object declares, which its caller has established.
++        A property with no mapping of its own is still reachable when its
++        reciprocal has one, since one is the reciprocal of the other, and a
++        property held at fixed values has no mapping at all.
++
++        Returns
++        -------
++        HasModel, None or simpeg.maps.IdentityMap
++            The object the property belongs to, and its mapping when it has one.
++        """
++        mapping = self._own_mapping(name)
++        if mapping is not None:
++            return self, mapping
++        partner = self._property_reciprocals.get(name)
++        if partner is not None and partner != name:
++            partner_mapping = self._own_mapping(partner)
++            if partner_mapping is not None:
++                return self, ReciprocalMap() * partner_mapping
++        return self, None
++
++    def _check_stored_property(self, name, lower, upper):
++        """Check a property held as fixed values rather than mapped from the model."""
++        values = getattr(self, name, None)
++        if values is None:
++            raise ValueError(
++                "The physical property '{}' of {} is neither mapped from the "
++                "model nor given a value.".format(name, type(self).__name__)
++            )
++        values = np.asarray(values, dtype=float).reshape(-1)
++        below, above = validate_property_bounds(lower, upper, values.size, name)
++        if not np.all((values >= below) & (values <= above)):
++            raise ValueError(
++                "The physical property '{}' of {} is held at values outside the "
++                "requested bounds.".format(name, type(self).__name__)
++            )
++
++    def model_bounds(self, **property_bounds):
++        """Largest bounds on the model that keep physical properties within bounds.
++
++        Parameters
++        ----------
++        **property_bounds
++            Keyword arguments named after physical properties of this object,
++            each a lower and an upper bound on that property. A bound is either
++            a scalar or an array with one entry per value of the property.
++
++        Returns
++        -------
++        (nP) numpy.ndarray, (nP) numpy.ndarray
++            The widest lower and upper bounds on the model parameters for which
++            every model between them keeps all of the named properties within
++            their bounds.
++
++        Raises
++        ------
++        ValueError
++            If a name is not a physical property of this object, if every named
++            property is held at fixed values rather than mapped from the model,
++            if a pair of bounds is malformed, or if no model at all satisfies
++            them. A property held at fixed values is checked against its own
++            bounds, and contributes none of its own.
++        NotImplementedError
++            If one of the mappings admits no widest set of model bounds.
++        """
++        model_lower, model_upper = self._derive_model_bounds(property_bounds)
++        if model_lower is None:
++            raise ValueError(
++                "None of the requested physical properties of {} is mapped from "
++                "the model.".format(type(self).__name__)
++            )
++        return model_lower, model_upper
++
++    def _known_model_size(self):
++        """Length of the model this object works with, when there is one.
++
++        A nested modeler is handed the same model, so either place answers the
++        question, a mapping of a fixed size answers it without a model at all, and
++        an object that knows how many parameters it works with answers it even when
++        its mapping accepts a vector of any length.
++        """
++        owners = [self] + self._nested_owners()
++        for owner in owners:
++            model = getattr(owner, "model", None)
++            if model is not None:
++                return int(np.asarray(model).size)
++            for name in owner._mapped_properties:
++                mapping = owner._own_mapping(name)
++                n_param = getattr(mapping, "nP", None)
++                if isinstance(n_param, (int, np.integer)):
++                    return int(n_param)
++        for owner in owners:
++            own = getattr(owner, "nP", None)
++            if isinstance(own, (int, np.integer)):
++                return int(own)
++        return None
++
++    def _derive_model_bounds(self, property_bounds):
++        """Model bounds from the named properties, or ``(None, None)``.
++
++        A property held at fixed values is still checked against its bounds. The
++        pair is ``(None, None)`` when every named property is held that way, so
++        that a caller collecting bounds from several objects can tell a request
++        that constrains nothing from one that cannot be satisfied.
++
++        Parameters
++        ----------
++        property_bounds : dict
++            Bounds on the values of each named physical property.
++        """
++        model_size = self._known_model_size()
++        if not property_bounds:
++            raise ValueError(
++                "At least one physical property is needed to bound the model."
++            )
++        model_lower = None
++        model_upper = None
++        for name, bounds in property_bounds.items():
++            owners = self._resolve_properties(name)
++            try:
++                requested_lower, requested_upper = bounds
++            except (TypeError, ValueError) as err:
++                raise ValueError(
++                    "The bounds for '{}' must be a lower and an upper "
++                    "bound.".format(name)
++                ) from err
++            for owner, mapping in owners:
++                lower, upper = requested_lower, requested_upper
++                if mapping is None:
++                    owner._check_stored_property(name, lower, upper)
++                    continue
++                if model_size is not None and mapping._produced_count() is None:
++                    lower, upper = expand_open_bounds(lower, upper, model_size)
++                    lower, upper = validate_property_bounds(
++                        lower, upper, model_size, name
++                    )
++                lower, upper = mapping.model_bounds(lower, upper)
++                if model_lower is None:
++                    model_lower, model_upper = lower, upper
++                elif model_lower.shape != lower.shape:
++                    raise ValueError(
++                        "The mapping for '{}' takes {} model parameters while an "
++                        "earlier property takes {}.".format(
++                            name, lower.shape[0], model_lower.shape[0]
++                        )
++                    )
++                else:
++                    model_lower, model_upper = intersect_bounds(
++                        model_lower, model_upper, lower, upper
++                    )
++        if model_lower is None:
++            return None, None
++        return check_feasible(model_lower, model_upper, type(self).__name__)
++
+     # TODO: rename to _delete_on_model_update
+     @property
+     def _delete_on_model_update(self):

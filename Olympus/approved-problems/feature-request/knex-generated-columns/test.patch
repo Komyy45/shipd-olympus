@@ -1,0 +1,562 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..9788fa68
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,32 @@
++#!/bin/sh
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++MOCHA="./node_modules/.bin/mocha"
++
++if [ "$MODE" = "base" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    $MOCHA test/unit/query/builder.js test/unit/query/formatter.js test/unit/query/string.js test/unit/schema/tablecompiler-base.js test/unit/dialects/cockroachdb.js test/unit/dialects/mssql.js test/unit/dialects/mysql.js test/unit/dialects/mysql-version.js test/unit/dialects/oracledb.js test/unit/dialects/postgres.js --exit --reporter mocha-junit-reporter --reporter-options mochaFile="$OUTPUT_PATH" 2>&1
++  else
++    $MOCHA test/unit/query/builder.js test/unit/query/formatter.js test/unit/query/string.js test/unit/schema/tablecompiler-base.js test/unit/dialects/cockroachdb.js test/unit/dialects/mssql.js test/unit/dialects/mysql.js test/unit/dialects/mysql-version.js test/unit/dialects/oracledb.js test/unit/dialects/postgres.js --exit 2>&1
++  fi
++elif [ "$MODE" = "new" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    $MOCHA test/unit/query/lateral-joins.js --exit --reporter mocha-junit-reporter --reporter-options mochaFile="$OUTPUT_PATH" 2>&1
++  else
++    $MOCHA test/unit/query/lateral-joins.js --exit 2>&1
++  fi
++else
++  echo "Usage: $0 [--output_path <path>] {base|new}"
++  exit 1
++fi
+diff --git a/test/unit/query/lateral-joins.js b/test/unit/query/lateral-joins.js
+new file mode 100644
+index 00000000..6eded1eb
+--- /dev/null
++++ b/test/unit/query/lateral-joins.js
+@@ -0,0 +1,518 @@
++'use strict';
++
++const { expect } = require('chai');
++const PG_Client = require('../../../lib/dialects/postgres');
++const MySQL_Client = require('../../../lib/dialects/mysql');
++const MySQL2_Client = require('../../../lib/dialects/mysql2');
++const SQLite3_Client = require('../../../lib/dialects/sqlite3');
++const MSSQL_Client = require('../../../lib/dialects/mssql');
++const Oracle_Client = require('../../../lib/dialects/oracle');
++const Oracledb_Client = require('../../../lib/dialects/oracledb');
++const PgNative_Client = require('../../../lib/dialects/pgnative');
++const CockroachDB_Client = require('../../../lib/dialects/cockroachdb');
++const Redshift_Client = require('../../../lib/dialects/redshift');
++
++
++const clients = {
++  pg: new PG_Client({ client: 'pg' }),
++  pgnative: new PgNative_Client({ client: 'pgnative' }),
++  mysql: new MySQL_Client({ client: 'mysql' }),
++  mysql2: new MySQL2_Client({ client: 'mysql2' }),
++  sqlite3: new SQLite3_Client({ client: 'sqlite3', useNullAsDefault: true }),
++  mssql: new MSSQL_Client({ client: 'mssql' }),
++  oracle: new Oracle_Client({ client: 'oracle' }),
++  oracledb: new Oracledb_Client({ client: 'oracledb' }),
++  cockroachdb: new CockroachDB_Client({ client: 'cockroachdb' }),
++  redshift: new Redshift_Client({ client: 'redshift' }),
++};
++
++function qb(dialect) {
++  return clients[dialect].queryBuilder();
++}
++
++function raw(dialect, sql, bindings) {
++  return clients[dialect].raw(sql, bindings);
++}
++
++describe('Lateral Joins', function () {
++  describe('PostgreSQL lateral joins', function () {
++    it('should compile joinLateral with callback', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').whereRaw('"orders"."user_id" = "users"."id"').limit(3);
++        }, 'recent_orders')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain(') as "recent_orders" on true');
++      expect(sql.sql).to.contain('from "orders"');
++    });
++
++    it('should compile leftJoinLateral with callback', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .leftJoinLateral(function () {
++          this.select('*').from('orders').limit(1);
++        }, 'last_order')
++        .toSQL();
++      expect(sql.sql).to.contain('left join lateral');
++      expect(sql.sql).to.contain(') as "last_order" on true');
++    });
++
++    it('should compile joinLateral with raw subquery', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(raw('pg', 'select * from orders where orders.user_id = users.id limit 3'), 'o')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain(') as "o" on true');
++    });
++
++    it('should compile joinLateral with builder subquery', function () {
++      const sub = qb('pg').select('*').from('orders').limit(3);
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(sub, 'recent')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain(') as "recent" on true');
++    });
++
++    it('should produce identical output for PgNative', function () {
++      const pg = qb('pg')
++        .select('*').from('users')
++        .joinLateral(function () { this.select('*').from('orders'); }, 'o')
++        .toSQL();
++      const pgnative = qb('pgnative')
++        .select('*').from('users')
++        .joinLateral(function () { this.select('*').from('orders'); }, 'o')
++        .toSQL();
++      expect(pg.sql).to.equal(pgnative.sql);
++    });
++  });
++
++  describe('MySQL lateral joins', function () {
++    it('should compile joinLateral', function () {
++      const sql = qb('mysql')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').limit(3);
++        }, 'recent_orders')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain(') as `recent_orders` on true');
++    });
++
++    it('should compile leftJoinLateral', function () {
++      const sql = qb('mysql')
++        .select('*')
++        .from('users')
++        .leftJoinLateral(function () {
++          this.select('*').from('orders').limit(1);
++        }, 'last_order')
++        .toSQL();
++      expect(sql.sql).to.contain('left join lateral');
++      expect(sql.sql).to.contain(') as `last_order` on true');
++    });
++
++    it('should produce identical output for MySQL2', function () {
++      const mysql = qb('mysql')
++        .select('*').from('users')
++        .joinLateral(function () { this.select('*').from('orders'); }, 'o')
++        .toSQL();
++      const mysql2 = qb('mysql2')
++        .select('*').from('users')
++        .joinLateral(function () { this.select('*').from('orders'); }, 'o')
++        .toSQL();
++      expect(mysql.sql).to.equal(mysql2.sql);
++    });
++  });
++
++  describe('MSSQL lateral joins (APPLY)', function () {
++    it('should compile joinLateral as cross apply', function () {
++      const sql = qb('mssql')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').limit(3);
++        }, 'recent_orders')
++        .toSQL();
++      expect(sql.sql).to.contain('cross apply');
++      expect(sql.sql).not.to.contain('lateral');
++      expect(sql.sql).not.to.contain('on true');
++      expect(sql.sql).to.contain(') as [recent_orders]');
++    });
++
++    it('should compile leftJoinLateral as outer apply', function () {
++      const sql = qb('mssql')
++        .select('*')
++        .from('users')
++        .leftJoinLateral(function () {
++          this.select('*').from('orders').limit(1);
++        }, 'last_order')
++        .toSQL();
++      expect(sql.sql).to.contain('outer apply');
++      expect(sql.sql).not.to.contain('lateral');
++      expect(sql.sql).not.to.contain('on true');
++      expect(sql.sql).to.contain(') as [last_order]');
++    });
++
++    it('should compile cross apply with raw subquery', function () {
++      const sql = qb('mssql')
++        .select('*')
++        .from('users')
++        .joinLateral(raw('mssql', 'select top 3 * from orders where orders.user_id = users.id'), 'o')
++        .toSQL();
++      expect(sql.sql).to.contain('cross apply');
++      expect(sql.sql).to.contain('select top 3');
++    });
++  });
++
++  describe('SQLite lateral joins (unsupported)', function () {
++    it('should throw for joinLateral on sqlite3', function () {
++      expect(function () {
++        qb('sqlite3')
++          .select('*').from('users')
++          .joinLateral(function () { this.select('*').from('orders'); }, 'o')
++          .toSQL();
++      }).to.throw(/Lateral joins are not supported by SQLite3/);
++    });
++
++    it('should throw for leftJoinLateral on sqlite3', function () {
++      expect(function () {
++        qb('sqlite3')
++          .select('*').from('users')
++          .leftJoinLateral(function () { this.select('*').from('orders'); }, 'o')
++          .toSQL();
++      }).to.throw(/Lateral joins are not supported by SQLite3/);
++    });
++
++  });
++
++  describe('Oracle lateral joins', function () {
++    it('should compile joinLateral with join lateral syntax', function () {
++      const sql = qb('oracle')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders');
++        }, 'recent_orders')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain(') as "recent_orders" on true');
++    });
++
++    it('should compile leftJoinLateral', function () {
++      const sql = qb('oracle')
++        .select('*')
++        .from('users')
++        .leftJoinLateral(function () {
++          this.select('*').from('orders');
++        }, 'last_order')
++        .toSQL();
++      expect(sql.sql).to.contain('left join lateral');
++      expect(sql.sql).to.contain(') as "last_order" on true');
++    });
++
++    it('should produce identical output for OracleDB', function () {
++      const oracle = qb('oracle')
++        .select('*').from('users')
++        .joinLateral(function () { this.select('*').from('orders'); }, 'o')
++        .toSQL();
++      const oracledb = qb('oracledb')
++        .select('*').from('users')
++        .joinLateral(function () { this.select('*').from('orders'); }, 'o')
++        .toSQL();
++      expect(oracle.sql).to.equal(oracledb.sql);
++    });
++  });
++
++  describe('CockroachDB and Redshift lateral joins', function () {
++    it('should use PG syntax for CockroachDB joinLateral', function () {
++      const sql = qb('cockroachdb')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders');
++        }, 'o')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain(') as "o" on true');
++    });
++
++    it('should use PG syntax for CockroachDB leftJoinLateral', function () {
++      const sql = qb('cockroachdb')
++        .select('*')
++        .from('users')
++        .leftJoinLateral(function () {
++          this.select('*').from('orders');
++        }, 'o')
++        .toSQL();
++      expect(sql.sql).to.contain('left join lateral');
++      expect(sql.sql).to.contain(') as "o" on true');
++    });
++
++    it('should use PG syntax for Redshift joinLateral', function () {
++      const sql = qb('redshift')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders');
++        }, 'o')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain('on true');
++    });
++
++    it('should use PG syntax for Redshift leftJoinLateral', function () {
++      const sql = qb('redshift')
++        .select('*')
++        .from('users')
++        .leftJoinLateral(function () {
++          this.select('*').from('orders');
++        }, 'o')
++        .toSQL();
++      expect(sql.sql).to.contain('left join lateral');
++      expect(sql.sql).to.contain('on true');
++    });
++  });
++
++  describe('error handling', function () {
++    it('should throw when alias is not provided to joinLateral', function () {
++      expect(function () {
++        qb('pg').select('*').from('users').joinLateral(function () {
++          this.select('*').from('orders');
++        });
++      }).to.throw(/joinLateral requires an alias/);
++    });
++
++    it('should throw when alias is not provided to leftJoinLateral', function () {
++      expect(function () {
++        qb('pg').select('*').from('users').leftJoinLateral(function () {
++          this.select('*').from('orders');
++        });
++      }).to.throw(/leftJoinLateral requires an alias/);
++    });
++  });
++
++  describe('callback builder isolation', function () {
++    it('should provide an independent builder to the callback', function () {
++      const parentBuilder = qb('pg')
++        .select('users.name')
++        .from('users');
++      parentBuilder.joinLateral(function () {
++        this.select('total').from('orders').where('amount', '>', 200);
++      }, 'big_orders');
++      const sql = parentBuilder.toSQL();
++      expect(sql.sql).to.contain('from "users"');
++      expect(sql.sql).to.contain('from "orders"');
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.bindings).to.deep.equal([200]);
++    });
++  });
++
++  describe('integration with other clauses', function () {
++    it('should work with where clause after lateral join', function () {
++      const sql = qb('pg')
++        .select('users.name', 'recent_orders.total')
++        .from('users')
++        .joinLateral(function () {
++          this.select('total').from('orders').whereRaw('"orders"."user_id" = "users"."id"').limit(3);
++        }, 'recent_orders')
++        .where('users.active', true)
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain('where');
++    });
++
++    it('should work with multiple lateral joins', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').limit(1);
++        }, 'last_order')
++        .leftJoinLateral(function () {
++          this.select('*').from('reviews').limit(1);
++        }, 'last_review')
++        .toSQL();
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.sql).to.contain('left join lateral');
++      expect(sql.sql).to.contain('"last_order"');
++      expect(sql.sql).to.contain('"last_review"');
++    });
++
++    it('should combine lateral join with regular join', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .join('profiles', 'users.id', 'profiles.user_id')
++        .joinLateral(function () {
++          this.select('*').from('orders').limit(1);
++        }, 'last_order')
++        .toSQL();
++      expect(sql.sql).to.contain('inner join "profiles"');
++      expect(sql.sql).to.contain('join lateral');
++    });
++
++    it('should work with MSSQL cross apply and where', function () {
++      const sql = qb('mssql')
++        .select('users.name', 'recent.total')
++        .from('users')
++        .joinLateral(function () {
++          this.select('total').from('orders').limit(3);
++        }, 'recent')
++        .where('users.active', 1)
++        .toSQL();
++      expect(sql.sql).to.contain('cross apply');
++      expect(sql.sql).to.contain('where');
++    });
++  });
++
++  describe('binding propagation', function () {
++    it('should propagate bindings from lateral subquery callback', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').where('status', 'active').limit(5);
++        }, 'recent')
++        .toSQL();
++      expect(sql.bindings).to.include('active');
++      expect(sql.bindings).to.include(5);
++    });
++
++    it('should propagate bindings from builder subquery', function () {
++      const sub = qb('pg').select('*').from('orders').where('status', 'shipped').limit(10);
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(sub, 'shipped_orders')
++        .toSQL();
++      expect(sql.bindings).to.include('shipped');
++      expect(sql.bindings).to.include(10);
++    });
++
++    it('should order bindings correctly when parent has where', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').where('total', '>', 100);
++        }, 'big_orders')
++        .where('users.role', 'admin')
++        .toSQL();
++      expect(sql.bindings[0]).to.equal(100);
++      expect(sql.bindings[1]).to.equal('admin');
++    });
++
++    it('should propagate bindings from multiple lateral subqueries in order', function () {
++      const sql = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').where('type', 'purchase');
++        }, 'purchases')
++        .leftJoinLateral(function () {
++          this.select('*').from('refunds').where('type', 'return');
++        }, 'returns')
++        .toSQL();
++      expect(sql.bindings[0]).to.equal('purchase');
++      expect(sql.bindings[1]).to.equal('return');
++    });
++
++    it('should propagate bindings from MSSQL cross apply subquery', function () {
++      const sql = qb('mssql')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').where('amount', '>', 50);
++        }, 'big_orders')
++        .where('users.active', 1)
++        .toSQL();
++      expect(sql.bindings[0]).to.equal(50);
++      expect(sql.bindings[1]).to.equal(1);
++    });
++  });
++
++  describe('delete with lateral join', function () {
++    it('should support delete with cross apply in MSSQL', function () {
++      const sql = qb('mssql')
++        .from('users')
++        .joinLateral(function () {
++          this.select('id').from('inactive_log').where('days', '>', 30);
++        }, 'stale')
++        .del()
++        .toSQL();
++      expect(sql.sql).to.contain('delete');
++      expect(sql.sql).to.contain('cross apply');
++      expect(sql.sql).not.to.contain('lateral');
++      expect(sql.bindings).to.include(30);
++    });
++
++    it('should support delete with outer apply in MSSQL', function () {
++      const sql = qb('mssql')
++        .from('users')
++        .leftJoinLateral(function () {
++          this.select('id').from('logs').where('type', 'error');
++        }, 'err')
++        .del()
++        .toSQL();
++      expect(sql.sql).to.contain('delete');
++      expect(sql.sql).to.contain('outer apply');
++      expect(sql.bindings).to.include('error');
++    });
++  });
++
++  describe('clone behavior', function () {
++    it('should preserve lateral join after clone', function () {
++      const original = qb('pg')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders').where('status', 'pending');
++        }, 'pending_orders');
++      const cloned = original.clone();
++      const originalSql = original.toSQL();
++      const clonedSql = cloned.toSQL();
++      expect(clonedSql.sql).to.equal(originalSql.sql);
++    });
++
++    it('should preserve lateral join after clone for MSSQL', function () {
++      const original = qb('mssql')
++        .select('*')
++        .from('users')
++        .joinLateral(function () {
++          this.select('*').from('orders');
++        }, 'recent');
++      const cloned = original.clone();
++      const clonedSql = cloned.toSQL();
++      expect(clonedSql.sql).to.contain('cross apply');
++    });
++  });
++
++  describe('CTE with lateral join', function () {
++    it('should work with CTE (with clause) and lateral join', function () {
++      const sql = qb('pg')
++        .with('active_users', function () {
++          this.select('*').from('users').where('active', true);
++        })
++        .select('*')
++        .from('active_users')
++        .joinLateral(function () {
++          this.select('*').from('orders').where('total', '>', 0).limit(5);
++        }, 'recent_orders')
++        .toSQL();
++      expect(sql.sql).to.contain('with "active_users" as');
++      expect(sql.sql).to.contain('join lateral');
++      expect(sql.bindings).to.include(true);
++      expect(sql.bindings).to.include(0);
++      expect(sql.bindings).to.include(5);
++    });
++  });
++});

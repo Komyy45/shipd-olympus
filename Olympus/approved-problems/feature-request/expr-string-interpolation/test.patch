@@ -1,0 +1,1175 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..a14a7c1
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,46 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++export GOFLAGS="-buildvcs=false"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++if [ "$MODE" = "base" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    set +e
++    go test -v -count=1 -timeout 300s ./... 2>&1 | go-junit-report > "$OUTPUT_PATH"
++    TEST_EXIT=${PIPESTATUS[0]}
++    set -e
++    exit $TEST_EXIT
++  else
++    go test -v -count=1 -timeout 300s ./...
++  fi
++elif [ "$MODE" = "new" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    set +e
++    go test -v -count=1 -timeout 120s -tags=fstring -run '^TestFString' ./test/fstring/ 2>&1 | go-junit-report > "$OUTPUT_PATH"
++    TEST_EXIT=${PIPESTATUS[0]}
++    set -e
++    exit $TEST_EXIT
++  else
++    set +e
++    go test -v -count=1 -timeout 120s -tags=fstring -run '^TestFString' ./test/fstring/
++    TEST_EXIT=$?
++    set -e
++    exit $TEST_EXIT
++  fi
++else
++  echo "Usage: ./test.sh {base|new}"
++  exit 1
++fi
+diff --git a/test/fstring/fstring_test.go b/test/fstring/fstring_test.go
+new file mode 100644
+index 0000000..832a124
+--- /dev/null
++++ b/test/fstring/fstring_test.go
+@@ -0,0 +1,1117 @@
++//go:build fstring
++
++package fstring_test
++
++import (
++	"fmt"
++	"testing"
++
++	"github.com/expr-lang/expr"
++	"github.com/expr-lang/expr/internal/testify/require"
++)
++
++func TestFString_LiteralOnly(t *testing.T) {
++	out, err := expr.Eval(`f"hello world"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "hello world", out)
++}
++
++func TestFString_SingleVariable(t *testing.T) {
++	env := map[string]any{"name": "Alice"}
++	out, err := expr.Eval(`f"${name}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "Alice", out)
++}
++
++func TestFString_ArithmeticExpression(t *testing.T) {
++	env := map[string]any{"x": 5, "y": 10}
++	out, err := expr.Eval(`f"Sum: ${x + y}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "Sum: 15", out)
++}
++
++func TestFString_TernaryExpression(t *testing.T) {
++	env := map[string]any{"score": 85}
++	out, err := expr.Eval(`f"Grade: ${(score >= 70 ? 'Pass' : 'Fail')}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "Grade: Pass", out)
++}
++
++func TestFString_MixedTextAndExpressions(t *testing.T) {
++	env := map[string]any{"name": "World", "count": 42}
++	out, err := expr.Eval(`f"Hello ${name}, you have ${count} items"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "Hello World, you have 42 items", out)
++}
++
++func TestFString_EscapedQuote(t *testing.T) {
++	out, err := expr.Eval(`f"She said \"hi\""`, nil)
++	require.NoError(t, err)
++	require.Equal(t, `She said "hi"`, out)
++}
++
++func TestFString_EscapedNewline(t *testing.T) {
++	out, err := expr.Eval(`f"line1\nline2"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "line1\nline2", out)
++}
++
++func TestFString_EscapedTab(t *testing.T) {
++	out, err := expr.Eval(`f"col1\tcol2"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "col1\tcol2", out)
++}
++
++func TestFString_EscapedBackslash(t *testing.T) {
++	out, err := expr.Eval(`f"path\\file"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "path\\file", out)
++}
++
++func TestFString_NestedMapAccess(t *testing.T) {
++	env := map[string]any{
++		"user": map[string]any{"name": "Alice", "age": 25},
++	}
++	out, err := expr.Eval(`f"${user.name} is ${user.age}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "Alice is 25", out)
++}
++
++func TestFString_SingleQuoteDelimiter(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f'value: ${x}'`, env)
++	require.NoError(t, err)
++	require.Equal(t, "value: 42", out)
++}
++
++func TestFString_FuncTypeRejection(t *testing.T) {
++	env := map[string]any{"fn": func() {}}
++	_, err := expr.Compile(`f"${fn}"`, expr.Env(env))
++	require.Error(t, err)
++}
++
++func TestFString_ChanTypeRejection(t *testing.T) {
++	env := map[string]any{"ch": make(chan int)}
++	_, err := expr.Compile(`f"${ch}"`, expr.Env(env))
++	require.Error(t, err)
++}
++
++func TestFString_NilValueInterpolation(t *testing.T) {
++	env := map[string]any{"val": nil}
++	out, err := expr.Eval(`f"value is ${val}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "value is <nil>", out)
++}
++
++func TestFString_NestedBracesInExpr(t *testing.T) {
++	env := map[string]any{"items": []int{1, 2, 3, 4, 5}}
++	out, err := expr.Eval(`f"filtered: ${len(filter(items, {# > 2}))}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "filtered: 3", out)
++}
++
++func TestFString_TypedEnv(t *testing.T) {
++	type Env struct {
++		Name string
++		Age  int
++	}
++	env := Env{Name: "Charlie", Age: 28}
++	program, err := expr.Compile(`f"${Name} is ${Age}"`, expr.Env(Env{}))
++	require.NoError(t, err)
++	out, err := expr.Run(program, env)
++	require.NoError(t, err)
++	require.Equal(t, "Charlie is 28", out)
++}
++
++func TestFString_FormatFloat2Decimals(t *testing.T) {
++	env := map[string]any{"pi": 3.14159265}
++	out, err := expr.Eval(`f"Pi: ${pi:.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "Pi: 3.14", out)
++}
++
++func TestFString_FormatFloatZeroDecimals(t *testing.T) {
++	env := map[string]any{"x": 3.7}
++	out, err := expr.Eval(`f"${x:.0f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "4", out)
++}
++
++func TestFString_FormatIntDecimal(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "42", out)
++}
++
++func TestFString_FormatWidthRightAlign(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"[${x:>10}]"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "[        42]", out)
++}
++
++func TestFString_FormatWidthLeftAlign(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"[${x:<10}]"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "[42        ]", out)
++}
++
++func TestFString_FormatWidthCenterAlign(t *testing.T) {
++	env := map[string]any{"x": "hi"}
++	out, err := expr.Eval(`f"[${x:^10}]"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "[    hi    ]", out)
++}
++
++func TestFString_FormatFillChar(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:*>10}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "********42", out)
++}
++
++func TestFString_FormatSignPlus(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:+d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "+42", out)
++}
++
++func TestFString_FormatSignNegative(t *testing.T) {
++	env := map[string]any{"x": -42}
++	out, err := expr.Eval(`f"${x:+d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "-42", out)
++}
++
++func TestFString_FormatBinary(t *testing.T) {
++	env := map[string]any{"x": 10}
++	out, err := expr.Eval(`f"${x:b}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1010", out)
++}
++
++func TestFString_FormatOctal(t *testing.T) {
++	env := map[string]any{"x": 8}
++	out, err := expr.Eval(`f"${x:o}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "10", out)
++}
++
++func TestFString_FormatHex(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "ff", out)
++}
++
++func TestFString_FormatHexUpper(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:X}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "FF", out)
++}
++
++func TestFString_FormatScientific(t *testing.T) {
++	env := map[string]any{"x": 12345.6789}
++	out, err := expr.Eval(`f"${x:.2e}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1.23e+04", out)
++}
++
++func TestFString_FormatStringTruncate(t *testing.T) {
++	env := map[string]any{"s": "hello world"}
++	out, err := expr.Eval(`f"${s:.5s}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "hello", out)
++}
++
++func TestFString_FormatFillAlignWidthPrecision(t *testing.T) {
++	env := map[string]any{"x": 3.14}
++	out, err := expr.Eval(`f"${x:0>8.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "00003.14", out)
++}
++
++func TestFString_FormatFloatDefaultPrecision(t *testing.T) {
++	env := map[string]any{"x": 1.0 / 3.0}
++	out, err := expr.Eval(`f"${x:f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0.333333", out)
++}
++
++func TestFString_FormatSpaceSign(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x: d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, " 42", out)
++}
++
++func TestFString_TernaryWithParens(t *testing.T) {
++	env := map[string]any{"x": 10}
++	out, err := expr.Eval(`f"${(x > 5 ? 'yes' : 'no'):>5}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "  yes", out)
++}
++
++func TestFString_FormatWidthNoType(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"[${x:10}]"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "[        42]", out)
++}
++
++func TestFString_TortureInterdependent1(t *testing.T) {
++	env := map[string]any{"flags": map[string]bool{"active": true}, "items": []int{1, 2, 3}}
++	out, err := expr.Eval(`f"Status: ${((flags['active'] && len(items) > 2) ? (len(items) * 10) : 0): 08d}!"`, env)
++	require.NoError(t, err)
++	require.Equal(t, `Status:       30!`, out)
++}
++
++func TestFString_TortureInterdependent2(t *testing.T) {
++	env := map[string]any{"data": []int{1, 5, 10}, "limit": 4}
++	out, err := expr.Eval(`f"Data: \"${(len(filter(data, {# > limit})) > 0 ? filter(data, {# > limit})[0] : -1):*>10.2f}\" done."`, env)
++	require.NoError(t, err)
++	require.Equal(t, `Data: "******5.00" done.`, out)
++}
++
++func TestFString_TortureInterdependent3(t *testing.T) {
++	env := map[string]any{"msg": "hello", "code": 200}
++	out, err := expr.Eval(`f"Log: ${(code == 200 ? msg + ' world' : 'error'):->15.5s}."`, env)
++	require.NoError(t, err)
++	require.Equal(t, `Log: ----------hello.`, out)
++}
++
++func TestFString_MultiInterpolationMixedFormats(t *testing.T) {
++	env := map[string]any{"name": "Eve", "balance": 1234.5, "active": true, "id": 42}
++	out, err := expr.Eval(`f"[${id:0>5d}] ${name:.<10s} ${(active ? 'ON' : 'OFF'):^5} \$${balance:>10.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "[00042] Eve.......   ON  $   1234.50", out)
++}
++
++func TestFString_NestedFilterWithFormatAndEscape(t *testing.T) {
++	env := map[string]any{"scores": []int{10, 25, 50, 75, 90}, "cutoff": 30}
++	out, err := expr.Eval(`f"Passed: ${len(filter(scores, {# >= cutoff}))}/${len(scores)} avg=\"${(filter(scores, {# >= cutoff})[0] + filter(scores, {# >= cutoff})[1] + filter(scores, {# >= cutoff})[2]) / 3:.1f}\""`, env)
++	require.NoError(t, err)
++	require.Equal(t, `Passed: 3/5 avg="71.7"`, out)
++}
++
++func TestFString_NilWithFormatSpec(t *testing.T) {
++	env := map[string]any{"val": nil}
++	out, err := expr.Eval(`f"result: [${val:>10}]"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "result: [     <nil>]", out)
++}
++
++func TestFString_ChainedMemberAccessWithFormat(t *testing.T) {
++	env := map[string]any{
++		"users": []map[string]any{
++			{"name": "Alice", "score": 95.123},
++			{"name": "Bob", "score": 82.456},
++		},
++	}
++	out, err := expr.Eval(`f"#1: ${users[0].name} (${users[0].score:.1f}) | #2: ${users[1].name} (${users[1].score:.1f})"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "#1: Alice (95.1) | #2: Bob (82.5)", out)
++}
++
++func TestFString_HexNegativeWithSignAndWidth(t *testing.T) {
++	env := map[string]any{"x": -255, "y": 255}
++	out, err := expr.Eval(`f"neg=${x:+X} pos=${y:+X}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "neg=-FF pos=+FF", out)
++}
++
++func TestFString_NestedBasic(t *testing.T) {
++	out, err := expr.Eval(`f"${f'inner'}"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "inner", out)
++}
++
++func TestFString_NestedWithVar(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"outer ${f'[${x}]'} end"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "outer [42] end", out)
++}
++
++func TestFString_NestedFormat(t *testing.T) {
++	cases := []struct {
++		name string
++		expr string
++		env  map[string]any
++		want string
++	}{
++		{"Outer", `f"${f'${x}':>10}"`, map[string]any{"x": 42}, "        42"},
++		{"Inner", `f"${f'${pi:.2f}'}"`, map[string]any{"pi": 3.14159}, "3.14"},
++		{"Both", `f"${f'${pi:.2f}':*>10}"`, map[string]any{"pi": 3.14159}, "******3.14"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			out, err := expr.Eval(tc.expr, tc.env)
++			require.NoError(t, err)
++			require.Equal(t, tc.want, out)
++		})
++	}
++}
++
++func TestFString_NestedWithTernary(t *testing.T) {
++	env := map[string]any{"x": 3.14}
++	out, err := expr.Eval(`f"${f'${(x > 0 ? x : -x):.1f}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "3.1", out)
++}
++
++func TestFString_NestedMultiple(t *testing.T) {
++	env := map[string]any{"a": 1, "b": 2}
++	out, err := expr.Eval(`f"${f'${a}'}-${f'${b}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1-2", out)
++}
++
++func TestFString_NestedWithEscapedQuote(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${f'it\'s ${x}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "it's 42", out)
++}
++
++func TestFString_AlternateHex(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:#x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0xff", out)
++}
++
++func TestFString_AlternateHexUpper(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:#X}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0XFF", out)
++}
++
++func TestFString_AlternateOctal(t *testing.T) {
++	env := map[string]any{"x": 8}
++	out, err := expr.Eval(`f"${x:#o}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0o10", out)
++}
++
++func TestFString_AlternateBinary(t *testing.T) {
++	env := map[string]any{"x": 5}
++	out, err := expr.Eval(`f"${x:#b}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0b101", out)
++}
++
++func TestFString_AlternateWithSign(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:+#x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "+0xff", out)
++}
++
++func TestFString_AlternateWithWidth(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:#10x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "      0xff", out)
++}
++
++func TestFString_AlternateFillAmbiguity(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:#>10x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "########ff", out)
++}
++
++func TestFString_NestedWithAlternate(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${f'${x:#x}':>10}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "      0xff", out)
++}
++
++func TestFString_TortureNested1(t *testing.T) {
++	env := map[string]any{"items": []any{42}, "fallback": 0}
++	out, err := expr.Eval(`f"[${f'${(len(items) > 0 ? items[0] : fallback):+#06x}'}]"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "[ +0x2a]", out)
++}
++
++func TestFString_TortureNested2(t *testing.T) {
++	env := map[string]any{"a": 3.14159, "b": 255}
++	out, err := expr.Eval(`f"${f'A=${a:.1f}'} | ${f'B=${b:#x}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "A=3.1 | B=0xff", out)
++}
++
++func TestFString_AlternateZero(t *testing.T) {
++	env := map[string]any{"x": 0}
++	out, err := expr.Eval(`f"${x:#x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0x0", out)
++}
++
++func TestFString_NestedFormatSpecIsolation(t *testing.T) {
++	env := map[string]any{"x": 42, "y": 3.14}
++	out, err := expr.Eval(`f"${f'${x:>5d}':.<12s}|${y:.1f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "   42.......|3.1", out)
++}
++
++func TestFString_NestedMemberAccessWithAltForm(t *testing.T) {
++	env := map[string]any{
++		"data": map[string]any{
++			"code": 255,
++			"label": "max",
++		},
++	}
++	out, err := expr.Eval(`f"${f'${data.label}: ${data.code:#X}':>15}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "      max: 0XFF", out)
++}
++
++func TestFString_GroupingBasic(t *testing.T) {
++	env := map[string]any{"x": 1234567}
++	out, err := expr.Eval(`f"${x:,d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1,234,567", out)
++}
++
++func TestFString_GroupingNegative(t *testing.T) {
++	env := map[string]any{"x": -1234567}
++	out, err := expr.Eval(`f"${x:,d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "-1,234,567", out)
++}
++
++func TestFString_GroupingFloat(t *testing.T) {
++	env := map[string]any{"x": 1234567.89}
++	out, err := expr.Eval(`f"${x:,.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1,234,567.89", out)
++}
++
++func TestFString_GroupingLargeWidth(t *testing.T) {
++	env := map[string]any{"x": 1234567}
++	out, err := expr.Eval(`f"${x:,15d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "      1,234,567", out)
++}
++
++func TestFString_PercentBasic(t *testing.T) {
++	env := map[string]any{"x": 0.75}
++	out, err := expr.Eval(`f"${x:.1%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "75.0%", out)
++}
++
++func TestFString_PercentDefaultPrecision(t *testing.T) {
++	env := map[string]any{"x": 0.75}
++	out, err := expr.Eval(`f"${x:%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "75.000000%", out)
++}
++
++func TestFString_PercentWithSign(t *testing.T) {
++	env := map[string]any{"x": 0.1234}
++	out, err := expr.Eval(`f"${x:+.1%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "+12.3%", out)
++}
++
++func TestFString_PercentWithWidth(t *testing.T) {
++	env := map[string]any{"x": 0.75}
++	out, err := expr.Eval(`f"${x:10.1%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "     75.0%", out)
++}
++
++func TestFString_TortureGroupAltSign(t *testing.T) {
++	env := map[string]any{"x": 1234567}
++	out, err := expr.Eval(`f"${x:+#,20x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "           +0x12d687", out)
++}
++
++func TestFString_TortureNestedPercent(t *testing.T) {
++	env := map[string]any{"rate": 0.1234}
++	out, err := expr.Eval(`f"${f'rate=${rate:.1%}':>15}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "     rate=12.3%", out)
++}
++
++func TestFString_TortureGroupNestedAlt(t *testing.T) {
++	env := map[string]any{"big": 1234567, "small": 255}
++	out, err := expr.Eval(`f"${f'${big:,d}'} | ${f'${small:#x}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1,234,567 | 0xff", out)
++}
++
++func TestFString_TorturePercentGroupCombo(t *testing.T) {
++	env := map[string]any{"ratio": 123.456789}
++	out, err := expr.Eval(`f"${ratio:,.1%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "12,345.7%", out)
++}
++
++func TestFString_TortureCombined(t *testing.T) {
++	cases := []struct {
++		name string
++		expr string
++		env  map[string]any
++		want string
++	}{
++		{"NestedGroupAltPercent", `f"${f'\$${price:,.2f}'} (${change:+.1%}) [${code:#X}]"`, map[string]any{"price": 1234567.89, "change": 0.0523, "code": 255}, "$1,234,567.89 (+5.2%) [0XFF]"},
++		{"SignGroupPercent", `f"${x:+,20.1%}"`, map[string]any{"x": 12.345}, "           +1,234.5%"},
++		{"FillCenterSignAltGroup", `f"${x:*^+#,20.2f}"`, map[string]any{"x": 1234.5}, "******+1,234.50*****"},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			out, err := expr.Eval(tc.expr, tc.env)
++			require.NoError(t, err)
++			require.Equal(t, tc.want, out)
++		})
++	}
++}
++
++func TestFString_FormatStringZeroTruncation(t *testing.T) {
++	env := map[string]any{"s": "hello"}
++	out, err := expr.Eval(`f"${s:.0s}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "", out)
++}
++
++func TestFString_FormatUnrecognizedTypeFallback(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:z}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "42", out)
++}
++
++func TestFString_WidthLeadingZeroNotZeroFill(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:010d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "        42", out)
++}
++
++func TestFString_ZeroFillViaFillAlign(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:0>10d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0000000042", out)
++}
++
++func TestFString_ZeroFillLeftAlign(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:0<10d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "4200000000", out)
++}
++
++func TestFString_GroupingIgnoredForHex(t *testing.T) {
++	env := map[string]any{"x": 1234567}
++	out, err := expr.Eval(`f"${x:,x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "12d687", out)
++}
++
++func TestFString_GroupingIgnoredForBinary(t *testing.T) {
++	env := map[string]any{"x": 255}
++	out, err := expr.Eval(`f"${x:,b}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "11111111", out)
++}
++
++func TestFString_GroupingIgnoredForOctal(t *testing.T) {
++	env := map[string]any{"x": 512}
++	out, err := expr.Eval(`f"${x:,o}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1000", out)
++}
++
++func TestFString_NilFormatCoercion(t *testing.T) {
++	cases := []struct {
++		name string
++		spec string
++		want string
++	}{
++		{"Decimal", `f"${val:d}"`, "0"},
++		{"CenterAligned", `f"${val:^12}"`, "    <nil>   "},
++		{"Percent", `f"${val:%}"`, "0.000000%"},
++		{"DecimalWithWidth", `f"${val:>8d}"`, "       0"},
++		{"PercentWithPrecision", `f"${val:.2%}"`, "0.00%"},
++		{"Binary", `f"${val:b}"`, "0"},
++		{"Octal", `f"${val:o}"`, "0"},
++		{"Hex", `f"${val:x}"`, "0"},
++		{"HexUpper", `f"${val:X}"`, "0"},
++		{"Scientific", `f"${val:e}"`, "0.000000e+00"},
++		{"CenterFillStar", `f"${val:*^15}"`, "*****<nil>*****"},
++		{"SignedFloat", `f"${val:+.2f}"`, "+0.00"},
++		{"GroupedDecimal", `f"${val:,d}"`, "0"},
++	}
++	env := map[string]any{"val": nil}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			out, err := expr.Eval(tc.spec, env)
++			require.NoError(t, err)
++			require.Equal(t, tc.want, out)
++		})
++	}
++}
++
++func TestFString_WidthWithPlusSign(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:+10d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "       +42", out)
++}
++
++func TestFString_WidthNegativeDecimal(t *testing.T) {
++	env := map[string]any{"x": -42}
++	out, err := expr.Eval(`f"${x:10d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "       -42", out)
++}
++
++func TestFString_WidthAltBinary(t *testing.T) {
++	env := map[string]any{"x": 10}
++	out, err := expr.Eval(`f"${x:#10b}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "    0b1010", out)
++}
++
++func TestFString_CenterAlignOddPadding(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:_^9d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "____42___", out)
++}
++
++func TestFString_CenterAlignSingleChar(t *testing.T) {
++	env := map[string]any{"x": 7}
++	out, err := expr.Eval(`f"${x:*^6d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "***7**", out)
++}
++
++func TestFString_TorturePercentGroupWidth(t *testing.T) {
++	env := map[string]any{"x": 123.456789}
++	out, err := expr.Eval(`f"${x:,20.2%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "          12,345.68%", out)
++}
++
++func TestFString_TortureSignAltWidthHex(t *testing.T) {
++	env := map[string]any{"x": -255}
++	out, err := expr.Eval(`f"${x:+#10x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "     -0xff", out)
++}
++
++func TestFString_TortureNestedGroupPercent(t *testing.T) {
++	env := map[string]any{"ratio": 12.3456}
++	out, err := expr.Eval(`f"${f'${ratio:,.1%}':>20}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "            1,234.6%", out)
++}
++
++func TestFString_TortureSignGroupWidthFloat(t *testing.T) {
++	env := map[string]any{"x": -1234567.89}
++	out, err := expr.Eval(`f"${x:+,20.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "       -1,234,567.89", out)
++}
++
++func TestFString_TortureScientificSignWidth(t *testing.T) {
++	env := map[string]any{"x": -0.001}
++	out, err := expr.Eval(`f"${x:+12.2e}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "   -1.00e-03", out)
++}
++
++func TestFString_TortureNilSignedDecimalWidth(t *testing.T) {
++	env := map[string]any{"val": nil}
++	out, err := expr.Eval(`f"${val:+10d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "        +0", out)
++}
++
++func TestFString_TripleNesting(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval("f\"${f'${f\"${x}\"}'}\"", env)
++	require.NoError(t, err)
++	require.Equal(t, "42", out)
++}
++
++func TestFString_FillDigitAmbiguity(t *testing.T) {
++	out, err := expr.Eval(`f"${x:1>10d}"`, map[string]any{"x": 42})
++	require.NoError(t, err)
++	require.Equal(t, "1111111142", out)
++}
++
++func TestFString_FillCommaAmbiguity(t *testing.T) {
++	out, err := expr.Eval(`f"${x:,>10d}"`, map[string]any{"x": 42})
++	require.NoError(t, err)
++	require.Equal(t, ",,,,,,,,42", out)
++}
++
++func TestFString_SignGroupingWidth(t *testing.T) {
++	out, err := expr.Eval(`f"${x:+,15d}"`, map[string]any{"x": 1234567})
++	require.NoError(t, err)
++	require.Equal(t, "     +1,234,567", out)
++}
++
++func TestFString_NegativeGroupingWidth(t *testing.T) {
++	out, err := expr.Eval(`f"${x:,15d}"`, map[string]any{"x": -1234567})
++	require.NoError(t, err)
++	require.Equal(t, "     -1,234,567", out)
++}
++
++func TestFString_FillCenterGrouping(t *testing.T) {
++	out, err := expr.Eval(`f"${x:*^,20d}"`, map[string]any{"x": 1234567})
++	require.NoError(t, err)
++	require.Equal(t, "******1,234,567*****", out)
++}
++
++func TestFString_PercentGroupingPrecision(t *testing.T) {
++	out, err := expr.Eval(`f"${x:,.2%}"`, map[string]any{"x": 123.456})
++	require.NoError(t, err)
++	require.Equal(t, "12,345.60%", out)
++}
++
++func TestFString_PercentWidthIncludesSign(t *testing.T) {
++	out, err := expr.Eval(`f"${x:10.1%}"`, map[string]any{"x": 0.5})
++	require.NoError(t, err)
++	require.Equal(t, "     50.0%", out)
++}
++
++func TestFString_LeftAlignAltNegHex(t *testing.T) {
++	out, err := expr.Eval(`f"${x:<#15x}"`, map[string]any{"x": -255})
++	require.NoError(t, err)
++	require.Equal(t, "-0xff          ", out)
++}
++
++func TestFString_NestedTernaryFormatCombo(t *testing.T) {
++	out, err := expr.Eval(`f"${(x > 0 ? f'pos: ${x:+d}' : f'neg: ${x:d}'):>20s}"`, map[string]any{"x": 42})
++	require.NoError(t, err)
++	require.Equal(t, "            pos: +42", out)
++}
++
++func TestFString_TortureMultiFormatPipeline(t *testing.T) {
++	env := map[string]any{"a": 1234567, "b": 0.12345, "c": 255}
++	out, err := expr.Eval(`f"${a:+,d} | ${b:.1%} | ${c:#X}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "+1,234,567 | 12.3% | 0XFF", out)
++}
++
++func TestFString_EmptyInterpolation(t *testing.T) {
++	_, err := expr.Eval(`f"${}"`, nil)
++	require.Error(t, err)
++}
++
++func TestFString_UnterminatedFormatSpec(t *testing.T) {
++	_, err := expr.Eval(`f"${x:>10`, map[string]any{"x": 42})
++	require.Error(t, err)
++}
++
++func TestFString_EscapedDollarSign(t *testing.T) {
++	out, err := expr.Eval(`f"price is \$100"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "price is $100", out)
++}
++
++func TestFString_StringTruncateWithCenterFill(t *testing.T) {
++	env := map[string]any{"s": "hello"}
++	out, err := expr.Eval(`f"${s:*^10.3s}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "****hel***", out)
++}
++
++func TestFString_NegativePercent(t *testing.T) {
++	env := map[string]any{"x": -0.25}
++	out, err := expr.Eval(`f"${x:.1%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "-25.0%", out)
++}
++
++func TestFString_FillSpaceDisambiguation(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x: >10d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "        42", out)
++}
++
++func TestFString_GroupingIgnoredForScientific(t *testing.T) {
++	env := map[string]any{"x": 12345.6789}
++	out, err := expr.Eval(`f"${x:,e}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1.234568e+04", out)
++}
++
++func TestFString_AltFormNoOpForDecimal(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:#d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "42", out)
++}
++
++func TestFString_AltFormNoOpForFloat(t *testing.T) {
++	env := map[string]any{"x": 3.14}
++	out, err := expr.Eval(`f"${x:#.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "3.14", out)
++}
++
++func TestFString_AltFormNoOpForScientific(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:#e}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "4.200000e+01", out)
++}
++
++func TestFString_AltFormNoOpForString(t *testing.T) {
++	env := map[string]any{"s": "hello"}
++	out, err := expr.Eval(`f"${s:#s}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "hello", out)
++}
++
++func TestFString_NegPercentSignGroupWidth(t *testing.T) {
++	env := map[string]any{"x": -0.5}
++	out, err := expr.Eval(`f"${x:+,20.2%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "             -50.00%", out)
++}
++
++func TestFString_EscapedDollarThenInterpolation(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"\$${x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "$42", out)
++}
++
++func TestFString_AltFormZeroOctal(t *testing.T) {
++	env := map[string]any{"x": 0}
++	out, err := expr.Eval(`f"${x:#o}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0o0", out)
++}
++
++func TestFString_AltFormZeroBinary(t *testing.T) {
++	env := map[string]any{"x": 0}
++	out, err := expr.Eval(`f"${x:#b}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "0b0", out)
++}
++
++func TestFString_FillDigitCenter(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:1^10d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "1111421111", out)
++}
++
++func TestFString_ScientificSignWidth(t *testing.T) {
++	env := map[string]any{"x": 0.001}
++	out, err := expr.Eval(`f"${x:+15.3e}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "     +1.000e-03", out)
++}
++
++func TestFString_NestedMultiFormatPipeline(t *testing.T) {
++	env := map[string]any{"x": 1234567, "y": 0.856}
++	out, err := expr.Eval(`f"${f'${x:+#,d} ${y:.1%}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "+1,234,567 85.6%", out)
++}
++
++func TestFString_NestedTernaryDualFormat(t *testing.T) {
++	env := map[string]any{"x": 42.5}
++	out, err := expr.Eval(`f"${(x > 0 ? f'${x:+.2f}' : f'${x:.2f}'):*>15}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "*********+42.50", out)
++}
++
++func TestFString_CenterEqualsFillPercent(t *testing.T) {
++	env := map[string]any{"x": 0.5}
++	out, err := expr.Eval(`f"${x:=^11.1%}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "===50.0%===", out)
++}
++
++func TestFString_NestedEscapedDollarGrouped(t *testing.T) {
++	env := map[string]any{"x": 1234567}
++	out, err := expr.Eval(`f"${f'\$${x:,d}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "$1,234,567", out)
++}
++
++func TestFString_EscapedDollarPreventsInterpolation(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"\${x}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "${x}", out)
++}
++
++func TestFString_NestedEscapedDollarLiteral(t *testing.T) {
++	env := map[string]any{"x": 99}
++	out, err := expr.Eval(`f"${f'\${x}'}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "${x}", out)
++}
++
++func TestFString_MultiEscapedDollarsInText(t *testing.T) {
++	out, err := expr.Eval(`f"a\$b\$c"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "a$b$c", out)
++}
++
++func TestFString_BareDollarLiteral(t *testing.T) {
++	out, err := expr.Eval(`f"$"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "$", out)
++}
++
++func TestFString_BoolTrueDecimalSigned(t *testing.T) {
++	out, err := expr.Eval(`f"${true:+d}"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "+1", out)
++}
++
++func TestFString_BoolTrueAltBinary(t *testing.T) {
++	out, err := expr.Eval(`f"${true:#b}"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "0b1", out)
++}
++
++func TestFString_FloatTruncatedToInt(t *testing.T) {
++	out, err := expr.Eval(`f"${3.7:d}"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "3", out)
++}
++
++func TestFString_SignWithoutTypeNoOp(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x:+}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "42", out)
++}
++
++func TestFString_SpaceSignWithoutTypeNoOp(t *testing.T) {
++	env := map[string]any{"x": 42}
++	out, err := expr.Eval(`f"${x: }"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "42", out)
++}
++
++func TestFString_CenterOddSinglePadChar(t *testing.T) {
++	env := map[string]any{"x": 3.1}
++	out, err := expr.Eval(`f"${x:^5.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, " 3.10", out)
++}
++
++func TestFString_FillCenterGroupedProperOrder(t *testing.T) {
++	env := map[string]any{"x": 1234567}
++	out, err := expr.Eval(`f"${x:_^,11d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "_1,234,567_", out)
++}
++
++func TestFString_MisorderedGroupingConsumedAsType(t *testing.T) {
++	env := map[string]any{"x": 1234567}
++	out, err := expr.Eval(`f"${x:_^11,d}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "__1234567__", out)
++}
++
++func TestFString_ColonInsideStringLiteral(t *testing.T) {
++	env := map[string]any{"s": "a:b"}
++	out, err := expr.Eval(`f"${s:>5s}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "  a:b", out)
++}
++
++func TestFString_TortureEscapeInterpolateMixed(t *testing.T) {
++	env := map[string]any{"x": 42, "y": 3.14}
++	out, err := expr.Eval(`f"\$${x:+d} costs \$${y:.2f}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "$+42 costs $3.14", out)
++}
++
++func TestFString_NegativeBinarySignMagnitude(t *testing.T) {
++	env := map[string]any{"x": -10}
++	out, err := expr.Eval(`f"${x:b}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "-1010", out)
++}
++
++func TestFString_NegativeOctalSignMagnitude(t *testing.T) {
++	env := map[string]any{"x": -8}
++	out, err := expr.Eval(`f"${x:o}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "-10", out)
++}
++
++func TestFString_BoolFalseDecimal(t *testing.T) {
++	out, err := expr.Eval(`f"${false:d}"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "0", out)
++}
++
++func TestFString_UnterminatedBody(t *testing.T) {
++	_, err := expr.Eval(`f"hello`, nil)
++	require.Error(t, err)
++}
++
++func TestFString_NestedUnterminatedInterpolation(t *testing.T) {
++	_, err := expr.Eval(`f"${f'${x}"`, map[string]any{"x": 1})
++	require.Error(t, err)
++}
++
++func TestFString_InvalidExpressionInInterpolation(t *testing.T) {
++	_, err := expr.Eval(`f"${+++}"`, nil)
++	require.Error(t, err)
++}
++
++func TestFString_UnterminatedNestedBody(t *testing.T) {
++	_, err := expr.Eval(`f"${f'hello}"`, nil)
++	require.Error(t, err)
++}
++
++func TestFString_MapLiteralColonInInterpolation(t *testing.T) {
++	out, err := expr.Eval(`f"${{'a': 1, 'b': 2}.a}"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "1", out)
++}
++
++func TestFString_UnparenthesizedTernaryColonIsFormatSpec(t *testing.T) {
++	env := map[string]any{"x": 10}
++	_, err := expr.Eval(`f"${x > 5 ? 'yes' : 'no'}"`, env)
++	require.Error(t, err)
++}
++
++func TestFString_ToStringNilPointer(t *testing.T) {
++	var p *int
++	env := map[string]any{"p": p}
++	out, err := expr.Eval(`f"${p}"`, env)
++	require.NoError(t, err)
++	require.Equal(t, "<nil>", out)
++}
++
++func TestFString_BareDollarMiddle(t *testing.T) {
++	out, err := expr.Eval(`f"cost is $5"`, nil)
++	require.NoError(t, err)
++	require.Equal(t, "cost is $5", out)
++}
++
++func TestFString_BareDollarEnd(t *testing.T) {
++	out, err := expr.Eval(fmt.Sprintf(`f"end$"`), nil)
++	require.NoError(t, err)
++	require.Equal(t, "end$", out)
++}

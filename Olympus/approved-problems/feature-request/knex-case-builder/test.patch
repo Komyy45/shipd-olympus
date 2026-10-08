@@ -1,0 +1,610 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..8eb6e03c
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,33 @@
++#!/bin/sh
++set -e
++cd "$(dirname "$0")"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path)   OUTPUT_PATH="$2"; shift 2 ;;
++    base|new)        MODE="$1"; shift ;;
++    *)               shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++if [ -n "$OUTPUT_PATH" ]; then mkdir -p "$(dirname "$OUTPUT_PATH")"; fi
++
++if [ "$MODE" = "base" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    npx mocha test/unit/query/builder.js test/unit/query/formatter.js test/unit/query/string.js test/unit/dialects/cockroachdb.js test/unit/dialects/mssql.js test/unit/dialects/mysql.js test/unit/dialects/mysql-version.js test/unit/dialects/oracledb.js test/unit/dialects/postgres.js --exit --reporter mocha-junit-reporter --reporter-options mochaFile="$OUTPUT_PATH"
++  else
++    npx mocha test/unit/query/builder.js test/unit/query/formatter.js test/unit/query/string.js test/unit/dialects/cockroachdb.js test/unit/dialects/mssql.js test/unit/dialects/mysql.js test/unit/dialects/mysql-version.js test/unit/dialects/oracledb.js test/unit/dialects/postgres.js --exit
++  fi
++elif [ "$MODE" = "new" ]; then
++  if [ -n "$OUTPUT_PATH" ]; then
++    npx mocha test/unit/query/case.js --exit --reporter mocha-junit-reporter --reporter-options mochaFile="$OUTPUT_PATH"
++  else
++    npx mocha test/unit/query/case.js --exit
++  fi
++else
++  echo "Usage: ./test.sh [--output_path <path>] {base|new}"
++  exit 1
++fi
+diff --git a/test/unit/query/case.js b/test/unit/query/case.js
+new file mode 100644
+index 00000000..60147366
+--- /dev/null
++++ b/test/unit/query/case.js
+@@ -0,0 +1,565 @@
++'use strict';
++
++const { expect } = require('chai');
++const MySQL_Client = require('../../../lib/dialects/mysql');
++const PG_Client = require('../../../lib/dialects/postgres');
++const SQLite3_Client = require('../../../lib/dialects/sqlite3');
++const MSSQL_Client = require('../../../lib/dialects/mssql');
++const BetterSQLite3_Client = require('../../../lib/dialects/better-sqlite3');
++const Redshift_Client = require('../../../lib/dialects/redshift');
++const CockroachDB_Client = require('../../../lib/dialects/cockroachdb');
++const Oracledb_Client = require('../../../lib/dialects/oracledb');
++const Oracle_Client = require('../../../lib/dialects/oracle');
++const MySQL2_Client = require('../../../lib/dialects/mysql2');
++const PgNative_Client = require('../../../lib/dialects/pgnative');
++
++const clients = {
++  mysql: new MySQL_Client({ client: 'mysql' }),
++  pg: new PG_Client({ client: 'pg' }),
++  sqlite3: new SQLite3_Client({ client: 'sqlite3', useNullAsDefault: true }),
++  mssql: new MSSQL_Client({ client: 'mssql' }),
++  'better-sqlite3': new BetterSQLite3_Client({ client: 'better-sqlite3', useNullAsDefault: true }),
++  redshift: new Redshift_Client({ client: 'redshift' }),
++  cockroachdb: new CockroachDB_Client({ client: 'cockroachdb' }),
++  oracledb: new Oracledb_Client({ client: 'oracledb' }),
++  oracle: new Oracle_Client({ client: 'oracle' }),
++  mysql2: new MySQL2_Client({ client: 'mysql2' }),
++  pgnative: new PgNative_Client({ client: 'pgnative' }),
++};
++
++function qb(client) {
++  return clients[client || 'pg'].queryBuilder();
++}
++
++function verifySqlResult(dialect, expectedObj, sqlObj) {
++  Object.keys(expectedObj).forEach((key) => {
++    if (typeof expectedObj[key] === 'function') {
++      expectedObj[key](sqlObj[key]);
++    } else {
++      try {
++        expect(sqlObj[key]).to.deep.equal(expectedObj[key]);
++      } catch (e) {
++        e.stack = dialect + ': ' + e.stack;
++        throw e;
++      }
++    }
++  });
++}
++
++function testsql(chain, valuesToCheck) {
++  Object.keys(valuesToCheck).forEach((key) => {
++    const newChain = chain.clone();
++    newChain.client = clients[key];
++    const sqlAndBindings = newChain.toSQL();
++    const checkValue = valuesToCheck[key];
++    if (typeof checkValue === 'string') {
++      verifySqlResult(key, { sql: checkValue }, sqlAndBindings);
++    } else {
++      verifySqlResult(key, checkValue, sqlAndBindings);
++    }
++  });
++}
++
++describe('Query Builder - Case Expression', function () {
++  describe('searched case basics', function () {
++    it('should compile a searched case with single when clause', function () {
++      testsql(
++        qb('pg').table('users').case('label', function (c) {
++          c.when('status', 'active').then('Active');
++        }),
++        {
++          pg: {
++            sql: 'select case when "status" = ? then ? end as "label" from "users"',
++            bindings: ['active', 'Active'],
++          },
++          mysql: {
++            sql: 'select case when `status` = ? then ? end as `label` from `users`',
++            bindings: ['active', 'Active'],
++          },
++          mssql: {
++            sql: 'select case when [status] = ? then ? end as [label] from [users]',
++            bindings: ['active', 'Active'],
++          },
++          sqlite3: {
++            sql: 'select case when `status` = ? then ? end as `label` from `users`',
++            bindings: ['active', 'Active'],
++          },
++        }
++      );
++    });
++
++    it('should compile a searched case with multiple when clauses', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case('label', function (c) {
++          c.when('status', 'active').then('Active');
++          c.when('status', 'inactive').then('Inactive');
++          c.else('Unknown');
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case when "status" = ? then ? when "status" = ? then ? else ? end as "label" from "users"'
++      );
++      expect(sql.bindings).to.deep.equal([
++        'active',
++        'Active',
++        'inactive',
++        'Inactive',
++        'Unknown',
++      ]);
++    });
++
++    it('should compile a searched case with custom operator', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case('category', function (c) {
++          c.when('age', '>=', 18).then('adult');
++          c.when('age', '<', 18).then('minor');
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case when "age" >= ? then ? when "age" < ? then ? end as "category" from "users"'
++      );
++      expect(sql.bindings).to.deep.equal([18, 'adult', 18, 'minor']);
++    });
++
++    it('should compile a searched case without else', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case('is_active', function (c) {
++          c.when('status', 'active').then(1);
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case when "status" = ? then ? end as "is_active" from "users"'
++      );
++      expect(sql.bindings).to.deep.equal(['active', 1]);
++    });
++
++    it('should compile a searched case with else null', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case('result', function (c) {
++          c.when('status', 'active').then('Active');
++          c.else(null);
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case when "status" = ? then ? else ? end as "result" from "users"'
++      );
++      expect(sql.bindings).to.deep.equal(['active', 'Active', null]);
++    });
++  });
++
++  describe('simple case (with operand)', function () {
++    it('should compile a simple case expression', function () {
++      testsql(
++        qb('pg').table('users').caseColumn('status', 'label', function (c) {
++          c.when('active').then('Active');
++          c.when('inactive').then('Inactive');
++          c.else('Unknown');
++        }),
++        {
++          pg: {
++            sql: 'select case "status" when ? then ? when ? then ? else ? end as "label" from "users"',
++            bindings: ['active', 'Active', 'inactive', 'Inactive', 'Unknown'],
++          },
++          mysql: {
++            sql: 'select case `status` when ? then ? when ? then ? else ? end as `label` from `users`',
++            bindings: ['active', 'Active', 'inactive', 'Inactive', 'Unknown'],
++          },
++          mssql: {
++            sql: 'select case [status] when ? then ? when ? then ? else ? end as [label] from [users]',
++            bindings: ['active', 'Active', 'inactive', 'Inactive', 'Unknown'],
++          },
++        }
++      );
++    });
++
++    it('should compile a simple case with numeric values', function () {
++      const sql = qb('pg')
++        .table('products')
++        .caseColumn('category_id', 'category_name', function (c) {
++          c.when(1).then('Electronics');
++          c.when(2).then('Clothing');
++          c.when(3).then('Books');
++          c.else('Other');
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case "category_id" when ? then ? when ? then ? when ? then ? else ? end as "category_name" from "products"'
++      );
++      expect(sql.bindings).to.deep.equal([
++        1,
++        'Electronics',
++        2,
++        'Clothing',
++        3,
++        'Books',
++        'Other',
++      ]);
++    });
++
++    it('should produce different SQL structure than searched case', function () {
++      const simple = qb('pg')
++        .table('t')
++        .caseColumn('col', 'a', function (c) {
++          c.when('x').then(1);
++        })
++        .toSQL();
++      const searched = qb('pg')
++        .table('t')
++        .case('a', function (c) {
++          c.when('col', 'x').then(1);
++        })
++        .toSQL();
++      expect(simple.sql).to.not.equal(searched.sql);
++      expect(simple.sql).to.contain('case "col" when');
++      expect(searched.sql).to.contain('case when "col"');
++    });
++  });
++
++  describe('cross-dialect compilation', function () {
++    it('should generate correct identifier quoting per dialect', function () {
++      testsql(
++        qb('pg').table('users').case('label', function (c) {
++          c.when('status', 'active').then('Active');
++          c.else('Other');
++        }),
++        {
++          pg: 'select case when "status" = ? then ? else ? end as "label" from "users"',
++          pgnative: 'select case when "status" = ? then ? else ? end as "label" from "users"',
++          mysql: 'select case when `status` = ? then ? else ? end as `label` from `users`',
++          mysql2: 'select case when `status` = ? then ? else ? end as `label` from `users`',
++          sqlite3: 'select case when `status` = ? then ? else ? end as `label` from `users`',
++          'better-sqlite3': 'select case when `status` = ? then ? else ? end as `label` from `users`',
++          mssql: 'select case when [status] = ? then ? else ? end as [label] from [users]',
++          redshift: 'select case when "status" = ? then ? else ? end as "label" from "users"',
++          cockroachdb: 'select case when "status" = ? then ? else ? end as "label" from "users"',
++        }
++      );
++    });
++  });
++
++  describe('binding order', function () {
++    it('should maintain correct binding order with multiple case expressions', function () {
++      const sql = qb('pg')
++        .table('users')
++        .select('name')
++        .case('status_label', function (c) {
++          c.when('status', 'active').then('Active');
++          c.else('Other');
++        })
++        .case('role_label', function (c) {
++          c.when('role', 'admin').then('Administrator');
++          c.else('User');
++        })
++        .toSQL();
++      expect(sql.bindings).to.deep.equal([
++        'active',
++        'Active',
++        'Other',
++        'admin',
++        'Administrator',
++        'User',
++      ]);
++    });
++
++    it('should maintain binding order with where clause and case expression', function () {
++      const sql = qb('pg')
++        .table('users')
++        .select('id')
++        .case('label', function (c) {
++          c.when('status', 'active').then('Active');
++          c.else('Other');
++        })
++        .where('age', '>', 21)
++        .toSQL();
++      expect(sql.bindings).to.deep.equal(['active', 'Active', 'Other', 21]);
++    });
++
++    it('should maintain binding order with searched case using operators', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case('tier', function (c) {
++          c.when('score', '>=', 90).then('A');
++          c.when('score', '>=', 80).then('B');
++          c.when('score', '>=', 70).then('C');
++          c.else('F');
++        })
++        .toSQL();
++      expect(sql.bindings).to.deep.equal([90, 'A', 80, 'B', 70, 'C', 'F']);
++    });
++  });
++
++  describe('case without alias', function () {
++    it('should compile searched case without alias', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case(null, function (c) {
++          c.when('status', 'active').then(1);
++          c.else(0);
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case when "status" = ? then ? else ? end from "users"'
++      );
++    });
++
++    it('should compile simple case without alias', function () {
++      const sql = qb('pg')
++        .table('users')
++        .caseColumn('status', null, function (c) {
++          c.when('active').then(1);
++          c.else(0);
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case "status" when ? then ? else ? end from "users"'
++      );
++    });
++  });
++
++  describe('case with other columns', function () {
++    it('should compile case alongside regular columns', function () {
++      const sql = qb('pg')
++        .table('users')
++        .select('id', 'name')
++        .case('status_label', function (c) {
++          c.when('status', 'active').then('Active');
++          c.else('Inactive');
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select "id", "name", case when "status" = ? then ? else ? end as "status_label" from "users"'
++      );
++    });
++
++    it('should compile multiple case expressions in one query', function () {
++      const sql = qb('pg')
++        .table('orders')
++        .case('status_text', function (c) {
++          c.when('status', 'pending').then('Pending');
++          c.when('status', 'shipped').then('Shipped');
++          c.else('Unknown');
++        })
++        .case('priority_text', function (c) {
++          c.when('priority', '>', 5).then('High');
++          c.else('Low');
++        })
++        .toSQL();
++      expect(sql.sql).to.equal(
++        'select case when "status" = ? then ? when "status" = ? then ? else ? end as "status_text", case when "priority" > ? then ? else ? end as "priority_text" from "orders"'
++      );
++    });
++  });
++
++  describe('clone behavior', function () {
++    it('should preserve case expression through clone', function () {
++      const builder = qb('pg').table('users').case('label', function (c) {
++        c.when('status', 'active').then('Active');
++        c.else('Other');
++      });
++      const cloned = builder.clone();
++      expect(cloned.toSQL().sql).to.equal(builder.toSQL().sql);
++      expect(cloned.toSQL().bindings).to.deep.equal(builder.toSQL().bindings);
++    });
++
++    it('should not mutate original when cloning with case', function () {
++      const builder = qb('pg').table('users');
++      const withCase = builder.clone().case('label', function (c) {
++        c.when('status', 'active').then('Active');
++        c.else('Other');
++      });
++      const withoutCase = builder.clone();
++      expect(withCase.toSQL().sql).to.contain('case when');
++      expect(withoutCase.toSQL().sql).to.equal('select * from "users"');
++    });
++
++    it('should clone simple case column correctly', function () {
++      const builder = qb('mysql')
++        .table('users')
++        .caseColumn('status', 'label', function (c) {
++          c.when('active').then('Active');
++          c.else('Unknown');
++        });
++      const cloned = builder.clone();
++      expect(cloned.toSQL().sql).to.equal(
++        'select case `status` when ? then ? else ? end as `label` from `users`'
++      );
++      expect(cloned.toSQL().bindings).to.deep.equal(['active', 'Active', 'Unknown']);
++    });
++  });
++
++  describe('case with dotted column names', function () {
++    it('should handle table-qualified column names across dialects', function () {
++      testsql(
++        qb('pg').table('users').case('label', function (c) {
++          c.when('users.status', 'active').then('Active');
++          c.else('Other');
++        }),
++        {
++          pg: 'select case when "users"."status" = ? then ? else ? end as "label" from "users"',
++          mysql: 'select case when `users`.`status` = ? then ? else ? end as `label` from `users`',
++          mssql: 'select case when [users].[status] = ? then ? else ? end as [label] from [users]',
++        }
++      );
++    });
++
++    it('should handle table-qualified column in simple case across dialects', function () {
++      testsql(
++        qb('pg').table('users').caseColumn('users.status', 'label', function (c) {
++          c.when('active').then('Active');
++          c.else('Other');
++        }),
++        {
++          pg: 'select case "users"."status" when ? then ? else ? end as "label" from "users"',
++          mysql: 'select case `users`.`status` when ? then ? else ? end as `label` from `users`',
++          mssql: 'select case [users].[status] when ? then ? else ? end as [label] from [users]',
++        }
++      );
++    });
++  });
++
++  describe('case with boolean and null values', function () {
++    it('should handle boolean then values', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case('is_active', function (c) {
++          c.when('status', 'active').then(true);
++          c.else(false);
++        })
++        .toSQL();
++      expect(sql.bindings).to.deep.equal(['active', true, false]);
++    });
++
++    it('should handle null in when value', function () {
++      const sql = qb('pg')
++        .table('users')
++        .caseColumn('status', 'label', function (c) {
++          c.when(null).then('Missing');
++          c.else('Present');
++        })
++        .toSQL();
++      expect(sql.bindings).to.deep.equal([null, 'Missing', 'Present']);
++    });
++  });
++
++  describe('case return value', function () {
++    it('should return the builder for chaining', function () {
++      const builder = qb('pg').table('users');
++      const result = builder.case('label', function (c) {
++        c.when('status', 'active').then('Active');
++      });
++      expect(result).to.equal(builder);
++    });
++
++    it('should return the builder for chaining with caseColumn', function () {
++      const builder = qb('pg').table('users');
++      const result = builder.caseColumn('status', 'label', function (c) {
++        c.when('active').then('Active');
++      });
++      expect(result).to.equal(builder);
++    });
++  });
++
++  describe('error handling', function () {
++    it('should throw when then() is called before when()', function () {
++      expect(function () {
++        qb('pg')
++          .table('users')
++          .case('label', function (c) {
++            c.then('Active');
++          });
++      }).to.throw('then() must be called after when()');
++    });
++
++    it('should throw when searched case when() receives wrong argument count', function () {
++      expect(function () {
++        qb('pg')
++          .table('users')
++          .case('label', function (c) {
++            c.when('status');
++          });
++      }).to.throw('Searched case when() takes two or three arguments');
++    });
++
++    it('should throw when simple case when() receives too many arguments', function () {
++      expect(function () {
++        qb('pg')
++          .table('users')
++          .caseColumn('status', 'label', function (c) {
++            c.when('active', 'extra');
++          });
++      }).to.throw('Simple case when() takes exactly one argument');
++    });
++
++    it('should throw when then() is called twice for the same when()', function () {
++      expect(function () {
++        qb('pg')
++          .table('users')
++          .case('label', function (c) {
++            c.when('status', 'active').then('Active').then('Active2');
++          });
++      }).to.throw('then() has already been called for this when()');
++    });
++
++    it('should throw when searched case when() receives more than three arguments', function () {
++      expect(function () {
++        qb('pg')
++          .table('users')
++          .case('label', function (c) {
++            c.when('col', '=', 1, 'extra');
++          });
++      }).to.throw('Searched case when() takes two or three arguments');
++    });
++  });
++
++  describe('edge cases', function () {
++    it('should handle case with many when clauses', function () {
++      const sql = qb('pg')
++        .table('users')
++        .case('grade', function (c) {
++          c.when('score', '>=', 90).then('A');
++          c.when('score', '>=', 80).then('B');
++          c.when('score', '>=', 70).then('C');
++          c.when('score', '>=', 60).then('D');
++          c.else('F');
++        })
++        .toSQL();
++      expect(sql.bindings).to.deep.equal([
++        90, 'A', 80, 'B', 70, 'C', 60, 'D', 'F',
++      ]);
++      expect(sql.sql).to.contain('when "score" >= ? then ?');
++    });
++
++    it('should handle case with mixed select, case, and where', function () {
++      testsql(
++        qb('pg')
++          .table('users')
++          .select('id')
++          .case('label', function (c) {
++            c.when('status', 'active').then('Active');
++            c.when('status', '!=', 'active').then('Other');
++            c.else('Unknown');
++          })
++          .where('age', '>', 18)
++          .where('deleted', false),
++        {
++          pg: {
++            sql: 'select "id", case when "status" = ? then ? when "status" != ? then ? else ? end as "label" from "users" where "age" > ? and "deleted" = ?',
++            bindings: ['active', 'Active', 'active', 'Other', 'Unknown', 18, false],
++          },
++          mysql: {
++            sql: 'select `id`, case when `status` = ? then ? when `status` != ? then ? else ? end as `label` from `users` where `age` > ? and `deleted` = ?',
++            bindings: ['active', 'Active', 'active', 'Other', 'Unknown', 18, false],
++          },
++          mssql: {
++            sql: 'select [id], case when [status] = ? then ? when [status] != ? then ? else ? end as [label] from [users] where [age] > ? and [deleted] = ?',
++            bindings: ['active', 'Active', 'active', 'Other', 'Unknown', 18, false],
++          },
++        }
++      );
++    });
++  });
++});

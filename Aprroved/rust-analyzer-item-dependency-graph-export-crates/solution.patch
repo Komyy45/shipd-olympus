@@ -1,0 +1,1740 @@
+diff --git a/crates/ide-db/src/item_graph.rs b/crates/ide-db/src/item_graph.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ide-db/src/item_graph.rs
+@@ -0,0 +1,701 @@
++//! The item-level dependency graph model of a crate.
++//!
++//! One node is produced per top-level item (functions, structs, enums, unions,
++//! traits, type aliases, consts, statics) and per associated item of an impl
++//! block declared anywhere in the crate that owns a given file. One edge is
++//! produced for every dependency between two of those items: a dependency
++//! exists when the source item mentions the target item in its signature or
++//! body, counting `Self` as the impl's own type.
++//!
++//! This module only builds the *model* (nodes plus deduplicated, classified
++//! edges). Turning the model into a picture (GraphViz `dot`, Mermaid, JSON) and
++//! applying presentation options such as direction, focus and transitive
++//! reduction is the job of the `ide` crate, which consumes [`ItemGraph`].
++
++use hir::{Adt, AssocItem, Crate, HasVisibility, Impl, Module, ModuleDef, Semantics, Trait, Visibility};
++use syntax::{AstNode, SyntaxNode, TextSize, ast};
++
++use crate::{
++    FileId, FxHashMap, RootDatabase,
++    defs::{Definition, NameRefClass},
++};
++
++/// The syntactic role a reference plays, used to deduplicate the possibly many
++/// references between the same pair of items down to a single edge. The
++/// variants are ordered by precedence: the kept edge keeps the
++/// highest-precedence (numerically smallest) kind seen.
++#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
++pub enum EdgeKind {
++    /// The reference is the callee of a call expression or a method call.
++    Call = 0,
++    /// The reference appears in a type position.
++    Type = 1,
++    /// Any other reference (a value path, a record literal, a pattern, ...).
++    Ref = 2,
++}
++
++impl EdgeKind {
++    /// The lowercase tag shown on an edge and stored in the JSON `kind` field.
++    pub fn as_str(self) -> &'static str {
++        match self {
++            EdgeKind::Call => "call",
++            EdgeKind::Type => "type",
++            EdgeKind::Ref => "ref",
++        }
++    }
++}
++
++/// The category of a graph node, used for the human label prefix and the JSON
++/// `kind` field.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub enum ItemKind {
++    Function,
++    Method,
++    Struct,
++    Union,
++    Enum,
++    Trait,
++    TypeAlias,
++    Const,
++    Static,
++    AssocConst,
++    AssocType,
++}
++
++impl ItemKind {
++    /// The Rust keyword shown before the path in a human label.
++    pub fn keyword(self) -> &'static str {
++        match self {
++            ItemKind::Function | ItemKind::Method => "fn",
++            ItemKind::Struct => "struct",
++            ItemKind::Union => "union",
++            ItemKind::Enum => "enum",
++            ItemKind::Trait => "trait",
++            ItemKind::TypeAlias | ItemKind::AssocType => "type",
++            ItemKind::Const | ItemKind::AssocConst => "const",
++            ItemKind::Static => "static",
++        }
++    }
++
++    /// The identifier used for the JSON `kind` field.
++    pub fn json_name(self) -> &'static str {
++        match self {
++            ItemKind::Function => "function",
++            ItemKind::Method => "method",
++            ItemKind::Struct => "struct",
++            ItemKind::Union => "union",
++            ItemKind::Enum => "enum",
++            ItemKind::Trait => "trait",
++            ItemKind::TypeAlias => "type_alias",
++            ItemKind::Const => "const",
++            ItemKind::Static => "static",
++            ItemKind::AssocConst => "assoc_const",
++            ItemKind::AssocType => "assoc_type",
++        }
++    }
++}
++
++/// A single node of the item graph: all of the rendering-relevant data derived
++/// for one item. Nodes are returned in declaration order; their identity for
++/// edges is their index in [`ItemGraph::nodes`].
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ItemNode {
++    /// A rendering identifier derived purely from the item's canonical path, so
++    /// that the same item always gets the same id regardless of which other
++    /// items happen to be included in the export.
++    pub id: String,
++    /// The canonical crate-relative path of the item, e.g. `crate::foo::Bar` or
++    /// `crate::Foo::method`.
++    pub path: String,
++    /// Human readable label, e.g. `fn crate::foo::make`.
++    pub label: String,
++    /// The item's category.
++    pub kind: ItemKind,
++    /// The canonical crate-relative path of the owning module, e.g. `crate` or
++    /// `crate::foo`.
++    pub module: String,
++    /// `true` when the item is test-only (a `#[test]` function).
++    pub is_test: bool,
++    /// `true` when the item lives in a *dependency* crate, reached only because
++    /// some item of the analyzed crate refers to it. External items are leaves:
++    /// they are never walked for their own dependencies. Their path is qualified
++    /// by the crate name (e.g. `dep::foo::Bar`) instead of `crate`.
++    pub is_external: bool,
++    /// `true` when the item is part of the crate's *public API*: it is itself
++    /// unconditionally `pub` and every enclosing module up to the crate root is
++    /// `pub` too. `pub(crate)` items and items in a private module are not public.
++    pub is_public: bool,
++}
++
++/// A deduplicated dependency between two items, pointing from the item that
++/// names another (`source`) to the item it names (`target`). Both fields index
++/// [`ItemGraph::nodes`].
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub struct ItemEdge {
++    /// Index of the referring item.
++    pub source: usize,
++    /// Index of the referenced item.
++    pub target: usize,
++    /// The highest-precedence reference kind collapsed into this edge.
++    pub kind: EdgeKind,
++    /// How many raw references this single edge stands for.
++    pub count: u32,
++}
++
++/// The item dependency graph model of one crate: every graphable item and every
++/// dependency between two of them. Self-references are omitted (an item is still
++/// a node), and every edge stays within the crate. The edges always point from
++/// user to used; the `ide` crate transposes them when a caller asks for the
++/// dependents view.
++#[derive(Clone, Debug, Default)]
++pub struct ItemGraph {
++    pub nodes: Vec<ItemNode>,
++    pub edges: Vec<ItemEdge>,
++}
++
++impl ItemGraph {
++    /// Build the model for the crate that owns `file_id`. A file that belongs to
++    /// no crate yields an empty graph.
++    pub fn collect(db: &RootDatabase, file_id: FileId) -> ItemGraph {
++        let sema = Semantics::new(db);
++        let Some(krate) = sema.first_crate(file_id) else {
++            return ItemGraph::default();
++        };
++
++        let mut raw = collect_nodes(db, &sema, krate);
++        let mut index_of: FxHashMap<ModuleDef, usize> =
++            raw.iter().enumerate().map(|(i, n)| (n.def, i)).collect();
++        // Edge collection may append external (dependency-crate) leaf nodes to
++        // `raw`, so both are passed mutably.
++        let edge_map = collect_edges(db, &sema, krate, &mut raw, &mut index_of);
++
++        // A deterministic edge order: by (source id, target id).
++        let mut edges: Vec<ItemEdge> = edge_map
++            .into_iter()
++            .map(|((source, target), (kind, count))| ItemEdge { source, target, kind, count })
++            .collect();
++        edges.sort_by(|a, b| {
++            (raw[a.source].node.id.as_str(), raw[a.target].node.id.as_str())
++                .cmp(&(raw[b.source].node.id.as_str(), raw[b.target].node.id.as_str()))
++        });
++
++        let nodes = raw.into_iter().map(|r| r.node).collect();
++        ItemGraph { nodes, edges }
++    }
++}
++
++/// The canonical path of the item enclosing `offset` in `file_id`, or `None`
++/// when the cursor is not inside a graphable item. The path matches the one the
++/// graph uses for that item, so it can be handed straight to a focus.
++pub fn item_focus_at(db: &RootDatabase, file_id: FileId, offset: TextSize) -> Option<String> {
++    let sema = Semantics::new(db);
++    let krate = sema.first_crate(file_id)?;
++    let target = item_def_at(&sema, file_id, offset)?;
++    // Reuse node collection so the returned path is byte-for-byte the graph's.
++    collect_nodes(db, &sema, krate).into_iter().find(|n| n.def == target).map(|n| n.node.path)
++}
++
++/// Resolve the nearest item (or impl/trait associated item) enclosing `offset`
++/// to its [`ModuleDef`].
++fn item_def_at(
++    sema: &Semantics<'_, RootDatabase>,
++    file_id: FileId,
++    offset: TextSize,
++) -> Option<ModuleDef> {
++    let syntax = sema.parse_guess_edition(file_id).syntax().clone();
++    syntax.token_at_offset(offset).flat_map(|t| t.parent_ancestors()).find_map(|node| {
++        if let Some(it) = ast::Fn::cast(node.clone()) {
++            return sema.to_def(&it).map(ModuleDef::Function);
++        }
++        if let Some(it) = ast::Struct::cast(node.clone()) {
++            return sema.to_def(&it).map(|d| ModuleDef::Adt(Adt::Struct(d)));
++        }
++        if let Some(it) = ast::Enum::cast(node.clone()) {
++            return sema.to_def(&it).map(|d| ModuleDef::Adt(Adt::Enum(d)));
++        }
++        if let Some(it) = ast::Union::cast(node.clone()) {
++            return sema.to_def(&it).map(|d| ModuleDef::Adt(Adt::Union(d)));
++        }
++        if let Some(it) = ast::Trait::cast(node.clone()) {
++            return sema.to_def(&it).map(ModuleDef::Trait);
++        }
++        if let Some(it) = ast::TypeAlias::cast(node.clone()) {
++            return sema.to_def(&it).map(ModuleDef::TypeAlias);
++        }
++        if let Some(it) = ast::Const::cast(node.clone()) {
++            return sema.to_def(&it).map(ModuleDef::Const);
++        }
++        if let Some(it) = ast::Static::cast(node.clone()) {
++            return sema.to_def(&it).map(ModuleDef::Static);
++        }
++        None
++    })
++}
++
++/// A node plus the private handles needed only while edges are being collected.
++struct RawNode {
++    node: ItemNode,
++    /// The item this node stands for. Used as the graph key.
++    def: ModuleDef,
++    /// The item's declaration syntax, walked to discover references. `None` for
++    /// external (dependency-crate) items, which are leaves and never walked.
++    syntax: Option<SyntaxNode>,
++}
++
++/// Enumerate every graphable item of `krate` and build a [`RawNode`] for each.
++fn collect_nodes(db: &RootDatabase, sema: &Semantics<'_, RootDatabase>, krate: Crate) -> Vec<RawNode> {
++    let mut nodes = Vec::new();
++
++    for module in krate.modules(db) {
++        let module_key = module_path(db, module);
++
++        // Free items declared directly in the module.
++        for def in module.declarations(db) {
++            let kind = match def {
++                ModuleDef::Function(_) => ItemKind::Function,
++                ModuleDef::Adt(Adt::Struct(_)) => ItemKind::Struct,
++                ModuleDef::Adt(Adt::Union(_)) => ItemKind::Union,
++                ModuleDef::Adt(Adt::Enum(_)) => ItemKind::Enum,
++                ModuleDef::Const(_) => ItemKind::Const,
++                ModuleDef::Static(_) => ItemKind::Static,
++                ModuleDef::Trait(_) => ItemKind::Trait,
++                ModuleDef::TypeAlias(_) => ItemKind::TypeAlias,
++                // Modules, macros, builtins and imported enum variants are not
++                // graph nodes.
++                _ => continue,
++            };
++
++            let Some(name) = def.name(db) else { continue };
++            let Some(syntax) = def_source_syntax(sema, def) else { continue };
++            let path = format!("{module_key}::{}", name.as_str());
++            nodes.push(make_node(def, kind, path, &module_key, is_test_only(db, def), is_public_api(db, def), syntax));
++
++            // A trait's own declared items are nodes too, anchored at the trait.
++            if let ModuleDef::Trait(tr) = def {
++                collect_trait_nodes(db, sema, tr, &module_key, &mut nodes);
++            }
++        }
++
++        // Associated items of every impl block declared in the module.
++        for imp in module.impl_defs(db) {
++            collect_impl_nodes(db, sema, imp, &module_key, &mut nodes);
++        }
++    }
++
++    nodes
++}
++
++/// Whether `def` is a test-only item -- a function carrying the `#[test]`
++/// attribute (detected structurally via rust-analyzer's attribute machinery, so
++/// mentions of `test` in a body, string or comment never count). Only functions
++/// can be `#[test]`.
++fn is_test_only(db: &RootDatabase, def: ModuleDef) -> bool {
++    matches!(def, ModuleDef::Function(f) if f.is_test(db))
++}
++
++/// Build nodes for the items declared inside a trait definition (its methods,
++/// associated consts and associated types). Their path is anchored at the
++/// trait's canonical path, e.g. `crate::Tr::method`, which keeps them distinct
++/// from any impl's items and lets a generic or `dyn` method call -- which
++/// resolves to the trait method -- point at them.
++fn collect_trait_nodes(
++    db: &RootDatabase,
++    sema: &Semantics<'_, RootDatabase>,
++    tr: Trait,
++    module_key: &str,
++    nodes: &mut Vec<RawNode>,
++) {
++    let prefix = trait_path(db, tr);
++    for item in tr.items(db) {
++        let (def, kind): (ModuleDef, ItemKind) = match item {
++            AssocItem::Function(f) => (ModuleDef::Function(f), ItemKind::Method),
++            AssocItem::Const(c) => (ModuleDef::Const(c), ItemKind::AssocConst),
++            AssocItem::TypeAlias(t) => (ModuleDef::TypeAlias(t), ItemKind::AssocType),
++        };
++        let Some(name) = item.name(db) else { continue };
++        let Some(syntax) = def_source_syntax(sema, def) else { continue };
++        let path = format!("{prefix}::{}", name.as_str());
++        nodes.push(make_node(def, kind, path, module_key, is_test_only(db, def), is_public_api(db, def), syntax));
++    }
++}
++
++/// Build nodes for the associated items of a single impl block.
++fn collect_impl_nodes(
++    db: &RootDatabase,
++    sema: &Semantics<'_, RootDatabase>,
++    imp: Impl,
++    module_key: &str,
++    nodes: &mut Vec<RawNode>,
++) {
++    // The self type and (optional) trait spell out a prefix that is unique per
++    // impl, so that an inherent `Foo::bar` and a trait `<Foo as T>::bar` never
++    // collapse to the same node id. Both are taken as canonical crate-relative
++    // paths (from where the type and trait are *defined*), so an impl written in
++    // another module, or one that names the type through an alias or `use`, still
++    // yields the canonical path rather than the impl-site spelling.
++    let Some(source) = sema.source(imp) else { return };
++    let self_ty_path = match imp.self_ty(db).as_adt() {
++        Some(adt) => adt_path(db, adt),
++        None => {
++            // Non-ADT self types (references, tuples, ...) keep their written form.
++            let text = source
++                .value
++                .self_ty()
++                .map(|ty| normalize_ws(&ty.syntax().text().to_string()))
++                .unwrap_or_default();
++            if text.is_empty() {
++                return;
++            }
++            format!("{module_key}::{text}")
++        }
++    };
++    let prefix = match imp.trait_(db) {
++        Some(tr) => format!("{self_ty_path} as {}", trait_path(db, tr)),
++        None => self_ty_path,
++    };
++
++    for item in imp.items(db) {
++        let (def, kind): (ModuleDef, ItemKind) = match item {
++            AssocItem::Function(f) => (ModuleDef::Function(f), ItemKind::Method),
++            AssocItem::Const(c) => (ModuleDef::Const(c), ItemKind::AssocConst),
++            AssocItem::TypeAlias(t) => (ModuleDef::TypeAlias(t), ItemKind::AssocType),
++        };
++        let Some(name) = item.name(db) else { continue };
++        let Some(syntax) = def_source_syntax(sema, def) else { continue };
++        let path = format!("{prefix}::{}", name.as_str());
++        nodes.push(make_node(def, kind, path, module_key, is_test_only(db, def), is_public_api(db, def), syntax));
++    }
++}
++
++/// Assemble a [`RawNode`], deriving its id and label.
++fn make_node(
++    def: ModuleDef,
++    kind: ItemKind,
++    path: String,
++    module_key: &str,
++    is_test: bool,
++    is_public: bool,
++    syntax: SyntaxNode,
++) -> RawNode {
++    let node = ItemNode {
++        id: sanitize_id(&path),
++        label: format!("{} {path}", kind.keyword()),
++        kind,
++        module: module_key.to_owned(),
++        is_test,
++        is_external: false,
++        is_public,
++        path,
++    };
++    RawNode { node, def, syntax: Some(syntax) }
++}
++
++/// Whether `def` is part of the crate's public API -- itself unconditionally
++/// `pub`, with every enclosing module up to the crate root also `pub`. A `pub`
++/// item inside a private module, or a `pub(crate)` item, is not public.
++fn is_public_api(db: &RootDatabase, def: ModuleDef) -> bool {
++    if !matches!(def.visibility(db), Visibility::Public) {
++        return false;
++    }
++    let Some(mut module) = def.module(db) else { return false };
++    loop {
++        if module.is_crate_root(db) {
++            return true;
++        }
++        if !matches!(module.visibility(db), Visibility::Public) {
++            return false;
++        }
++        match module.parent(db) {
++            Some(parent) => module = parent,
++            None => return true,
++        }
++    }
++}
++
++/// Assemble a leaf [`RawNode`] for an item that lives in a dependency crate. It
++/// carries no syntax (it is never walked) and its path is qualified by the crate
++/// name rather than `crate`.
++fn make_external_node(def: ModuleDef, kind: ItemKind, path: String) -> RawNode {
++    let node = ItemNode {
++        id: sanitize_id(&path),
++        label: format!("{} {path}", kind.keyword()),
++        kind,
++        module: path.rsplit_once("::").map(|(m, _)| m.to_owned()).unwrap_or_default(),
++        is_test: false,
++        is_external: true,
++        // External items are never roots of *this* crate's public API.
++        is_public: false,
++        path,
++    };
++    RawNode { node, def, syntax: None }
++}
++
++/// The crate-qualified canonical path of an item in another crate, e.g.
++/// `dep::foo::Bar`. Returns `None` when the crate has no printable name.
++fn external_path(db: &RootDatabase, def: ModuleDef) -> Option<String> {
++    let module = def.module(db)?;
++    let crate_name = module.krate(db).display_name(db)?.crate_name().symbol().to_string();
++    let name = def.name(db)?;
++    let mut path = crate_name;
++    for m in module.path_to_root(db).into_iter().rev() {
++        if let Some(seg) = m.name(db) {
++            path.push_str("::");
++            path.push_str(seg.as_str());
++        }
++    }
++    path.push_str("::");
++    path.push_str(name.as_str());
++    Some(path)
++}
++
++/// The graph-node kind of a `ModuleDef`, or `None` when it is not a graphable
++/// item (a module, macro, builtin, ...).
++fn node_kind(def: ModuleDef) -> Option<ItemKind> {
++    Some(match def {
++        ModuleDef::Function(_) => ItemKind::Function,
++        ModuleDef::Adt(Adt::Struct(_)) => ItemKind::Struct,
++        ModuleDef::Adt(Adt::Union(_)) => ItemKind::Union,
++        ModuleDef::Adt(Adt::Enum(_)) => ItemKind::Enum,
++        ModuleDef::Const(_) => ItemKind::Const,
++        ModuleDef::Static(_) => ItemKind::Static,
++        ModuleDef::Trait(_) => ItemKind::Trait,
++        ModuleDef::TypeAlias(_) => ItemKind::TypeAlias,
++        _ => return None,
++    })
++}
++
++/// Walk every name reference in every node's syntax and record, per ordered
++/// pair of nodes, the highest-precedence reference kind and the number of raw
++/// references connecting them. Self-references are dropped here.
++fn collect_edges(
++    db: &RootDatabase,
++    sema: &Semantics<'_, RootDatabase>,
++    krate: Crate,
++    nodes: &mut Vec<RawNode>,
++    index_of: &mut FxHashMap<ModuleDef, usize>,
++) -> FxHashMap<(usize, usize), (EdgeKind, u32)> {
++    let mut edges: FxHashMap<(usize, usize), (EdgeKind, u32)> = FxHashMap::default();
++
++    // Snapshot the walkable (internal) nodes' syntax up front, so we can append
++    // external leaf nodes to `nodes` while iterating without a borrow conflict.
++    let walkable: Vec<(usize, SyntaxNode)> = nodes
++        .iter()
++        .enumerate()
++        .filter_map(|(i, n)| n.syntax.clone().map(|s| (i, s)))
++        .collect();
++
++    for (src_idx, syntax) in walkable {
++        // Every identifier token in the item's declaration syntax is a candidate
++        // dependency. Walking tokens (rather than name references directly) lets
++        // us descend through macro expansions: a token produced by a macro call
++        // maps to the name reference it becomes in the expanded code, so a
++        // dependency introduced only inside a macro invocation is still seen.
++        // `Self` is such a reference too, so it is covered here. A plain,
++        // unexpanded identifier descends to itself, so ordinary references keep
++        // working with the same code path.
++        for token in syntax
++            .descendants_with_tokens()
++            .filter_map(|it| it.into_token())
++            .filter(|it| it.kind().is_any_identifier())
++        {
++            for descended in sema.descend_into_macros_exact(token.clone()) {
++                let Some(name_ref) = descended.parent().and_then(ast::NameRef::cast) else {
++                    continue;
++                };
++                let def = match NameRefClass::classify(sema, &name_ref) {
++                    Some(NameRefClass::Definition(def, _)) => def,
++                    _ => continue,
++                };
++                let Some(target) = normalize_target(db, def) else { continue };
++
++                // A reference either points at an item of this crate (an existing
++                // node) or at one in a dependency crate (added on demand as an
++                // external leaf node). Anything else -- locals, generics -- was
++                // already dropped by `normalize_target`.
++                let tgt_idx = if def_crate(db, target) == Some(krate) {
++                    match index_of.get(&target) {
++                        Some(&i) => i,
++                        None => continue,
++                    }
++                } else {
++                    match external_node(db, target, nodes, index_of) {
++                        Some(i) => i,
++                        None => continue,
++                    }
++                };
++
++                // Self-references (recursion) are not drawn.
++                if tgt_idx == src_idx {
++                    continue;
++                }
++
++                let kind = classify_ref(&name_ref);
++                edges
++                    .entry((src_idx, tgt_idx))
++                    .and_modify(|(existing, weight)| {
++                        if kind < *existing {
++                            *existing = kind;
++                        }
++                        *weight += 1;
++                    })
++                    .or_insert((kind, 1));
++            }
++        }
++    }
++
++    edges
++}
++
++/// The crate a `ModuleDef` belongs to, via its defining module.
++fn def_crate(db: &RootDatabase, def: ModuleDef) -> Option<Crate> {
++    Some(def.module(db)?.krate(db))
++}
++
++/// Index of the external leaf node for `target`, creating it on first use.
++/// Returns `None` when `target` is not a graphable kind or has no printable path.
++fn external_node(
++    db: &RootDatabase,
++    target: ModuleDef,
++    nodes: &mut Vec<RawNode>,
++    index_of: &mut FxHashMap<ModuleDef, usize>,
++) -> Option<usize> {
++    if let Some(&i) = index_of.get(&target) {
++        return Some(i);
++    }
++    let kind = node_kind(target)?;
++    let path = external_path(db, target)?;
++    let idx = nodes.len();
++    nodes.push(make_external_node(target, kind, path));
++    index_of.insert(target, idx);
++    Some(idx)
++}
++
++/// Reduce a resolved [`Definition`] to the top-level [`ModuleDef`] that should
++/// own the edge, or `None` when the reference is to something that is not a
++/// graph node (a local, a generic parameter, ...).
++fn normalize_target(db: &RootDatabase, def: Definition) -> Option<ModuleDef> {
++    Some(match def {
++        Definition::Function(it) => ModuleDef::Function(it),
++        Definition::Adt(it) => ModuleDef::Adt(it),
++        Definition::Const(it) => ModuleDef::Const(it),
++        Definition::Static(it) => ModuleDef::Static(it),
++        Definition::Trait(it) => ModuleDef::Trait(it),
++        Definition::TypeAlias(it) => ModuleDef::TypeAlias(it),
++        // A reference to a variant is attributed to its enum.
++        Definition::EnumVariant(it) => ModuleDef::Adt(Adt::Enum(it.parent_enum(db))),
++        // `Self` inside an impl is attributed to the impl's self type.
++        Definition::SelfType(imp) => ModuleDef::Adt(imp.self_ty(db).as_adt()?),
++        _ => return None,
++    })
++}
++
++/// The declaration syntax of a graphable item.
++fn def_source_syntax(sema: &Semantics<'_, RootDatabase>, def: ModuleDef) -> Option<SyntaxNode> {
++    Some(match def {
++        ModuleDef::Function(it) => sema.source(it)?.value.syntax().clone(),
++        ModuleDef::Adt(it) => sema.source(it)?.value.syntax().clone(),
++        ModuleDef::Const(it) => sema.source(it)?.value.syntax().clone(),
++        ModuleDef::Static(it) => sema.source(it)?.value.syntax().clone(),
++        ModuleDef::Trait(it) => sema.source(it)?.value.syntax().clone(),
++        ModuleDef::TypeAlias(it) => sema.source(it)?.value.syntax().clone(),
++        _ => return None,
++    })
++}
++
++/// Classify a name reference by its syntactic position so that overlapping
++/// references between the same pair of items can be deduplicated by precedence.
++fn classify_ref(name_ref: &ast::NameRef) -> EdgeKind {
++    let syntax = name_ref.syntax();
++
++    // `receiver.method(..)`
++    if let Some(method_call) = syntax.parent().and_then(ast::MethodCallExpr::cast)
++        && method_call.name_ref().as_ref() == Some(name_ref)
++    {
++        return EdgeKind::Call;
++    }
++
++    // Any reference nested inside a type is a type dependency.
++    if syntax.ancestors().any(|it| ast::Type::can_cast(it.kind())) {
++        return EdgeKind::Type;
++    }
++
++    // The callee of a free call expression, e.g. `foo::bar(..)`.
++    if syntax.parent().and_then(ast::PathSegment::cast).is_some() {
++        let outermost = syntax.ancestors().filter_map(ast::Path::cast).last();
++        if let Some(path) = outermost
++            && let Some(path_expr) = path.syntax().parent().and_then(ast::PathExpr::cast)
++            && let Some(call) = path_expr.syntax().parent().and_then(ast::CallExpr::cast)
++            && call.expr().map(|it| it.syntax().clone()).as_ref() == Some(path_expr.syntax())
++        {
++            return EdgeKind::Call;
++        }
++    }
++
++    EdgeKind::Ref
++}
++
++/// The canonical crate-relative path of an ADT, e.g. `crate::a::Foo`, from the
++/// module that defines it rather than from any impl site.
++fn adt_path(db: &RootDatabase, adt: Adt) -> String {
++    format!("{}::{}", module_path(db, adt.module(db)), adt.name(db).as_str())
++}
++
++/// The canonical crate-relative path of a trait, e.g. `crate::a::Trait`.
++fn trait_path(db: &RootDatabase, tr: Trait) -> String {
++    format!("{}::{}", module_path(db, tr.module(db)), tr.name(db).as_str())
++}
++
++/// The canonical crate-relative path of a module, e.g. `crate` or `crate::a::b`.
++fn module_path(db: &RootDatabase, module: Module) -> String {
++    let mut path = module.path_to_root(db);
++    path.reverse();
++    let mut segments = Vec::with_capacity(path.len());
++    for m in path {
++        match m.name(db) {
++            Some(name) => segments.push(name.as_str().to_owned()),
++            // Only the crate root is nameless.
++            None => segments.push("crate".to_owned()),
++        }
++    }
++    segments.join("::")
++}
++
++/// Collapse every run of ASCII whitespace to a single space and trim, so that
++/// a self type spelled across lines renders deterministically.
++fn normalize_ws(text: &str) -> String {
++    let mut out = String::new();
++    let mut in_ws = false;
++    for ch in text.chars() {
++        if ch.is_whitespace() {
++            in_ws = true;
++        } else {
++            if in_ws && !out.is_empty() {
++                out.push(' ');
++            }
++            in_ws = false;
++            out.push(ch);
++        }
++    }
++    out
++}
++
++/// Derive an injective, grammar-safe identifier from a canonical path.
++///
++/// Alphanumeric characters pass through unchanged; every other character
++/// (`:`, `#`, `_`, spaces, ...) is encoded as `_<hex>_`. Because a bare `_` is
++/// never produced by the pass-through branch, distinct inputs always map to
++/// distinct outputs, and the result matches `[A-Za-z0-9_]+`, which is valid in
++/// both the GraphViz and Mermaid identifier grammars.
++pub fn sanitize_id(path: &str) -> String {
++    let mut out = String::new();
++    for ch in path.chars() {
++        if ch.is_ascii_alphanumeric() {
++            out.push(ch);
++        } else {
++            out.push('_');
++            out.push_str(&format!("{:x}", ch as u32));
++            out.push('_');
++        }
++    }
++    out
++}
+diff --git a/crates/ide-db/src/lib.rs b/crates/ide-db/src/lib.rs
+--- a/crates/ide-db/src/lib.rs
++++ b/crates/ide-db/src/lib.rs
+@@ -5,30 +5,31 @@
+ #![cfg_attr(feature = "in-rust-tree", feature(rustc_private))]
+ 
+ #[cfg(feature = "in-rust-tree")]
+ extern crate rustc_driver as _;
+ 
+ extern crate self as ide_db;
+ 
+ mod apply_change;
+ 
+ pub mod active_parameter;
+ pub mod assists;
+ pub mod defs;
+ pub mod documentation;
+ pub mod famous_defs;
+ pub mod helpers;
++pub mod item_graph;
+ pub mod items_locator;
+ pub mod label;
+ pub mod path_transform;
+ pub mod prime_caches;
+ pub mod ra_fixture;
+ pub mod range_mapper;
+ pub mod rename;
+ pub mod rust_doc;
+ pub mod search;
+ pub mod source_change;
+ pub mod symbol_index;
+ pub mod text_edit;
+ pub mod traits;
+ pub mod ty_filter;
+ pub mod use_trivial_constructor;
+diff --git a/crates/ide/src/lib.rs b/crates/ide/src/lib.rs
+--- a/crates/ide/src/lib.rs
++++ b/crates/ide/src/lib.rs
+@@ -42,30 +42,33 @@ mod moniker;
+ mod move_item;
+ mod parent_module;
+ mod predicate_eval;
+ mod references;
+ mod rename;
+ mod runnables;
+ mod signature_help;
+ mod ssr;
+ mod static_index;
+ mod status;
+ mod syntax_highlighting;
+ mod test_explorer;
+ mod typing;
+ mod view_crate_graph;
+ mod view_hir;
++mod view_item_graph;
++mod view_item_graph_at;
++mod view_item_graph_reachable;
+ mod view_item_tree;
+ mod view_memory_layout;
+ mod view_mir;
+ mod view_syntax_tree;
+ 
+ use std::panic::{AssertUnwindSafe, UnwindSafe};
+ use std::time::Duration;
+ 
+ use cfg::CfgOptions;
+ use fetch_crates::CrateInfo;
+ use hir::{ChangeWithProcMacros, EditionedFileId, crate_def_map, sym};
+ use ide_db::base_db::relevant_crates;
+ use ide_db::base_db::salsa::Durability;
+ use ide_db::line_index;
+ use ide_db::ra_fixture::RaFixtureAnalysis;
+@@ -111,30 +114,31 @@ pub use crate::{
+     },
+     move_item::Direction,
+     navigation_target::{NavigationTarget, TryToNav, UpmappingResult},
+     references::{FindAllRefsConfig, ReferenceSearchResult},
+     rename::{RenameConfig, RenameError},
+     runnables::{Runnable, RunnableKind, TestId, UpdateTest},
+     signature_help::SignatureHelp,
+     static_index::{
+         StaticIndex, StaticIndexedFile, TokenId, TokenStaticData, VendoredLibrariesConfig,
+     },
+     syntax_highlighting::{
+         HighlightConfig, HlRange,
+         tags::{Highlight, HlMod, HlMods, HlOperator, HlPunct, HlTag},
+     },
+     test_explorer::{TestItem, TestItemKind},
++    view_item_graph::ItemGraphConfig,
+ };
+ pub use hir::{PredicateEvaluationResult, PredicateEvaluationStatus, Semantics};
+ pub use ide_assists::{
+     Assist, AssistConfig, AssistId, AssistKind, AssistResolveStrategy, SingleResolve,
+ };
+ pub use ide_completion::{
+     CallableSnippets, CompletionConfig, CompletionFieldsToResolve, CompletionItem,
+     CompletionItemImport, CompletionItemKind, CompletionItemRefMode, CompletionRelevance, Snippet,
+     SnippetScope,
+ };
+ pub use ide_db::{
+     FileId, FilePosition, FileRange, RootDatabase, Severity, SymbolKind,
+     assists::ExprFillDefaultMode,
+     base_db::{Crate, CrateGraphBuilder, FileChange, SourceRoot, SourceRootId},
+     documentation::Documentation,
+@@ -422,30 +426,61 @@ impl Analysis {
+     }
+ 
+     pub fn discover_tests_in_crate(&self, crate_id: Crate) -> Cancellable<Vec<TestItem>> {
+         self.with_db(|db| test_explorer::discover_tests_in_crate(db, crate_id))
+     }
+ 
+     pub fn discover_tests_in_file(&self, file_id: FileId) -> Cancellable<Vec<TestItem>> {
+         self.with_db(|db| test_explorer::discover_tests_in_file(db, file_id))
+     }
+ 
+     /// Renders the crate graph to GraphViz "dot" syntax.
+     pub fn view_crate_graph(&self, full: bool) -> Cancellable<String> {
+         self.with_db(|db| view_crate_graph::view_crate_graph(db, full))
+     }
+ 
++    /// Renders the item-level dependency graph of the crate owning `file_id`.
++    pub fn view_item_graph(
++        &self,
++        file_id: FileId,
++        config: &ItemGraphConfig,
++    ) -> Cancellable<String> {
++        self.with_db(|db| view_item_graph::view_item_graph(db, file_id, config))
++    }
++
++    /// Renders the item dependency graph focused on the item under `position`,
++    /// using the item at the cursor as the focus and otherwise the same options
++    /// as [`Analysis::view_item_graph`].
++    pub fn view_item_graph_at(
++        &self,
++        position: FilePosition,
++        config: &ItemGraphConfig,
++    ) -> Cancellable<String> {
++        self.with_db(|db| view_item_graph_at::view_item_graph_at(db, position, config))
++    }
++
++    /// Renders the item dependency graph restricted to the items reachable from
++    /// the crate owning `file_id`'s public API, otherwise using the same options
++    /// as [`Analysis::view_item_graph`].
++    pub fn view_item_graph_reachable(
++        &self,
++        file_id: FileId,
++        config: &ItemGraphConfig,
++    ) -> Cancellable<String> {
++        self.with_db(|db| view_item_graph_reachable::view_item_graph_reachable(db, file_id, config))
++    }
++
+     pub fn fetch_crates(&self) -> Cancellable<FxIndexSet<CrateInfo>> {
+         self.with_db(fetch_crates::fetch_crates)
+     }
+ 
+     pub fn expand_macro(&self, position: FilePosition) -> Cancellable<Option<ExpandedMacro>> {
+         self.with_db(|db| expand_macro::expand_macro(db, position))
+     }
+ 
+     /// Returns an edit to remove all newlines in the range, cleaning up minor
+     /// stuff like trailing commas.
+     pub fn join_lines(&self, config: &JoinLinesConfig, frange: FileRange) -> Cancellable<TextEdit> {
+         self.with_db(|db| {
+             let editioned_file_id_wrapper =
+                 EditionedFileId::current_edition(&self.db, frange.file_id);
+             let parse = editioned_file_id_wrapper.parse(db);
+diff --git a/crates/ide/src/view_item_graph.rs b/crates/ide/src/view_item_graph.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ide/src/view_item_graph.rs
+@@ -0,0 +1,797 @@
++//! Renders the item-level dependency graph of a crate.
++//!
++//! Unlike [`crate::view_crate_graph`], which draws one node per *crate*, this
++//! feature draws one node per top-level *item* (functions, structs, enums,
++//! unions, traits, type aliases, consts, statics, and the associated items of
++//! impl blocks) declared anywhere in the crate that owns the given file, and
++//! one edge for every dependency between two of those items.
++//!
++//! The model itself (nodes plus deduplicated, classified edges) is built by
++//! [`ide_db::item_graph`]; this module applies the presentation options carried
++//! by [`ItemGraphConfig`] (direction, focus, grouping, transitive reduction)
++//! and turns the result into `dot`, Mermaid or JSON text.
++//!
++//! Because rust-analyzer does not expose an ordering over items, the nodes are
++//! emitted in a deterministic topological order computed here, with a stable
++//! tie-break and a cycle fallback so that mutually recursive items (which are
++//! the norm in Rust) still produce a total, reproducible order.
++
++use std::collections::{BTreeSet, HashSet};
++
++use ide_db::{
++    FileId, FxHashMap, RootDatabase,
++    item_graph::{EdgeKind, ItemGraph as ItemGraphModel, ItemNode, sanitize_id},
++};
++
++/// The concrete text format the graph is rendered to. Selected by name from
++/// [`ItemGraphConfig::new`]; an unrecognized name falls back to `dot`.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub(crate) enum ItemGraphFormat {
++    /// GraphViz `dot` (`digraph { ... }`).
++    Dot,
++    /// Mermaid `flowchart`.
++    Mermaid,
++    /// A machine-readable JSON document.
++    Json,
++}
++
++/// Which way the drawn edges point. Selected by name from
++/// [`ItemGraphConfig::new`]; an unrecognized name falls back to `dependencies`.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub(crate) enum ItemGraphDirection {
++    /// Edges point from an item to the items it *uses* (`user -> used`).
++    Dependencies,
++    /// Edges point from an item to the items that *use* it (`used -> user`).
++    ///
++    /// This is the transpose of [`ItemGraphDirection::Dependencies`]; it is not
++    /// the same graph drawn backwards, because the topological order and the
++    /// strongly connected components are recomputed over the transposed edge
++    /// set.
++    Dependents,
++}
++
++/// Configuration for [`view_item_graph`]. Built through [`ItemGraphConfig::new`]
++/// so callers pass the format and direction as plain names (`dot`/`mermaid`/
++/// `json`, `dependencies`/`dependents`) rather than internal enum values.
++#[derive(Clone, Debug)]
++pub struct ItemGraphConfig {
++    pub(crate) format: ItemGraphFormat,
++    pub(crate) direction: ItemGraphDirection,
++    /// When `false`, items marked `#[test]` are omitted from both the node set
++    /// and every edge.
++    pub(crate) include_tests: bool,
++    /// When `true`, references into dependency crates are drawn as edges to
++    /// external leaf nodes (labeled by their crate-qualified path); when `false`
++    /// the graph stays within the analyzed crate.
++    pub(crate) include_external: bool,
++    /// When `true`, the `dot` output groups nodes into nested per-module
++    /// subgraphs. Only the `dot` rendering uses this flag.
++    pub(crate) group_by_module: bool,
++    /// When `true`, edges implied by a longer path are dropped from the drawing
++    /// (a transitive reduction). Edges that are part of a cycle are always kept.
++    pub(crate) transitive_reduction: bool,
++    /// When set, only items whose canonical path equals the given path or is
++    /// nested beneath it (a `::`-separated prefix) are the focus seeds.
++    pub(crate) focus: Option<String>,
++    /// When set together with `focus`, the graph is grown outward from the focus
++    /// seeds to also include every item within this many dependency edges of a
++    /// seed (following the chosen direction); `Some(0)` keeps just the seeds.
++    /// Ignored when `focus` is `None`.
++    pub(crate) focus_depth: Option<u32>,
++}
++
++impl ItemGraphConfig {
++    /// Build a configuration from named options: `format` is `dot`, `mermaid` or
++    /// `json`; `direction` is `dependencies` or `dependents`; the booleans toggle
++    /// test-only items, dependency-crate items, per-module grouping and
++    /// transitive reduction; `focus` optionally restricts the graph to items at
++    /// or beneath a path; and `focus_depth` optionally grows that focus outward
++    /// by a number of edges.
++    pub fn new(
++        format: &str,
++        direction: &str,
++        include_tests: bool,
++        include_external: bool,
++        group_by_module: bool,
++        transitive_reduction: bool,
++        focus: Option<String>,
++        focus_depth: Option<u32>,
++    ) -> ItemGraphConfig {
++        let format = match format {
++            "mermaid" => ItemGraphFormat::Mermaid,
++            "json" => ItemGraphFormat::Json,
++            _ => ItemGraphFormat::Dot,
++        };
++        let direction = match direction {
++            "dependents" => ItemGraphDirection::Dependents,
++            _ => ItemGraphDirection::Dependencies,
++        };
++        ItemGraphConfig {
++            format,
++            direction,
++            include_tests,
++            include_external,
++            group_by_module,
++            transitive_reduction,
++            focus,
++            focus_depth,
++        }
++    }
++}
++
++pub(crate) fn view_item_graph(
++    db: &RootDatabase,
++    file_id: FileId,
++    config: &ItemGraphConfig,
++) -> String {
++    let built = build_active_graph(db, file_id, config);
++    let active = built.active.clone();
++    render_active(&built, active, config)
++}
++
++/// Render a chosen subset of the built graph's nodes, recomputing the edges,
++/// order and transitive reduction over just that subset. `view_item_graph`
++/// passes the full active set; the reachability view passes a pruned one.
++pub(crate) fn render_active(
++    built: &ActiveGraph,
++    active: Vec<usize>,
++    config: &ItemGraphConfig,
++) -> String {
++    let nodes = &built.model.nodes;
++    let active_set: HashSet<usize> = active.iter().copied().collect();
++
++    let mut edges: Vec<Edge> = built
++        .edges
++        .iter()
++        .copied()
++        .filter(|e| active_set.contains(&e.from) && active_set.contains(&e.to))
++        .collect();
++
++    // The order is computed over the full edge set, before any presentation-only
++    // transitive reduction, so it never depends on it.
++    let adjacency = build_adjacency(&active, &edges, nodes);
++    let order = topo_order(&active, &adjacency, nodes);
++
++    if config.transitive_reduction {
++        // Strongly connected components let the reduction keep edges inside a
++        // cycle while still dropping edges a longer path already implies.
++        let cycles = tarjan_scc(&active, &adjacency, nodes);
++        let scc_of = scc_map(&active, &cycles);
++        let removed = redundant_edges(&active, &adjacency, &scc_of);
++        edges.retain(|e| !removed.contains(&(e.from, e.to)));
++    }
++
++    let graph = Graph { nodes, active: &active, edges: &edges, order: &order };
++
++    match config.format {
++        ItemGraphFormat::Dot => render_dot(&graph, config),
++        ItemGraphFormat::Mermaid => render_mermaid(&graph, config),
++        ItemGraphFormat::Json => render_json(&graph, config),
++    }
++}
++
++/// The nodes reachable from `roots` by following the directed edges (the
++/// adjacency), including the roots themselves, in id order.
++pub(crate) fn reachable_from(
++    roots: &[usize],
++    adjacency: &FxHashMap<usize, Vec<usize>>,
++    nodes: &[ItemNode],
++) -> Vec<usize> {
++    let mut visited: HashSet<usize> = roots.iter().copied().collect();
++    let mut stack: Vec<usize> = roots.to_vec();
++    while let Some(u) = stack.pop() {
++        if let Some(succ) = adjacency.get(&u) {
++            for &v in succ {
++                if visited.insert(v) {
++                    stack.push(v);
++                }
++            }
++        }
++    }
++    let mut result: Vec<usize> = visited.into_iter().collect();
++    result.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
++    result
++}
++
++/// The graph after selection (`include_tests` and `focus`) and direction have
++/// been applied: the owned model, the active node indices, the deduplicated
++/// directed edges, and their adjacency. The renderer and the metrics view both
++/// build on this, so they always describe exactly the same graph. The
++/// presentation-only transitive reduction is deliberately *not* applied here,
++/// so metrics see the true edge set.
++pub(crate) struct ActiveGraph {
++    pub(crate) model: ItemGraphModel,
++    pub(crate) active: Vec<usize>,
++    pub(crate) edges: Vec<Edge>,
++    pub(crate) adjacency: FxHashMap<usize, Vec<usize>>,
++}
++
++pub(crate) fn build_active_graph(
++    db: &RootDatabase,
++    file_id: FileId,
++    config: &ItemGraphConfig,
++) -> ActiveGraph {
++    let model = ItemGraphModel::collect(db, file_id);
++    let nodes = &model.nodes;
++
++    // Items surviving the test and external filters are candidates. The node ids
++    // never depend on selection, which is what keeps them stable across it.
++    let candidates: HashSet<usize> = (0..nodes.len())
++        .filter(|&i| config.include_tests || !nodes[i].is_test)
++        .filter(|&i| config.include_external || !nodes[i].is_external)
++        .collect();
++
++    // Materialize the directed edges over all candidates, transposing them for
++    // the "dependents" direction. Focus is applied to the node set afterwards.
++    let directed: Vec<Edge> = model
++        .edges
++        .iter()
++        .map(|e| match config.direction {
++            ItemGraphDirection::Dependencies => {
++                Edge { from: e.source, to: e.target, kind: e.kind, weight: e.count }
++            }
++            ItemGraphDirection::Dependents => {
++                Edge { from: e.target, to: e.source, kind: e.kind, weight: e.count }
++            }
++        })
++        .filter(|e| candidates.contains(&e.from) && candidates.contains(&e.to))
++        .collect();
++
++    // The focus seeds are the candidates matching the focus path (all candidates
++    // when there is no focus).
++    let mut seeds: Vec<usize> = candidates
++        .iter()
++        .copied()
++        .filter(|&i| focus_matches(config.focus.as_deref(), &nodes[i].path))
++        .collect();
++    seeds.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
++
++    // With a focus depth, grow the seed set outward along the directed edges;
++    // otherwise the seeds are the active set.
++    let active: Vec<usize> = match config.focus_depth {
++        Some(depth) if config.focus.is_some() => neighborhood(&seeds, &directed, depth, nodes),
++        _ => seeds,
++    };
++    let active_set: HashSet<usize> = active.iter().copied().collect();
++
++    let mut edges: Vec<Edge> = directed
++        .into_iter()
++        .filter(|e| active_set.contains(&e.from) && active_set.contains(&e.to))
++        .collect();
++    edges.sort_by(|a, b| {
++        (nodes[a.from].id.as_str(), nodes[a.to].id.as_str())
++            .cmp(&(nodes[b.from].id.as_str(), nodes[b.to].id.as_str()))
++    });
++
++    let adjacency = build_adjacency(&active, &edges, nodes);
++    ActiveGraph { model, active, edges, adjacency }
++}
++
++/// Grow `seeds` outward along the directed `edges` by at most `depth` hops,
++/// returning every reached node in id order. `depth` of 0 returns just the
++/// seeds; each further hop pulls in the direct successors of the current
++/// frontier (breadth-first, so a node is counted at its shortest distance).
++fn neighborhood(seeds: &[usize], edges: &[Edge], depth: u32, nodes: &[ItemNode]) -> Vec<usize> {
++    let mut adj: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
++    for e in edges {
++        adj.entry(e.from).or_default().push(e.to);
++    }
++    let mut visited: HashSet<usize> = seeds.iter().copied().collect();
++    let mut frontier: Vec<usize> = seeds.to_vec();
++    for _ in 0..depth {
++        let mut next = Vec::new();
++        for &u in &frontier {
++            if let Some(succ) = adj.get(&u) {
++                for &v in succ {
++                    if visited.insert(v) {
++                        next.push(v);
++                    }
++                }
++            }
++        }
++        if next.is_empty() {
++            break;
++        }
++        frontier = next;
++    }
++    let mut result: Vec<usize> = visited.into_iter().collect();
++    result.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
++    result
++}
++
++/// A directed edge with its deduplicated kind and the number of raw references
++/// it collapses.
++#[derive(Copy, Clone)]
++pub(crate) struct Edge {
++    pub(crate) from: usize,
++    pub(crate) to: usize,
++    pub(crate) kind: EdgeKind,
++    pub(crate) weight: u32,
++}
++
++/// Everything the renderers need, bundled so their signatures stay short.
++struct Graph<'a> {
++    nodes: &'a [ItemNode],
++    active: &'a [usize],
++    edges: &'a [Edge],
++    order: &'a [usize],
++}
++
++/// Build a deterministic adjacency list (sorted, unique) keyed by node index.
++fn build_adjacency(
++    active: &[usize],
++    edges: &[Edge],
++    nodes: &[ItemNode],
++) -> FxHashMap<usize, Vec<usize>> {
++    let live: HashSet<usize> = active.iter().copied().collect();
++    let mut adj: FxHashMap<usize, Vec<usize>> = active.iter().map(|&i| (i, Vec::new())).collect();
++    for e in edges {
++        if live.contains(&e.from) && live.contains(&e.to) {
++            adj.get_mut(&e.from).expect("source is live").push(e.to);
++        }
++    }
++    for succ in adj.values_mut() {
++        succ.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
++        succ.dedup();
++    }
++    adj
++}
++
++/// Compute a deterministic total order over the active nodes such that, for
++/// every edge `u -> v`, `u` precedes `v` whenever that is possible.
++///
++/// This is Kahn's algorithm with two deterministic refinements:
++/// * ties among ready (in-degree zero) nodes are broken by node id, and
++/// * when a cycle leaves no ready node but some remain, the smallest-id
++///   remaining node is forced out, breaking the cycle reproducibly.
++fn topo_order(active: &[usize], adjacency: &FxHashMap<usize, Vec<usize>>, nodes: &[ItemNode]) -> Vec<usize> {
++    let mut indeg: FxHashMap<usize, usize> = active.iter().map(|&i| (i, 0)).collect();
++    for &i in active {
++        for &t in &adjacency[&i] {
++            *indeg.get_mut(&t).expect("target is live") += 1;
++        }
++    }
++
++    let mut removed: HashSet<usize> = HashSet::new();
++    let mut result = Vec::with_capacity(active.len());
++
++    while result.len() < active.len() {
++        // Prefer a ready node with the smallest id.
++        let mut pick: Option<usize> = None;
++        for &i in active {
++            if removed.contains(&i) || indeg[&i] != 0 {
++                continue;
++            }
++            if pick.is_none_or(|c| nodes[i].id < nodes[c].id) {
++                pick = Some(i);
++            }
++        }
++
++        // Cycle fallback: force the smallest-id remaining node.
++        let pick = pick.unwrap_or_else(|| {
++            let mut fallback: Option<usize> = None;
++            for &i in active {
++                if removed.contains(&i) {
++                    continue;
++                }
++                if fallback.is_none_or(|c| nodes[i].id < nodes[c].id) {
++                    fallback = Some(i);
++                }
++            }
++            fallback.expect("some node remains while result is incomplete")
++        });
++
++        removed.insert(pick);
++        result.push(pick);
++        for &t in &adjacency[&pick] {
++            if !removed.contains(&t) {
++                let d = indeg.get_mut(&t).expect("target is live");
++                *d = d.saturating_sub(1);
++            }
++        }
++    }
++
++    result
++}
++
++/// Find the strongly connected components with more than one member, i.e. the
++/// cyclic parts of the graph. Uses an iterative Tarjan traversal (so deep
++/// graphs do not overflow the stack) with a deterministic node and neighbour
++/// ordering, so the result is reproducible run to run.
++pub(crate) fn tarjan_scc(active: &[usize], adjacency: &FxHashMap<usize, Vec<usize>>, nodes: &[ItemNode]) -> Vec<Vec<usize>> {
++    let mut roots: Vec<usize> = active.to_vec();
++    roots.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
++
++    let mut counter = 0usize;
++    let mut index: FxHashMap<usize, usize> = FxHashMap::default();
++    let mut lowlink: FxHashMap<usize, usize> = FxHashMap::default();
++    let mut on_stack: HashSet<usize> = HashSet::new();
++    let mut stack: Vec<usize> = Vec::new();
++    let mut components: Vec<Vec<usize>> = Vec::new();
++    let empty: Vec<usize> = Vec::new();
++
++    for &start in &roots {
++        if index.contains_key(&start) {
++            continue;
++        }
++        // Each work item is (node, next neighbour position).
++        let mut work: Vec<(usize, usize)> = vec![(start, 0)];
++        while let Some(&(v, pos)) = work.last() {
++            if pos == 0 {
++                index.insert(v, counter);
++                lowlink.insert(v, counter);
++                counter += 1;
++                stack.push(v);
++                on_stack.insert(v);
++            }
++
++            let neighbours = adjacency.get(&v).unwrap_or(&empty);
++            if pos < neighbours.len() {
++                work.last_mut().expect("work is non-empty").1 += 1;
++                let w = neighbours[pos];
++                if !index.contains_key(&w) {
++                    work.push((w, 0));
++                } else if on_stack.contains(&w) {
++                    let low = lowlink[&v].min(index[&w]);
++                    lowlink.insert(v, low);
++                }
++            } else {
++                if lowlink[&v] == index[&v] {
++                    let mut component = Vec::new();
++                    loop {
++                        let w = stack.pop().expect("stack holds the component");
++                        on_stack.remove(&w);
++                        component.push(w);
++                        if w == v {
++                            break;
++                        }
++                    }
++                    if component.len() > 1 {
++                        component.sort_by(|&a, &b| nodes[a].id.cmp(&nodes[b].id));
++                        components.push(component);
++                    }
++                }
++                work.pop();
++                if let Some(&(parent, _)) = work.last() {
++                    let low = lowlink[&parent].min(lowlink[&v]);
++                    lowlink.insert(parent, low);
++                }
++            }
++        }
++    }
++
++    components.sort_by(|a, b| nodes[a[0]].id.cmp(&nodes[b[0]].id));
++    components
++}
++
++/// Whether an item path is kept under the given focus prefix. `None` keeps
++/// everything; a prefix keeps the item itself and anything nested beneath it.
++fn focus_matches(focus: Option<&str>, path: &str) -> bool {
++    match focus {
++        None => true,
++        Some(prefix) if prefix.is_empty() => true,
++        Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}::")),
++    }
++}
++
++/// Map every active node to an identifier of its strongly connected component.
++/// Nodes that share a non-trivial component share an id; every other node gets
++/// a distinct id of its own.
++pub(crate) fn scc_map(active: &[usize], cycles: &[Vec<usize>]) -> FxHashMap<usize, usize> {
++    let mut map: FxHashMap<usize, usize> = FxHashMap::default();
++    for (comp_id, component) in cycles.iter().enumerate() {
++        for &node in component {
++            map.insert(node, comp_id);
++        }
++    }
++    let mut next = cycles.len();
++    for &node in active {
++        map.entry(node).or_insert_with(|| {
++            let id = next;
++            next += 1;
++            id
++        });
++    }
++    map
++}
++
++/// Whether `target` is reachable from `start` following the adjacency, without
++/// using the direct `start -> target` step. Used to detect edges that a longer
++/// path already implies.
++fn reachable_avoiding_direct(
++    start: usize,
++    target: usize,
++    adjacency: &FxHashMap<usize, Vec<usize>>,
++) -> bool {
++    let mut seen: HashSet<usize> = HashSet::new();
++    let mut stack: Vec<usize> = Vec::new();
++    if let Some(succ) = adjacency.get(&start) {
++        for &w in succ {
++            // Skip the direct edge we are testing for redundancy.
++            if w != target {
++                stack.push(w);
++            }
++        }
++    }
++    while let Some(node) = stack.pop() {
++        if node == target {
++            return true;
++        }
++        if !seen.insert(node) {
++            continue;
++        }
++        if let Some(succ) = adjacency.get(&node) {
++            stack.extend(succ.iter().copied());
++        }
++    }
++    false
++}
++
++/// The set of edges that a transitive reduction removes: a cross-component edge
++/// `u -> v` is redundant when some other path from `u` already reaches `v`.
++/// Edges inside a strongly connected component are never removed.
++fn redundant_edges(
++    active: &[usize],
++    adjacency: &FxHashMap<usize, Vec<usize>>,
++    scc_of: &FxHashMap<usize, usize>,
++) -> HashSet<(usize, usize)> {
++    let mut removed: HashSet<(usize, usize)> = HashSet::new();
++    for &u in active {
++        let Some(succ) = adjacency.get(&u) else { continue };
++        for &v in succ {
++            if scc_of.get(&u) == scc_of.get(&v) {
++                continue;
++            }
++            if reachable_avoiding_direct(u, v, adjacency) {
++                removed.insert((u, v));
++            }
++        }
++    }
++    removed
++}
++
++/// The distinct module clusters, in sorted order, each with the list of its
++/// active nodes preserved in topological order.
++/// Emit one node's dot declaration at the given indentation.
++fn emit_dot_node(out: &mut String, nodes: &[ItemNode], i: usize, indent: &str) {
++    out.push_str(&format!("{indent}{} [label={}];\n", nodes[i].id, dot_quote(&nodes[i].label)));
++}
++
++/// Every module path that holds an active item, together with all of its
++/// ancestor module paths (so an intermediate module with no direct items still
++/// forms a nesting level).
++fn active_modules(graph: &Graph<'_>) -> BTreeSet<String> {
++    let mut modules = BTreeSet::new();
++    for &i in graph.active {
++        let mut acc = String::new();
++        for seg in graph.nodes[i].module.split("::") {
++            if !acc.is_empty() {
++                acc.push_str("::");
++            }
++            acc.push_str(seg);
++            modules.insert(acc.clone());
++        }
++    }
++    modules
++}
++
++/// The parent module path of `path`, or `None` for a crate root (`crate`).
++fn parent_module(path: &str) -> Option<&str> {
++    path.rfind("::").map(|i| &path[..i])
++}
++
++/// The module paths whose parent is not itself a present module -- the roots of
++/// the nesting forest (normally just `crate`).
++fn cluster_roots(graph: &Graph<'_>) -> Vec<String> {
++    let modules = active_modules(graph);
++    modules
++        .iter()
++        .filter(|m| parent_module(m).is_none_or(|p| !modules.contains(p)))
++        .cloned()
++        .collect()
++}
++
++/// Recursively emit a module's cluster: its own items in graph order, then the
++/// nested clusters of its child modules.
++fn emit_cluster(out: &mut String, graph: &Graph<'_>, path: &str, depth: usize) {
++    let modules = active_modules(graph);
++    let is_active: HashSet<usize> = graph.active.iter().copied().collect();
++    let indent = "    ".repeat(depth);
++
++    out.push_str(&format!("{indent}subgraph cluster_{} {{\n", sanitize_id(path)));
++    out.push_str(&format!("{indent}    label={};\n", dot_quote(path)));
++
++    for &i in graph.order {
++        if is_active.contains(&i) && graph.nodes[i].module == path {
++            emit_dot_node(out, graph.nodes, i, &format!("{indent}    "));
++        }
++    }
++
++    let mut children: Vec<&String> =
++        modules.iter().filter(|m| parent_module(m) == Some(path)).collect();
++    children.sort();
++    for child in children {
++        emit_cluster(out, graph, child, depth + 1);
++    }
++
++    out.push_str(&format!("{indent}}}\n"));
++}
++
++fn direction_str(direction: ItemGraphDirection) -> &'static str {
++    match direction {
++        ItemGraphDirection::Dependencies => "dependencies",
++        ItemGraphDirection::Dependents => "dependents",
++    }
++}
++
++fn render_dot(graph: &Graph<'_>, config: &ItemGraphConfig) -> String {
++    let nodes = graph.nodes;
++    let mut out = String::new();
++    out.push_str("digraph rust_analyzer_item_graph {\n");
++    out.push_str("    rankdir=\"LR\";\n");
++    out.push_str("    node [shape=box];\n");
++
++    if config.group_by_module {
++        // Nodes nest into one subgraph per module, each module's cluster placed
++        // inside its parent module's cluster.
++        for root in cluster_roots(graph) {
++            emit_cluster(&mut out, graph, &root, 1);
++        }
++    } else {
++        for &i in graph.order {
++            emit_dot_node(&mut out, nodes, i, "    ");
++        }
++    }
++
++    for e in graph.edges {
++        out.push_str(&format!(
++            "    {} -> {} [label={}];\n",
++            nodes[e.from].id,
++            nodes[e.to].id,
++            dot_quote(&edge_label(e))
++        ));
++    }
++
++    out.push_str("}\n");
++    out
++}
++
++fn render_mermaid(graph: &Graph<'_>, _config: &ItemGraphConfig) -> String {
++    let nodes = graph.nodes;
++    let mut out = String::new();
++    out.push_str("flowchart LR\n");
++
++    // Mermaid lists the nodes in graph order; the per-module nesting is a dot
++    // presentation detail.
++    for &i in graph.order {
++        out.push_str(&format!("    {}[{}]\n", nodes[i].id, mermaid_quote(&nodes[i].label)));
++    }
++
++    for e in graph.edges {
++        out.push_str(&format!(
++            "    {} -->|{}| {}\n",
++            nodes[e.from].id,
++            mermaid_edge_text(&edge_label(e)),
++            nodes[e.to].id
++        ));
++    }
++
++    out
++}
++
++fn render_json(graph: &Graph<'_>, config: &ItemGraphConfig) -> String {
++    let nodes = graph.nodes;
++    let mut out = String::new();
++    out.push_str("{\n");
++    out.push_str(&format!("  \"direction\": {},\n", json_string(direction_str(config.direction))));
++
++    out.push_str("  \"nodes\": [\n");
++    for (pos, &i) in graph.order.iter().enumerate() {
++        let n = &nodes[i];
++        out.push_str("    {");
++        out.push_str(&format!("\"id\": {}, ", json_string(&n.id)));
++        out.push_str(&format!("\"label\": {}, ", json_string(&n.label)));
++        out.push_str(&format!("\"path\": {}, ", json_string(&n.path)));
++        out.push_str(&format!("\"kind\": {}", json_string(n.kind.json_name())));
++        out.push('}');
++        out.push_str(if pos + 1 == graph.order.len() { "\n" } else { ",\n" });
++    }
++    out.push_str("  ],\n");
++
++    out.push_str("  \"edges\": [\n");
++    for (pos, e) in graph.edges.iter().enumerate() {
++        out.push_str("    {");
++        out.push_str(&format!("\"from\": {}, ", json_string(&nodes[e.from].id)));
++        out.push_str(&format!("\"to\": {}, ", json_string(&nodes[e.to].id)));
++        out.push_str(&format!("\"kind\": {}, ", json_string(e.kind.as_str())));
++        out.push_str(&format!("\"weight\": {}", e.weight));
++        out.push('}');
++        out.push_str(if pos + 1 == graph.edges.len() { "\n" } else { ",\n" });
++    }
++    out.push_str("  ]\n");
++
++    out.push_str("}\n");
++    out
++}
++
++/// The text shown on an edge: the deduplicated kind, plus a multiplicity suffix
++/// when it collapses more than one raw reference.
++fn edge_label(edge: &Edge) -> String {
++    if edge.weight > 1 {
++        format!("{} x{}", edge.kind.as_str(), edge.weight)
++    } else {
++        edge.kind.as_str().to_owned()
++    }
++}
++
++/// Mermaid edge labels cannot contain a bare `|`; the multiplicity marker `x`
++/// is already `|`-free, but spaces are tolerated, so only entity-escaping is
++/// needed here.
++fn mermaid_edge_text(text: &str) -> String {
++    text.chars()
++        .map(|ch| match ch {
++            '&' => "#amp;".to_owned(),
++            '<' => "#lt;".to_owned(),
++            '>' => "#gt;".to_owned(),
++            '"' => "#quot;".to_owned(),
++            '|' => "#124;".to_owned(),
++            _ => ch.to_string(),
++        })
++        .collect()
++}
++
++/// Quote and escape a label for a GraphViz double-quoted string.
++fn dot_quote(text: &str) -> String {
++    let mut out = String::with_capacity(text.len() + 2);
++    out.push('"');
++    for ch in text.chars() {
++        match ch {
++            '"' => out.push_str("\\\""),
++            '\\' => out.push_str("\\\\"),
++            _ => out.push(ch),
++        }
++    }
++    out.push('"');
++    out
++}
++
++/// Quote and escape a label for a Mermaid node/subgraph title.
++///
++/// Mermaid interprets `<`, `>`, `"` and `&` inside a `["..."]` title, so they
++/// must be replaced with the corresponding HTML entity codes.
++fn mermaid_quote(text: &str) -> String {
++    let mut out = String::with_capacity(text.len() + 2);
++    out.push('"');
++    for ch in text.chars() {
++        match ch {
++            '&' => out.push_str("#amp;"),
++            '<' => out.push_str("#lt;"),
++            '>' => out.push_str("#gt;"),
++            '"' => out.push_str("#quot;"),
++            _ => out.push(ch),
++        }
++    }
++    out.push('"');
++    out
++}
++
++/// Encode a string as a JSON string literal, including the surrounding quotes.
++fn json_string(text: &str) -> String {
++    let mut out = String::with_capacity(text.len() + 2);
++    out.push('"');
++    for ch in text.chars() {
++        match ch {
++            '"' => out.push_str("\\\""),
++            '\\' => out.push_str("\\\\"),
++            '\n' => out.push_str("\\n"),
++            '\r' => out.push_str("\\r"),
++            '\t' => out.push_str("\\t"),
++            '\u{08}' => out.push_str("\\b"),
++            '\u{0c}' => out.push_str("\\f"),
++            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
++            c => out.push(c),
++        }
++    }
++    out.push('"');
++    out
++}
+diff --git a/crates/ide/src/view_item_graph_at.rs b/crates/ide/src/view_item_graph_at.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ide/src/view_item_graph_at.rs
+@@ -0,0 +1,29 @@
++//! Cursor-driven entry point to the item dependency graph.
++//!
++//! [`view_item_graph_at`] resolves the item under a cursor and graphs its focus
++//! neighborhood, reusing the same rendering and options as
++//! [`crate::view_item_graph`]. It is the position-driven counterpart to the
++//! whole-crate view: the item at the cursor becomes the focus, while the
++//! configuration's focus depth still controls how far the neighborhood reaches.
++
++use ide_db::{FilePosition, RootDatabase};
++
++use crate::view_item_graph::{ItemGraphConfig, view_item_graph};
++
++/// Render the item dependency graph focused on the item enclosing the cursor.
++/// The item's canonical path replaces the configuration's focus (its focus depth
++/// is kept), so `focus_depth` of `Some(1)` renders the item and its immediate
++/// neighbors. When the cursor is not inside a graphable item, the result is a
++/// valid, empty graph.
++pub(crate) fn view_item_graph_at(
++    db: &RootDatabase,
++    position: FilePosition,
++    config: &ItemGraphConfig,
++) -> String {
++    // Falling back to a path no item can have forces an empty graph when the
++    // cursor is not on an item.
++    let focus = ide_db::item_graph::item_focus_at(db, position.file_id, position.offset)
++        .unwrap_or_else(|| "\u{0}".to_owned());
++    let focused = ItemGraphConfig { focus: Some(focus), ..config.clone() };
++    view_item_graph(db, position.file_id, &focused)
++}
+diff --git a/crates/ide/src/view_item_graph_reachable.rs b/crates/ide/src/view_item_graph_reachable.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ide/src/view_item_graph_reachable.rs
+@@ -0,0 +1,27 @@
++//! The public-reachability view of the item dependency graph.
++//!
++//! [`view_item_graph_reachable`] keeps only the items reachable, along the
++//! dependency edges, from the crate's public API -- the items that are `pub`
++//! all the way to the crate root. Everything a public item transitively uses is
++//! kept; anything reachable only from private items is pruned. It reuses the
++//! same selection and rendering as [`crate::view_item_graph`].
++
++use ide_db::{FileId, RootDatabase};
++
++use crate::view_item_graph::{ItemGraphConfig, build_active_graph, reachable_from, render_active};
++
++/// Render the graph of the items reachable from the crate's public API, walking
++/// the chosen direction's edges. The public-API items are the roots; they and
++/// everything they transitively reach are kept, and purely-private items are
++/// pruned.
++pub(crate) fn view_item_graph_reachable(
++    db: &RootDatabase,
++    file_id: FileId,
++    config: &ItemGraphConfig,
++) -> String {
++    let built = build_active_graph(db, file_id, config);
++    let roots: Vec<usize> =
++        built.active.iter().copied().filter(|&i| built.model.nodes[i].is_public).collect();
++    let reachable = reachable_from(&roots, &built.adjacency, &built.model.nodes);
++    render_active(&built, reachable, config)
++}

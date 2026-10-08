@@ -1,0 +1,1209 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..64a6516
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,24 @@
++#!/usr/bin/env bash
++set -uo pipefail
++cd "$(dirname "$0")"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path=*) OUTPUT_PATH="${1#--output_path=}"; shift ;;
++    --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++    base|new) MODE="$1"; shift ;;
++    *) shift ;;
++  esac
++done
++MODE="${MODE:-base}"
++OUTPUT_PATH="${OUTPUT_PATH:-results.xml}"
++mkdir -p "$(dirname "$OUTPUT_PATH")"
++
++case "$MODE" in
++  base) TESTS=(test.py) ;;
++  new) TESTS=(test_timeline_2017ce.py) ;;
++esac
++
++python3 -m pytest -p no:cacheprovider -o junit_family=xunit1 --junitxml="$OUTPUT_PATH" "${TESTS[@]}"
+diff --git a/test_timeline_2017ce.py b/test_timeline_2017ce.py
+new file mode 100644
+index 0000000..68af9e1
+--- /dev/null
++++ b/test_timeline_2017ce.py
+@@ -0,0 +1,1173 @@
++import datetime as mod_datetime
++import os as mod_os
++import re as mod_re
++import subprocess as mod_subprocess
++import sys as mod_sys
++import tempfile as mod_tempfile
++import unittest as mod_unittest
++
++import gpxpy as mod_gpxpy
++import gpxpy.geo as mod_geo
++import gpxpy.gpx as mod_gpx
++
++from typing import *
++
++START = mod_datetime.datetime(2024, 5, 1, 8, 0, 0)
++ROOT = mod_os.path.dirname(mod_os.path.abspath(__file__))
++
++
++def at(seconds: float) -> mod_datetime.datetime:
++    return START + mod_datetime.timedelta(seconds=seconds)
++
++
++def pt(distance: float, seconds: Optional[float]=None, elevation: Optional[float]=None,
++       longitude: float=15.0) -> mod_gpx.GPXTrackPoint:
++    return mod_gpx.GPXTrackPoint(latitude=45.0 + distance / mod_geo.ONE_DEGREE, longitude=longitude,
++                                 elevation=elevation, time=None if seconds is None else at(seconds))
++
++
++def far(distance: float, seconds: Optional[float]=None, elevation: Optional[float]=None) -> mod_gpx.GPXTrackPoint:
++    return pt(distance, seconds, elevation, longitude=15.05)
++
++
++def seg(*points: mod_gpx.GPXTrackPoint) -> mod_gpx.GPXTrackSegment:
++    return mod_gpx.GPXTrackSegment(list(points))
++
++
++def trk(*segments: mod_gpx.GPXTrackSegment) -> mod_gpx.GPXTrack:
++    track = mod_gpx.GPXTrack()
++    track.segments = list(segments)
++    return track
++
++
++def doc(*tracks: mod_gpx.GPXTrack) -> mod_gpx.GPX:
++    gpx = mod_gpx.GPX()
++    gpx.tracks = list(tracks)
++    return gpx
++
++
++def reached(segment: mod_gpx.GPXTrackSegment, points: int) -> float:
++    return mod_geo.length_2d(segment.points[:points])
++
++
++def parse_file(name: str) -> mod_gpx.GPX:
++    with open(mod_os.path.join(ROOT, 'test_files', name), encoding='utf-8') as f:
++        return mod_gpxpy.parse(f)
++
++
++def flat_run() -> mod_gpx.GPXTrackSegment:
++    return seg(pt(0, 0, 100), pt(400, 100, 100), pt(1000, 300, 100), pt(1500, 400, 100), pt(2500, 700, 100))
++
++
++def gap_track() -> mod_gpx.GPXTrack:
++    return trk(seg(pt(0, 0, 100), pt(1000, 300, 110)),
++               seg(far(0, 1000, 50), far(500, 1200, 60)))
++
++
++def twin_track() -> mod_gpx.GPXTrack:
++    return trk(seg(pt(0, 0), pt(500, 100)), seg(far(0, 300), far(500, 400)))
++
++
++class TimelineTestCase(mod_unittest.TestCase):
++
++    def assertSeconds(self, value: Optional[float], expected: float) -> None:
++        self.assertIsNotNone(value)
++        self.assertAlmostEqual(cast(float, value), expected, delta=1e-5)
++
++    def assertMeters(self, value: Optional[float], expected: float) -> None:
++        self.assertIsNotNone(value)
++        self.assertAlmostEqual(cast(float, value), expected, delta=1e-5)
++
++    def assertMoment(self, value: Optional[mod_datetime.datetime], seconds: float) -> None:
++        self.assertIsNotNone(value)
++        self.assertAlmostEqual((cast(mod_datetime.datetime, value) - START).total_seconds(), seconds, delta=1e-3)
++
++    def assertValues(self, values: List[float], expected: List[float]) -> None:
++        self.assertEqual(len(expected), len(values), values)
++        for value, wanted in zip(values, expected):
++            self.assertAlmostEqual(value, wanted, delta=1e-5, msg=str(values))
++
++    def assertLaws(self, part: Any, splits: List[Any], stopped_speed_threshold: Optional[float]=None,
++                   with_duration: bool=True) -> None:
++        if stopped_speed_threshold:
++            moving_data = part.get_moving_data(stopped_speed_threshold)
++        else:
++            moving_data = part.get_moving_data()
++        uphill, downhill = part.get_uphill_downhill()
++        self.assertAlmostEqual(sum(s.moving_time for s in splits), moving_data.moving_time, delta=1e-5)
++        self.assertAlmostEqual(sum(s.stopped_time for s in splits), moving_data.stopped_time, delta=1e-5)
++        self.assertAlmostEqual(sum(s.moving_distance for s in splits), moving_data.moving_distance, delta=1e-4)
++        self.assertAlmostEqual(sum(s.stopped_distance for s in splits), moving_data.stopped_distance, delta=1e-4)
++        self.assertAlmostEqual(sum(s.uphill for s in splits), uphill, delta=1e-5)
++        self.assertAlmostEqual(sum(s.downhill for s in splits), downhill, delta=1e-5)
++        self.assertAlmostEqual(sum(s.end_distance - s.start_distance for s in splits), part.length_2d(), delta=1e-4)
++        if with_duration:
++            self.assertAlmostEqual(sum(s.duration for s in splits), part.get_duration(), delta=1e-5)
++
++
++class PointAtDistanceTests(TimelineTestCase):
++
++    def test_interpolates_inside_a_pair(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(400, 100, 140), pt(1000, 300, 80))
++        for distance, elevation, seconds in ((100, 110, 25), (300, 130, 75), (550, 125, 150), (700, 110, 200),
++                                             (940, 86, 280)):
++            point = segment.get_point_at_distance(distance)
++            assert point
++            self.assertIsInstance(point, mod_gpx.GPXTrackPoint)
++            self.assertAlmostEqual(point.latitude, 45.0 + distance / mod_geo.ONE_DEGREE, places=9)
++            self.assertAlmostEqual(point.longitude, 15.0, places=9)
++            self.assertMeters(point.elevation, elevation)
++            self.assertMoment(point.time, seconds)
++
++    def test_interpolated_longitude_follows_the_distance(self) -> None:
++        segment = seg(mod_gpx.GPXTrackPoint(45.0, 15.0, time=at(0)), mod_gpx.GPXTrackPoint(45.0, 15.01, time=at(100)),
++                      mod_gpx.GPXTrackPoint(45.0, 14.99, time=at(300)))
++        first = segment.points[1].distance_2d(segment.points[0])
++        second = segment.points[2].distance_2d(segment.points[1])
++        assert first and second
++        for distance, longitude, seconds in ((first / 4, 15.0025, 25), (first * .9, 15.009, 90),
++                                             (first + second / 2, 15.0, 200), (first + second * .75, 14.995, 250)):
++            point = segment.get_point_at_distance(distance)
++            assert point
++            self.assertAlmostEqual(point.longitude, longitude, places=9)
++            self.assertAlmostEqual(point.latitude, 45.0, places=9)
++            self.assertMoment(point.time, seconds)
++
++    def test_exact_point_is_a_new_point(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(400, 100, 140), pt(1000, 300, 80))
++        point = segment.get_point_at_distance(reached(segment, 2))
++        assert point
++        self.assertIsNot(point, segment.points[1])
++        self.assertAlmostEqual(point.latitude, segment.points[1].latitude, places=12)
++        self.assertMeters(point.elevation, 140)
++        self.assertMoment(point.time, 100)
++        self.assertEqual(3, len(segment.points))
++
++    def test_track_and_file_return_new_points(self) -> None:
++        track = gap_track()
++        first, last = track.segments[0].points
++        for part in (track, doc(track)):
++            for original, seconds, point in ((first, 0, part.get_point_at_distance(0)),
++                                             (last, 300, part.get_point_at_distance(track.segments[0].length_2d())),
++                                             (first, 0, part.get_point_at_time(at(0))),
++                                             (last, 300, part.get_point_at_time(at(300))),
++                                             (track.segments[1].points[1], 1200, part.get_point_at_time(at(1200)))):
++                assert point
++                self.assertIsInstance(point, mod_gpx.GPXTrackPoint)
++                self.assertIsNot(point, original)
++                self.assertAlmostEqual(point.latitude, original.latitude, places=9)
++                self.assertAlmostEqual(point.longitude, original.longitude, places=9)
++                self.assertMeters(point.elevation, original.elevation)
++                self.assertMoment(point.time, seconds)
++
++    def test_start_and_end(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(400, 100, 140), pt(1000, 300, 80))
++        start = segment.get_point_at_distance(0)
++        end = segment.get_point_at_distance(segment.length_2d())
++        assert start and end
++        self.assertMoment(start.time, 0)
++        self.assertMeters(start.elevation, 100)
++        self.assertMeters(end.elevation, 80)
++        self.assertMoment(end.time, 300)
++
++    def test_outside_the_segment(self) -> None:
++        segment = seg(pt(0, 0), pt(400, 100))
++        self.assertIsNone(segment.get_point_at_distance(-1))
++        self.assertIsNone(segment.get_point_at_distance(400.5))
++        self.assertIsNone(seg().get_point_at_distance(0))
++
++    def test_single_point_segment(self) -> None:
++        point = seg(pt(0, 10, 5)).get_point_at_distance(0)
++        assert point
++        self.assertMoment(point.time, 10)
++        self.assertMeters(point.elevation, 5)
++
++    def test_standing_still_uses_the_first_moment(self) -> None:
++        segment = seg(pt(0, 0), pt(300, 60), pt(300, 180), pt(600, 240))
++        point = segment.get_point_at_distance(reached(segment, 2))
++        assert point
++        self.assertMoment(point.time, 60)
++
++    def test_standing_still_at_the_end_uses_the_first_moment(self) -> None:
++        segment = seg(pt(0, 0), pt(300, 60), pt(300, 180))
++        point = segment.get_point_at_distance(segment.length_2d())
++        assert point
++        self.assertMoment(point.time, 60)
++
++    def test_missing_elevation_or_time_on_a_neighbour(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(400, None, None), pt(800, 200, 120))
++        for distance in (200, 600):
++            point = segment.get_point_at_distance(distance)
++            assert point
++            self.assertAlmostEqual(point.latitude, 45.0 + distance / mod_geo.ONE_DEGREE, places=9)
++            self.assertIsNone(point.elevation)
++            self.assertIsNone(point.time)
++
++    def test_elevation_and_time_are_interpolated_separately(self) -> None:
++        no_time = seg(pt(0, 0, 100), pt(400, None, 140), pt(800, 200, 120))
++        no_elevation = seg(pt(0, 0, 100), pt(400, 100, None), pt(800, 200, 120))
++        for distance, elevation in ((200, 120), (600, 130)):
++            point = no_time.get_point_at_distance(distance)
++            assert point
++            self.assertMeters(point.elevation, elevation)
++            self.assertIsNone(point.time)
++        for distance, seconds in ((200, 50), (600, 150)):
++            point = no_elevation.get_point_at_distance(distance)
++            assert point
++            self.assertIsNone(point.elevation)
++            self.assertMoment(point.time, seconds)
++
++    def test_track_skips_the_gap_between_segments(self) -> None:
++        track = gap_track()
++        self.assertMeters(track.length_2d(), 1500)
++        point = track.get_point_at_distance(1250)
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.05, places=9)
++        self.assertAlmostEqual(point.latitude, 45.0 + 250 / mod_geo.ONE_DEGREE, places=9)
++        self.assertMeters(point.elevation, 55)
++        self.assertMoment(point.time, 1100)
++
++    def test_file_join_resolves_to_the_earlier_track(self) -> None:
++        first = trk(seg(pt(0, 0, 10), pt(500, 100, 20)))
++        gpx = doc(first, trk(seg(far(0, 300, 50), far(500, 400, 60))))
++        point = gpx.get_point_at_distance(first.length_2d())
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.0, places=9)
++        self.assertMoment(point.time, 100)
++        self.assertMeters(point.elevation, 20)
++
++    def test_track_join_resolves_to_the_earlier_segment(self) -> None:
++        track = gap_track()
++        point = track.get_point_at_distance(track.segments[0].length_2d())
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.0, places=9)
++        self.assertMoment(point.time, 300)
++        self.assertMeters(point.elevation, 110)
++
++    def test_gpx_runs_through_all_tracks(self) -> None:
++        gpx = doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 500), far(1000, 700))))
++        point = gpx.get_point_at_distance(750)
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.05, places=9)
++        self.assertMoment(point.time, 550)
++        self.assertIsNone(gpx.get_point_at_distance(1500.1))
++
++    def test_empty_segments_are_ignored(self) -> None:
++        track = trk(seg(), seg(pt(0, 0), pt(500, 100)), seg())
++        point = track.get_point_at_distance(250)
++        assert point
++        self.assertMoment(point.time, 50)
++        self.assertIsNone(trk(seg(), seg()).get_point_at_distance(0))
++
++
++class PointAtTimeTests(TimelineTestCase):
++
++    def test_interpolates_by_time(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(400, 100, 140), pt(1000, 400, 80))
++        for seconds, distance, elevation in ((25, 100, 110), (75, 300, 130), (175, 550, 125), (250, 700, 110),
++                                             (370, 940, 86)):
++            point = segment.get_point_at_time(at(seconds))
++            assert point
++            self.assertIsInstance(point, mod_gpx.GPXTrackPoint)
++            self.assertAlmostEqual(point.latitude, 45.0 + distance / mod_geo.ONE_DEGREE, places=9)
++            self.assertAlmostEqual(point.longitude, 15.0, places=9)
++            self.assertMeters(point.elevation, elevation)
++            self.assertMoment(point.time, seconds)
++
++    def test_interpolated_longitude_follows_the_time(self) -> None:
++        segment = seg(mod_gpx.GPXTrackPoint(45.0, 15.0, elevation=10, time=at(0)),
++                      mod_gpx.GPXTrackPoint(45.0, 15.02, elevation=30, time=at(200)))
++        for seconds, longitude, elevation in ((50, 15.005, 15), (130, 15.013, 23), (180, 15.018, 28)):
++            point = segment.get_point_at_time(at(seconds))
++            assert point
++            self.assertAlmostEqual(point.longitude, longitude, places=9)
++            self.assertAlmostEqual(point.latitude, 45.0, places=9)
++            self.assertMeters(point.elevation, elevation)
++
++    def test_elevation_needs_both_neighbours(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(400, 100, None), pt(1000, 400, 80))
++        point = segment.get_point_at_time(at(50))
++        assert point
++        self.assertIsNone(point.elevation)
++        self.assertMoment(point.time, 50)
++        self.assertAlmostEqual(point.latitude, 45.0 + 200 / mod_geo.ONE_DEGREE, places=9)
++
++    def test_exact_times_and_ends(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(400, 100, 140), pt(1000, 400, 80))
++        for seconds, index in ((0, 0), (100, 1), (400, 2)):
++            point = segment.get_point_at_time(at(seconds))
++            assert point
++            self.assertIsInstance(point, mod_gpx.GPXTrackPoint)
++            self.assertAlmostEqual(point.latitude, segment.points[index].latitude, places=12)
++            self.assertEqual(segment.points[index].elevation, point.elevation)
++            self.assertIsNot(point, segment.points[index])
++
++    def test_outside_the_recorded_times(self) -> None:
++        segment = seg(pt(0, 100), pt(400, 200))
++        self.assertIsNone(segment.get_point_at_time(at(99)))
++        self.assertIsNone(segment.get_point_at_time(at(201)))
++        self.assertIsNone(seg(pt(0), pt(400)).get_point_at_time(at(0)))
++
++    def test_times_going_back_are_interpolated_too(self) -> None:
++        segment = seg(pt(0, 100, 10), pt(400, 0, 30))
++        for seconds, distance, elevation in ((75, 100, 15), (25, 300, 25)):
++            point = segment.get_point_at_time(at(seconds))
++            assert point
++            self.assertAlmostEqual(point.latitude, 45.0 + distance / mod_geo.ONE_DEGREE, places=9)
++            self.assertMeters(point.elevation, elevation)
++            self.assertMoment(point.time, seconds)
++        self.assertIsNone(segment.get_point_at_time(at(101)))
++        point = trk(seg(pt(0, 0), pt(500, 100)), seg(far(0, 300), far(500, 200))).get_point_at_time(at(250))
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.05, places=9)
++        self.assertAlmostEqual(point.latitude, 45.0 + 250 / mod_geo.ONE_DEGREE, places=9)
++
++    def test_same_time_twice_uses_the_first_point(self) -> None:
++        segment = seg(pt(0, 0), pt(100, 100), pt(600, 100), pt(700, 200))
++        point = segment.get_point_at_time(at(100))
++        assert point
++        self.assertAlmostEqual(point.latitude, 45.0 + 100 / mod_geo.ONE_DEGREE, places=9)
++
++    def test_same_time_at_a_join_uses_the_earlier_segment(self) -> None:
++        track = trk(seg(pt(0, 0, 100), pt(500, 200, 120)), seg(far(0, 200, 40), far(500, 400, 60)))
++        point = track.get_point_at_time(at(200))
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.0, places=9)
++        self.assertAlmostEqual(point.latitude, 45.0 + 500 / mod_geo.ONE_DEGREE, places=9)
++        self.assertMeters(point.elevation, 120)
++        gpx = doc(trk(seg(pt(0, 0), pt(500, 200))), trk(seg(far(0, 200), far(500, 400))))
++        point = gpx.get_point_at_time(at(200))
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.0, places=9)
++        self.assertAlmostEqual(point.latitude, 45.0 + 500 / mod_geo.ONE_DEGREE, places=9)
++
++    def test_standing_still(self) -> None:
++        segment = seg(pt(0, 0), pt(300, 60), pt(300, 180), pt(600, 240))
++        point = segment.get_point_at_time(at(120))
++        assert point
++        self.assertAlmostEqual(point.latitude, 45.0 + 300 / mod_geo.ONE_DEGREE, places=9)
++        self.assertMoment(point.time, 120)
++
++    def test_time_between_segments_has_no_position(self) -> None:
++        track = gap_track()
++        self.assertIsNone(track.get_point_at_time(at(600)))
++        point = track.get_point_at_time(at(1100))
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.05, places=9)
++        self.assertMeters(point.elevation, 55)
++
++    def test_gpx_level(self) -> None:
++        gpx = doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 500), far(1000, 700))))
++        point = gpx.get_point_at_time(at(600))
++        assert point
++        self.assertAlmostEqual(point.longitude, 15.05, places=9)
++        self.assertAlmostEqual(point.latitude, 45.0 + 500 / mod_geo.ONE_DEGREE, places=9)
++        self.assertIsNone(gpx.get_point_at_time(at(300)))
++
++
++class DistanceSplitTests(TimelineTestCase):
++
++    def test_named_tuple_fields(self) -> None:
++        split = flat_run().get_splits(1000)[0]
++        self.assertEqual('TrackSplit', type(split).__name__)
++        self.assertEqual(('start_distance', 'end_distance', 'start_time', 'end_time', 'duration', 'moving_time',
++                          'stopped_time', 'moving_distance', 'stopped_distance', 'uphill', 'downhill'), split._fields)
++
++    def test_boundaries_and_last_remainder(self) -> None:
++        splits = flat_run().get_splits(1000)
++        self.assertValues([s.start_distance for s in splits], [0, 1000, 2000])
++        self.assertValues([s.end_distance for s in splits], [1000, 2000, 2500])
++
++    def test_durations_follow_the_interpolated_times(self) -> None:
++        splits = flat_run().get_splits(1000)
++        self.assertValues([s.duration for s in splits], [300, 250, 150])
++        self.assertMoment(splits[0].start_time, 0)
++        self.assertMoment(splits[1].start_time, 300)
++        self.assertMoment(splits[1].end_time, 550)
++        self.assertMoment(splits[2].end_time, 700)
++        self.assertValues([s.moving_time for s in splits], [300, 250, 150])
++        self.assertValues([s.stopped_time for s in splits], [0, 0, 0])
++
++    def test_moving_distance_is_shared_by_distance(self) -> None:
++        splits = flat_run().get_splits(1000)
++        self.assertValues([s.moving_distance for s in splits], [1000, 1000, 500])
++        self.assertValues([s.stopped_distance for s in splits], [0, 0, 0])
++
++    def test_existing_totals_keep_their_values(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(500, 100, 100), pt(500, 400, 100), pt(505, 500, 130), pt(1000, 600, 110))
++        moving = segment.get_moving_data()
++        self.assertValues([moving.moving_time, moving.stopped_time, moving.stopped_distance], [300, 0, 0])
++        self.assertAlmostEqual(moving.moving_distance, 1025.817688, delta=1e-4)
++        slow = segment.get_moving_data(2)
++        self.assertValues([slow.moving_time, slow.stopped_time], [200, 100])
++        self.assertAlmostEqual(slow.stopped_distance, 30.413813, delta=1e-4)
++        self.assertValues(list(segment.get_uphill_downhill()), [15, 5])
++        track = trk(segment, seg(far(0, 700, 50), far(0, 800, 50), far(300, 900, 80)))
++        whole = track.get_moving_data()
++        self.assertValues([whole.moving_time, whole.stopped_time], [400, 0])
++        self.assertAlmostEqual(whole.moving_distance, 1327.313957, delta=1e-4)
++        self.assertValues(list(track.get_uphill_downhill()), [45, 5])
++        self.assertLaws(track, track.get_splits(400))
++        self.assertLaws(track, track.get_splits(400, stopped_speed_threshold=2), stopped_speed_threshold=2)
++
++    def test_climb_on_a_boundary_belongs_to_the_next_split(self) -> None:
++        for elevations, uphill, downhill in (((0, 0, 20, 20), [6, 14], [0, 0]), ((20, 20, 0, 0), [0, 0], [6, 14])):
++            segment = seg(*(pt(distance, distance, elevation)
++                            for distance, elevation in zip((0, 100, 100, 150), elevations)))
++            for splits in (segment.get_splits(reached(segment, 2)), segment.get_time_splits(100)):
++                self.assertEqual(2, len(splits))
++                self.assertValues([s.uphill for s in splits], uphill)
++                self.assertValues([s.downhill for s in splits], downhill)
++                self.assertLaws(segment, splits)
++
++    def test_standstill_on_a_boundary_belongs_to_the_next_split(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 300), pt(1000, 420), pt(1900, 720))
++        first, second = segment.get_splits(reached(segment, 2))
++        self.assertSeconds(first.duration, 300)
++        self.assertSeconds(second.duration, 420)
++        self.assertMoment(first.end_time, 300)
++        self.assertMoment(second.start_time, 300)
++        self.assertValues([first.moving_time, second.moving_time], [300, 300])
++        self.assertValues([first.stopped_time, second.stopped_time], [0, 0])
++        self.assertLaws(segment, [first, second])
++
++    def test_standstill_at_the_end_stays_in_the_last_split(self) -> None:
++        segment = seg(pt(0, 0), pt(1500, 300), pt(1500, 900))
++        first, second = segment.get_splits(1000)
++        self.assertSeconds(first.duration, 200)
++        self.assertSeconds(second.duration, 700)
++        self.assertMoment(second.end_time, 900)
++
++    def test_stopped_pairs_are_shared_by_distance(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 200), pt(1100, 800), pt(1900, 1000))
++        splits = segment.get_splits(500)
++        self.assertValues([s.stopped_time for s in splits], [0, 0, 600, 0])
++        self.assertValues([s.moving_time for s in splits], [100, 100, 100, 100])
++        self.assertValues([s.stopped_distance for s in splits], [0, 0, 100, 0])
++        self.assertValues([s.duration for s in splits], [100, 100, 700, 100])
++        self.assertLaws(segment, splits)
++
++    def test_moving_is_judged_on_the_3d_step(self) -> None:
++        segment = seg(pt(0, 0, 0), pt(1, 10, 5), pt(501, 110, 5))
++        splits = segment.get_splits(250)
++        self.assertEqual(3, len(splits))
++        self.assertSeconds(splits[0].moving_time, 10 + 249 / 500 * 100)
++        self.assertSeconds(splits[0].stopped_time, 0)
++        self.assertMeters(splits[0].moving_distance, 26 ** .5 + 249)
++        self.assertLaws(segment, splits)
++
++    def test_threshold_is_passed_through(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 300), pt(2000, 900), pt(2900, 1000))
++        splits = segment.get_splits(1000, stopped_speed_threshold=10)
++        self.assertValues([s.moving_time for s in splits], [300, 0, 100])
++        self.assertValues([s.stopped_time for s in splits], [0, 600, 0])
++        self.assertLaws(segment, splits, stopped_speed_threshold=10)
++        self.assertValues([s.stopped_time for s in segment.get_splits(1000)], [0, 0, 0])
++
++    def test_climbing_uses_the_smoothed_profile(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(200, 60, 120), pt(300, 90, 110), pt(400, 120, 150))
++        splits = segment.get_splits(150)
++        self.assertValues([s.uphill for s in splits], [8.25, 16.75, 25.0])
++        self.assertValues([s.downhill for s in splits], [0, 0, 0])
++        self.assertLaws(segment, splits)
++
++    def test_climbing_spreads_over_points_without_elevation(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(50, 10, None), pt(150, 30, None), pt(200, 40, 120), pt(450, 90, 100))
++        splits = segment.get_splits(100)
++        self.assertValues([s.uphill for s in splits], [4, 4, 0, 0, 0])
++        self.assertValues([s.downhill for s in splits], [0, 0, 3.2, 3.2, 1.6])
++        self.assertLaws(segment, splits)
++
++    def test_smoothing_starts_afresh_in_every_segment(self) -> None:
++        track = trk(seg(pt(0, 0, 100), pt(100, 20, 110), pt(200, 40, 120)),
++                    seg(far(0, 100, 200), far(100, 120, 190), far(200, 140, 180)))
++        splits = track.get_splits(150)
++        self.assertValues([s.uphill for s in splits], [15, 5, 0])
++        self.assertValues([s.downhill for s in splits], [0, 10, 10])
++        self.assertLaws(track, splits)
++        time_splits = track.get_time_splits(30)
++        self.assertValues([s.uphill for s in time_splits], [15, 5, 0])
++        self.assertValues([s.downhill for s in time_splits], [0, 10, 10])
++        gpx = doc(track)
++        self.assertValues([s.downhill for s in gpx.get_splits(150)], [0, 10, 10])
++
++    def test_join_on_a_boundary_keeps_the_earlier_duration(self) -> None:
++        first = seg(pt(0, 0), pt(1000, 100))
++        second = seg(far(0), far(500, 300))
++        for part in (trk(first, second), doc(trk(first), trk(second))):
++            splits = part.get_splits(first.length_2d())
++            self.assertEqual(2, len(splits))
++            self.assertSeconds(splits[0].duration, 100)
++            self.assertMoment(splits[0].end_time, 100)
++            self.assertIsNone(splits[1].duration)
++
++    def test_track_leaves_out_the_gap(self) -> None:
++        track = gap_track()
++        splits = track.get_splits(600)
++        self.assertValues([s.duration for s in splits], [180, 200, 120])
++        self.assertMoment(splits[1].start_time, 180)
++        self.assertMoment(splits[1].end_time, 1080)
++        self.assertValues([s.moving_time for s in splits], [180, 200, 120])
++        self.assertValues([s.uphill for s in splits], [6, 8, 6])
++        self.assertValues([s.downhill for s in splits], [0, 0, 0])
++        self.assertLaws(track, splits)
++
++    def test_track_boundary_on_a_segment_end(self) -> None:
++        track = trk(seg(pt(0, 0), pt(1000, 200), pt(1000, 260)), seg(far(0, 500), far(900, 700)))
++        first, second = track.get_splits(track.segments[0].length_2d())
++        self.assertSeconds(first.duration, 200)
++        self.assertSeconds(second.duration, 260)
++        self.assertMoment(first.end_time, 200)
++        self.assertMoment(second.start_time, 200)
++        self.assertMoment(second.end_time, 700)
++        self.assertLaws(track, [first, second])
++
++    def test_gpx_runs_through_all_tracks(self) -> None:
++        gpx = doc(trk(seg(pt(0, 0, 10), pt(700, 100, 20))), trk(seg(far(0, 900, 0), far(700, 1100, 30))))
++        splits = gpx.get_splits(1000)
++        self.assertEqual(2, len(splits))
++        self.assertSeconds(splits[0].duration, 100 + 300 / 700 * 200)
++        self.assertSeconds(splits[1].duration, 400 / 700 * 200)
++        self.assertMeters(splits[0].uphill, 10 + 30 * 300 / 700)
++        self.assertMeters(splits[0].downhill, 0)
++        self.assertLaws(gpx, splits)
++
++    def test_missing_times(self) -> None:
++        segment = seg(pt(0, 0), pt(500, None), pt(1200, 300), pt(1900, 500))
++        first, second = segment.get_splits(1000)
++        self.assertMoment(first.start_time, 0)
++        self.assertIsNone(first.end_time)
++        self.assertIsNone(first.duration)
++        self.assertIsNone(second.start_time)
++        self.assertMoment(second.end_time, 500)
++        self.assertIsNone(second.duration)
++        self.assertValues([first.moving_time, second.moving_time], [0, 200])
++        self.assertIsNone(seg(pt(0), pt(900), pt(1800)).get_splits(1000)[0].end_time)
++
++    def test_point_without_time_inside_a_split_does_not_matter(self) -> None:
++        segment = seg(pt(0, 0), pt(500), pt(1000, 100), pt(1500, 200))
++        whole = segment.get_splits(5000)
++        self.assertEqual(1, len(whole))
++        self.assertSeconds(whole[0].duration, 200)
++        self.assertLaws(segment, whole)
++        self.assertValues([s.duration for s in segment.get_splits(reached(segment, 3))], [100, 100])
++        cut = segment.get_splits(400)
++        self.assertEqual([None, None, None], [s.duration for s in cut[:3]])
++        self.assertSeconds(cut[3].duration, 60)
++        track = trk(seg(pt(0, 0), pt(500), pt(1000, 100)), seg(far(0, 300), far(500), far(1000, 500)))
++        self.assertSeconds(track.get_splits(5000)[0].duration, 300)
++
++    def test_nothing_to_split(self) -> None:
++        self.assertEqual([], seg().get_splits(100))
++        self.assertEqual([], trk().get_splits(100))
++        self.assertEqual([], trk(seg(), seg()).get_splits(100))
++        self.assertEqual([], doc().get_splits(100))
++
++    def test_track_without_length_still_adds_up(self) -> None:
++        segment = seg(pt(0, 0), pt(0, 100))
++        splits = segment.get_splits(100)
++        self.assertEqual(1, len(splits))
++        self.assertMeters(splits[0].end_distance, 0)
++        self.assertSeconds(splits[0].duration, 100)
++        self.assertMoment(splits[0].end_time, 100)
++        self.assertLaws(segment, splits)
++        single = seg(pt(0, 30)).get_splits(100)
++        self.assertEqual(1, len(single))
++        self.assertMoment(single[0].start_time, 30)
++        self.assertSeconds(single[0].duration, 0)
++        for part in (trk(seg(), seg(pt(0, 0), pt(0, 100))), doc(trk(seg(pt(0, 0), pt(0, 60))), trk(seg(pt(0, 90))))):
++            splits = part.get_splits(100)
++            self.assertEqual(1, len(splits))
++            self.assertSeconds(splits[0].duration, 100 if isinstance(part, mod_gpx.GPXTrack) else 60)
++            self.assertLaws(part, splits)
++
++    def test_exact_multiple_has_no_empty_split(self) -> None:
++        segment = seg(pt(0, 0), pt(2000, 100))
++        length = segment.length_2d()
++        splits = segment.get_splits(length / 2)
++        self.assertEqual(2, len(splits))
++        self.assertMeters(splits[1].end_distance, length)
++        self.assertEqual(1, len(segment.get_splits(length)))
++
++    def test_invalid_split_length(self) -> None:
++        for bad in (0, -100, float('nan')):
++            with self.assertRaises(ValueError):
++                flat_run().get_splits(bad)
++            with self.assertRaises(ValueError):
++                gap_track().get_splits(bad)
++            with self.assertRaises(ValueError):
++                doc(gap_track()).get_splits(bad)
++
++    def test_real_recordings_add_up(self) -> None:
++        for name in ('korita-zbevnica.gpx', 'cerknicko-jezero.gpx', 'around-visnjan-with-car.gpx'):
++            gpx = parse_file(name)
++            for part in [gpx] + gpx.tracks + [s for t in gpx.tracks for s in t.segments]:
++                points = list(part.walk(only_points=True))
++                if not points:
++                    continue
++                timed = all(point.time for point in points)
++                for length in (250.0, 1000.0):
++                    self.assertLaws(part, part.get_splits(length), with_duration=timed)
++                self.assertLaws(part, part.get_splits(500.0, stopped_speed_threshold=3), stopped_speed_threshold=3,
++                                with_duration=timed)
++
++
++class TimeSplitTests(TimelineTestCase):
++
++    def standstill_run(self) -> mod_gpx.GPXTrackSegment:
++        return seg(pt(0, 0), pt(600, 120), pt(600, 300), pt(1800, 600))
++
++    def test_named_tuple_fields(self) -> None:
++        split = self.standstill_run().get_time_splits(200)[0]
++        self.assertEqual('TrackSplit', type(split).__name__)
++        self.assertIsInstance(split, tuple)
++        self.assertEqual(('start_distance', 'end_distance', 'start_time', 'end_time', 'duration', 'moving_time',
++                          'stopped_time', 'moving_distance', 'stopped_distance', 'uphill', 'downhill'), split._fields)
++        self.assertEqual(split.duration, split[4])
++
++    def test_boundaries_and_positions(self) -> None:
++        splits = self.standstill_run().get_time_splits(200)
++        self.assertValues([s.duration for s in splits], [200, 200, 200])
++        self.assertValues([s.start_distance for s in splits], [0, 600, 1000])
++        self.assertValues([s.end_distance for s in splits], [600, 1000, 1800])
++        self.assertMoment(splits[0].start_time, 0)
++        self.assertMoment(splits[1].start_time, 200)
++        self.assertMoment(splits[2].end_time, 600)
++
++    def test_moving_time_is_shared_by_time(self) -> None:
++        splits = self.standstill_run().get_time_splits(200)
++        self.assertValues([s.moving_time for s in splits], [120, 100, 200])
++        self.assertValues([s.stopped_time for s in splits], [0, 0, 0])
++        self.assertValues([s.moving_distance for s in splits], [600, 400, 800])
++        self.assertLaws(self.standstill_run(), splits)
++
++    def test_threshold_is_passed_through(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 300), pt(2000, 900), pt(2900, 1000))
++        splits = segment.get_time_splits(400, stopped_speed_threshold=10)
++        self.assertValues([s.moving_time for s in splits], [300, 0, 100])
++        self.assertValues([s.stopped_time for s in splits], [100, 400, 100])
++        self.assertLaws(segment, splits, stopped_speed_threshold=10)
++
++    def test_last_split_takes_the_remainder(self) -> None:
++        splits = self.standstill_run().get_time_splits(250)
++        self.assertValues([s.duration for s in splits], [250, 250, 100])
++        self.assertMeters(splits[-1].end_distance, 1800)
++
++    def test_climbing_is_shared_by_time(self) -> None:
++        segment = seg(pt(0, 0, 100), pt(100, 100, 100), pt(1100, 200, 100), pt(1200, 400, 180))
++        splits = segment.get_time_splits(150)
++        self.assertValues([s.uphill for s in splits], [12, 40, 28])
++        self.assertLaws(segment, splits)
++
++    def test_gap_between_segments_is_not_elapsed(self) -> None:
++        track = trk(seg(pt(0, 0), pt(1000, 100)), seg(far(0, 500), far(1000, 600)))
++        first, second = track.get_time_splits(150)
++        self.assertEqual(150, first.duration)
++        self.assertEqual(50, second.duration)
++        self.assertMeters(first.end_distance, 1500)
++        self.assertMoment(first.end_time, 550)
++        self.assertMoment(second.start_time, 550)
++        self.assertLaws(track, [first, second])
++
++    def test_jump_on_a_boundary_belongs_to_the_next_split(self) -> None:
++        segment = seg(pt(0, 0), pt(100, 100), pt(600, 100), pt(700, 200))
++        first, second = segment.get_time_splits(100)
++        self.assertMeters(first.end_distance, 100)
++        self.assertMeters(second.start_distance, 100)
++        self.assertMeters(second.end_distance, 700)
++
++    def test_segment_join_on_a_split_boundary(self) -> None:
++        track = trk(seg(pt(0, 0), pt(500, 100)), seg(far(0, 300), far(400, 400)))
++        first, second = track.get_time_splits(100)
++        self.assertMoment(first.end_time, 100)
++        self.assertMoment(second.start_time, 100)
++        self.assertMoment(second.end_time, 400)
++        self.assertMeters(second.start_distance, 500)
++
++    def test_gpx_level(self) -> None:
++        gpx = doc(trk(seg(pt(0, 0, 10), pt(600, 100, 20))), trk(seg(far(0, 500, 20), far(600, 700, 50))))
++        splits = gpx.get_time_splits(120)
++        self.assertValues([s.duration for s in splits], [120, 120, 60])
++        self.assertValues([s.start_distance for s in splits], [0, 660, 1020])
++        self.assertValues([s.uphill for s in splits], [10 + 30 * 20 / 200, 30 * 120 / 200, 30 * 60 / 200])
++        self.assertLaws(gpx, splits)
++
++    def test_track_without_elapsed_time_is_one_piece(self) -> None:
++        segment = seg(pt(0, 50), pt(10, 50), pt(30, 50))
++        splits = segment.get_time_splits(60)
++        self.assertEqual(1, len(splits))
++        self.assertMeters(splits[0].start_distance, 0)
++        self.assertMeters(splits[0].end_distance, 30)
++        self.assertEqual(0, splits[0].duration)
++        self.assertMoment(splits[0].end_time, 50)
++
++    def test_containers_without_elapsed_time_are_one_piece(self) -> None:
++        for part in (trk(seg(pt(0, 50), pt(10, 50)), seg(far(0, 70), far(30, 70))),
++                     doc(trk(seg(pt(0, 50), pt(10, 50))), trk(seg(far(0, 70))))):
++            splits = part.get_time_splits(60)
++            self.assertEqual(1, len(splits))
++            self.assertEqual(0, splits[0].duration)
++            self.assertMeters(splits[0].end_distance, part.length_2d())
++            self.assertMoment(splits[0].end_time, 70)
++
++    def test_standing_still_is_cut_by_time(self) -> None:
++        segment = seg(pt(0, 0), pt(0, 100))
++        splits = segment.get_time_splits(60)
++        self.assertValues([s.duration for s in splits], [60, 40])
++        self.assertValues([s.end_distance - s.start_distance for s in splits], [0, 0])
++        self.assertMoment(splits[1].start_time, 60)
++        self.assertLaws(segment, splits)
++
++    def test_needs_times_that_do_not_go_back(self) -> None:
++        self.assertEqual([], seg(pt(0, 0), pt(500, None), pt(1000, 200)).get_time_splits(60))
++        self.assertEqual([], seg(pt(0, 100), pt(500, 50), pt(1000, 200)).get_time_splits(60))
++        self.assertEqual([], trk(seg(pt(0, 0), pt(500, 100)), seg(far(0))).get_time_splits(60))
++        self.assertEqual([], seg().get_time_splits(60))
++        self.assertEqual([], trk(seg(pt(0, 0), pt(500, 100)), seg(far(0, 60), far(500, 160))).get_time_splits(60))
++        self.assertEqual([], doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 60), far(500, 160)))).get_time_splits(60))
++        self.assertTrue(trk(seg(pt(0, 0), pt(500, 100)), seg(far(0, 100), far(500, 160))).get_time_splits(60))
++
++    def test_invalid_duration(self) -> None:
++        for bad in (0, -5, float('nan')):
++            with self.assertRaises(ValueError):
++                self.standstill_run().get_time_splits(bad)
++            with self.assertRaises(ValueError):
++                trk(self.standstill_run()).get_time_splits(bad)
++            with self.assertRaises(ValueError):
++                doc(trk(self.standstill_run())).get_time_splits(bad)
++
++    def test_real_recordings_add_up(self) -> None:
++        for name in ('korita-zbevnica.gpx', 'cerknicko-jezero.gpx', 'around-visnjan-with-car.gpx'):
++            gpx = parse_file(name)
++            for part in [gpx] + gpx.tracks + [s for t in gpx.tracks for s in t.segments]:
++                points = list(part.walk(only_points=True))
++                timed = (bool(points) and all(point.time for point in points)
++                         and all(b.time >= a.time for a, b in zip(points, points[1:])))
++                for duration, threshold in ((60.0, None), (900.0, None), (300.0, 3)):
++                    splits = part.get_time_splits(duration, stopped_speed_threshold=threshold)
++                    self.assertEqual(timed, bool(splits))
++                    if timed:
++                        self.assertLaws(part, splits, stopped_speed_threshold=threshold)
++
++
++class FastestEffortTests(TimelineTestCase):
++
++    def test_named_tuple_fields(self) -> None:
++        effort = flat_run().get_fastest_effort(500)
++        assert effort
++        self.assertEqual('TrackEffort', type(effort).__name__)
++        self.assertEqual(('start_distance', 'end_distance', 'start_time', 'end_time', 'duration'), effort._fields)
++
++    def test_best_stretch_may_start_between_points(self) -> None:
++        segment = seg(pt(0, 0), pt(400, 100), pt(1200, 200), pt(1400, 400))
++        effort = segment.get_fastest_effort(1000)
++        assert effort
++        self.assertMeters(effort.start_distance, 200)
++        self.assertMeters(effort.end_distance, 1200)
++        self.assertSeconds(effort.duration, 150)
++        self.assertMoment(effort.start_time, 50)
++        self.assertMoment(effort.end_time, 200)
++
++    def test_best_stretch_may_end_between_points(self) -> None:
++        segment = seg(pt(0, 0), pt(200, 200), pt(1000, 300), pt(1400, 400))
++        effort = segment.get_fastest_effort(1000)
++        assert effort
++        self.assertMeters(effort.start_distance, 200)
++        self.assertMeters(effort.end_distance, 1200)
++        self.assertSeconds(effort.duration, 150)
++        self.assertMoment(effort.end_time, 350)
++
++    def test_leaves_the_start_at_the_last_moment(self) -> None:
++        segment = seg(pt(0, 0), pt(500, 100), pt(500, 400), pt(1400, 500), pt(1600, 700))
++        effort = segment.get_fastest_effort(1000)
++        assert effort
++        self.assertMeters(effort.start_distance, 500)
++        self.assertMeters(effort.end_distance, 1500)
++        self.assertMoment(effort.start_time, 400)
++        self.assertMoment(effort.end_time, 600)
++        self.assertSeconds(effort.duration, 200)
++
++    def test_arrives_at_the_end_at_the_first_moment(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 100), pt(1000, 600), pt(1100, 1000))
++        effort = segment.get_fastest_effort(reached(segment, 2))
++        assert effort
++        self.assertMeters(effort.start_distance, 0)
++        self.assertMoment(effort.end_time, 100)
++        self.assertSeconds(effort.duration, 100)
++
++    def test_ties_are_within_a_millisecond(self) -> None:
++        for later, start, seconds in ((19.9995, 0, 20), (19.998, 100, 19.998)):
++            segment = seg(pt(0, 0), pt(100, 20), pt(100, 25), pt(250, 25 + 1.5 * later))
++            effort = segment.get_fastest_effort(reached(segment, 2))
++            assert effort
++            self.assertMeters(effort.start_distance, start)
++            self.assertAlmostEqual(effort.duration, seconds, delta=1e-4)
++
++    def test_ties_between_points_go_to_the_earliest_start(self) -> None:
++        for part, distance, seconds in ((seg(pt(0, 0), pt(500, 100), pt(1500, 300)), 400, 80),
++                                        (seg(*(pt(d, d / 5.5) for d in (0, 137.5, 912.25, 2400, 3001))), 777.7,
++                                         777.7 / 5.5),
++                                        (trk(seg(pt(0, 0), pt(600, 120)), seg(far(0, 500), far(900, 680))), 300, 60)):
++            effort = part.get_fastest_effort(distance)
++            assert effort
++            self.assertMeters(effort.start_distance, 0)
++            self.assertAlmostEqual(effort.duration, seconds, delta=0.01)
++
++    def test_ties_go_to_the_earliest_start(self) -> None:
++        track = twin_track()
++        effort = track.get_fastest_effort(track.segments[0].length_2d())
++        assert effort
++        self.assertMeters(effort.start_distance, 0)
++        self.assertSeconds(effort.duration, 100)
++
++    def test_gap_between_segments_is_left_out(self) -> None:
++        track = trk(seg(pt(0, 0), pt(100, 100), pt(600, 150)), seg(far(0, 1000), far(500, 1040), far(600, 1200)))
++        effort = track.get_fastest_effort(800)
++        assert effort
++        self.assertMeters(effort.start_distance, 300)
++        self.assertMeters(effort.end_distance, 1100)
++        self.assertSeconds(effort.duration, 70)
++        self.assertMoment(effort.start_time, 120)
++        self.assertMoment(effort.end_time, 1040)
++
++    def test_efforts_across_tracks_leave_out_the_gap(self) -> None:
++        gpx = doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 500), far(800, 580), far(1000, 780))))
++        effort = gpx.get_fastest_effort(800)
++        assert effort
++        self.assertMeters(effort.start_distance, 500)
++        self.assertMeters(effort.end_distance, 1300)
++        self.assertSeconds(effort.duration, 80)
++        self.assertMoment(effort.end_time, 580)
++
++    def test_whole_track_and_too_long(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 100))
++        effort = segment.get_fastest_effort(segment.length_2d())
++        assert effort
++        self.assertSeconds(effort.duration, 100)
++        self.assertIsNone(segment.get_fastest_effort(1000.5))
++        self.assertIsNone(seg().get_fastest_effort(1))
++        self.assertIsNone(trk().get_fastest_effort(1))
++        self.assertIsNone(gap_track().get_fastest_effort(1500.5))
++        self.assertIsNone(doc(gap_track()).get_fastest_effort(1500.5))
++        self.assertIsNotNone(doc(gap_track()).get_fastest_effort(1499.5))
++
++    def test_needs_times_that_do_not_go_back(self) -> None:
++        self.assertIsNone(seg(pt(0, 0), pt(500, None), pt(1000, 200)).get_fastest_effort(100))
++        self.assertIsNone(seg(pt(0, 100), pt(500, 50), pt(1000, 200)).get_fastest_effort(100))
++        self.assertIsNone(trk(seg(pt(0, 0), pt(500, 100)), seg(far(0), far(500))).get_fastest_effort(100))
++        self.assertIsNone(doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 300), far(500, 250)))).get_fastest_effort(100))
++        self.assertIsNone(trk(seg(pt(0, 0), pt(500, 100)), seg(far(0, 60), far(500, 160))).get_fastest_effort(100))
++        self.assertIsNone(doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 60), far(500, 160)))).get_fastest_effort(100))
++
++    def test_invalid_distance(self) -> None:
++        for bad in (0, -1, float('nan')):
++            with self.assertRaises(ValueError):
++                flat_run().get_fastest_effort(bad)
++            with self.assertRaises(ValueError):
++                gap_track().get_fastest_effort(bad)
++            with self.assertRaises(ValueError):
++                doc(gap_track()).get_fastest_effort(bad)
++
++
++class FarthestEffortTests(TimelineTestCase):
++
++    def test_named_tuple_fields(self) -> None:
++        effort = flat_run().get_farthest_effort(300)
++        assert effort
++        self.assertEqual('TrackEffort', type(effort).__name__)
++        self.assertEqual(('start_distance', 'end_distance', 'start_time', 'end_time', 'duration'), effort._fields)
++
++    def test_start_uses_the_first_position(self) -> None:
++        segment = seg(pt(0, 0), pt(100, 100), pt(300, 100), pt(1300, 200), pt(1350, 300))
++        effort = segment.get_farthest_effort(100)
++        assert effort
++        self.assertMeters(effort.start_distance, 100)
++        self.assertMeters(effort.end_distance, 1300)
++        self.assertMoment(effort.start_time, 100)
++        self.assertMoment(effort.end_time, 200)
++        self.assertEqual(100, effort.duration)
++
++    def test_best_window_may_start_between_points(self) -> None:
++        segment = seg(pt(0, 0), pt(100, 100), pt(1100, 200), pt(1200, 400))
++        effort = segment.get_farthest_effort(150)
++        assert effort
++        self.assertMeters(effort.start_distance, 50)
++        self.assertMeters(effort.end_distance, 1100)
++        self.assertEqual(150, effort.duration)
++        self.assertMoment(effort.start_time, 50)
++        self.assertMoment(effort.end_time, 200)
++
++    def test_best_window_may_end_between_points(self) -> None:
++        segment = seg(pt(0, 0), pt(100, 200), pt(1100, 300), pt(1200, 400))
++        effort = segment.get_farthest_effort(150)
++        assert effort
++        self.assertMeters(effort.start_distance, 100)
++        self.assertMoment(effort.start_time, 200)
++        self.assertMeters(effort.end_distance, 1150)
++        self.assertMoment(effort.end_time, 350)
++        self.assertEqual(150, effort.duration)
++
++    def test_jumps_at_the_ends_count(self) -> None:
++        segment = seg(pt(0, 0), pt(100, 100), pt(600, 100), pt(650, 200))
++        effort = segment.get_farthest_effort(100)
++        assert effort
++        self.assertMeters(effort.start_distance, 0)
++        self.assertMeters(effort.end_distance, 600)
++        self.assertMoment(effort.end_time, 100)
++
++    def test_gap_between_segments_is_not_elapsed(self) -> None:
++        track = trk(seg(pt(0, 0), pt(100, 100), pt(1000, 200)), seg(far(0, 900), far(800, 1000), far(900, 1300)))
++        effort = track.get_farthest_effort(200)
++        assert effort
++        self.assertMeters(effort.start_distance, 100)
++        self.assertMeters(effort.end_distance, 1800)
++        self.assertEqual(200, effort.duration)
++        self.assertMoment(effort.start_time, 100)
++        self.assertMoment(effort.end_time, 1000)
++
++    def test_ties_are_within_a_millimeter(self) -> None:
++        for jump, start, distance in ((0.0005, 0, 100), (0.002, 40, 100.002)):
++            segment = seg(pt(0, 0), pt(100, 20), pt(100, 40), pt(200, 60), pt(200 + jump, 60), pt(300, 80))
++            effort = segment.get_farthest_effort(20)
++            assert effort
++            self.assertMoment(effort.start_time, start)
++            self.assertAlmostEqual(effort.end_distance - effort.start_distance, distance, delta=1e-4)
++
++    def test_ties_between_points_go_to_the_earliest_start(self) -> None:
++        for part, duration in ((seg(pt(0, 0), pt(500, 100), pt(1500, 300)), 90),
++                               (seg(*(pt(d, d / 5.5) for d in (0, 137.5, 912.25, 2400, 3001))), 141.3),
++                               (trk(seg(pt(0, 0), pt(600, 120)), seg(far(0, 500), far(900, 680))), 70)):
++            effort = part.get_farthest_effort(duration)
++            assert effort
++            self.assertMeters(effort.start_distance, 0)
++            self.assertMoment(effort.start_time, 0)
++
++    def test_ties_go_to_the_earliest_start(self) -> None:
++        effort = twin_track().get_farthest_effort(100)
++        assert effort
++        self.assertMeters(effort.start_distance, 0)
++        self.assertMoment(effort.end_time, 300)
++
++    def test_gpx_level(self) -> None:
++        gpx = doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 300), far(1000, 400))))
++        effort = gpx.get_farthest_effort(100)
++        assert effort
++        self.assertMeters(effort.start_distance, 500)
++        self.assertMeters(effort.end_distance, 1500)
++        self.assertMoment(effort.start_time, 100)
++        self.assertMoment(effort.end_time, 400)
++        shorter = gpx.get_farthest_effort(150)
++        assert shorter
++        self.assertMeters(shorter.start_distance, 250)
++        self.assertMeters(shorter.end_distance, 1500)
++        self.assertMoment(shorter.start_time, 50)
++
++    def test_whole_track_and_too_long(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 100), pt(1500, 200))
++        whole = segment.get_farthest_effort(200)
++        assert whole
++        self.assertMeters(whole.start_distance, 0)
++        self.assertMeters(whole.end_distance, 1500)
++        self.assertIsNone(segment.get_farthest_effort(200.5))
++        self.assertIsNone(seg(pt(0, 0)).get_farthest_effort(1))
++        self.assertIsNone(gap_track().get_farthest_effort(500.5))
++        self.assertIsNone(doc(gap_track()).get_farthest_effort(500.5))
++        self.assertIsNotNone(doc(gap_track()).get_farthest_effort(500))
++
++    def test_needs_times_that_do_not_go_back(self) -> None:
++        self.assertIsNone(seg(pt(0, 0), pt(500, None), pt(1000, 200)).get_farthest_effort(10))
++        self.assertIsNone(seg(pt(0, 100), pt(500, 50), pt(1000, 200)).get_farthest_effort(10))
++        self.assertIsNone(trk(seg(pt(0, 0), pt(500, 100)), seg(far(0), far(500))).get_farthest_effort(10))
++        self.assertIsNone(doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 300), far(500, 250)))).get_farthest_effort(10))
++        self.assertIsNone(trk(seg(pt(0, 0), pt(500, 100)), seg(far(0, 60), far(500, 160))).get_farthest_effort(10))
++        self.assertIsNone(doc(trk(seg(pt(0, 0), pt(500, 100))), trk(seg(far(0, 60), far(500, 160)))).get_farthest_effort(10))
++
++    def test_invalid_duration(self) -> None:
++        for bad in (0, -1, float('nan')):
++            with self.assertRaises(ValueError):
++                flat_run().get_farthest_effort(bad)
++            with self.assertRaises(ValueError):
++                gap_track().get_farthest_effort(bad)
++            with self.assertRaises(ValueError):
++                doc(gap_track()).get_farthest_effort(bad)
++
++
++class PauseTests(TimelineTestCase):
++
++    def paused_run(self) -> mod_gpx.GPXTrackSegment:
++        return seg(pt(0, 0), pt(500, 100), pt(505, 400), pt(505, 500), pt(1000, 600))
++
++    def test_run_of_stopped_and_still_steps(self) -> None:
++        segment = self.paused_run()
++        pauses = segment.get_pauses()
++        self.assertEqual(1, len(pauses))
++        pause = pauses[0]
++        self.assertEqual('TrackPause', type(pause).__name__)
++        self.assertEqual(('start_distance', 'end_distance', 'start_time', 'end_time', 'duration'), pause._fields)
++        self.assertMeters(pause.start_distance, 500)
++        self.assertMeters(pause.end_distance, 505)
++        self.assertMoment(pause.start_time, 100)
++        self.assertMoment(pause.end_time, 500)
++        self.assertSeconds(pause.duration, 400)
++        self.assertSeconds(segment.get_moving_data().stopped_time, 300)
++
++    def test_min_duration(self) -> None:
++        segment = seg(pt(0, 0), pt(500, 100), pt(500, 130), pt(1000, 200), pt(1000, 400), pt(1500, 500))
++        self.assertValues([p.duration for p in segment.get_pauses()], [30, 200])
++        self.assertValues([p.duration for p in segment.get_pauses(min_duration=100)], [200])
++        self.assertValues([p.duration for p in segment.get_pauses(200)], [200])
++        self.assertEqual([], segment.get_pauses(201))
++
++    def test_pause_that_takes_no_time_is_not_reported(self) -> None:
++        segment = seg(pt(0, 0), pt(500, 100), pt(500, 100), pt(1000, 200))
++        self.assertEqual([], segment.get_pauses())
++
++    def test_step_without_time_ends_a_pause(self) -> None:
++        segment = seg(pt(0, 0), pt(500, 100), pt(500, 200), pt(500, None), pt(500, 400), pt(500, 450))
++        self.assertValues([p.duration for p in segment.get_pauses()], [100, 50])
++
++    def test_threshold_is_passed_through(self) -> None:
++        segment = seg(pt(0, 0), pt(1000, 300), pt(2000, 900), pt(3000, 1000))
++        self.assertEqual([], segment.get_pauses())
++        pauses = segment.get_pauses(stopped_speed_threshold=10)
++        self.assertEqual(1, len(pauses))
++        self.assertMeters(pauses[0].start_distance, 1000)
++        self.assertMeters(pauses[0].end_distance, 2000)
++        self.assertSeconds(pauses[0].duration, 600)
++
++    def test_steps_going_back_in_time_end_a_pause(self) -> None:
++        still = seg(pt(0, 0), pt(500, 100), pt(500, 200), pt(500, 150), pt(500, 300), pt(1000, 400))
++        pauses = still.get_pauses()
++        self.assertValues([p.duration for p in pauses], [100, 150])
++        self.assertMoment(pauses[1].start_time, 150)
++        slow = seg(pt(0, 0), pt(500, 100), pt(502, 200), pt(504, 150), pt(506, 300), pt(1000, 400))
++        pauses = slow.get_pauses()
++        self.assertValues([p.duration for p in pauses], [100, 150])
++        self.assertValues([p.start_distance for p in pauses], [500, 504])
++
++    def test_track_and_file_pass_the_options_through(self) -> None:
++        slow = seg(pt(0, 0), pt(1000, 300), pt(2000, 900), pt(3000, 1000))
++        still = seg(far(0, 1100), far(500, 1200), far(500, 1230), far(1000, 1300), far(1000, 1500), far(1500, 1600))
++        for part in (trk(slow, still), doc(trk(slow, still)), doc(trk(slow), trk(still))):
++            self.assertValues([p.duration for p in part.get_pauses()], [30, 200])
++            self.assertValues([p.duration for p in part.get_pauses(min_duration=100)], [200])
++            pauses = part.get_pauses(stopped_speed_threshold=10)
++            self.assertValues([p.duration for p in pauses], [600, 30, 200])
++            self.assertValues([p.start_distance for p in pauses], [1000, 3500, 4000])
++            both = part.get_pauses(min_duration=200, stopped_speed_threshold=10)
++            self.assertValues([p.duration for p in both], [600, 200])
++            self.assertValues([p.duration for p in part.get_pauses(201, stopped_speed_threshold=10)], [600])
++
++    def test_pauses_do_not_cross_segments(self) -> None:
++        track = trk(seg(pt(0, 0), pt(500, 100), pt(500, 200)), seg(far(0, 300), far(0, 380), far(900, 480)))
++        pauses = track.get_pauses()
++        self.assertValues([p.duration for p in pauses], [100, 80])
++        self.assertMeters(pauses[1].start_distance, 500)
++        self.assertMoment(pauses[1].start_time, 300)
++        gpx_pauses = doc(track, trk(seg(pt(0, 1000), pt(0, 1010)))).get_pauses()
++        self.assertValues([p.duration for p in gpx_pauses], [100, 80, 10])
++        self.assertMeters(gpx_pauses[2].start_distance, 1400)
++
++
++SPLIT_LINE = mod_re.compile(r'^( *)Split #(\d+): (\S+) - (\S+): (\S+) \(moving (\S+)\), uphill (\S+), downhill (\S+)$')
++FASTEST_LINE = mod_re.compile(r'^( *)Fastest split: (\S+) - (\S+) in (\S+)$')
++
++
++def number(text: str, unit: str) -> float:
++    assert text.endswith(unit), (text, unit)
++    return float(text[:-len(unit)])
++
++
++def clock(text: str) -> float:
++    hours, minutes, seconds = text.split(':')
++    return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
++
++
++class GpxinfoTests(mod_unittest.TestCase):
++
++    def run_gpxinfo(self, gpx: mod_gpx.GPX, *args: str) -> List[str]:
++        with mod_tempfile.TemporaryDirectory() as directory:
++            path = mod_os.path.join(directory, 'run.gpx')
++            with open(path, 'w', encoding='utf-8') as f:
++                f.write(gpx.to_xml())
++            result = mod_subprocess.run([mod_sys.executable, mod_os.path.join(ROOT, 'gpxinfo'), *args, path],
++                                        stdin=mod_subprocess.DEVNULL, capture_output=True, text=True, cwd=ROOT)
++        self.assertEqual(0, result.returncode, result.stderr)
++        return result.stdout.splitlines()
++
++    def sample(self) -> mod_gpx.GPX:
++        return doc(trk(seg(pt(0, 0, 100), pt(800, 160, 110), pt(2500, 560, 100), pt(2600, 1160, 100))))
++
++    def splits(self, lines: List[str], indentation: str) -> List[Tuple[str, ...]]:
++        found = [SPLIT_LINE.match(line) for line in lines]
++        return [m.groups()[1:] for m in found if m and m.group(1) == indentation]
++
++    def fastest(self, lines: List[str], indentation: str) -> List[Tuple[str, ...]]:
++        found = [FASTEST_LINE.match(line) for line in lines]
++        return [m.groups()[1:] for m in found if m and m.group(1) == indentation]
++
++    def assertCounted(self, splits: List[Tuple[str, ...]], count: int) -> None:
++        numbers = [int(split[0]) for split in splits]
++        self.assertEqual(count, len(numbers), numbers)
++        self.assertIn(numbers[0], (0, 1))
++        self.assertEqual(list(range(numbers[0], numbers[0] + count)), numbers)
++
++    def assertKilometerSplits(self, splits: List[Tuple[str, ...]]) -> None:
++        expected = [(0, 1000, 207, 207, 4.0, 0.12), (1000, 2000, 235, 235, 0.0, 0.59),
++                    (2000, 2600, 717, 117, 0.0, 3.29)]
++        self.assertCounted(splits, 3)
++        for split, (start, end, duration, moving, uphill, downhill) in zip(splits, expected):
++            self.assertAlmostEqual(number(split[1], 'km') * 1000, start, delta=1)
++            self.assertAlmostEqual(number(split[2], 'km') * 1000, end, delta=1)
++            self.assertAlmostEqual(clock(split[3]), duration, delta=1)
++            self.assertAlmostEqual(clock(split[4]), moving, delta=1)
++            self.assertAlmostEqual(number(split[5], 'm'), uphill, delta=0.011)
++            self.assertAlmostEqual(number(split[6], 'm'), downhill, delta=0.011)
++
++    def test_splits_are_printed_after_each_part(self) -> None:
++        lines = self.run_gpxinfo(self.sample(), '--splits', '1')
++        self.assertKilometerSplits(self.splits(lines, '    '))
++        self.assertKilometerSplits(self.splits(lines, '        '))
++        for fastest in (self.fastest(lines, '    '), self.fastest(lines, '        ')):
++            self.assertEqual(1, len(fastest))
++            self.assertAlmostEqual(number(fastest[0][0], 'km'), 0, delta=0.001)
++            self.assertAlmostEqual(number(fastest[0][1], 'km'), 1, delta=0.001)
++            self.assertAlmostEqual(clock(fastest[0][2]), 207, delta=1)
++        first = next(i for i, line in enumerate(lines) if SPLIT_LINE.match(line))
++        statistics = next(i for i, line in enumerate(lines) if line.startswith('    Avg distance between points: '))
++        self.assertLess(statistics, first)
++        self.assertLess(first, lines.index('    Track #0, Segment #0'))
++        added = [line for line in lines if SPLIT_LINE.match(line) or FASTEST_LINE.match(line)]
++        self.assertEqual(8, len(added))
++        remaining = iter(lines[1:])
++        self.assertTrue(all(line in remaining for line in self.run_gpxinfo(self.sample())[1:]))
++
++    def test_miles_and_seconds(self) -> None:
++        lines = self.run_gpxinfo(self.sample(), '-m', '-s', '--splits', '1')
++        splits = self.splits(lines, '    ')
++        self.assertCounted(splits, 2)
++        for split, (start, end, duration, moving) in zip(splits, [(0, 1, 350, 350), (1, 1.616, 809, 209)]):
++            self.assertAlmostEqual(number(split[1], 'miles'), start, delta=0.001)
++            self.assertAlmostEqual(number(split[2], 'miles'), end, delta=0.001)
++            self.assertAlmostEqual(int(split[3]), duration, delta=1)
++            self.assertAlmostEqual(int(split[4]), moving, delta=1)
++            number(split[5], 'ft')
++        self.assertAlmostEqual(number(splits[0][5], 'ft'), 13.12, delta=0.02)
++        fastest = self.fastest(lines, '    ')
++        self.assertEqual(1, len(fastest))
++        self.assertAlmostEqual(number(fastest[0][1], 'miles'), 1, delta=0.001)
++        self.assertAlmostEqual(int(fastest[0][2]), 350, delta=1)
++
++    def test_fastest_line_needs_times(self) -> None:
++        lines = self.run_gpxinfo(doc(trk(seg(pt(0), pt(1500)))), '--splits', '1')
++        splits = self.splits(lines, '    ')
++        self.assertEqual(2, len(splits))
++        self.assertAlmostEqual(number(splits[1][2], 'km'), 1.5, delta=0.001)
++        for split in splits:
++            self.assertEqual(('n/a', 'n/a'), (split[3], split[4]))
++            self.assertEqual((0, 0), (number(split[5], 'm'), number(split[6], 'm')))
++        self.assertFalse([line for line in lines if FASTEST_LINE.match(line) or 'Fastest' in line])
++
++
++if __name__ == '__main__':
++    mod_unittest.main()

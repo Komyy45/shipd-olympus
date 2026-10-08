@@ -1,0 +1,1150 @@
+diff --git a/crates/ide/src/lib.rs b/crates/ide/src/lib.rs
+index dded01520f..3d7123747b 100644
+--- a/crates/ide/src/lib.rs
++++ b/crates/ide/src/lib.rs
+@@ -51,6 +51,7 @@ mod static_index;
+ mod status;
+ mod syntax_highlighting;
+ mod test_explorer;
++mod type_hierarchy;
+ mod typing;
+ mod view_crate_graph;
+ mod view_hir;
+@@ -123,6 +124,9 @@ pub use crate::{
+         tags::{Highlight, HlMod, HlMods, HlOperator, HlPunct, HlTag},
+     },
+     test_explorer::{TestItem, TestItemKind},
++    type_hierarchy::{
++        Relationship, TypeHierarchyConfig, TypeHierarchyItem, TypeHierarchyMode,
++    },
+ };
+ pub use hir::{PredicateEvaluationResult, PredicateEvaluationStatus, Semantics};
+ pub use ide_assists::{
+@@ -653,6 +657,35 @@ impl Analysis {
+         self.with_db(|db| call_hierarchy::outgoing_calls(db, config, position))
+     }
+ 
++    /// Prepares the type-hierarchy root for the item at the given position.
++    pub fn prepare_type_hierarchy(
++        &self,
++        config: &TypeHierarchyConfig,
++        position: FilePosition,
++    ) -> Cancellable<Option<RangeInfo<Vec<TypeHierarchyItem>>>> {
++        self.with_db(|db| type_hierarchy::prepare_type_hierarchy(db, config, position))
++    }
++
++    /// Computes the supertypes of the item at the given position under `mode`.
++    pub fn supertypes(
++        &self,
++        config: &TypeHierarchyConfig,
++        position: FilePosition,
++        mode: TypeHierarchyMode,
++    ) -> Cancellable<Option<Vec<TypeHierarchyItem>>> {
++        self.with_db(|db| type_hierarchy::supertypes(db, config, position, mode))
++    }
++
++    /// Computes the subtypes of the item at the given position under `mode`.
++    pub fn subtypes(
++        &self,
++        config: &TypeHierarchyConfig,
++        position: FilePosition,
++        mode: TypeHierarchyMode,
++    ) -> Cancellable<Option<Vec<TypeHierarchyItem>>> {
++        self.with_db(|db| type_hierarchy::subtypes(db, config, position, mode))
++    }
++
+     /// Returns a `mod name;` declaration which created the current module.
+     pub fn parent_module(&self, position: FilePosition) -> Cancellable<Vec<NavigationTarget>> {
+         self.with_db(|db| parent_module::parent_module(db, position))
+diff --git a/crates/ide/src/type_hierarchy.rs b/crates/ide/src/type_hierarchy.rs
+new file mode 100644
+index 0000000000..ee300b775f
+--- /dev/null
++++ b/crates/ide/src/type_hierarchy.rs
+@@ -0,0 +1,367 @@
++use std::collections::VecDeque;
++
++use hir::{
++    Adt, Crate, DisplayTarget, GenericParam, HirDisplay, Impl, LangItem,
++    Module, ModuleDef, Semantics, Trait, Type, TypeParam,
++};
++use ide_db::{
++    FxHashSet, RootDatabase,
++    defs::{Definition, NameClass, NameRefClass},
++    helpers::pick_best_token,
++};
++use syntax::{AstNode, SyntaxKind::*, T, TextRange, ast, ast::HasGenericArgs};
++
++use crate::{FilePosition, NavigationTarget, RangeInfo, TryToNav};
++
++mod relations;
++mod render;
++
++use relations::*;
++use render::*;
++
++/// Which relation the hierarchy walks.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub enum TypeHierarchyMode {
++    /// The trait/impl lattice (supertraits, implementors, parameter bounds).
++    Traits,
++    /// The structural field-containment graph.
++    Fields,
++}
++
++impl TypeHierarchyMode {
++    /// The lowercase token used on the command line and in the round-tripped item data.
++    pub fn as_str(self) -> &'static str {
++        match self {
++            TypeHierarchyMode::Traits => "traits",
++            TypeHierarchyMode::Fields => "fields",
++        }
++    }
++
++    /// Parses [`TypeHierarchyMode::as_str`], returning `None` for anything else.
++    pub fn parse(s: &str) -> Option<TypeHierarchyMode> {
++        match s {
++            "traits" => Some(TypeHierarchyMode::Traits),
++            "fields" => Some(TypeHierarchyMode::Fields),
++            _ => None,
++        }
++    }
++}
++
++/// How a hierarchy item is related to the root it was expanded from.
++#[derive(Copy, Clone, Debug, PartialEq, Eq)]
++pub enum Relationship {
++    /// The prepared root item itself.
++    Root,
++    /// A trait the type implements with a written `impl Trait for Type` block.
++    DirectImpl,
++    /// A supertrait reached from a trait or an implemented trait.
++    Supertrait,
++    /// A trait that names the queried trait among its supertraits.
++    Subtrait,
++    /// A type that implements the queried trait with a written impl.
++    Implementor,
++    /// A bound trait of the queried type parameter.
++    ParamBound,
++    /// In field mode, a type or trait embedded by the queried type's fields.
++    Embeds,
++    /// In field mode, a type that embeds the queried type in one of its fields.
++    EmbeddedBy,
++}
++
++impl Relationship {
++    /// A stable lowercase label rendered in the item detail.
++    pub fn label(self) -> &'static str {
++        match self {
++            Relationship::Root => "root",
++            Relationship::DirectImpl | Relationship::Implementor => "impl",
++            Relationship::Supertrait => "supertrait",
++            Relationship::Subtrait => "subtrait",
++            Relationship::ParamBound => "bound",
++            Relationship::Embeds => "embeds",
++            Relationship::EmbeddedBy => "embedded-by",
++        }
++    }
++}
++
++/// Configuration for a type-hierarchy query.
++pub struct TypeHierarchyConfig {
++    /// The relation a freshly prepared root walks.
++    pub default_mode: TypeHierarchyMode,
++    /// Whether auto traits (`Send`, `Sync`, ...) and the implicit `Sized` bound are reported.
++    pub include_auto_traits: bool,
++}
++
++/// A single node in a type hierarchy, ready to be turned into an LSP item.
++#[derive(Clone, Debug)]
++pub struct TypeHierarchyItem {
++    /// Where the item's declaration lives.
++    pub target: NavigationTarget,
++    /// The rendered form of the node, carrying generic arguments for directly-implemented traits
++    /// (for example `From<i32>`); the bare name otherwise.
++    pub display: String,
++    /// The relation this item was computed under; travels with the item across requests.
++    pub mode: TypeHierarchyMode,
++    /// How the item is related to the root it was expanded from.
++    pub relationship: Relationship,
++    /// The module-qualified path, the relationship label, and any provenance.
++    pub detail: String,
++}
++
++/// The resolved thing under the cursor.
++#[derive(Copy, Clone)]
++enum Root {
++    Trait(Trait),
++    Adt(Adt),
++    Param(TypeParam),
++}
++
++/// A graph node identified for navigation; `display` renders it (possibly with generic args).
++#[derive(Clone)]
++struct Built {
++    def: DefRef,
++    display: String,
++    relationship: Relationship,
++    /// True when the contributing impl was synthesized by a derive.
++    derived: bool,
++}
++
++#[derive(Copy, Clone, PartialEq, Eq, Hash)]
++enum DefRef {
++    Trait(Trait),
++    Adt(Adt),
++    /// A type parameter root (`fn f<T: A>`). It has no nominal declaration of its own, but it
++    /// participates in the graph so trees and closures can start from one.
++    Param(TypeParam),
++}
++
++/// Shared query context: semantics, config, a display target for rendering, and the marker traits
++/// (the `Sized` family) that are hidden by default.
++struct Ctx<'a, 'db> {
++    sema: &'a Semantics<'db, RootDatabase>,
++    config: &'a TypeHierarchyConfig,
++    target: DisplayTarget,
++    markers: FxHashSet<Trait>,
++    /// The rendered generic arguments written at the cursor (`i32` for `From<i32>`), used to filter
++    /// argument-sensitive subtypes. `None` when the cursor carries no arguments.
++    applied_args: Option<Vec<String>>,
++}
++
++impl<'db> Ctx<'_, 'db> {
++    fn db(&self) -> &'db RootDatabase {
++        // Safety of lifetimes: `sema.db` outlives the borrow.
++        self.sema.db
++    }
++
++    /// Whether a trait is an auto trait or a member of the `Sized` marker family, both hidden by
++    /// default.
++    fn is_marker(&self, t: Trait) -> bool {
++        t.is_auto(self.db()) || self.markers.contains(&t)
++    }
++
++    fn keep_trait(&self, t: Trait) -> bool {
++        self.config.include_auto_traits || !self.is_marker(t)
++    }
++
++    fn render_trait_ref(&self, imp: Impl) -> String {
++        match imp.trait_ref(self.db()) {
++            Some(tr) => tr.display(self.db(), self.target).to_string(),
++            None => String::new(),
++        }
++    }
++
++    fn trait_name(&self, t: Trait) -> String {
++        t.name(self.db()).as_str().to_owned()
++    }
++
++    fn adt_name(&self, a: Adt) -> String {
++        a.name(self.db()).as_str().to_owned()
++    }
++}
++
++pub(crate) fn prepare_type_hierarchy(
++    db: &RootDatabase,
++    config: &TypeHierarchyConfig,
++    position: FilePosition,
++) -> Option<RangeInfo<Vec<TypeHierarchyItem>>> {
++    let sema = Semantics::new(db);
++    let (root, range, krate, applied) = resolve_root(&sema, position)?;
++    let ctx = make_ctx(&sema, config, krate, applied);
++    let item = match root {
++        Root::Param(tp) => param_root_item(&ctx, tp, config.default_mode)?,
++        _ => build_item(&ctx, &root_built(&ctx, root)?, config.default_mode)?,
++    };
++    Some(RangeInfo { range, info: vec![item] })
++}
++
++/// Builds the root item for a type-parameter cursor, navigating to the parameter's declaration.
++fn param_root_item(
++    ctx: &Ctx<'_, '_>,
++    tp: TypeParam,
++    mode: TypeHierarchyMode,
++) -> Option<TypeHierarchyItem> {
++    let target = tp.try_to_nav(ctx.sema)?.call_site();
++    let display = tp.name(ctx.db()).as_str().to_owned();
++    let detail = module_path(ctx, tp.module(ctx.db()));
++    Some(TypeHierarchyItem { target, display, mode, relationship: Relationship::Root, detail })
++}
++
++pub(crate) fn supertypes(
++    db: &RootDatabase,
++    config: &TypeHierarchyConfig,
++    position: FilePosition,
++    mode: TypeHierarchyMode,
++) -> Option<Vec<TypeHierarchyItem>> {
++    let sema = Semantics::new(db);
++    let (root, _, krate, applied) = resolve_root(&sema, position)?;
++    let ctx = make_ctx(&sema, config, krate, applied);
++    Some(to_items(&ctx, supertype_nodes(&ctx, root, mode), mode))
++}
++
++pub(crate) fn subtypes(
++    db: &RootDatabase,
++    config: &TypeHierarchyConfig,
++    position: FilePosition,
++    mode: TypeHierarchyMode,
++) -> Option<Vec<TypeHierarchyItem>> {
++    let sema = Semantics::new(db);
++    let (root, _, krate, applied) = resolve_root(&sema, position)?;
++    let ctx = make_ctx(&sema, config, krate, applied);
++    Some(to_items(&ctx, subtype_nodes(&ctx, root, mode), mode))
++}
++
++fn make_ctx<'a, 'db>(
++    sema: &'a Semantics<'db, RootDatabase>,
++    config: &'a TypeHierarchyConfig,
++    krate: Crate,
++    applied_args: Option<Vec<String>>,
++) -> Ctx<'a, 'db> {
++    let target = krate.to_display_target(sema.db);
++    // The `Sized` marker and everything it requires (`MetaSized`, `PointeeSized`, ...) form the
++    // marker family hidden unless `include_auto_traits` is set.
++    let mut markers = FxHashSet::default();
++    if let Some(sized) = Trait::lang(sema.db, krate, LangItem::Sized) {
++        markers.insert(sized);
++        markers.extend(sized.all_supertraits(sema.db));
++    }
++    Ctx { sema, config, target, markers, applied_args }
++}
++
++type ResolvedRoot = (Root, TextRange, Crate, Option<Vec<String>>);
++
++fn resolve_root(
++    sema: &Semantics<'_, RootDatabase>,
++    FilePosition { file_id, offset }: FilePosition,
++) -> Option<ResolvedRoot> {
++    let source_file = sema.parse_guess_edition(file_id);
++    let syntax = source_file.syntax().clone();
++    let original_token = pick_best_token(syntax.token_at_offset(offset), |kind| match kind {
++        IDENT | T![self] | T![Self] | INT_NUMBER => 1,
++        _ => 0,
++    })?;
++    let range = original_token.text_range();
++    for token in sema.descend_into_macros_exact(original_token) {
++        let Some(name_like) = token.parent().and_then(ast::NameLike::cast) else {
++            continue;
++        };
++        let scope = sema.scope(name_like.syntax());
++        let krate = scope.as_ref().map(|s| s.krate());
++        let def = match &name_like {
++            ast::NameLike::Name(name) => {
++                NameClass::classify(sema, name).and_then(|class| match class {
++                    NameClass::Definition(it) | NameClass::ConstReference(it) => Some(it),
++                    NameClass::PatFieldShorthand { .. } => None,
++                })
++            }
++            ast::NameLike::NameRef(name_ref) => {
++                NameRefClass::classify(sema, name_ref).and_then(|class| match class {
++                    NameRefClass::Definition(def, _) => Some(def),
++                    NameRefClass::FieldShorthand { .. }
++                    | NameRefClass::ExternCrateShorthand { .. } => None,
++                })
++            }
++            ast::NameLike::Lifetime(_) => None,
++        };
++        if let Some(def) = def
++            && let Some(root) = root_of_def(sema, def)
++            && let Some(krate) = krate
++        {
++            let applied = match (&root, &name_like) {
++                (Root::Trait(_), ast::NameLike::NameRef(nr)) => trait_generic_args(sema, krate, nr),
++                _ => None,
++            };
++            return Some((root, range, krate, applied));
++        }
++    }
++    None
++}
++
++/// The rendered arguments written on a trait-reference path segment at the cursor, in source order
++/// and covering every argument kind so the exact-list subtype filter can compare the whole list:
++/// `["i32"]` for `From<i32>`, `["3"]` for `Holds<3>`, `["'static"]` for `Borrow<'static>`. Type
++/// arguments are resolved and rendered so they match the library's own trait-reference display;
++/// const and lifetime arguments are taken verbatim, which is how the display renders them too.
++/// Returns `None` when there is no generic argument list.
++fn trait_generic_args(
++    sema: &Semantics<'_, RootDatabase>,
++    krate: Crate,
++    name_ref: &ast::NameRef,
++) -> Option<Vec<String>> {
++    let segment = name_ref.syntax().parent().and_then(ast::PathSegment::cast)?;
++    let arg_list = segment.generic_arg_list()?;
++    let target = krate.to_display_target(sema.db);
++    let mut args = Vec::new();
++    for arg in arg_list.generic_args() {
++        match arg {
++            ast::GenericArg::TypeArg(type_arg) => {
++                if let Some(ty) = type_arg.ty()
++                    && let Some(resolved) = sema.resolve_type(&ty)
++                {
++                    args.push(resolved.display(sema.db, target).to_string());
++                }
++            }
++            ast::GenericArg::ConstArg(const_arg) => {
++                if let Some(expr) = const_arg.expr() {
++                    args.push(expr.syntax().text().to_string());
++                }
++            }
++            ast::GenericArg::LifetimeArg(lifetime_arg) => {
++                if let Some(lifetime) = lifetime_arg.lifetime() {
++                    args.push(lifetime.syntax().text().to_string());
++                }
++            }
++            _ => {}
++        }
++    }
++    if args.is_empty() { None } else { Some(args) }
++}
++
++fn root_of_def(sema: &Semantics<'_, RootDatabase>, def: Definition<'_>) -> Option<Root> {
++    match def {
++        Definition::Trait(t) => Some(Root::Trait(t)),
++        Definition::Adt(a) => Some(Root::Adt(a)),
++        Definition::TypeAlias(alias) => alias.ty(sema.db).as_adt().map(Root::Adt),
++        // A generic type parameter: its bounds are its supertypes.
++        Definition::GenericParam(GenericParam::TypeParam(tp)) => Some(Root::Param(tp)),
++        // `Self` or an impl header resolves to the implementing type or the implemented trait.
++        Definition::SelfType(imp) => match imp.self_ty(sema.db).as_adt() {
++            Some(adt) => Some(Root::Adt(adt)),
++            None => imp.trait_(sema.db).map(Root::Trait),
++        },
++        _ => None,
++    }
++}
++
++fn root_built(ctx: &Ctx<'_, '_>, root: Root) -> Option<Built> {
++    let (def, display) = match root {
++        Root::Trait(t) => {
++            let display = match &ctx.applied_args {
++                Some(args) => format!("{}<{}>", ctx.trait_name(t), args.join(", ")),
++                None => ctx.trait_name(t),
++            };
++            (DefRef::Trait(t), display)
++        }
++        Root::Adt(a) => (DefRef::Adt(a), ctx.adt_name(a)),
++        Root::Param(tp) => (DefRef::Param(tp), tp.name(ctx.db()).as_str().to_owned()),
++    };
++    Some(Built { def, display, relationship: Relationship::Root, derived: false })
++}
+diff --git a/crates/ide/src/type_hierarchy/relations.rs b/crates/ide/src/type_hierarchy/relations.rs
+new file mode 100644
+index 0000000000..e5f32d51a4
+--- /dev/null
++++ b/crates/ide/src/type_hierarchy/relations.rs
+@@ -0,0 +1,387 @@
++use super::*;
++
++pub(super) fn supertype_nodes(
++    ctx: &Ctx<'_, '_>,
++    root: Root,
++    mode: TypeHierarchyMode,
++) -> Vec<Built> {
++    match (mode, root) {
++        (TypeHierarchyMode::Traits, Root::Trait(t)) => trait_supertraits(ctx, t),
++        (TypeHierarchyMode::Traits, Root::Adt(a)) => adt_supertraits(ctx, a),
++        (TypeHierarchyMode::Traits, Root::Param(tp)) => param_bounds(ctx, tp),
++        (TypeHierarchyMode::Fields, Root::Adt(a)) => {
++            reachable_embedded(ctx, a).into_iter().map(|d| embed_built(ctx, d, false)).collect()
++        }
++        (TypeHierarchyMode::Fields, _) => Vec::new(),
++    }
++}
++
++pub(super) fn subtype_nodes(ctx: &Ctx<'_, '_>, root: Root, mode: TypeHierarchyMode) -> Vec<Built> {
++    match (mode, root) {
++        (TypeHierarchyMode::Traits, Root::Trait(t)) => trait_subtypes(ctx, t),
++        (TypeHierarchyMode::Traits, Root::Param(tp)) => param_subtypes(ctx, tp),
++        (TypeHierarchyMode::Traits, Root::Adt(_)) => Vec::new(),
++        (TypeHierarchyMode::Fields, Root::Adt(a)) => reachable_embedders(ctx, a)
++            .into_iter()
++            .map(|adt| Built {
++                def: DefRef::Adt(adt),
++                display: ctx.adt_name(adt),
++                relationship: Relationship::EmbeddedBy,
++                derived: false,
++            })
++            .collect(),
++        (TypeHierarchyMode::Fields, _) => Vec::new(),
++    }
++}
++
++/// Transitive supertraits of `t` by name, filtered, excluding `t`.
++pub(super) fn trait_supertraits(ctx: &Ctx<'_, '_>, t: Trait) -> Vec<Built> {
++    let db = ctx.db();
++    t.all_supertraits(db)
++        .into_iter()
++        .filter(|&x| x != t && ctx.keep_trait(x))
++        .map(|x| Built {
++            def: DefRef::Trait(x),
++            display: ctx.trait_name(x),
++            relationship: Relationship::Supertrait,
++            derived: false,
++        })
++        .collect()
++}
++
++/// The traits a concrete type implements: written impls (rendered with arguments) and the
++/// supertrait closure. Auto/`Sized` and negative impls are filtered.
++pub(super) fn adt_supertraits(ctx: &Ctx<'_, '_>, a: Adt) -> Vec<Built> {
++    let db = ctx.db();
++    let (mut out, impl_traits) = adt_impl_traits(ctx, a);
++
++    // Close under supertraits (by name), keeping the first-seen provenance.
++    let mut closed: FxHashSet<Trait> = impl_traits.clone();
++    for tr in impl_traits {
++        for sup in tr.all_supertraits(db) {
++            if sup != tr && ctx.keep_trait(sup) && closed.insert(sup) {
++                out.push(Built {
++                    def: DefRef::Trait(sup),
++                    display: ctx.trait_name(sup),
++                    relationship: Relationship::Supertrait,
++                    derived: false,
++                });
++            }
++        }
++    }
++    out
++}
++
++/// The traits a type implements directly (written impls, rendered with their arguments). Deliberately
++/// *not* closed over supertraits. Returns the nodes and the set of traits they name, for the
++/// caller's closure.
++pub(super) fn adt_impl_traits(ctx: &Ctx<'_, '_>, a: Adt) -> (Vec<Built>, FxHashSet<Trait>) {
++    let db = ctx.db();
++    let mut out: Vec<Built> = Vec::new();
++    // Traits reached by a written impl, tracked for the supertrait closure. Distinct argument lists
++    // of the *same* trait are kept as separate nodes, so this set does not gate direct-impl emission.
++    let mut impl_traits: FxHashSet<Trait> = FxHashSet::default();
++
++    for imp in Impl::all_for_type(db, a.ty(db)) {
++        if imp.is_negative(db) {
++            continue;
++        }
++        let Some(tr) = imp.trait_(db) else { continue };
++        if !ctx.keep_trait(tr) {
++            continue;
++        }
++        if imp.self_ty(db).as_type_param(db).is_some() {
++            continue;
++        }
++        impl_traits.insert(tr);
++        let derived = ctx.sema.impl_generated_from_derive(imp).is_some();
++        let rendered = ctx.render_trait_ref(imp);
++        let display = if rendered.is_empty() { ctx.trait_name(tr) } else { rendered };
++        out.push(Built {
++            def: DefRef::Trait(tr),
++            display,
++            relationship: Relationship::DirectImpl,
++            derived,
++        });
++    }
++
++    (out, impl_traits)
++}
++
++/// The concrete types implementing a trait with a written `impl`. When the cursor carried explicit
++/// arguments (`From<i32>`), only implementors matching those arguments are kept.
++pub(super) fn trait_implementors(ctx: &Ctx<'_, '_>, t: Trait) -> Vec<Built> {
++    let db = ctx.db();
++    let mut out: Vec<Built> = Vec::new();
++    let mut seen_adts: FxHashSet<Adt> = FxHashSet::default();
++
++    // When the cursor carried explicit arguments, keep only implementors whose written trait
++    // reference renders identically. Comparing the whole rendered form (`From<i32>`, `Holds<3>`,
++    // `Borrow<'static>`) makes the exact-list match cover type, const and lifetime arguments alike,
++    // matching how the cursor arguments were rendered in `applied_args`.
++    let wanted =
++        ctx.applied_args.as_ref().map(|args| format!("{}<{}>", ctx.trait_name(t), args.join(", ")));
++
++    for imp in Impl::all_for_trait(db, t) {
++        if imp.is_negative(db) {
++            continue;
++        }
++        if let Some(want) = &wanted
++            && &ctx.render_trait_ref(imp) != want
++        {
++            continue;
++        }
++        let Some(adt) = imp.self_ty(db).as_adt() else { continue };
++        if !seen_adts.insert(adt) {
++            continue;
++        }
++        let derived = ctx.sema.impl_generated_from_derive(imp).is_some();
++        out.push(Built {
++            def: DefRef::Adt(adt),
++            display: ctx.adt_name(adt),
++            relationship: Relationship::Implementor,
++            derived,
++        });
++    }
++
++    out
++}
++
++/// The subtypes of a trait: its implementors plus every trait that names it as a supertrait,
++/// transitively. Used by the flat `subtypes`/closure APIs; trees use the one-hop helpers instead.
++pub(super) fn trait_subtypes(ctx: &Ctx<'_, '_>, t: Trait) -> Vec<Built> {
++    let db = ctx.db();
++    let mut out = trait_implementors(ctx, t);
++    for tr in candidate_traits(ctx) {
++        if tr != t && ctx.keep_trait(tr) && tr.all_supertraits(db).contains(&t) {
++            out.push(Built {
++                def: DefRef::Trait(tr),
++                display: ctx.trait_name(tr),
++                relationship: Relationship::Subtrait,
++                derived: false,
++            });
++        }
++    }
++    out
++}
++
++/// The bound traits of a type parameter (`fn f<T: A + B>` -> A, B), plus their supertraits.
++pub(super) fn param_bounds(ctx: &Ctx<'_, '_>, tp: TypeParam) -> Vec<Built> {
++    let db = ctx.db();
++    let mut out: Vec<Built> = Vec::new();
++    let mut seen: FxHashSet<Trait> = FxHashSet::default();
++    for bound in tp.trait_bounds(db) {
++        if !ctx.keep_trait(bound) || !seen.insert(bound) {
++            continue;
++        }
++        out.push(Built {
++            def: DefRef::Trait(bound),
++            display: ctx.trait_name(bound),
++            relationship: Relationship::ParamBound,
++            derived: false,
++        });
++        for sup in bound.all_supertraits(db) {
++            if sup != bound && ctx.keep_trait(sup) && seen.insert(sup) {
++                out.push(Built {
++                    def: DefRef::Trait(sup),
++                    display: ctx.trait_name(sup),
++                    relationship: Relationship::Supertrait,
++                    derived: false,
++                });
++            }
++        }
++    }
++    out
++}
++
++/// Concrete types that satisfy every bound of the parameter.
++pub(super) fn param_subtypes(ctx: &Ctx<'_, '_>, tp: TypeParam) -> Vec<Built> {
++    let db = ctx.db();
++    let bounds: Vec<Trait> =
++        tp.trait_bounds(db).into_iter().filter(|&b| ctx.keep_trait(b)).collect();
++    if bounds.is_empty() {
++        return Vec::new();
++    }
++    candidate_adts(ctx)
++        .into_iter()
++        .filter(|&a| bounds.iter().all(|&b| a.ty(db).impls_trait(db, b, &[])))
++        .map(|a| Built {
++            def: DefRef::Adt(a),
++            display: ctx.adt_name(a),
++            relationship: Relationship::Implementor,
++            derived: false,
++        })
++        .collect()
++}
++
++/// Standard containers whose generic arguments are looked through.
++pub(super) const CONTAINERS: &[&str] = &[
++    "Box",
++    "Rc",
++    "Arc",
++    "Vec",
++    "VecDeque",
++    "Option",
++    "Result",
++    "Cell",
++    "RefCell",
++    "Mutex",
++    "RwLock",
++    "Pin",
++    "Cow",
++    "ManuallyDrop",
++    "PhantomData",
++    "BinaryHeap",
++    "LinkedList",
++    "Reverse",
++    "Wrapping",
++    "NonNull",
++    "Weak",
++    "UnsafeCell",
++    "MaybeUninit",
++];
++
++/// Whether `adt` is one of the standard containers whose arguments are looked through.
++///
++/// Matching is by name, but only for types defined outside the workspace: the standard containers
++/// live in `core`/`alloc`/`std`, so requiring a library origin keeps a user-defined type that merely
++/// shares a name (a local `struct Vec<T>`) opaque instead of silently treating it as the std one.
++pub(super) fn is_container(ctx: &Ctx<'_, '_>, adt: Adt) -> bool {
++    let db = ctx.db();
++    CONTAINERS.contains(&adt.name(db).as_str()) && !adt.module(db).krate(db).origin(db).is_local()
++}
++
++pub(super) fn embed_built(ctx: &Ctx<'_, '_>, def: DefRef, embedded_by: bool) -> Built {
++    let (display, relationship) = match def {
++        DefRef::Adt(a) => (
++            ctx.adt_name(a),
++            if embedded_by { Relationship::EmbeddedBy } else { Relationship::Embeds },
++        ),
++        DefRef::Trait(t) => (ctx.trait_name(t), Relationship::Embeds),
++        // Field walking only ever yields nominal types and trait-object principals.
++        DefRef::Param(tp) => (tp.name(ctx.db()).as_str().to_owned(), Relationship::Embeds),
++    };
++    Built { def, display, relationship, derived: false }
++}
++
++/// Collects the nominal types (and trait-object principals) embedded directly by `ty`, walking the
++/// full type grammar and looking through references, pointers, arrays, slices, tuples, function
++/// pointers and standard containers.
++pub(super) fn peel_into<'db>(ctx: &Ctx<'_, 'db>, ty: Type<'db>, out: &mut Vec<DefRef>) {
++    let db = ctx.db();
++    if let Some(inner) = ty.as_reference_inner() {
++        peel_into(ctx, inner, out);
++        return;
++    }
++    if let Some(inner) = ty.remove_raw_ptr() {
++        peel_into(ctx, inner, out);
++        return;
++    }
++    if let Some((elem, _)) = ty.as_array(db) {
++        peel_into(ctx, elem, out);
++        return;
++    }
++    if let Some(inner) = ty.as_slice() {
++        peel_into(ctx, inner, out);
++        return;
++    }
++    if ty.is_tuple() {
++        for field in ty.tuple_fields(db) {
++            peel_into(ctx, field, out);
++        }
++        return;
++    }
++    if let Some(t) = ty.as_dyn_trait() {
++        out.push(DefRef::Trait(t));
++        return;
++    }
++    // `impl Trait` fields (rare, but valid in type-alias-impl-trait positions): embed each bound
++    // trait.
++    if let Some(traits) = ty.as_impl_traits(db) {
++        for t in traits {
++            out.push(DefRef::Trait(t));
++        }
++        return;
++    }
++    // Function pointers / fn items embed their parameter and return types.
++    if let Some(callable) = ty.as_callable(db) {
++        for param in callable.params() {
++            peel_into(ctx, param.ty().clone(), out);
++        }
++        peel_into(ctx, callable.return_type(), out);
++        return;
++    }
++    match ty.as_adt() {
++        Some(adt) if is_container(ctx, adt) => {
++            for arg in ty.type_arguments() {
++                peel_into(ctx, arg, out);
++            }
++        }
++        Some(adt) => out.push(DefRef::Adt(adt)),
++        None => {
++            // Function pointers and other structural types: descend into any generic arguments.
++            for arg in ty.type_arguments() {
++                peel_into(ctx, arg, out);
++            }
++        }
++    }
++}
++
++pub(super) fn field_types<'db>(ctx: &Ctx<'_, 'db>, adt: Adt) -> Vec<Type<'db>> {
++    let db = ctx.db();
++    match adt {
++        Adt::Struct(s) => s.fields(db).into_iter().map(|f| f.ty(db)).collect(),
++        Adt::Union(u) => u.fields(db).into_iter().map(|f| f.ty(db)).collect(),
++        Adt::Enum(e) => {
++            e.variants(db).into_iter().flat_map(|v| v.fields(db)).map(|f| f.ty(db)).collect()
++        }
++    }
++}
++
++pub(super) fn embedded_direct(ctx: &Ctx<'_, '_>, adt: Adt) -> Vec<DefRef> {
++    let mut out = Vec::new();
++    for ty in field_types(ctx, adt) {
++        peel_into(ctx, ty, &mut out);
++    }
++    out
++}
++
++/// is by definition, so recursive generic types terminate.
++pub(super) fn reachable_embedded(ctx: &Ctx<'_, '_>, root: Adt) -> Vec<DefRef> {
++    let mut seen: FxHashSet<DefRef> = FxHashSet::default();
++    let mut queue: VecDeque<DefRef> = embedded_direct(ctx, root).into_iter().collect();
++    while let Some(d) = queue.pop_front() {
++        if d == DefRef::Adt(root) || !seen.insert(d) {
++            continue;
++        }
++        if let DefRef::Adt(a) = d {
++            for next in embedded_direct(ctx, a) {
++                queue.push_back(next);
++            }
++        }
++    }
++    seen.into_iter().collect()
++}
++
++/// Every type that reaches `root` by following field embedding, excluding `root`.
++pub(super) fn reachable_embedders(ctx: &Ctx<'_, '_>, root: Adt) -> Vec<Adt> {
++    let adts = candidate_adts(ctx);
++    let mut result: FxHashSet<Adt> = FxHashSet::default();
++    let mut targets: VecDeque<Adt> = VecDeque::new();
++    targets.push_back(root);
++    let mut visited: FxHashSet<Adt> = FxHashSet::default();
++    visited.insert(root);
++    while let Some(t) = targets.pop_front() {
++        for &x in &adts {
++            if x != t
++                && embedded_direct(ctx, x).contains(&DefRef::Adt(t))
++                && result.insert(x)
++                && visited.insert(x)
++            {
++                targets.push_back(x);
++            }
++        }
++    }
++    result.remove(&root);
++    result.into_iter().collect()
++}
+diff --git a/crates/ide/src/type_hierarchy/render.rs b/crates/ide/src/type_hierarchy/render.rs
+new file mode 100644
+index 0000000000..44d99e5aa1
+--- /dev/null
++++ b/crates/ide/src/type_hierarchy/render.rs
+@@ -0,0 +1,129 @@
++use super::*;
++
++/// The crates scanned when a relation has to be discovered by enumeration rather than looked up.
++///
++/// Only workspace crates are scanned, which is both a correctness and a cost decision. Enumeration
++/// is used for the *reverse* edges — subtraits and embedders — and a dependency cannot name a type
++/// from a crate that depends on it, so for a workspace root the answers can only live in the
++/// workspace. Implementors, by contrast, are looked up through `Impl::all_for_trait`, which is not
++/// restricted here and so still finds them across crates. Walking every dependency (all of
++/// `core`/`std`) on each query would also be prohibitive.
++///
++/// The known consequence is that a *dependency* type is not reported as an embedder of a workspace
++/// type.
++pub(super) fn candidate_crates(ctx: &Ctx<'_, '_>) -> Vec<Crate> {
++    let db = ctx.db();
++    Crate::all(db).into_iter().filter(|c| c.origin(db).is_local()).collect()
++}
++
++pub(super) fn candidate_traits(ctx: &Ctx<'_, '_>) -> Vec<Trait> {
++    let db = ctx.db();
++    candidate_crates(ctx)
++        .into_iter()
++        .flat_map(|c| c.modules(db))
++        .flat_map(|m| m.declarations(db))
++        .filter_map(|d| match d {
++            ModuleDef::Trait(t) => Some(t),
++            _ => None,
++        })
++        .collect()
++}
++
++pub(super) fn candidate_adts(ctx: &Ctx<'_, '_>) -> Vec<Adt> {
++    let db = ctx.db();
++    candidate_crates(ctx)
++        .into_iter()
++        .flat_map(|c| c.modules(db))
++        .flat_map(|m| m.declarations(db))
++        .filter_map(|d| match d {
++            ModuleDef::Adt(a) => Some(a),
++            _ => None,
++        })
++        .collect()
++}
++
++pub(super) fn to_items(
++    ctx: &Ctx<'_, '_>,
++    nodes: Vec<Built>,
++    mode: TypeHierarchyMode,
++) -> Vec<TypeHierarchyItem> {
++    let mut items: Vec<TypeHierarchyItem> =
++        nodes.iter().filter_map(|b| build_item(ctx, b, mode)).collect();
++    items.sort_by(|a, b| {
++        a.display
++            .cmp(&b.display)
++            .then_with(|| a.target.file_id.cmp(&b.target.file_id))
++            .then_with(|| a.target.full_range.start().cmp(&b.target.full_range.start()))
++            .then_with(|| a.relationship.label().cmp(b.relationship.label()))
++    });
++    items.dedup_by(|a, b| {
++        a.display == b.display
++            && a.target.kind == b.target.kind
++            && a.target.file_id == b.target.file_id
++            && a.target.full_range == b.target.full_range
++    });
++    items
++}
++
++pub(super) fn build_item(
++    ctx: &Ctx<'_, '_>,
++    b: &Built,
++    mode: TypeHierarchyMode,
++) -> Option<TypeHierarchyItem> {
++    let target = def_nav(ctx, b.def)?;
++    let detail = detail_for(ctx, b);
++    Some(TypeHierarchyItem {
++        target,
++        display: b.display.clone(),
++        mode,
++        relationship: b.relationship,
++        detail,
++    })
++}
++
++pub(super) fn def_nav(ctx: &Ctx<'_, '_>, def: DefRef) -> Option<NavigationTarget> {
++    match def {
++        DefRef::Trait(t) => t.try_to_nav(ctx.sema).map(|it| it.call_site()),
++        DefRef::Adt(a) => a.try_to_nav(ctx.sema).map(|it| it.call_site()),
++        DefRef::Param(tp) => tp.try_to_nav(ctx.sema).map(|it| it.call_site()),
++    }
++}
++
++pub(super) fn def_module(ctx: &Ctx<'_, '_>, def: DefRef) -> Module {
++    let db = ctx.db();
++    match def {
++        DefRef::Trait(t) => t.module(db),
++        DefRef::Adt(a) => a.module(db),
++        // A parameter is reported in the module that writes it.
++        DefRef::Param(tp) => tp.module(db),
++    }
++}
++
++pub(super) fn detail_for(ctx: &Ctx<'_, '_>, b: &Built) -> String {
++    let path = module_path(ctx, def_module(ctx, b.def));
++    let mut detail = if b.relationship == Relationship::Root {
++        path
++    } else {
++        format!("{} ({})", path, b.relationship.label())
++    };
++    if b.derived {
++        detail.push_str("; derived");
++    }
++    detail
++}
++
++/// A `crate::module::sub` style path to the module a node is declared in.
++pub(super) fn module_path(ctx: &Ctx<'_, '_>, module: Module) -> String {
++    let db = ctx.db();
++    let mut segments: Vec<String> = Vec::new();
++    let mut current = Some(module);
++    while let Some(m) = current {
++        match m.name(db) {
++            Some(name) => segments.push(name.as_str().to_owned()),
++            None => segments.push("crate".to_owned()),
++        }
++        current = m.parent(db);
++    }
++    segments.reverse();
++    segments.join("::")
++}
+diff --git a/crates/rust-analyzer/src/config.rs b/crates/rust-analyzer/src/config.rs
+index fcb34b743a..8bccb457cf 100644
+--- a/crates/rust-analyzer/src/config.rs
++++ b/crates/rust-analyzer/src/config.rs
+@@ -9,6 +9,7 @@ use cfg::{CfgAtom, CfgDiff};
+ use hir::Symbol;
+ use ide::{
+     AnnotationConfig, AssistConfig, CallHierarchyConfig, CallableSnippets, CompletionConfig,
++    TypeHierarchyConfig, TypeHierarchyMode,
+     CompletionFieldsToResolve, DiagnosticsConfig, GenericParameterHints, GotoDefinitionConfig,
+     GotoImplementationConfig, HighlightConfig, HighlightRelatedConfig, HoverConfig, HoverDocFormat,
+     InlayFieldsToResolve, InlayHintsConfig, JoinLinesConfig, MemoryLayoutHoverConfig,
+@@ -1896,6 +1897,13 @@ impl Config {
+         }
+     }
+ 
++    pub fn type_hierarchy(&self) -> TypeHierarchyConfig {
++        TypeHierarchyConfig {
++            default_mode: TypeHierarchyMode::Traits,
++            include_auto_traits: false,
++        }
++    }
++
+     pub fn completion<'a>(
+         &'a self,
+         source_root: Option<SourceRootId>,
+diff --git a/crates/rust-analyzer/src/handlers/request.rs b/crates/rust-analyzer/src/handlers/request.rs
+index 41e3db7f31..19eb3d0d23 100644
+--- a/crates/rust-analyzer/src/handlers/request.rs
++++ b/crates/rust-analyzer/src/handlers/request.rs
+@@ -1918,6 +1918,87 @@ pub(crate) fn handle_call_hierarchy_prepare(
+     Ok(Some(res))
+ }
+ 
++pub(crate) fn handle_type_hierarchy_prepare(
++    snap: GlobalStateSnapshot,
++    params: lsp_types::TypeHierarchyPrepareParams,
++) -> anyhow::Result<Option<Vec<lsp_types::TypeHierarchyItem>>> {
++    let _p = tracing::info_span!("handle_type_hierarchy_prepare").entered();
++    let position =
++        try_default!(from_proto::file_position(&snap, &params.text_document_position_params)?);
++
++    let config = snap.config.type_hierarchy();
++    let info = match snap.analysis.prepare_type_hierarchy(&config, position)? {
++        None => return Ok(None),
++        Some(it) => it,
++    };
++
++    let res = info
++        .info
++        .into_iter()
++        .map(|it| to_proto::type_hierarchy_item(&snap, it))
++        .collect::<Cancellable<Vec<_>>>()?;
++    Ok(Some(res))
++}
++
++pub(crate) fn handle_type_hierarchy_supertypes(
++    snap: GlobalStateSnapshot,
++    params: lsp_types::TypeHierarchySupertypesParams,
++) -> anyhow::Result<Option<Vec<lsp_types::TypeHierarchyItem>>> {
++    let _p = tracing::info_span!("handle_type_hierarchy_supertypes").entered();
++    let config = snap.config.type_hierarchy();
++    let (position, mode) = try_default!(type_hierarchy_request_position(&snap, &config, params.item)?);
++    let items = match snap.analysis.supertypes(&config, position, mode)? {
++        None => return Ok(None),
++        Some(it) => it,
++    };
++    let res = items
++        .into_iter()
++        .map(|it| to_proto::type_hierarchy_item(&snap, it))
++        .collect::<Cancellable<Vec<_>>>()?;
++    Ok(Some(res))
++}
++
++pub(crate) fn handle_type_hierarchy_subtypes(
++    snap: GlobalStateSnapshot,
++    params: lsp_types::TypeHierarchySubtypesParams,
++) -> anyhow::Result<Option<Vec<lsp_types::TypeHierarchyItem>>> {
++    let _p = tracing::info_span!("handle_type_hierarchy_subtypes").entered();
++    let config = snap.config.type_hierarchy();
++    let (position, mode) = try_default!(type_hierarchy_request_position(&snap, &config, params.item)?);
++    let items = match snap.analysis.subtypes(&config, position, mode)? {
++        None => return Ok(None),
++        Some(it) => it,
++    };
++    let res = items
++        .into_iter()
++        .map(|it| to_proto::type_hierarchy_item(&snap, it))
++        .collect::<Cancellable<Vec<_>>>()?;
++    Ok(Some(res))
++}
++
++/// Reconstructs the file position of a type-hierarchy item from its uri and selection range, and
++/// decodes the mode that was fixed when the root was prepared (defaulting to the configured mode).
++fn type_hierarchy_request_position(
++    snap: &GlobalStateSnapshot,
++    config: &ide::TypeHierarchyConfig,
++    item: lsp_types::TypeHierarchyItem,
++) -> anyhow::Result<Option<(FilePosition, ide::TypeHierarchyMode)>> {
++    let doc = TextDocumentIdentifier::new(item.uri);
++    let frange = match from_proto::file_range(snap, &doc, item.selection_range)? {
++        Some(it) => it,
++        None => return Ok(None),
++    };
++    let position = FilePosition { file_id: frange.file_id, offset: frange.range.start() };
++    let mode = item
++        .data
++        .as_ref()
++        .and_then(|data| data.get("mode"))
++        .and_then(|mode| mode.as_str())
++        .and_then(ide::TypeHierarchyMode::parse)
++        .unwrap_or(config.default_mode);
++    Ok(Some((position, mode)))
++}
++
+ pub(crate) fn handle_call_hierarchy_incoming(
+     snap: GlobalStateSnapshot,
+     params: CallHierarchyIncomingCallsParams,
+diff --git a/crates/rust-analyzer/src/lsp/capabilities.rs b/crates/rust-analyzer/src/lsp/capabilities.rs
+index 1f35079b10..f1dcce105a 100644
+--- a/crates/rust-analyzer/src/lsp/capabilities.rs
++++ b/crates/rust-analyzer/src/lsp/capabilities.rs
+@@ -2,7 +2,7 @@
+ use ide::{CompletionFieldsToResolve, InlayFieldsToResolve};
+ use ide_db::{FxHashSet, line_index::WideEncoding};
+ use lsp_types::{
+-    CallHierarchyProvider, ChangeNotifications, CodeActionKind, CodeActionOptions,
++    CallHierarchyProvider, ChangeNotifications, CodeActionKind, CodeActionOptions, TypeHierarchyProvider,
+     CodeActionProvider, CodeLensOptions, CompletionOptions, DeclarationProvider,
+     DefinitionProvider, DocumentFormattingProvider, DocumentHighlightProvider,
+     DocumentOnTypeFormattingOptions, DocumentRangeFormattingProvider, DocumentSymbolProvider,
+@@ -190,7 +190,7 @@ pub fn server_capabilities(config: &Config) -> ServerCapabilities {
+             "ssr": true,
+             "workspaceSymbolScopeKindFiltering": true,
+         })),
+-        type_hierarchy_provider: None,
++        type_hierarchy_provider: Some(TypeHierarchyProvider::Bool(true)),
+     }
+ }
+ 
+diff --git a/crates/rust-analyzer/src/lsp/to_proto.rs b/crates/rust-analyzer/src/lsp/to_proto.rs
+index ce71685cb1..69a0fadf41 100644
+--- a/crates/rust-analyzer/src/lsp/to_proto.rs
++++ b/crates/rust-analyzer/src/lsp/to_proto.rs
+@@ -1553,6 +1553,32 @@ impl From<lsp_ext::SnippetTextEdit> for lsp_types::Edit {
+     }
+ }
+ 
++pub(crate) fn type_hierarchy_item(
++    snap: &GlobalStateSnapshot,
++    item: ide::TypeHierarchyItem,
++) -> Cancellable<lsp_types::TypeHierarchyItem> {
++    let name = item.display.clone();
++    let detail = Some(item.detail.clone());
++    let kind = item.target.kind.map(symbol_kind).unwrap_or(lsp_types::SymbolKind::Struct);
++    // Carry the relation the tree is being walked under so a stateless client can expand either
++    // direction without re-choosing it.
++    let data = serde_json::json!({
++        "mode": item.mode.as_str(),
++        "rel": item.relationship.label(),
++    });
++    let (uri, range, selection_range) = location_info(snap, item.target)?;
++    Ok(lsp_types::TypeHierarchyItem {
++        name,
++        kind,
++        tags: None,
++        detail,
++        uri,
++        range,
++        selection_range,
++        data: Some(data),
++    })
++}
++
+ pub(crate) fn call_hierarchy_item(
+     snap: &GlobalStateSnapshot,
+     target: NavigationTarget,
+diff --git a/crates/rust-analyzer/src/main_loop.rs b/crates/rust-analyzer/src/main_loop.rs
+index c73be92a90..bea803859e 100644
+--- a/crates/rust-analyzer/src/main_loop.rs
++++ b/crates/rust-analyzer/src/main_loop.rs
+@@ -1406,6 +1406,9 @@ impl GlobalState {
+             .on::<NO_RETRY, lsp_types::CallHierarchyPrepareRequest>(handlers::handle_call_hierarchy_prepare)
+             .on::<NO_RETRY, lsp_types::CallHierarchyIncomingCallsRequest>(handlers::handle_call_hierarchy_incoming)
+             .on::<NO_RETRY, lsp_types::CallHierarchyOutgoingCallsRequest>(handlers::handle_call_hierarchy_outgoing)
++            .on::<NO_RETRY, lsp_types::TypeHierarchyPrepareRequest>(handlers::handle_type_hierarchy_prepare)
++            .on::<NO_RETRY, lsp_types::TypeHierarchySupertypesRequest>(handlers::handle_type_hierarchy_supertypes)
++            .on::<NO_RETRY, lsp_types::TypeHierarchySubtypesRequest>(handlers::handle_type_hierarchy_subtypes)
+             // All other request handlers (lsp extension)
+             .on::<RETRY, lsp_ext::FetchDependencyListRequest>(handlers::fetch_dependency_list)
+             .on::<RETRY, lsp_ext::AnalyzerStatusRequest>(handlers::handle_analyzer_status)

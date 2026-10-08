@@ -1,0 +1,1412 @@
+diff --git a/crates/biome_graphql_parser/src/lib.rs b/crates/biome_graphql_parser/src/lib.rs
+--- a/crates/biome_graphql_parser/src/lib.rs
++++ b/crates/biome_graphql_parser/src/lib.rs
+@@ -1,30 +1,36 @@
+ //! Extremely fast, lossless, and error tolerant GraphQL Parser.
+ 
+ #![deny(clippy::use_self)]
+ 
+ use biome_graphql_factory::GraphqlSyntaxFactory;
+ use biome_graphql_syntax::{GraphqlLanguage, GraphqlRoot, GraphqlSyntaxNode};
+ pub use biome_parser::prelude::*;
+ use biome_parser::{AnyParse, EmbeddedNodeParse, NodeParse};
+ use biome_rowan::{AstNode, NodeCache, SyntaxNodeWithOffset};
+ use parser::{GraphqlParser, parse_root};
+ 
+ mod lexer;
+ mod parser;
++mod reparse;
+ mod token_source;
+ 
++pub use reparse::{
++    GraphqlReparse, reparse_graphql, reparse_graphql_multi, reparse_graphql_sequence,
++    reparse_graphql_str,
++};
++
+ pub(crate) type GraphqlLosslessTreeSink<'source> =
+     LosslessTreeSink<'source, GraphqlLanguage, GraphqlSyntaxFactory>;
+ 
+ pub(crate) type GraphqlOffsetLosslessTreeSink<'source> =
+     OffsetLosslessTreeSink<'source, GraphqlLanguage, GraphqlSyntaxFactory>;
+ 
+ pub fn parse_graphql(source: &str) -> GraphqlParse {
+     let mut cache = NodeCache::default();
+     parse_graphql_with_cache(source, &mut cache)
+ }
+ 
+ /// Parses the provided string as Graphql program using the provided node cache.
+ pub fn parse_graphql_with_cache(source: &str, cache: &mut NodeCache) -> GraphqlParse {
+     let mut parser = GraphqlParser::new(source);
+ 
+diff --git a/crates/biome_graphql_parser/src/reparse.rs b/crates/biome_graphql_parser/src/reparse.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/biome_graphql_parser/src/reparse.rs
+@@ -0,0 +1,107 @@
++//! Incremental reparsing for GraphQL.
++//!
++//! Wires the GraphQL parser into the language-agnostic reparser in
++//! [`biome_parser::reparse`]. A top-level operation or fragment definition is a
++//! self-contained fragment, so an edit confined inside one rebuilds just that
++//! definition and reuses the rest of the document. Adding or removing a whole
++//! definition lands between two of them, so the definition list is rebuilt instead.
++
++use crate::{GraphqlParse, parse_graphql};
++use biome_graphql_syntax::{GraphqlLanguage, GraphqlSyntaxKind, GraphqlSyntaxNode};
++use biome_parser::prelude::*;
++use biome_rowan::TextRange;
++
++struct GraphqlReparser;
++
++impl Reparser for GraphqlReparser {
++    type Language = GraphqlLanguage;
++
++    fn parse_document(&self, text: &str) -> (GraphqlSyntaxNode, Vec<ParseDiagnostic>) {
++        let parse = parse_graphql(text);
++        let root = parse.syntax();
++        (root, parse.into_diagnostics())
++    }
++
++    fn is_reparsable_node(&self, kind: GraphqlSyntaxKind) -> bool {
++        // A definition rebuilds on its own. The list holding them is reparsable too: an
++        // edit that adds or removes a whole definition falls between two definitions, so
++        // it is contained by the list rather than by any single definition.
++        kind.is_reparsable_definition() || kind == GraphqlSyntaxKind::GRAPHQL_DEFINITION_LIST
++    }
++}
++
++/// The result of an incremental GraphQL reparse.
++#[derive(Clone, Debug)]
++pub struct GraphqlReparse {
++    inner: Reparse<GraphqlLanguage>,
++}
++
++impl GraphqlReparse {
++    /// The reparsed syntax tree.
++    pub fn syntax(&self) -> GraphqlSyntaxNode {
++        self.inner.root().clone()
++    }
++
++    /// The diagnostics of the reparsed tree.
++    pub fn diagnostics(&self) -> &[ParseDiagnostic] {
++        self.inner.diagnostics()
++    }
++
++    /// Whether part of the previous tree was reused.
++    pub fn reused(&self) -> bool {
++        self.inner.reused()
++    }
++
++    /// The strategy that produced this result.
++    pub fn strategy(&self) -> ReparseStrategy {
++        self.inner.strategy()
++    }
++
++    /// The range of the edited text whose subtree was rebuilt.
++    pub fn changed_range(&self) -> TextRange {
++        self.inner.changed_range()
++    }
++}
++
++/// Incrementally reparses `prev` (produced from `prev_text`) after applying `edit`.
++pub fn reparse_graphql(prev: &GraphqlParse, prev_text: &str, edit: AnchoredEdit) -> GraphqlReparse {
++    let reparser = GraphqlReparser;
++    let inner = reparse(
++        &reparser,
++        &prev.syntax(),
++        prev.diagnostics(),
++        prev_text,
++        &edit,
++    );
++    GraphqlReparse { inner }
++}
++
++/// Incrementally reparses `prev` (produced from `prev_text`) to match `new_text`.
++pub fn reparse_graphql_str(prev: &GraphqlParse, prev_text: &str, new_text: &str) -> GraphqlReparse {
++    let edit = AnchoredEdit::between(prev_text, new_text);
++    reparse_graphql(prev, prev_text, edit)
++}
++
++/// Incrementally reparses `prev` after a sequence of edits, each anchored in the text
++/// produced by the previous one.
++pub fn reparse_graphql_sequence(
++    prev: &GraphqlParse,
++    prev_text: &str,
++    edits: &[AnchoredEdit],
++) -> GraphqlReparse {
++    let reparser = GraphqlReparser;
++    let inner = reparse_sequence(&reparser, &prev.syntax(), prev.diagnostics(), prev_text, edits);
++    GraphqlReparse { inner }
++}
++
++/// Incrementally reparses `prev` after applying several disjoint edits that are all
++/// anchored in `prev_text`, in a single pass, reusing the regions between them.
++pub fn reparse_graphql_multi(
++    prev: &GraphqlParse,
++    prev_text: &str,
++    edits: &[AnchoredEdit],
++) -> GraphqlReparse {
++    let reparser = GraphqlReparser;
++    let inner = reparse_multi(&reparser, &prev.syntax(), prev.diagnostics(), prev_text, edits);
++    GraphqlReparse { inner }
++}
+diff --git a/crates/biome_graphql_syntax/src/lib.rs b/crates/biome_graphql_syntax/src/lib.rs
+--- a/crates/biome_graphql_syntax/src/lib.rs
++++ b/crates/biome_graphql_syntax/src/lib.rs
+@@ -26,30 +26,40 @@ impl From<u16> for GraphqlSyntaxKind {
+ }
+ 
+ impl From<GraphqlSyntaxKind> for u16 {
+     fn from(k: GraphqlSyntaxKind) -> Self {
+         k as Self
+     }
+ }
+ 
+ impl GraphqlSyntaxKind {
+     /// Returns `true` for any contextual (await) or non-contextual keyword
+     #[inline]
+     pub const fn is_keyword(self) -> bool {
+         (self as u16) <= (Self::INPUT_FIELD_DEFINITION_KW as u16)
+             && (self as u16) >= (Self::TRUE_KW as u16)
+     }
++
++    /// Whether a node of this kind is a self-contained top-level definition that can be
++    /// reparsed in isolation and spliced back into the document.
++    #[inline]
++    pub const fn is_reparsable_definition(self) -> bool {
++        matches!(
++            self,
++            Self::GRAPHQL_OPERATION_DEFINITION | Self::GRAPHQL_FRAGMENT_DEFINITION
++        )
++    }
+ }
+ 
+ impl biome_rowan::SyntaxKind for GraphqlSyntaxKind {
+     const TOMBSTONE: Self = TOMBSTONE;
+     const EOF: Self = EOF;
+ 
+     fn is_bogus(&self) -> bool {
+         matches!(
+             self,
+             GRAPHQL_BOGUS
+                 | GRAPHQL_BOGUS_DEFINITION
+                 | GRAPHQL_BOGUS_SELECTION
+                 | GRAPHQL_BOGUS_VALUE
+                 | GRAPHQL_BOGUS_TYPE
+         )
+diff --git a/crates/biome_json_parser/src/lib.rs b/crates/biome_json_parser/src/lib.rs
+--- a/crates/biome_json_parser/src/lib.rs
++++ b/crates/biome_json_parser/src/lib.rs
+@@ -2,33 +2,38 @@
+ 
+ #![deny(clippy::use_self)]
+ 
+ use crate::parser::JsonParser;
+ use crate::syntax::parse_root;
+ use biome_json_factory::JsonSyntaxFactory;
+ use biome_json_syntax::{JsonLanguage, JsonRoot, JsonSyntaxNode};
+ pub use biome_parser::prelude::*;
+ use biome_parser::{AnyParse, EmbeddedNodeParse, NodeParse};
+ use biome_rowan::{AstNode, NodeCache, SyntaxNodeWithOffset, TextSize};
+ pub use parser::JsonParserOptions;
+ 
+ mod lexer;
+ mod parser;
+ mod prelude;
++mod reparse;
+ mod syntax;
+ mod token_source;
+ 
++pub use reparse::{
++    JsonReparse, reparse_json, reparse_json_multi, reparse_json_sequence, reparse_json_str,
++};
++
+ pub(crate) type JsonLosslessTreeSink<'source> =
+     LosslessTreeSink<'source, JsonLanguage, JsonSyntaxFactory>;
+ 
+ pub(crate) type JsonOffsetLosslessTreeSink<'source> =
+     OffsetLosslessTreeSink<'source, JsonLanguage, JsonSyntaxFactory>;
+ 
+ pub fn parse_json(source: &str, options: JsonParserOptions) -> JsonParse {
+     let mut cache = NodeCache::default();
+     parse_json_with_cache(source, &mut cache, options)
+ }
+ 
+ /// Parses the provided string as JSON program using the provided node cache.
+ pub fn parse_json_with_cache(
+     source: &str,
+     cache: &mut NodeCache,
+diff --git a/crates/biome_json_parser/src/reparse.rs b/crates/biome_json_parser/src/reparse.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/biome_json_parser/src/reparse.rs
+@@ -0,0 +1,212 @@
++//! Incremental reparsing for JSON.
++//!
++//! This wires the JSON lexer and parser into the language-agnostic reparser in
++//! [`biome_parser::reparse`]. Given a previous [`JsonParse`], the text it came from,
++//! and an edit, [`reparse_json`] reuses as much of the previous tree as can be proven
++//! safe and reparses the rest, always yielding the same tree and diagnostics a full
++//! reparse of the edited text would produce.
++
++use crate::lexer::Lexer;
++use crate::{JsonParse, JsonParserOptions, parse_json};
++use biome_json_syntax::{JsonLanguage, JsonRoot, JsonSyntaxKind, JsonSyntaxNode};
++use biome_parser::prelude::*;
++use biome_rowan::{AstNode, SyntaxKind, TextRange, TextSize};
++
++/// Bridges the generic reparser to the JSON lexer and parser.
++struct JsonReparser {
++    options: JsonParserOptions,
++}
++
++impl Reparser for JsonReparser {
++    type Language = JsonLanguage;
++
++    fn parse_document(&self, text: &str) -> (JsonSyntaxNode, Vec<ParseDiagnostic>) {
++        let parse = parse_json(text, self.options);
++        let root = parse.syntax();
++        (root, parse.into_diagnostics())
++    }
++
++    fn is_reparsable_node(&self, kind: JsonSyntaxKind) -> bool {
++        kind.is_reparsable_value()
++    }
++
++    fn is_list_node(&self, kind: JsonSyntaxKind) -> bool {
++        kind.is_list()
++    }
++
++    fn is_reparsable_list_item(&self, kind: JsonSyntaxKind) -> bool {
++        kind.is_reparsable_list_item()
++    }
++
++    fn reparse_list_item(
++        &self,
++        kind: JsonSyntaxKind,
++        text: &str,
++    ) -> Option<(JsonSyntaxNode, Vec<ParseDiagnostic>)> {
++        // Only array element values are reparsable list items, so wrap the element text
++        // in brackets to parse it as a one-element array, then extract that element.
++        let wrapped = format!("[{text}]");
++        let (root, diagnostics) = self.parse_document(&wrapped);
++
++        // The element sits right after the single opening delimiter and has no trivia of
++        // its own, so its trimmed range is exactly `[1, 1 + text length)`.
++        let inner = TextRange::new(TextSize::from(1), TextSize::of(text) + TextSize::from(1));
++        let node = root
++            .descendants()
++            .find(|node| node.kind() == kind && node.text_trimmed_range() == inner)?;
++        Some((node, diagnostics))
++    }
++
++    fn is_relexable_token(&self, kind: JsonSyntaxKind) -> bool {
++        kind.is_relexable_literal()
++    }
++
++    fn relex_single_token(&self, text: &str) -> Option<JsonSyntaxKind> {
++        // The token must be relexed under the same options the document was parsed with,
++        // or a literal could relex to a kind the full parse would never produce.
++        let mut lexer = Lexer::from_str(text).with_options(self.options);
++        let whole = TextRange::new(TextSize::from(0), TextSize::of(text));
++        let mut result = None;
++
++        while let Some(token) = lexer.next_token() {
++            let kind = token.kind();
++            if kind == JsonSyntaxKind::EOF {
++                break;
++            }
++            // Any trivia (whitespace, comments) means the text is not a single bare
++            // literal, and a second non-trivia token means it lexes to more than one.
++            if kind.is_trivia() || result.is_some() {
++                return None;
++            }
++            // The literal must cover the entire input with no leading or trailing
++            // bytes left over.
++            if token.range() != whole {
++                return None;
++            }
++            result = Some(kind);
++        }
++
++        if !lexer.finish().is_empty() {
++            return None;
++        }
++        result
++    }
++
++    fn single_top_node(
++        &self,
++        root: &JsonSyntaxNode,
++        _kind: JsonSyntaxKind,
++    ) -> Option<JsonSyntaxNode> {
++        let json_root = JsonRoot::cast(root.clone())?;
++        // A byte-order mark would shift offsets and is never present in a fragment we
++        // carved out from inside a value.
++        if json_root.bom_token().is_some() {
++            return None;
++        }
++
++        let value = json_root.value().ok()?;
++        let node = value.into_syntax();
++        if !node.kind().is_reparsable_value() {
++            return None;
++        }
++
++        // The value must span the whole document: same start, same end. If a delimiter
++        // was unbalanced or extra content trailed the value, the spans differ and reuse
++        // is unsafe.
++        if node.text_range_with_trivia() != root.text_range_with_trivia() {
++            return None;
++        }
++
++        Some(node)
++    }
++}
++
++/// The result of an incremental JSON reparse.
++#[derive(Clone, Debug)]
++pub struct JsonReparse {
++    inner: Reparse<JsonLanguage>,
++}
++
++impl JsonReparse {
++    /// The reparsed syntax tree.
++    pub fn syntax(&self) -> JsonSyntaxNode {
++        self.inner.root().clone()
++    }
++
++    /// The diagnostics of the reparsed tree.
++    pub fn diagnostics(&self) -> &[ParseDiagnostic] {
++        self.inner.diagnostics()
++    }
++
++    /// Whether part of the previous tree was reused instead of reparsing the whole
++    /// document.
++    pub fn reused(&self) -> bool {
++        self.inner.reused()
++    }
++
++    /// The strategy that produced this result.
++    pub fn strategy(&self) -> ReparseStrategy {
++        self.inner.strategy()
++    }
++
++    /// The range of the edited text whose subtree was rebuilt.
++    pub fn changed_range(&self) -> TextRange {
++        self.inner.changed_range()
++    }
++}
++
++/// Incrementally reparses `prev` (produced from `prev_text`) after applying `edit`.
++pub fn reparse_json(
++    prev: &JsonParse,
++    prev_text: &str,
++    edit: AnchoredEdit,
++    options: JsonParserOptions,
++) -> JsonReparse {
++    let reparser = JsonReparser { options };
++    let inner = reparse(
++        &reparser,
++        &prev.syntax(),
++        prev.diagnostics(),
++        prev_text,
++        &edit,
++    );
++    JsonReparse { inner }
++}
++
++/// Incrementally reparses `prev` (produced from `prev_text`) to match `new_text`,
++/// deriving the minimal edit between the two texts.
++pub fn reparse_json_str(
++    prev: &JsonParse,
++    prev_text: &str,
++    new_text: &str,
++    options: JsonParserOptions,
++) -> JsonReparse {
++    let edit = AnchoredEdit::between(prev_text, new_text);
++    reparse_json(prev, prev_text, edit, options)
++}
++
++/// Incrementally reparses `prev` after applying a sequence of edits, each anchored in the
++/// text produced by the previous one.
++pub fn reparse_json_sequence(
++    prev: &JsonParse,
++    prev_text: &str,
++    edits: &[AnchoredEdit],
++    options: JsonParserOptions,
++) -> JsonReparse {
++    let reparser = JsonReparser { options };
++    let inner = reparse_sequence(&reparser, &prev.syntax(), prev.diagnostics(), prev_text, edits);
++    JsonReparse { inner }
++}
++
++/// Incrementally reparses `prev` after applying several disjoint edits that are all
++/// anchored in `prev_text`, in a single pass, reusing the regions between them.
++pub fn reparse_json_multi(
++    prev: &JsonParse,
++    prev_text: &str,
++    edits: &[AnchoredEdit],
++    options: JsonParserOptions,
++) -> JsonReparse {
++    let reparser = JsonReparser { options };
++    let inner = reparse_multi(&reparser, &prev.syntax(), prev.diagnostics(), prev_text, edits);
++    JsonReparse { inner }
++}
+diff --git a/crates/biome_json_syntax/src/lib.rs b/crates/biome_json_syntax/src/lib.rs
+--- a/crates/biome_json_syntax/src/lib.rs
++++ b/crates/biome_json_syntax/src/lib.rs
+@@ -23,30 +23,64 @@ impl From<u16> for JsonSyntaxKind {
+ impl From<JsonSyntaxKind> for u16 {
+     fn from(k: JsonSyntaxKind) -> Self {
+         k as Self
+     }
+ }
+ 
+ impl JsonSyntaxKind {
+     pub fn is_comments(self) -> bool {
+         matches!(self, Self::COMMENT | Self::MULTILINE_COMMENT)
+     }
+ 
+     #[inline]
+     pub const fn is_keyword(self) -> bool {
+         matches!(self, T![null] | T![true] | T![false])
+     }
++
++    /// Whether a node of this kind is a self-contained, delimited value whose parse
++    /// depends only on its own text, so it can be reparsed in isolation and spliced
++    /// back into the tree. Only brace- and bracket-delimited values qualify; bare
++    /// scalars have no delimiters to keep an edit self-contained.
++    #[inline]
++    pub const fn is_reparsable_value(self) -> bool {
++        matches!(self, Self::JSON_OBJECT_VALUE | Self::JSON_ARRAY_VALUE)
++    }
++
++    /// Whether a leaf token of this kind can be re-lexed on its own when an edit lands
++    /// strictly inside it.
++    #[inline]
++    pub const fn is_relexable_literal(self) -> bool {
++        matches!(self, Self::JSON_STRING_LITERAL | Self::JSON_NUMBER_LITERAL)
++    }
++
++    /// Whether a node of this kind, when it is a direct child of an array element list,
++    /// can be reparsed on its own and spliced back, reusing its sibling elements. Only
++    /// array element values qualify; an object member's value is reached through the
++    /// member, so member-local edits are handled by rebuilding the smallest enclosing
++    /// structure instead.
++    #[inline]
++    pub const fn is_reparsable_list_item(self) -> bool {
++        matches!(
++            self,
++            Self::JSON_STRING_VALUE
++                | Self::JSON_NUMBER_VALUE
++                | Self::JSON_BOOLEAN_VALUE
++                | Self::JSON_NULL_VALUE
++                | Self::JSON_OBJECT_VALUE
++                | Self::JSON_ARRAY_VALUE
++        )
++    }
+ }
+ 
+ impl biome_rowan::SyntaxKind for JsonSyntaxKind {
+     const TOMBSTONE: Self = Self::TOMBSTONE;
+     const EOF: Self = Self::EOF;
+ 
+     fn is_bogus(&self) -> bool {
+         matches!(self, Self::JSON_BOGUS | Self::JSON_BOGUS_VALUE)
+     }
+ 
+     fn to_bogus(&self) -> Self {
+         match self {
+             Self::JSON_NUMBER_VALUE
+             | Self::JSON_STRING_VALUE
+             | Self::JSON_BOOLEAN_VALUE
+diff --git a/crates/biome_parser/src/diagnostic.rs b/crates/biome_parser/src/diagnostic.rs
+--- a/crates/biome_parser/src/diagnostic.rs
++++ b/crates/biome_parser/src/diagnostic.rs
+@@ -152,30 +152,63 @@ impl ParseDiagnostic {
+             span: span.as_span(),
+             message: MessageAndDescription::from(markup! { {message} }.to_owned()),
+             advice: ParserAdvice::default(),
+             advice_offset: None,
+         }
+     }
+ 
+     /// Updates the location of this diagnostic and its advices
+     pub fn set_location_offset(&mut self, offset: TextSize) {
+         self.advice_offset = Some(offset);
+         if let Some(span) = &mut self.span {
+             self.span = Some(span.add(offset));
+         }
+     }
+ 
++    /// The primary span of this diagnostic, if any.
++    pub fn span(&self) -> Option<TextRange> {
++        self.span
++    }
++
++    /// Returns a copy of this diagnostic with every span shifted by `delta` bytes.
++    ///
++    /// Incremental reparsing uses this to move a diagnostic that sits after an edit so
++    /// that it keeps pointing at the same source construct in the edited text, matching
++    /// what a full reparse would report. The `advice_offset` base of an embedded-language
++    /// frame is left untouched: the detail span it is added to is shifted instead, so the
++    /// displayed location moves by exactly `delta` rather than twice that.
++    pub fn shifted(&self, delta: i64) -> Self {
++        fn shift(range: TextRange, delta: i64) -> TextRange {
++            let start = (i64::from(u32::from(range.start())) + delta).max(0) as u32;
++            let end = (i64::from(u32::from(range.end())) + delta).max(0) as u32;
++            TextRange::new(TextSize::from(start), TextSize::from(end))
++        }
++
++        let mut cloned = self.clone();
++        if let Some(span) = cloned.span {
++            cloned.span = Some(shift(span, delta));
++        }
++        for advice in &mut cloned.advice.advice_list {
++            if let ParserAdviceKind::Detail(detail) = advice {
++                if let Some(span) = detail.span {
++                    detail.span = Some(shift(span, delta));
++                }
++            }
++        }
++        cloned
++    }
++
+     pub fn new_single_node(name: &str, range: TextRange, p: &impl Parser) -> Self {
+         let names = format!("{} {}", article_for(name), name);
+         let msg = if p.source().text().text_len() <= range.start() {
+             format!("Expected {names} but instead found the end of the file.")
+         } else {
+             format!("Expected {} but instead found '{}'.", names, p.text(range))
+         };
+         Self {
+             span: range.as_span(),
+             message: MessageAndDescription::from(msg),
+             advice: ParserAdvice::default(),
+             advice_offset: None,
+         }
+         .with_detail(range, format!("Expected {names} here."))
+     }
+diff --git a/crates/biome_parser/src/lib.rs b/crates/biome_parser/src/lib.rs
+--- a/crates/biome_parser/src/lib.rs
++++ b/crates/biome_parser/src/lib.rs
+@@ -16,30 +16,31 @@ use biome_rowan::{
+     AstNode, EmbeddedSendNode, Language, SendNode, SyntaxKind, SyntaxNode, SyntaxNodeWithOffset,
+     TextRange, TextSize,
+ };
+ pub use marker::{CompletedMarker, Marker};
+ use std::{any::type_name, ops::Range};
+ pub use token_set::TokenSet;
+ 
+ pub mod diagnostic;
+ pub mod event;
+ pub mod lexer;
+ mod marker;
+ pub mod parse_lists;
+ pub mod parse_recovery;
+ pub mod parsed_syntax;
+ pub mod prelude;
++pub mod reparse;
+ pub mod token_set;
+ pub mod token_source;
+ pub mod tree_sink;
+ 
+ /// String representation of the `EOF` token across all syntaxes,
+ /// as generated by our codegen.
+ pub const EOF_STR: &str = "EOF";
+ 
+ pub struct ParserContext<K: SyntaxKind> {
+     events: Vec<Event<K>>,
+     skipping: bool,
+     diagnostics: Vec<ParseDiagnostic>,
+ }
+ 
+ impl<K: SyntaxKind> Default for ParserContext<K> {
+diff --git a/crates/biome_parser/src/prelude.rs b/crates/biome_parser/src/prelude.rs
+--- a/crates/biome_parser/src/prelude.rs
++++ b/crates/biome_parser/src/prelude.rs
+@@ -1,7 +1,10 @@
+ pub use crate::diagnostic::{ParseDiagnostic, ToDiagnostic};
+ pub use crate::marker::{CompletedMarker, Marker};
+ pub use crate::parsed_syntax::ParsedSyntax;
++pub use crate::reparse::{
++    AnchoredEdit, Reparse, ReparseStrategy, Reparser, reparse, reparse_multi, reparse_sequence,
++};
+ pub use crate::token_source::{BumpWithContext, NthToken, TokenSource, Trivia};
+ pub use crate::tree_sink::{LosslessTreeSink, OffsetLosslessTreeSink, TreeSink};
+ pub use crate::{Parser, SyntaxFeature};
+ pub use crate::{TokenSet, token_set};
+diff --git a/crates/biome_parser/src/reparse.rs b/crates/biome_parser/src/reparse.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/biome_parser/src/reparse.rs
+@@ -0,0 +1,768 @@
++//! Language-agnostic incremental reparsing.
++//!
++//! Reparsing takes a previous parse result, the text it was produced from, and a
++//! single contiguous edit, and returns a new parse result for the edited text. When
++//! the edit is local enough, most of the previous green tree is reused: only the
++//! smallest self-contained structure that encloses the edit (or, finer still, a
++//! single leaf token) is rebuilt, and every other node and token keeps its previous
++//! identity. When reuse cannot be proven safe, the whole document is reparsed.
++//!
++//! The fundamental guarantee is that the returned tree, its absolute ranges, and its
++//! diagnostics are always identical to what a full reparse of the edited text would
++//! produce. Reuse never changes the observable result; it only changes how much work
++//! is performed.
++//!
++//! The reusable machinery here is generic over a [`Reparser`], which a concrete
++//! language provides to bridge to its own lexer and parser.
++
++use crate::diagnostic::ParseDiagnostic;
++use biome_rowan::{
++    Language, NodeOrToken, SyntaxElement, SyntaxNode, SyntaxToken, SyntaxTriviaPiece, TextRange,
++    TextSize, TriviaPiece,
++};
++
++/// A single contiguous text edit, anchored in the *previous* text.
++///
++/// `deleted` is the byte range of the previous text that is removed, and `inserted`
++/// is the text that takes its place. An empty `deleted` range is a pure insertion;
++/// an empty `inserted` string is a pure deletion.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct AnchoredEdit {
++    deleted: TextRange,
++    inserted: String,
++}
++
++impl AnchoredEdit {
++    /// Creates a new edit that replaces `deleted` with `inserted`.
++    pub fn new(deleted: TextRange, inserted: impl Into<String>) -> Self {
++        Self {
++            deleted,
++            inserted: inserted.into(),
++        }
++    }
++
++    /// The range of the previous text replaced by this edit.
++    pub fn deleted(&self) -> TextRange {
++        self.deleted
++    }
++
++    /// The text inserted in place of [`Self::deleted`].
++    pub fn inserted(&self) -> &str {
++        &self.inserted
++    }
++
++    /// The signed change in length introduced by this edit.
++    pub fn delta(&self) -> i64 {
++        self.inserted.len() as i64 - usize::from(self.deleted.len()) as i64
++    }
++
++    /// Applies this edit to `text`, returning the edited text.
++    pub fn apply(&self, text: &str) -> String {
++        let start = usize::from(self.deleted.start());
++        let end = usize::from(self.deleted.end());
++        let mut out = String::with_capacity(text.len() - (end - start) + self.inserted.len());
++        out.push_str(&text[..start]);
++        out.push_str(&self.inserted);
++        out.push_str(&text[end..]);
++        out
++    }
++
++    /// Derives the minimal single edit that turns `old` into `new` by trimming the
++    /// longest shared prefix and suffix. The returned ranges always fall on UTF-8
++    /// character boundaries. When `old == new`, the edit is an empty no-op anchored
++    /// at the end of the text.
++    pub fn between(old: &str, new: &str) -> Self {
++        let old_bytes = old.as_bytes();
++        let new_bytes = new.as_bytes();
++
++        let max_prefix = old_bytes.len().min(new_bytes.len());
++        let mut prefix = 0;
++        while prefix < max_prefix && old_bytes[prefix] == new_bytes[prefix] {
++            prefix += 1;
++        }
++        // Walk back to a char boundary in both strings.
++        while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
++            prefix -= 1;
++        }
++
++        let mut suffix = 0;
++        let max_suffix = max_prefix - prefix;
++        while suffix < max_suffix
++            && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
++        {
++            suffix += 1;
++        }
++        while suffix > 0
++            && (!old.is_char_boundary(old.len() - suffix) || !new.is_char_boundary(new.len() - suffix))
++        {
++            suffix -= 1;
++        }
++
++        let deleted = TextRange::new(
++            TextSize::from(prefix as u32),
++            TextSize::from((old_bytes.len() - suffix) as u32),
++        );
++        let inserted = new[prefix..new_bytes.len() - suffix].to_string();
++        Self::new(deleted, inserted)
++    }
++}
++
++/// How a reparse result was produced.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ReparseStrategy {
++    /// The change did not alter the text, so the previous tree was returned untouched.
++    Unchanged,
++    /// A single leaf token was re-lexed and replaced.
++    Token,
++    /// A single self-contained node was reparsed and spliced in, reusing its siblings.
++    /// This covers both a delimited value and a single element of a list (for example
++    /// one array element).
++    Node,
++    /// The whole document was reparsed.
++    Full,
++}
++
++impl ReparseStrategy {
++    /// Whether the previous tree was (wholly or partly) reused.
++    pub fn is_incremental(self) -> bool {
++        matches!(self, Self::Unchanged | Self::Token | Self::Node)
++    }
++}
++
++/// The outcome of [`reparse`].
++#[derive(Clone, Debug)]
++pub struct Reparse<L: Language> {
++    root: SyntaxNode<L>,
++    diagnostics: Vec<ParseDiagnostic>,
++    changed: TextRange,
++    strategy: ReparseStrategy,
++}
++
++impl<L: Language> Reparse<L> {
++    /// The reparsed syntax tree.
++    pub fn root(&self) -> &SyntaxNode<L> {
++        &self.root
++    }
++
++    /// The diagnostics of the reparsed tree.
++    pub fn diagnostics(&self) -> &[ParseDiagnostic] {
++        &self.diagnostics
++    }
++
++    /// The range of the *new* text whose subtree was rebuilt. For a full reparse this
++    /// spans the entire document; for an incremental reparse it is the rebuilt token
++    /// or node, including its trivia.
++    pub fn changed_range(&self) -> TextRange {
++        self.changed
++    }
++
++    /// The strategy that produced this result.
++    pub fn strategy(&self) -> ReparseStrategy {
++        self.strategy
++    }
++
++    /// Whether the previous tree was reused.
++    pub fn reused(&self) -> bool {
++        self.strategy.is_incremental()
++    }
++}
++
++/// Bridges the generic reparser to a concrete language's lexer and parser.
++pub trait Reparser {
++    type Language: Language;
++
++    /// Parses `text` as a complete document, returning its root and diagnostics.
++    fn parse_document(
++        &self,
++        text: &str,
++    ) -> (SyntaxNode<Self::Language>, Vec<ParseDiagnostic>);
++
++    /// Whether a node of this kind, taken on its own, is a self-contained delimited
++    /// fragment whose parse depends only on its own text (for example a brace- or
++    /// bracket-delimited value). Only such nodes are eligible for node-level reuse.
++    fn is_reparsable_node(&self, kind: <Self::Language as Language>::Kind) -> bool;
++
++    /// Whether a node of this kind is a list (its children are the separated elements
++    /// that can be reused independently). Used to recognise the parent of a reusable
++    /// list element.
++    fn is_list_node(&self, kind: <Self::Language as Language>::Kind) -> bool {
++        let _ = kind;
++        false
++    }
++
++    /// Whether a node of this kind, when it is the child of a list, can be reparsed in
++    /// isolation and spliced back, reusing its siblings (for example one object member
++    /// or one array element).
++    fn is_reparsable_list_item(&self, kind: <Self::Language as Language>::Kind) -> bool {
++        let _ = kind;
++        false
++    }
++
++    /// Reparses `text` as a single list element of `kind`, returning the element node and
++    /// any diagnostics, or `None` if `text` does not form exactly one such element. A
++    /// typical implementation wraps `text` in the element's delimiters (braces for an
++    /// object member, brackets for an array element), parses, and extracts the element.
++    fn reparse_list_item(
++        &self,
++        kind: <Self::Language as Language>::Kind,
++        text: &str,
++    ) -> Option<(SyntaxNode<Self::Language>, Vec<ParseDiagnostic>)> {
++        let _ = (kind, text);
++        None
++    }
++
++    /// Whether a leaf token of this kind can be re-lexed on its own (for example a
++    /// string or number literal). Languages that do not support token-level reuse can
++    /// leave the default, which disables it.
++    fn is_relexable_token(&self, kind: <Self::Language as Language>::Kind) -> bool {
++        let _ = kind;
++        false
++    }
++
++    /// Re-lexes `text`, returning the kind of the single token it forms, or `None` if
++    /// `text` does not lex to exactly one non-trivia token with no errors. The default
++    /// never relexes.
++    fn relex_single_token(&self, text: &str) -> Option<<Self::Language as Language>::Kind> {
++        let _ = text;
++        None
++    }
++
++    /// Given a freshly parsed document root, returns the single top-level node of `kind`
++    /// that spans the entire source. Returns `None` when the source did not form exactly
++    /// one such self-contained node (for example because a delimiter was unbalanced or
++    /// extra content trailed the value).
++    ///
++    /// `kind` is the kind of the node being rebuilt. Several reparsable nodes can share
++    /// the same trimmed span (a one-element list spans exactly as much as its element),
++    /// so the kind is what selects the right one.
++    ///
++    /// The default returns the reparsable node of that kind whose trimmed range covers
++    /// the whole document. A leftover token (unbalanced delimiter, trailing content)
++    /// leaves no such node, so the default correctly declines.
++    fn single_top_node(
++        &self,
++        root: &SyntaxNode<Self::Language>,
++        kind: <Self::Language as Language>::Kind,
++    ) -> Option<SyntaxNode<Self::Language>> {
++        let trimmed = root.text_trimmed_range();
++        root.descendants().find(|node| {
++            node.kind() == kind
++                && self.is_reparsable_node(node.kind())
++                && node.text_trimmed_range() == trimmed
++        })
++    }
++}
++
++/// Incrementally reparses `prev_root` (parsed from `prev_text`, with `prev_diagnostics`)
++/// after applying `edit`.
++///
++/// The token strategy is tried first, then the node strategy, then a full reparse.
++/// Reuse is allowed even when the previous parse carried diagnostics, as long as none
++/// of them touch the region being rebuilt: those before the edit are kept verbatim and
++/// those after it are shifted by the edit's length change, exactly matching what a full
++/// reparse would report. If a diagnostic overlaps the rebuilt region, that strategy
++/// bails out. The returned tree and diagnostics are always identical to a full reparse
++/// of the edited text.
++pub fn reparse<R: Reparser>(
++    reparser: &R,
++    prev_root: &SyntaxNode<R::Language>,
++    prev_diagnostics: &[ParseDiagnostic],
++    prev_text: &str,
++    edit: &AnchoredEdit,
++) -> Reparse<R::Language> {
++    // A change whose replacement equals the text it replaces leaves the document
++    // unchanged, so the previous tree is returned as-is with nothing rebuilt.
++    if is_no_op(prev_text, edit) {
++        return Reparse {
++            root: prev_root.clone(),
++            diagnostics: prev_diagnostics.to_vec(),
++            changed: TextRange::empty(edit.deleted().start()),
++            strategy: ReparseStrategy::Unchanged,
++        };
++    }
++    if let Some(result) = try_relex_token(reparser, prev_root, prev_diagnostics, edit) {
++        return result;
++    }
++    if let Some(result) =
++        try_reparse_list_item(reparser, prev_root, prev_diagnostics, prev_text, edit)
++    {
++        return result;
++    }
++    if let Some(result) = try_reparse_node(reparser, prev_root, prev_diagnostics, prev_text, edit) {
++        return result;
++    }
++    full_reparse(reparser, prev_text, edit)
++}
++
++/// Applies a sequence of edits, each anchored in the text produced by the previous one,
++/// reparsing incrementally after every step. The returned result reflects the final
++/// text; its [`Reparse::changed_range`] and [`Reparse::strategy`] describe the last edit
++/// applied. With no edits nothing is rebuilt, so the previous tree is returned unchanged,
++/// the same as [`reparse_multi`] with an empty slice.
++pub fn reparse_sequence<R: Reparser>(
++    reparser: &R,
++    prev_root: &SyntaxNode<R::Language>,
++    prev_diagnostics: &[ParseDiagnostic],
++    prev_text: &str,
++    edits: &[AnchoredEdit],
++) -> Reparse<R::Language> {
++    let mut text = prev_text.to_string();
++    let mut root = prev_root.clone();
++    let mut diagnostics = prev_diagnostics.to_vec();
++    let mut last: Option<Reparse<R::Language>> = None;
++
++    for edit in edits {
++        let result = reparse(reparser, &root, &diagnostics, &text, edit);
++        text = edit.apply(&text);
++        root = result.root.clone();
++        diagnostics = result.diagnostics.clone();
++        last = Some(result);
++    }
++
++    last.unwrap_or_else(|| Reparse {
++        root: prev_root.clone(),
++        diagnostics: prev_diagnostics.to_vec(),
++        changed: TextRange::empty(TextSize::from(0)),
++        strategy: ReparseStrategy::Unchanged,
++    })
++}
++
++/// Applies several disjoint edits, all anchored in `prev_text` (the *original* text, not
++/// in one another's output), in a single reparse pass.
++///
++/// The edits may be given in any order. They are applied from the highest offset to the
++/// lowest, so each edit's coordinates in `prev_text` stay valid as earlier edits are
++/// spliced in, and every region between edits keeps its identity. The returned tree and
++/// diagnostics are identical to a full reparse of the text with all edits applied.
++///
++/// The reported [`Reparse::strategy`] is the strongest any single edit required
++/// ([`ReparseStrategy::Full`] if any edit forced one), and [`Reparse::changed_range`] is
++/// the hull of every rebuilt region, expressed in the final text's coordinates. Edits
++/// that overlap one another have no well-defined joint meaning, so the whole document is
++/// reparsed instead.
++pub fn reparse_multi<R: Reparser>(
++    reparser: &R,
++    prev_root: &SyntaxNode<R::Language>,
++    prev_diagnostics: &[ParseDiagnostic],
++    prev_text: &str,
++    edits: &[AnchoredEdit],
++) -> Reparse<R::Language> {
++    if edits.is_empty() {
++        return Reparse {
++            root: prev_root.clone(),
++            diagnostics: prev_diagnostics.to_vec(),
++            changed: TextRange::empty(TextSize::from(0)),
++            strategy: ReparseStrategy::Unchanged,
++        };
++    }
++
++    // Order by position and check that the edits are pairwise disjoint.
++    let mut ordered: Vec<&AnchoredEdit> = edits.iter().collect();
++    ordered.sort_by_key(|edit| edit.deleted().start());
++    let disjoint = ordered
++        .windows(2)
++        .all(|pair| pair[1].deleted().start() >= pair[0].deleted().end());
++    if !disjoint {
++        return full_reparse_text(reparser, &apply_all(prev_text, &ordered));
++    }
++
++    // Apply from the highest offset to the lowest, threading the tree through each
++    // single-edit reparse. Because every remaining edit sits at a lower offset than the
++    // one just applied, its `prev_text` coordinates are still valid.
++    let mut root = prev_root.clone();
++    let mut diagnostics = prev_diagnostics.to_vec();
++    let mut text = prev_text.to_string();
++    let mut strategy = ReparseStrategy::Unchanged;
++    let mut hull: Option<TextRange> = None;
++
++    for (index, edit) in ordered.iter().enumerate().rev() {
++        // The lower-offset edits still to be applied will shift this edit's rebuilt
++        // region to the right by their combined length change.
++        let lower_delta: i64 = ordered[..index].iter().map(|edit| edit.delta()).sum();
++
++        let result = reparse(reparser, &root, &diagnostics, &text, edit);
++        strategy = stronger(strategy, result.strategy);
++        let region = shift_range(result.changed, lower_delta);
++        hull = Some(match hull {
++            Some(current) => TextRange::new(
++                current.start().min(region.start()),
++                current.end().max(region.end()),
++            ),
++            None => region,
++        });
++
++        text = edit.apply(&text);
++        root = result.root;
++        diagnostics = result.diagnostics;
++    }
++
++    Reparse {
++        root,
++        diagnostics,
++        changed: hull.unwrap_or_else(|| TextRange::empty(TextSize::from(0))),
++        strategy,
++    }
++}
++
++/// The stronger (more work) of two strategies, ordered
++/// `Unchanged < Token < Node < Full`.
++fn stronger(a: ReparseStrategy, b: ReparseStrategy) -> ReparseStrategy {
++    fn rank(strategy: ReparseStrategy) -> u8 {
++        match strategy {
++            ReparseStrategy::Unchanged => 0,
++            ReparseStrategy::Token => 1,
++            ReparseStrategy::Node => 2,
++            ReparseStrategy::Full => 3,
++        }
++    }
++    if rank(a) >= rank(b) { a } else { b }
++}
++
++/// Shifts `range` by a signed byte `delta`.
++fn shift_range(range: TextRange, delta: i64) -> TextRange {
++    let start = (i64::from(u32::from(range.start())) + delta) as u32;
++    let end = (i64::from(u32::from(range.end())) + delta) as u32;
++    TextRange::new(TextSize::from(start), TextSize::from(end))
++}
++
++/// Applies position-sorted edits to `text` in a single left-to-right pass. Disjoint edits
++/// are applied exactly; any overlap is resolved by skipping the already-consumed input, so
++/// the function never indexes out of bounds.
++fn apply_all(text: &str, ordered: &[&AnchoredEdit]) -> String {
++    let mut out = String::with_capacity(text.len());
++    let mut cursor = 0usize;
++    for edit in ordered {
++        let start = usize::from(edit.deleted().start());
++        let end = usize::from(edit.deleted().end());
++        if start >= cursor {
++            out.push_str(&text[cursor..start]);
++        }
++        out.push_str(edit.inserted());
++        cursor = cursor.max(end);
++    }
++    out.push_str(&text[cursor..]);
++    out
++}
++
++/// Whether `span` overlaps the interior of `region`. Spans that merely touch a boundary
++/// (and so describe text wholly before or after the rebuilt region) do not overlap.
++fn overlaps_interior(span: TextRange, region: TextRange) -> bool {
++    span.start() < region.end() && region.start() < span.end()
++}
++
++/// Remaps `prev` diagnostics around a rebuilt `region` of the previous text whose length
++/// changed by `delta`. Diagnostics before the region are kept as-is; those after it are
++/// shifted by `delta`. Returns `None` if any diagnostic overlaps the region's interior,
++/// since reusing it could not faithfully reproduce that diagnostic.
++fn remap_diagnostics(
++    prev: &[ParseDiagnostic],
++    region: TextRange,
++    delta: i64,
++) -> Option<Vec<ParseDiagnostic>> {
++    let mut out = Vec::with_capacity(prev.len());
++    for diagnostic in prev {
++        match diagnostic.span() {
++            Some(span) => {
++                if overlaps_interior(span, region) {
++                    return None;
++                }
++                if span.start() >= region.end() {
++                    out.push(diagnostic.shifted(delta));
++                } else {
++                    out.push(diagnostic.clone());
++                }
++            }
++            None => out.push(diagnostic.clone()),
++        }
++    }
++    Some(out)
++}
++
++/// Whether `edit` leaves `prev_text` unchanged: its replacement is exactly the slice it
++/// replaces (which includes the empty edit produced for two identical texts).
++fn is_no_op(prev_text: &str, edit: &AnchoredEdit) -> bool {
++    let start = usize::from(edit.deleted().start());
++    let end = usize::from(edit.deleted().end());
++    prev_text.get(start..end) == Some(edit.inserted())
++}
++
++fn full_reparse<R: Reparser>(
++    reparser: &R,
++    prev_text: &str,
++    edit: &AnchoredEdit,
++) -> Reparse<R::Language> {
++    full_reparse_text(reparser, &edit.apply(prev_text))
++}
++
++/// Reparses `new_text` from scratch, reporting a [`ReparseStrategy::Full`] result.
++fn full_reparse_text<R: Reparser>(reparser: &R, new_text: &str) -> Reparse<R::Language> {
++    let (root, diagnostics) = reparser.parse_document(new_text);
++    let changed = root.text_range_with_trivia();
++    Reparse {
++        root,
++        diagnostics,
++        changed,
++        strategy: ReparseStrategy::Full,
++    }
++}
++
++/// The deepest element of `root` that contains `deleted`, or `None` when `deleted`
++/// falls outside `root` (for example an edit at the very end of the document). This
++/// works for empty ranges too: a pure insertion resolves to the element the cursor
++/// sits within, and the caller's strict-containment check decides whether that element
++/// or one of its ancestors actually encloses the edit.
++fn covering_element<L: Language>(
++    root: &SyntaxNode<L>,
++    deleted: TextRange,
++) -> Option<SyntaxElement<L>> {
++    if !root.text_range_with_trivia().contains_range(deleted) {
++        return None;
++    }
++    Some(root.covering_element(deleted))
++}
++
++/// Returns `true` when `outer` strictly contains `inner`: the edit touches neither the
++/// first nor the last character of `outer`, so the enclosing delimiters or token
++/// boundaries stay outside the edit.
++fn strictly_contains(outer: TextRange, inner: TextRange) -> bool {
++    outer.start() < inner.start() && inner.end() < outer.end()
++}
++
++fn try_relex_token<R: Reparser>(
++    reparser: &R,
++    prev_root: &SyntaxNode<R::Language>,
++    prev_diagnostics: &[ParseDiagnostic],
++    edit: &AnchoredEdit,
++) -> Option<Reparse<R::Language>> {
++    let element = covering_element(prev_root, edit.deleted())?;
++    let token = match element {
++        NodeOrToken::Token(token) => token,
++        NodeOrToken::Node(_) => return None,
++    };
++
++    if !reparser.is_relexable_token(token.kind()) {
++        return None;
++    }
++
++    let trimmed = token.text_trimmed_range();
++    if !strictly_contains(trimmed, edit.deleted()) {
++        return None;
++    }
++
++    let local = local_edit(edit, trimmed.start());
++    let new_trimmed = local.apply(token.text_trimmed());
++
++    let new_kind = reparser.relex_single_token(&new_trimmed)?;
++    if new_kind != token.kind() {
++        return None;
++    }
++
++    // The token's own region, including its trivia, must be free of prior diagnostics.
++    let diagnostics = remap_diagnostics(prev_diagnostics, token.text_range(), edit.delta())?;
++
++    let new_token = rebuild_token(&token, new_kind, &new_trimmed);
++    let changed = TextRange::at(token.text_range().start(), TextSize::of(new_token.text()));
++    let new_root = prev_root
++        .clone()
++        .replace_child(NodeOrToken::Token(token), NodeOrToken::Token(new_token))?;
++
++    Some(Reparse {
++        root: new_root,
++        diagnostics,
++        changed,
++        strategy: ReparseStrategy::Token,
++    })
++}
++
++fn try_reparse_list_item<R: Reparser>(
++    reparser: &R,
++    prev_root: &SyntaxNode<R::Language>,
++    prev_diagnostics: &[ParseDiagnostic],
++    prev_text: &str,
++    edit: &AnchoredEdit,
++) -> Option<Reparse<R::Language>> {
++    let element = covering_element(prev_root, edit.deleted())?;
++    let start_node = match element {
++        NodeOrToken::Node(node) => node,
++        NodeOrToken::Token(token) => token.parent()?,
++    };
++
++    // The smallest element that is a direct child of a list and strictly contains the
++    // edit. Being a list child is what lets us reparse it alone and splice it back while
++    // its siblings keep their identity.
++    let candidate = start_node.ancestors().find(|node| {
++        reparser.is_reparsable_list_item(node.kind())
++            && node
++                .parent()
++                .is_some_and(|parent| reparser.is_list_node(parent.kind()))
++            && strictly_contains(node.text_trimmed_range(), edit.deleted())
++    })?;
++
++    let diagnostics =
++        remap_diagnostics(prev_diagnostics, candidate.text_range_with_trivia(), edit.delta())?;
++
++    let trimmed = candidate.text_trimmed_range();
++    let fragment = &prev_text[usize::from(trimmed.start())..usize::from(trimmed.end())];
++    let local = local_edit(edit, trimmed.start());
++    let new_fragment = local.apply(fragment);
++
++    let (new_node, fragment_diagnostics) =
++        reparser.reparse_list_item(candidate.kind(), &new_fragment)?;
++    if !fragment_diagnostics.is_empty() || new_node.kind() != candidate.kind() {
++        return None;
++    }
++
++    let new_node = restore_outer_trivia(&candidate, new_node)?;
++    let changed = TextRange::at(
++        candidate.text_range_with_trivia().start(),
++        new_node.text_range_with_trivia().len(),
++    );
++    let new_root = prev_root
++        .clone()
++        .replace_child(NodeOrToken::Node(candidate), NodeOrToken::Node(new_node))?;
++
++    Some(Reparse {
++        root: new_root,
++        diagnostics,
++        changed,
++        strategy: ReparseStrategy::Node,
++    })
++}
++
++fn try_reparse_node<R: Reparser>(
++    reparser: &R,
++    prev_root: &SyntaxNode<R::Language>,
++    prev_diagnostics: &[ParseDiagnostic],
++    prev_text: &str,
++    edit: &AnchoredEdit,
++) -> Option<Reparse<R::Language>> {
++    let element = covering_element(prev_root, edit.deleted())?;
++    let start_node = match element {
++        NodeOrToken::Node(node) => node,
++        NodeOrToken::Token(token) => token.parent()?,
++    };
++
++    // Walk the reparsable ancestors that strictly contain the edit, smallest first, and
++    // rebuild the first one that can be. The smallest is not always rebuildable: an
++    // insertion can land inside one construct yet add a sibling next to it, so the text
++    // of that construct alone no longer forms a single node of its kind. The next
++    // enclosing construct then covers both, which is why reuse is only given up once
++    // every enclosing candidate has been tried.
++    start_node
++        .ancestors()
++        .filter(|node| {
++            reparser.is_reparsable_node(node.kind())
++                && strictly_contains(node.text_trimmed_range(), edit.deleted())
++        })
++        .find_map(|candidate| {
++            rebuild_node(reparser, prev_root, prev_diagnostics, prev_text, edit, &candidate)
++        })
++}
++
++/// Rebuilds `candidate` from its own edited text and splices it back into `prev_root`,
++/// or returns `None` when that text does not form exactly one node of the same kind.
++fn rebuild_node<R: Reparser>(
++    reparser: &R,
++    prev_root: &SyntaxNode<R::Language>,
++    prev_diagnostics: &[ParseDiagnostic],
++    prev_text: &str,
++    edit: &AnchoredEdit,
++    candidate: &SyntaxNode<R::Language>,
++) -> Option<Reparse<R::Language>> {
++    // The rebuilt region (the candidate node with its trivia) must not be touched by a
++    // prior diagnostic, or it could not be reproduced faithfully.
++    let diagnostics =
++        remap_diagnostics(prev_diagnostics, candidate.text_range_with_trivia(), edit.delta())?;
++
++    let trimmed = candidate.text_trimmed_range();
++    let fragment = &prev_text[usize::from(trimmed.start())..usize::from(trimmed.end())];
++    let local = local_edit(edit, trimmed.start());
++    let new_fragment = local.apply(fragment);
++
++    let (fragment_root, fragment_diagnostics) = reparser.parse_document(&new_fragment);
++    if !fragment_diagnostics.is_empty() {
++        return None;
++    }
++
++    let new_node = reparser.single_top_node(&fragment_root, candidate.kind())?;
++    if new_node.kind() != candidate.kind() {
++        return None;
++    }
++
++    let new_node = restore_outer_trivia(candidate, new_node)?;
++
++    let changed = TextRange::at(
++        candidate.text_range_with_trivia().start(),
++        new_node.text_range_with_trivia().len(),
++    );
++    let new_root = prev_root
++        .clone()
++        .replace_child(NodeOrToken::Node(candidate.clone()), NodeOrToken::Node(new_node))?;
++
++    Some(Reparse {
++        root: new_root,
++        diagnostics,
++        changed,
++        strategy: ReparseStrategy::Node,
++    })
++}
++
++/// Re-anchors `edit` from document coordinates to coordinates local to a fragment that
++/// begins at `base`.
++fn local_edit(edit: &AnchoredEdit, base: TextSize) -> AnchoredEdit {
++    AnchoredEdit::new(edit.deleted() - base, edit.inserted())
++}
++
++/// Rebuilds `token` with a new kind and trimmed text while preserving its leading and
++/// trailing trivia exactly.
++fn rebuild_token<L: Language>(
++    token: &SyntaxToken<L>,
++    new_kind: L::Kind,
++    new_trimmed: &str,
++) -> SyntaxToken<L> {
++    let full = token.text();
++    let range = token.text_range();
++    let trimmed = token.text_trimmed_range();
++    let lead_len = usize::from(trimmed.start() - range.start());
++    let trail_start = usize::from(trimmed.end() - range.start());
++
++    let mut new_full = String::with_capacity(lead_len + new_trimmed.len() + (full.len() - trail_start));
++    new_full.push_str(&full[..lead_len]);
++    new_full.push_str(new_trimmed);
++    new_full.push_str(&full[trail_start..]);
++
++    let leading: Vec<TriviaPiece> = token
++        .leading_trivia()
++        .pieces()
++        .map(|piece| TriviaPiece::new(piece.kind(), piece.text_len()))
++        .collect();
++    let trailing: Vec<TriviaPiece> = token
++        .trailing_trivia()
++        .pieces()
++        .map(|piece| TriviaPiece::new(piece.kind(), piece.text_len()))
++        .collect();
++
++    SyntaxToken::new_detached(new_kind, &new_full, leading, trailing)
++}
++
++/// Transplants the leading trivia of `original`'s first token and the trailing trivia
++/// of its last token onto `reparsed`, which was parsed in isolation and therefore has
++/// no outer trivia of its own.
++fn restore_outer_trivia<L: Language>(
++    original: &SyntaxNode<L>,
++    reparsed: SyntaxNode<L>,
++) -> Option<SyntaxNode<L>> {
++    let leading: Vec<SyntaxTriviaPiece<L>> = original
++        .first_token()?
++        .leading_trivia()
++        .pieces()
++        .collect();
++    let trailing: Vec<SyntaxTriviaPiece<L>> = original
++        .last_token()?
++        .trailing_trivia()
++        .pieces()
++        .collect();
++
++    let reparsed = reparsed.with_leading_trivia_pieces(leading)?;
++    reparsed.with_trailing_trivia_pieces(trailing)
++}

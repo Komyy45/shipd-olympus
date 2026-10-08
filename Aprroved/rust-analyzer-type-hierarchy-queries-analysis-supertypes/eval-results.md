@@ -1,0 +1,14 @@
+# eval-results.md - rust-analyzer-type-hierarchy-queries-analysis-supertypes
+
+Latest agent batch recorded on the platform for the accepted version (, 6 runs, 2026-07-27).
+
+| # | Run | Task agent | Eval agent | Verdict | Msgs | Files | LOC | New tests passed | Summary |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | Nova #3 | Nova | Nova | FAIL_MISSED_REQUIREMENT | 140 | 2 | 1045 | False | The agent completed a substantial, legitimate implementation and passed all baseline tests plus 67 of 70 new tests, but its default trait filtering hid `Sized` itself without hiding the supertraits in the `Sized` marker family. That single explicit requirement caused all three new-test failures. |
+| 2 | Nova #2 | Nova | Nova | FAIL_MISSED_REQUIREMENT | 90 | 2 | 849 | False | The agent delivered a substantial, compiling type-hierarchy implementation and preserved all baseline behavior, but 6 of 70 new tests failed because several explicitly required semantics were incomplete: the default filter leaked the supertraits of Sized, negative impls were treated as positive relationships, and field traversal did not emit a trait object's principal trait. |
+| 3 | Nova #1 | Nova | Nova | FAIL_MISSED_REQUIREMENT | 116 | 2 | 963 | False | The agent implemented a substantial and largely correct type-hierarchy feature, passing all 3 baseline tests and 68 of 70 new tests. The two failures share one semantic omission: negative trait impls were emitted as positive supertype and subtype relationships. |
+| 4 | Nova #6 | Nova | Nova | FAIL_MISSED_REQUIREMENT | 111 | 2 | 947 | False | The agent delivered a broad, compiling implementation and passed all 3 baseline tests plus 66 of 70 new tests, but it missed two required semantics: negative impls were treated as positive trait relationships, and type parameters inside non-listed opaque wrappers leaked into field hierarchy results. |
+| 5 | Nova #5 | Nova | Nova | FAIL_MISSED_REQUIREMENT | 91 | 2 | 1112 | False | The agent completed a substantial implementation and preserved all baseline behavior, but 12 of 70 new tests failed because trait-implementation items were deduplicated or displayed with the wrong identity. The dominant defects violate explicit prompt requirements: distinct written generic impls must remain distinct, written trait paths should render as the bare trait name plus arguments, and trait subtypes should be displayed as the implementing types. |
+| 6 | Nova #4 | Nova | Nova | FAIL_MISSED_REQUIREMENT | 109 | 2 | 918 | False | The agent delivered a substantial, compiling implementation and passed all baseline tests plus 67 of 70 new tests, but missed two visible trait-hierarchy semantics: negative impls must not count as implementations, and type-parameter subtype items must use the impl relationship rather than bound. |
+
+Passing runs: 0 of 6.

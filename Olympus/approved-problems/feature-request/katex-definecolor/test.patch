@@ -1,0 +1,626 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 00000000..a288ad77
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,16 @@
++#!/bin/bash
++set -e
++cd "$(dirname "$0")"
++
++case "$1" in
++  base)
++    npx jest --no-coverage test/katex-spec.ts
++    ;;
++  new)
++    npx jest --no-coverage test/definecolor-spec.ts
++    ;;
++  *)
++    echo "Usage: ./test.sh {base|new}"
++    exit 1
++    ;;
++esac
+diff --git a/test/definecolor-spec.ts b/test/definecolor-spec.ts
+new file mode 100644
+index 00000000..49c6ce4b
+--- /dev/null
++++ b/test/definecolor-spec.ts
+@@ -0,0 +1,598 @@
++import katex from "../katex";
++import ParseError from "../src/ParseError";
++
++const renderToString = (expr: string, settings?: any): string => {
++    return katex.renderToString(expr, {throwOnError: true, ...settings});
++};
++
++const getColor = (expr: string, settings?: any): string => {
++    const html = renderToString(expr, settings);
++    const match = html.match(/color:\s*([^;"]+)/);
++    return match ? match[1].trim().toLowerCase() : "";
++};
++
++const getBgColor = (expr: string, settings?: any): string => {
++    const html = renderToString(expr, settings);
++    const match = html.match(/background-color:\s*([^;"]+)/);
++    return match ? match[1].trim().toLowerCase() : "";
++};
++
++describe("\\definecolor", function() {
++    it("should define a color using the rgb model", function() {
++        const color = getColor(
++            "\\definecolor{myred}{rgb}{1,0,0}\\color{myred}x");
++        expect(color).toBe("#ff0000");
++    });
++
++    it("should define a color using the RGB model", function() {
++        const color = getColor(
++            "\\definecolor{mygreen}{RGB}{0,255,0}\\color{mygreen}x");
++        expect(color).toBe("#00ff00");
++    });
++
++    it("should define a color using the HTML model", function() {
++        const color = getColor(
++            "\\definecolor{mypurple}{HTML}{8A2BE2}\\color{mypurple}x");
++        expect(color).toBe("#8a2be2");
++    });
++
++    it("should define a color using the gray model", function() {
++        const color = getColor(
++            "\\definecolor{mygray}{gray}{0.5}\\color{mygray}x");
++        expect(color).toBe("#808080");
++    });
++
++    it("should define a color using the cmyk model", function() {
++        const color = getColor(
++            "\\definecolor{mycyan}{cmyk}{1,0,0,0}\\color{mycyan}x");
++        expect(color).toBe("#00ffff");
++    });
++
++    it("should allow redefining an existing color name", function() {
++        const color = getColor(
++            "\\definecolor{foo}{rgb}{1,0,0}" +
++            "\\definecolor{foo}{rgb}{0,0,1}" +
++            "\\color{foo}x");
++        expect(color).toBe("#0000ff");
++    });
++
++    it("should throw for an unknown color model", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{rgb}{1,0,0}\\color{ok}x");
++        expect(valid).toBe("#ff0000");
++        expect(() => renderToString(
++            "\\definecolor{c}{hsv}{0,1,1}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for wrong component count in rgb", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{rgb}{1,0,0}\\color{ok}x");
++        expect(valid).toBe("#ff0000");
++        expect(() => renderToString(
++            "\\definecolor{c}{rgb}{1,0}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for out-of-range values in RGB model", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{RGB}{255,0,0}\\color{ok}x");
++        expect(valid).toBe("#ff0000");
++        expect(() => renderToString(
++            "\\definecolor{c}{RGB}{256,0,0}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for out-of-range values in rgb model", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{rgb}{0.5,0.5,0.5}\\color{ok}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\definecolor{c}{rgb}{1.5,0,0}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for invalid HTML spec", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{HTML}{ff0000}\\color{ok}x");
++        expect(valid).toBe("#ff0000");
++        expect(() => renderToString(
++            "\\definecolor{c}{HTML}{ff00}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for out-of-range gray value", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{gray}{0.5}\\color{ok}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\definecolor{c}{gray}{1.5}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for wrong component count in cmyk", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{cmyk}{0,1,1,0}\\color{ok}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\definecolor{c}{cmyk}{0,1,1}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for negative rgb values", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{rgb}{0,0,0}\\color{ok}x");
++        expect(valid).toBe("#000000");
++        expect(() => renderToString(
++            "\\definecolor{c}{rgb}{-0.5,0,0}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for negative RGB values", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{RGB}{0,0,0}\\color{ok}x");
++        expect(valid).toBe("#000000");
++        expect(() => renderToString(
++            "\\definecolor{c}{RGB}{-1,0,0}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for negative gray values", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{gray}{0}\\color{ok}x");
++        expect(valid).toBe("#000000");
++        expect(() => renderToString(
++            "\\definecolor{c}{gray}{-0.1}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for negative cmyk values", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{cmyk}{0,0,0,0}\\color{ok}x");
++        expect(valid).toBe("#ffffff");
++        expect(() => renderToString(
++            "\\definecolor{c}{cmyk}{-0.1,0,0,0}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for out-of-range cmyk values", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{cmyk}{1,1,1,1}\\color{ok}x");
++        expect(valid).toBe("#000000");
++        expect(() => renderToString(
++            "\\definecolor{c}{cmyk}{1.5,0,0,0}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should handle fractional rgb values", function() {
++        const color = getColor(
++            "\\definecolor{mid}{rgb}{0.5,0.5,0.5}\\color{mid}x");
++        expect(color).toBe("#808080");
++    });
++
++    it("should define a color using the wave model (wavelength)", function() {
++        const color = getColor(
++            "\\definecolor{laser}{wave}{532}\\color{laser}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should produce blue from short wavelength", function() {
++        const color = getColor(
++            "\\definecolor{violet}{wave}{400}\\color{violet}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should produce red from long wavelength", function() {
++        const color = getColor(
++            "\\definecolor{deepred}{wave}{700}\\color{deepred}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should throw for wavelength below 380nm", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{wave}{500}\\color{ok}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\definecolor{c}{wave}{300}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for wavelength above 780nm", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{wave}{600}\\color{ok}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\definecolor{c}{wave}{800}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should define a color using the Hsv model", function() {
++        const color = getColor(
++            "\\definecolor{hsvred}{Hsv}{0,1,1}\\color{hsvred}x");
++        expect(color).toBe("#ff0000");
++    });
++
++    it("should produce green from Hsv with hue 0.333", function() {
++        const color = getColor(
++            "\\definecolor{hsvgreen}{Hsv}{0.333,1,1}\\color{hsvgreen}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should produce blue from Hsv with hue 0.667", function() {
++        const color = getColor(
++            "\\definecolor{hsvblue}{Hsv}{0.667,1,1}\\color{hsvblue}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should throw for Hsv hue out of range", function() {
++        const valid = getColor(
++            "\\definecolor{ok}{Hsv}{0.5,1,1}\\color{ok}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\definecolor{c}{Hsv}{1.5,1,1}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for Hsv saturation out of range", function() {
++        expect(() => renderToString(
++            "\\definecolor{c}{Hsv}{0.5,-0.1,1}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for Hsv value out of range", function() {
++        expect(() => renderToString(
++            "\\definecolor{c}{Hsv}{0.5,1,1.5}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++});
++
++describe("\\colorlet", function() {
++    it("should alias an existing named color", function() {
++        const color = getColor(
++            "\\definecolor{base}{rgb}{1,0,0}" +
++            "\\colorlet{alias}{base}" +
++            "\\color{alias}x");
++        expect(color).toBe("#ff0000");
++    });
++
++    it("should define a color from a mixing expression", function() {
++        const color = getColor(
++            "\\colorlet{mix}{red!50!blue}\\color{mix}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++        expect(color).not.toBe("#ff0000");
++        expect(color).not.toBe("#0000ff");
++    });
++
++    it("should throw for undefined base color", function() {
++        const valid = getColor(
++            "\\colorlet{c}{red}\\color{c}x");
++        expect(valid).toBe("#ff0000");
++        expect(() => renderToString(
++            "\\colorlet{c}{nonexistent}\\color{c}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should resolve predefined colors to hex values", function() {
++        const color = getColor(
++            "\\colorlet{myred}{red}\\color{myred}x");
++        expect(color).toBe("#ff0000");
++    });
++});
++
++describe("Color mixing expressions", function() {
++    it("should mix two colors with the ! operator", function() {
++        const color = getColor("\\color{red!50!blue}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++        expect(color).not.toBe("#ff0000");
++        expect(color).not.toBe("#0000ff");
++    });
++
++    it("should handle 0% mix returning the second color", function() {
++        const color = getColor("\\color{red!0!blue}x");
++        expect(color).toBe("#0000ff");
++    });
++
++    it("should handle 100% mix returning the first color", function() {
++        const color = getColor("\\color{red!100!blue}x");
++        expect(color).toBe("#ff0000");
++    });
++
++    it("should mix with white when trailing !n", function() {
++        const colorTrailing = getColor("\\color{red!50}x");
++        const colorExplicit = getColor("\\color{red!50!white}x");
++        expect(colorTrailing).toMatch(/^#[0-9a-f]{6}$/);
++        expect(colorTrailing).toBe(colorExplicit);
++    });
++
++    it("should chain mixing left-to-right", function() {
++        const chained = getColor("\\color{red!50!green!50!blue}x");
++        const stepwise = getColor(
++            "\\colorlet{rg}{red!50!green}\\color{rg!50!blue}x");
++        expect(chained).toMatch(/^#[0-9a-f]{6}$/);
++        expect(chained).toBe(stepwise);
++    });
++
++    it("should mix user-defined colors", function() {
++        const color = getColor(
++            "\\definecolor{a}{rgb}{1,0,0}" +
++            "\\definecolor{b}{rgb}{0,0,1}" +
++            "\\color{a!50!b}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should throw for undefined color in mix expression", function() {
++        const valid = getColor("\\color{red!50!blue}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\color{red!50!nosuchcolor}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for negative percentage in mix", function() {
++        const valid = getColor("\\color{red!50!blue}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\color{red!-50!blue}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for percentage over 100 in mix", function() {
++        const valid = getColor("\\color{red!100!blue}x");
++        expect(valid).toBe("#ff0000");
++        expect(() => renderToString(
++            "\\color{red!150!blue}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for non-integer percentage in mix", function() {
++        const valid = getColor("\\color{red!50!blue}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\color{red!33.3!blue}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should handle four-color chaining", function() {
++        const color = getColor("\\color{red!50!green!50!blue!50!white}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should compute complement with !comp", function() {
++        const color = getColor("\\color{red!comp}x");
++        expect(color).toBe("#00ffff");
++    });
++
++    it("should compute complement of blue", function() {
++        const color = getColor("\\color{blue!comp}x");
++        expect(color).toBe("#ffff00");
++    });
++
++    it("should chain complement with mixing", function() {
++        const color = getColor("\\color{red!comp!50!white}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++        expect(color).not.toBe("#00ffff");
++    });
++
++    it("should mix then complement", function() {
++        const mixed = getColor("\\color{red!50!blue}x");
++        const mixedComp = getColor("\\color{red!50!blue!comp}x");
++        expect(mixedComp).toMatch(/^#[0-9a-f]{6}$/);
++        expect(mixedComp).not.toBe(mixed);
++    });
++
++    it("should shade with !!n (mix with black)", function() {
++        const tint = getColor("\\color{red!50}x");
++        const shade = getColor("\\color{red!!50}x");
++        expect(tint).toMatch(/^#[0-9a-f]{6}$/);
++        expect(shade).toMatch(/^#[0-9a-f]{6}$/);
++        expect(tint).not.toBe(shade);
++    });
++
++    it("should shade red!!50 to dark red", function() {
++        const shade = getColor("\\color{red!!50}x");
++        expect(shade).toBe("#800000");
++    });
++
++    it("should tint red!50 to light red", function() {
++        const tint = getColor("\\color{red!50}x");
++        expect(tint).toBe("#ff8080");
++    });
++
++    it("should handle !!0 as pure black", function() {
++        const shade = getColor("\\color{red!!0}x");
++        expect(shade).toBe("#000000");
++    });
++
++    it("should handle !!100 as original color", function() {
++        const shade = getColor("\\color{red!!100}x");
++        expect(shade).toBe("#ff0000");
++    });
++
++    it("should adjust saturation with !sat modifier", function() {
++        const desaturated = getColor("\\color{red!sat50}x");
++        expect(desaturated).toMatch(/^#[0-9a-f]{6}$/);
++        expect(desaturated).not.toBe("#ff0000");
++    });
++
++    it("should fully desaturate with !sat0", function() {
++        const gray = getColor("\\color{red!sat0}x");
++        expect(gray).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should preserve full saturation with !sat100", function() {
++        const full = getColor("\\color{red!sat100}x");
++        expect(full).toBe("#ff0000");
++    });
++
++    it("should adjust lightness with !light modifier", function() {
++        const darker = getColor("\\color{red!light50}x");
++        expect(darker).toMatch(/^#[0-9a-f]{6}$/);
++        expect(darker).not.toBe("#ff0000");
++    });
++
++    it("should produce black with !light0", function() {
++        const black = getColor("\\color{red!light0}x");
++        expect(black).toBe("#000000");
++    });
++
++    it("should preserve full brightness with !light100", function() {
++        const full = getColor("\\color{red!light100}x");
++        expect(full).toBe("#ff0000");
++    });
++
++    it("should chain sat and light modifiers", function() {
++        const modified = getColor("\\color{red!sat50!light50}x");
++        expect(modified).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should chain complement with sat modifier", function() {
++        const modified = getColor("\\color{red!comp!sat50}x");
++        expect(modified).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should combine mixing with sat modifier", function() {
++        const mixed = getColor("\\color{red!50!blue!sat50}x");
++        expect(mixed).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should throw for invalid sat value over 100", function() {
++        const valid = getColor("\\color{red!sat50}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\color{red!sat150}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for invalid light value over 100", function() {
++        const valid = getColor("\\color{red!light50}x");
++        expect(valid).toMatch(/^#[0-9a-f]{6}$/);
++        expect(() => renderToString(
++            "\\color{red!light150}x"
++        )).toThrow(ParseError);
++    });
++});
++
++describe("Blend mode modifiers", function() {
++    it("should apply multiply blend mode", function() {
++        const color = getColor("\\color{white!>multiply!red}x");
++        expect(color).toBe("#ff0000");
++    });
++
++    it("should apply multiply blend darkening colors", function() {
++        const color = getColor(
++            "\\definecolor{a}{rgb}{0.5,0.5,0.5}" +
++            "\\definecolor{b}{rgb}{0.5,0.5,0.5}" +
++            "\\color{a!>multiply!b}x");
++        expect(color).toBe("#404040");
++    });
++
++    it("should apply screen blend mode", function() {
++        const color = getColor("\\color{black!>screen!red}x");
++        expect(color).toBe("#ff0000");
++    });
++
++    it("should apply screen blend lightening colors", function() {
++        const color = getColor(
++            "\\definecolor{a}{rgb}{0.5,0.5,0.5}" +
++            "\\definecolor{b}{rgb}{0.5,0.5,0.5}" +
++            "\\color{a!>screen!b}x");
++        expect(color).toBe("#c0c0c0");
++    });
++
++    it("should apply overlay blend mode", function() {
++        const color = getColor(
++            "\\definecolor{a}{rgb}{1,0,0}" +
++            "\\definecolor{b}{rgb}{0.25,0.25,0.25}" +
++            "\\color{a!>overlay!b}x");
++        expect(color).toBe("#800000");
++    });
++
++    it("should apply overlay blend with light base", function() {
++        const color = getColor(
++            "\\definecolor{a}{rgb}{1,0.5,0}" +
++            "\\definecolor{b}{rgb}{0.75,0.75,0.75}" +
++            "\\color{a!>overlay!b}x");
++        expect(color).toBe("#ffbf7f");
++    });
++
++    it("should chain blend modes with other modifiers", function() {
++        const color = getColor(
++            "\\definecolor{a}{rgb}{0.8,0.2,0.2}" +
++            "\\color{a!>multiply!white!comp}x");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++
++    it("should throw for unknown blend mode", function() {
++        expect(() => renderToString(
++            "\\color{red!>unknown!blue}x"
++        )).toThrow(ParseError);
++    });
++
++    it("should throw for blend mode without second color", function() {
++        expect(() => renderToString(
++            "\\color{red!>multiply}x"
++        )).toThrow(ParseError);
++    });
++});
++
++describe("Color integration with existing commands", function() {
++    it("should work with \\textcolor", function() {
++        const color = getColor(
++            "\\definecolor{tc}{rgb}{0,1,0}\\textcolor{tc}{x}");
++        expect(color).toBe("#00ff00");
++    });
++
++    it("should work with \\colorbox", function() {
++        const bg = getBgColor(
++            "\\definecolor{bg}{rgb}{1,1,0}\\colorbox{bg}{x}");
++        expect(bg).toBe("#ffff00");
++    });
++
++    it("should work with \\fcolorbox", function() {
++        const html = renderToString(
++            "\\definecolor{bdr}{rgb}{1,0,0}" +
++            "\\definecolor{fill}{rgb}{0,1,0}" +
++            "\\fcolorbox{bdr}{fill}{x}");
++        expect(html).toContain("#ff0000");
++        expect(html).toContain("#00ff00");
++    });
++
++    it("should work with mixing in \\textcolor", function() {
++        const color = getColor("\\textcolor{red!50!blue}{x}");
++        expect(color).toMatch(/^#[0-9a-f]{6}$/);
++    });
++});
++
++describe("Color scoping", function() {
++    it("should not leak definitions out of groups", function() {
++        const html = renderToString(
++            "{\\definecolor{scoped}{rgb}{1,0,0}\\color{scoped}x}" +
++            "\\definecolor{scoped}{rgb}{0,0,1}\\color{scoped}y");
++        const matches = html.match(/color:\s*([^;"]+)/g);
++        expect(matches).not.toBeNull();
++        expect(matches!.length).toBeGreaterThanOrEqual(2);
++        const colors = matches!.map(m => m.replace(/color:\s*/, "").trim());
++        expect(colors[0]).toBe("#ff0000");
++        expect(colors[1]).toBe("#0000ff");
++    });
++
++    it("should allow inner groups to see outer definitions", function() {
++        const color = getColor(
++            "\\definecolor{outer}{rgb}{1,0,0}{\\color{outer}x}");
++        expect(color).toBe("#ff0000");
++    });
++
++    it("should handle nested group redefinition correctly", function() {
++        const html = renderToString(
++            "\\definecolor{c}{rgb}{1,0,0}" +
++            "{\\definecolor{c}{rgb}{0,1,0}{\\color{c}x}\\color{c}y}" +
++            "\\color{c}z");
++        const matches = html.match(/color:\s*([^;"]+)/g);
++        expect(matches).not.toBeNull();
++        expect(matches!.length).toBeGreaterThanOrEqual(3);
++        const colors = matches!.map(m => m.replace(/color:\s*/, "").trim());
++        expect(colors[0]).toBe("#00ff00");
++        expect(colors[1]).toBe("#00ff00");
++        expect(colors[2]).toBe("#ff0000");
++    });
++});

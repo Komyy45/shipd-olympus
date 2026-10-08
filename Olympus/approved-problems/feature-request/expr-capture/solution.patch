@@ -1,0 +1,908 @@
+diff --git a/builtin/builtin.go b/builtin/builtin.go
+index 87e7361..0ebd180 100644
+--- a/builtin/builtin.go
++++ b/builtin/builtin.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"reflect"
++	"regexp"
+ 	"sort"
+ 	"strings"
+ 	"time"
+@@ -1078,4 +1079,161 @@ var Builtins = []*Function{
+ 		},
+ 		Types: types(new(func(int) int)),
+ 	},
++	{
++		Name: "capture",
++		Func: func(args ...any) (any, error) {
++			if len(args) != 2 {
++				return nil, fmt.Errorf("invalid number of arguments for capture (expected 2, got %d)", len(args))
++			}
++			if args[0] == nil {
++				return nil, nil
++			}
++			text, ok := args[0].(string)
++			if !ok {
++				return nil, fmt.Errorf("invalid argument for capture (type %T)", args[0])
++			}
++			switch pattern := args[1].(type) {
++			case string:
++				return captureWithPattern(text, pattern)
++			case *regexp.Regexp:
++				return Capture(pattern, text), nil
++			default:
++				return nil, fmt.Errorf("invalid argument for capture pattern (type %T)", args[1])
++			}
++		},
++		Types: types(new(func(string, string) any)),
++		Validate: func(args []reflect.Type) (reflect.Type, error) {
++			if len(args) != 2 {
++				return anyType, fmt.Errorf("invalid number of arguments for capture (expected 2, got %d)", len(args))
++			}
++			return anyType, nil
++		},
++	},
++	{
++		Name: "captureAll",
++		Func: func(args ...any) (any, error) {
++			if len(args) < 2 || len(args) > 3 {
++				return nil, fmt.Errorf("invalid number of arguments for captureAll (expected 2 or 3, got %d)", len(args))
++			}
++			if args[0] == nil {
++				return nil, nil
++			}
++			text, ok := args[0].(string)
++			if !ok {
++				return nil, fmt.Errorf("invalid argument for captureAll (type %T)", args[0])
++			}
++			var re *regexp.Regexp
++			switch pattern := args[1].(type) {
++			case string:
++				var err error
++				re, err = compileRegex(pattern)
++				if err != nil {
++					return nil, err
++				}
++			case *regexp.Regexp:
++				re = pattern
++			default:
++				return nil, fmt.Errorf("invalid argument for captureAll pattern (type %T)", args[1])
++			}
++			if len(args) == 3 {
++				closureFn := reflect.ValueOf(args[2])
++				if closureFn.Kind() != reflect.Func {
++					return nil, fmt.Errorf("invalid argument for captureAll closure (type %T)", args[2])
++				}
++				matches := re.FindAllStringSubmatchIndex(text, -1)
++				if len(matches) == 0 {
++					return make([]any, 0), nil
++				}
++				result := make([]any, len(matches))
++				for i, match := range matches {
++					groupMap := BuildMatchMap(re, text, match, i)
++					out := closureFn.Call([]reflect.Value{reflect.ValueOf(groupMap)})
++					result[i] = out[0].Interface()
++				}
++				return result, nil
++			}
++			return CaptureAll(re, text), nil
++		},
++		Types: types(new(func(string, string) []any)),
++		Validate: func(args []reflect.Type) (reflect.Type, error) {
++			if len(args) < 2 || len(args) > 3 {
++				return anyType, fmt.Errorf("invalid number of arguments for captureAll (expected 2 or 3, got %d)", len(args))
++			}
++			return arrayType, nil
++		},
++	},
++	{
++		Name: "replacePattern",
++		Func: func(args ...any) (any, error) {
++			if len(args) < 3 || len(args) > 4 {
++				return nil, fmt.Errorf("invalid number of arguments for replacePattern (expected 3 or 4, got %d)", len(args))
++			}
++			if args[0] == nil {
++				return nil, nil
++			}
++			text, ok := args[0].(string)
++			if !ok {
++				return nil, fmt.Errorf("invalid argument for replacePattern (type %T)", args[0])
++			}
++			var re *regexp.Regexp
++			switch pattern := args[1].(type) {
++			case string:
++				var err error
++				re, err = compileRegex(pattern)
++				if err != nil {
++					return nil, err
++				}
++			case *regexp.Regexp:
++				re = pattern
++			default:
++				return nil, fmt.Errorf("invalid argument for replacePattern pattern (type %T)", args[1])
++			}
++			limit := -1
++			if len(args) == 4 {
++				limit = runtime.ToInt(args[3])
++			}
++			closureFn := reflect.ValueOf(args[2])
++			if closureFn.Kind() == reflect.Func {
++				matches := re.FindAllStringSubmatchIndex(text, -1)
++				if len(matches) == 0 {
++					return text, nil
++				}
++				var buf []byte
++				lastEnd := 0
++				count := 0
++				for i, match := range matches {
++					if limit >= 0 && count >= limit {
++						break
++					}
++					groupMap := BuildMatchMap(re, text, match, i)
++					out := closureFn.Call([]reflect.Value{reflect.ValueOf(groupMap)})
++					replStr, ok := out[0].Interface().(string)
++					if !ok {
++						return nil, fmt.Errorf("closure must return string (got %T)", out[0].Interface())
++					}
++					buf = append(buf, text[lastEnd:match[0]]...)
++					buf = append(buf, replStr...)
++					lastEnd = match[1]
++					count++
++				}
++				buf = append(buf, text[lastEnd:]...)
++				return string(buf), nil
++			}
++			replacement, ok := args[2].(string)
++			if !ok {
++				return nil, fmt.Errorf("invalid argument for replacePattern replacement (type %T)", args[2])
++			}
++			return ReplacePattern(re, text, replacement, limit), nil
++		},
++		Types: types(
++			new(func(string, string, string) string),
++			new(func(string, string, string, int) string),
++		),
++		Validate: func(args []reflect.Type) (reflect.Type, error) {
++			if len(args) < 3 || len(args) > 4 {
++				return anyType, fmt.Errorf("invalid number of arguments for replacePattern (expected 3 or 4, got %d)", len(args))
++			}
++			return stringType, nil
++		},
++	},
+ }
+diff --git a/builtin/lib.go b/builtin/lib.go
+index 61748da..35c7f66 100644
+--- a/builtin/lib.go
++++ b/builtin/lib.go
+@@ -4,6 +4,7 @@ import (
+ 	"fmt"
+ 	"math"
+ 	"reflect"
++	"regexp"
+ 	"strconv"
+ 	"unicode/utf8"
+ 
+@@ -620,3 +621,117 @@ func get(params ...any) (out any, err error) {
+ 	// is that we return `nil` instead of panic.
+ 	return nil, nil
+ }
++
++func Capture(re *regexp.Regexp, s string) any {
++	match := re.FindStringSubmatch(s)
++	if match == nil {
++		return nil
++	}
++	return buildGroupMap(re, match)
++}
++
++func CaptureAll(re *regexp.Regexp, s string) any {
++	matches := re.FindAllStringSubmatch(s, -1)
++	if len(matches) == 0 {
++		return make([]any, 0)
++	}
++	result := make([]any, len(matches))
++	for matchIdx, match := range matches {
++		groupMap := buildGroupMap(re, match)
++		result[matchIdx] = groupMap
++	}
++	return result
++}
++
++func ReplacePattern(re *regexp.Regexp, s, replacement string, limit int) string {
++	if limit == 0 {
++		return s
++	}
++	if limit < 0 {
++		return re.ReplaceAllString(s, replacement)
++	}
++	matches := re.FindAllStringSubmatchIndex(s, limit)
++	if len(matches) == 0 {
++		return s
++	}
++	var buf []byte
++	lastEnd := 0
++	for _, match := range matches {
++		buf = append(buf, s[lastEnd:match[0]]...)
++		buf = re.ExpandString(buf, replacement, s, match)
++		lastEnd = match[1]
++	}
++	buf = append(buf, s[lastEnd:]...)
++	return string(buf)
++}
++
++func buildGroupMap(re *regexp.Regexp, match []string) map[string]any {
++	names := re.SubexpNames()
++	groupMap := make(map[string]any)
++	for groupIdx := 1; groupIdx < len(match); groupIdx++ {
++		groupName := names[groupIdx]
++		groupValue := match[groupIdx]
++		if groupName != "" {
++			groupMap[groupName] = groupValue
++		} else {
++			positionalKey := strconv.Itoa(groupIdx)
++			groupMap[positionalKey] = groupValue
++		}
++	}
++	return groupMap
++}
++
++func compileRegex(pattern string) (*regexp.Regexp, error) {
++	re, err := regexp.Compile(pattern)
++	if err != nil {
++		return nil, fmt.Errorf("invalid regex pattern: %w", err)
++	}
++	return re, nil
++}
++
++func captureWithPattern(text, pattern string) (any, error) {
++	re, err := compileRegex(pattern)
++	if err != nil {
++		return nil, err
++	}
++	return Capture(re, text), nil
++}
++
++func captureAllWithPattern(text, pattern string) (any, error) {
++	re, err := compileRegex(pattern)
++	if err != nil {
++		return nil, err
++	}
++	return CaptureAll(re, text), nil
++}
++
++func replaceWithPattern(text, pattern, replacement string, limit int) (any, error) {
++	re, err := compileRegex(pattern)
++	if err != nil {
++		return nil, err
++	}
++	return ReplacePattern(re, text, replacement, limit), nil
++}
++
++
++type ReplaceCtx struct {
++	Text    string
++	Matches [][]int
++}
++
++func BuildMatchMap(re *regexp.Regexp, text string, match []int, index int) map[string]any {
++	m := make(map[string]any)
++	m["_index"] = index
++	for i, name := range re.SubexpNames() {
++		if i*2 < len(match) && match[i*2] != -1 {
++			if i == 0 {
++				m["0"] = text[match[0]:match[1]]
++			} else if name != "" {
++				m[name] = text[match[i*2]:match[i*2+1]]
++			} else {
++				m[strconv.Itoa(i)] = text[match[i*2]:match[i*2+1]]
++			}
++		}
++	}
++	return m
++}
+diff --git a/builtin/utils.go b/builtin/utils.go
+index 262bb37..7d15c25 100644
+--- a/builtin/utils.go
++++ b/builtin/utils.go
+@@ -12,6 +12,7 @@ var (
+ 	anyType      = reflect.TypeOf(new(any)).Elem()
+ 	integerType  = reflect.TypeOf(0)
+ 	floatType    = reflect.TypeOf(float64(0))
++	stringType   = reflect.TypeOf("")
+ 	arrayType    = reflect.TypeOf([]any{})
+ 	mapType      = reflect.TypeOf(map[any]any{})
+ 	timeType     = reflect.TypeOf(new(time.Time)).Elem()
+diff --git a/checker/checker.go b/checker/checker.go
+index 3620f20..8790d57 100644
+--- a/checker/checker.go
++++ b/checker/checker.go
+@@ -932,12 +932,71 @@ func (v *Checker) builtinNode(node *ast.BuiltinNode) Nature {
+ 		}
+ 		return v.error(node.Arguments[1], "predicate should has two input and one output param")
+ 
++	case "replacePattern":
++		v.visit(node.Arguments[0])
++		v.visit(node.Arguments[1])
++
++		if s, ok := node.Arguments[1].(*ast.StringNode); ok {
++			_, err := regexp.Compile(s.Value)
++			if err != nil {
++				return v.error(node, err.Error())
++			}
++		}
++
++		if len(node.Arguments) >= 3 {
++			if predicate, ok := node.Arguments[2].(*ast.PredicateNode); ok {
++				v.begin(v.config.NtCache.NatureOf([]map[string]any{}))
++				closureType := v.visit(predicate.Node)
++				v.end()
++				if !closureType.IsString() && !closureType.IsUnknown(&v.config.NtCache) {
++					return v.error(node.Arguments[2], "predicate must return string (got %s)", closureType.String())
++				}
++			} else {
++				v.visit(node.Arguments[2])
++			}
++		}
++		if len(node.Arguments) == 4 {
++			v.visit(node.Arguments[3])
++		}
++		return v.config.NtCache.FromType(stringType)
++
++	case "captureAll":
++		v.visit(node.Arguments[0])
++		v.visit(node.Arguments[1])
++
++		if s, ok := node.Arguments[1].(*ast.StringNode); ok {
++			_, err := regexp.Compile(s.Value)
++			if err != nil {
++				return v.error(node, err.Error())
++			}
++		}
++
++		if len(node.Arguments) == 3 {
++			if predicate, ok := node.Arguments[2].(*ast.PredicateNode); ok {
++				v.begin(v.config.NtCache.NatureOf([]map[string]any{}))
++				v.visit(predicate.Node)
++				v.end()
++			}
++		}
++		return v.config.NtCache.FromType(arrayType)
++
+ 	}
+ 
+ 	if id, ok := builtin.Index[node.Name]; ok {
+ 		switch node.Name {
+ 		case "get":
+ 			return v.checkBuiltinGet(node)
++		case "capture":
++			if len(node.Arguments) == 2 {
++				v.visit(node.Arguments[0])
++				v.visit(node.Arguments[1])
++				if s, ok := node.Arguments[1].(*ast.StringNode); ok {
++					_, err := regexp.Compile(s.Value)
++					if err != nil {
++						return v.error(node, err.Error())
++					}
++				}
++			}
+ 		}
+ 		return v.checkFunction(builtin.Builtins[id], node, node.Arguments)
+ 	}
+diff --git a/compiler/compiler.go b/compiler/compiler.go
+index f66cf9e..1e52151 100644
+--- a/compiler/compiler.go
++++ b/compiler/compiler.go
+@@ -1145,6 +1145,130 @@ func (c *compiler) BuiltinNode(node *ast.BuiltinNode) {
+ 		c.emit(OpEnd)
+ 		return
+ 
++	case "capture":
++		if str, ok := node.Arguments[1].(*ast.StringNode); ok {
++			re, err := regexp.Compile(str.Value)
++			if err != nil {
++				panic(err)
++			}
++			c.compile(node.Arguments[0])
++			c.derefInNeeded(node.Arguments[0])
++			c.emit(OpCaptureConst, c.addConstant(re))
++		} else {
++			c.compile(node.Arguments[0])
++			c.derefInNeeded(node.Arguments[0])
++			c.compile(node.Arguments[1])
++			c.derefInNeeded(node.Arguments[1])
++			c.emit(OpCapture)
++		}
++		return
++
++	case "captureAll":
++		hasClosure := len(node.Arguments) == 3
++		var isClosure bool
++		if hasClosure {
++			_, isClosure = node.Arguments[2].(*ast.PredicateNode)
++		}
++		if str, ok := node.Arguments[1].(*ast.StringNode); ok {
++			re, err := regexp.Compile(str.Value)
++			if err != nil {
++				panic(err)
++			}
++			c.compile(node.Arguments[0])
++			c.derefInNeeded(node.Arguments[0])
++			if isClosure {
++				c.emit(OpBeginCaptureAllConst, c.addConstant(re))
++				jumpPast := c.emit(OpJump, placeholder)
++				loopStart := len(c.bytecode)
++				c.compile(node.Arguments[2])
++				c.emit(OpEndCaptureAll, c.calcBackwardJump(loopStart))
++				c.patchJump(jumpPast)
++			} else {
++				c.emit(OpCaptureAllConst, c.addConstant(re))
++			}
++		} else {
++			c.compile(node.Arguments[0])
++			c.derefInNeeded(node.Arguments[0])
++			c.compile(node.Arguments[1])
++			c.derefInNeeded(node.Arguments[1])
++			if isClosure {
++				c.emit(OpBeginCaptureAll)
++				jumpPast := c.emit(OpJump, placeholder)
++				loopStart := len(c.bytecode)
++				c.compile(node.Arguments[2])
++				c.emit(OpEndCaptureAll, c.calcBackwardJump(loopStart))
++				c.patchJump(jumpPast)
++			} else {
++				c.emit(OpCaptureAll)
++			}
++		}
++		return
++
++	case "replacePattern":
++		_, isClosure := node.Arguments[2].(*ast.PredicateNode)
++		if str, ok := node.Arguments[1].(*ast.StringNode); ok {
++			re, err := regexp.Compile(str.Value)
++			if err != nil {
++				panic(err)
++			}
++			c.compile(node.Arguments[0])
++			c.derefInNeeded(node.Arguments[0])
++			if isClosure {
++				if len(node.Arguments) == 4 {
++					c.compile(node.Arguments[3])
++					c.derefInNeeded(node.Arguments[3])
++				} else {
++					c.emit(OpPush, c.addConstant(-1))
++				}
++				c.emit(OpBeginReplaceConst, c.addConstant(re))
++				jumpPast := c.emit(OpJump, placeholder)
++				loopStart := len(c.bytecode)
++				c.compile(node.Arguments[2])
++				c.emit(OpEndReplace, c.calcBackwardJump(loopStart))
++				c.patchJump(jumpPast)
++			} else {
++				c.compile(node.Arguments[2])
++				c.derefInNeeded(node.Arguments[2])
++				if len(node.Arguments) == 4 {
++					c.compile(node.Arguments[3])
++					c.derefInNeeded(node.Arguments[3])
++				} else {
++					c.emit(OpPush, c.addConstant(-1))
++				}
++				c.emit(OpReplacePatternConst, c.addConstant(re))
++			}
++		} else {
++			c.compile(node.Arguments[0])
++			c.derefInNeeded(node.Arguments[0])
++			c.compile(node.Arguments[1])
++			c.derefInNeeded(node.Arguments[1])
++			if isClosure {
++				if len(node.Arguments) == 4 {
++					c.compile(node.Arguments[3])
++					c.derefInNeeded(node.Arguments[3])
++				} else {
++					c.emit(OpPush, c.addConstant(-1))
++				}
++				c.emit(OpBeginReplace)
++				jumpPast := c.emit(OpJump, placeholder)
++				loopStart := len(c.bytecode)
++				c.compile(node.Arguments[2])
++				c.emit(OpEndReplace, c.calcBackwardJump(loopStart))
++				c.patchJump(jumpPast)
++			} else {
++				c.compile(node.Arguments[2])
++				c.derefInNeeded(node.Arguments[2])
++				if len(node.Arguments) == 4 {
++					c.compile(node.Arguments[3])
++					c.derefInNeeded(node.Arguments[3])
++				} else {
++					c.emit(OpPush, c.addConstant(-1))
++				}
++				c.emit(OpReplacePattern)
++			}
++		}
++		return
++
+ 	}
+ 
+ 	if id, ok := builtin.Index[node.Name]; ok {
+diff --git a/parser/parser.go b/parser/parser.go
+index 9e24a71..6e5c955 100644
+--- a/parser/parser.go
++++ b/parser/parser.go
+@@ -44,6 +44,8 @@ var predicates = map[string]struct {
+ 	"groupBy":       {[]arg{expr, predicate}},
+ 	"sortBy":        {[]arg{expr, predicate, expr | optional}},
+ 	"reduce":        {[]arg{expr, predicate, expr | optional}},
++	"replacePattern": {[]arg{expr, expr, expr | predicate, expr | optional}},
++	"captureAll":     {[]arg{expr, expr, predicate | optional}},
+ }
+ 
+ // Parser is a reusable parser. The zero value is ready for use.
+@@ -598,6 +600,12 @@ func (p *Parser) parseCall(token Token, arguments []Node, checkOverrides bool) N
+ 			}
+ 			var node Node
+ 			switch {
++			case arg&expr == expr && arg&predicate == predicate:
++				if p.current.Is(Bracket, "{") {
++					node = p.parsePredicate()
++				} else {
++					node = p.parseExpression(0)
++				}
+ 			case arg&expr == expr:
+ 				node = p.parseExpression(0)
+ 			case arg&predicate == predicate:
+diff --git a/vm/opcodes.go b/vm/opcodes.go
+index 5fca0fa..bf8df9c 100644
+--- a/vm/opcodes.go
++++ b/vm/opcodes.go
+@@ -86,5 +86,17 @@ const (
+ 	OpBegin
+ 	OpAnd
+ 	OpOr
++	OpCapture
++	OpCaptureConst
++	OpCaptureAll
++	OpCaptureAllConst
++	OpReplacePattern
++	OpReplacePatternConst
++	OpBeginReplace
++	OpBeginReplaceConst
++	OpEndReplace
++	OpBeginCaptureAll
++	OpBeginCaptureAllConst
++	OpEndCaptureAll
+ 	OpEnd // This opcode must be at the end of this list.
+ )
+diff --git a/vm/program.go b/vm/program.go
+index 7eb96bd..7eddab3 100644
+--- a/vm/program.go
++++ b/vm/program.go
+@@ -384,6 +384,42 @@ func (program *Program) DisassembleWriter(w io.Writer) {
+ 		case OpEnd:
+ 			code("OpEnd")
+ 
++		case OpCapture:
++			code("OpCapture")
++
++		case OpCaptureConst:
++			constant("OpCaptureConst")
++
++		case OpCaptureAll:
++			code("OpCaptureAll")
++
++		case OpCaptureAllConst:
++			constant("OpCaptureAllConst")
++
++		case OpReplacePattern:
++			code("OpReplacePattern")
++
++		case OpReplacePatternConst:
++			constant("OpReplacePatternConst")
++
++		case OpBeginReplace:
++			code("OpBeginReplace")
++
++		case OpBeginReplaceConst:
++			constant("OpBeginReplaceConst")
++
++		case OpEndReplace:
++			jump("OpEndReplace")
++
++		case OpBeginCaptureAll:
++			code("OpBeginCaptureAll")
++
++		case OpBeginCaptureAllConst:
++			constant("OpBeginCaptureAllConst")
++
++		case OpEndCaptureAll:
++			jump("OpEndCaptureAll")
++
+ 		default:
+ 			_, _ = fmt.Fprintf(w, "%v\t%#x (unknown)\n", ip, op)
+ 		}
+diff --git a/vm/vm.go b/vm/vm.go
+index ba3b538..4713c52 100644
+--- a/vm/vm.go
++++ b/vm/vm.go
+@@ -638,6 +638,281 @@ func (vm *VM) Run(program *Program, env any) (_ any, err error) {
+ 			b := vm.pop()
+ 			vm.push(a.(bool) || b.(bool))
+ 
++		case OpCapture:
++			patternStr := vm.pop()
++			textValue := vm.pop()
++			if runtime.IsNil(textValue) {
++				vm.push(nil)
++				break
++			}
++			text, ok := textValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for capture (type %T)", textValue))
++			}
++			pattern, ok := patternStr.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for capture pattern (type %T)", patternStr))
++			}
++			re, err := regexp.Compile(pattern)
++			if err != nil {
++				panic(fmt.Sprintf("capture: %v", err))
++			}
++			vm.push(builtin.Capture(re, text))
++
++		case OpCaptureConst:
++			textValue := vm.pop()
++			if runtime.IsNil(textValue) {
++				vm.push(nil)
++				break
++			}
++			text, ok := textValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for capture (type %T)", textValue))
++			}
++			r := program.Constants[arg].(*regexp.Regexp)
++			vm.push(builtin.Capture(r, text))
++
++		case OpCaptureAll:
++			patternStr := vm.pop()
++			textValue := vm.pop()
++			if runtime.IsNil(textValue) {
++				vm.push(nil)
++				break
++			}
++			text, ok := textValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for captureAll (type %T)", textValue))
++			}
++			pattern, ok := patternStr.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for captureAll pattern (type %T)", patternStr))
++			}
++			re, err := regexp.Compile(pattern)
++			if err != nil {
++				panic(fmt.Sprintf("captureAll: %v", err))
++			}
++			vm.push(builtin.CaptureAll(re, text))
++
++		case OpCaptureAllConst:
++			textValue := vm.pop()
++			if runtime.IsNil(textValue) {
++				vm.push(nil)
++				break
++			}
++			text, ok := textValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for captureAll (type %T)", textValue))
++			}
++			r := program.Constants[arg].(*regexp.Regexp)
++			vm.push(builtin.CaptureAll(r, text))
++
++		case OpReplacePattern:
++			limitValue := vm.pop()
++			replacementValue := vm.pop()
++			patternStr := vm.pop()
++			textValue := vm.pop()
++			if runtime.IsNil(textValue) {
++				vm.push(nil)
++				break
++			}
++			text, ok := textValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for replacePattern (type %T)", textValue))
++			}
++			pattern, ok := patternStr.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for replacePattern pattern (type %T)", patternStr))
++			}
++			replacement, ok := replacementValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for replacePattern replacement (type %T)", replacementValue))
++			}
++			re, err := regexp.Compile(pattern)
++			if err != nil {
++				panic(fmt.Sprintf("replacePattern: %v", err))
++			}
++			limit := runtime.ToInt(limitValue)
++			vm.push(builtin.ReplacePattern(re, text, replacement, limit))
++
++		case OpReplacePatternConst:
++			limitValue := vm.pop()
++			replacementValue := vm.pop()
++			textValue := vm.pop()
++			if runtime.IsNil(textValue) {
++				vm.push(nil)
++				break
++			}
++			text, ok := textValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for replacePattern (type %T)", textValue))
++			}
++			replacement, ok := replacementValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("invalid argument for replacePattern replacement (type %T)", replacementValue))
++			}
++			r := program.Constants[arg].(*regexp.Regexp)
++			limit := runtime.ToInt(limitValue)
++			vm.push(builtin.ReplacePattern(r, text, replacement, limit))
++
++		case OpBeginReplace, OpBeginReplaceConst:
++			var textValue any
++			var r *regexp.Regexp
++			var limit int
++			if op == OpBeginReplaceConst {
++				limitValue := vm.pop()
++				textValue = vm.pop()
++				r = program.Constants[arg].(*regexp.Regexp)
++				limit = runtime.ToInt(limitValue)
++			} else {
++				limitValue := vm.pop()
++				patternValue := vm.pop()
++				textValue = vm.pop()
++				limit = runtime.ToInt(limitValue)
++				if textValue != nil {
++					var err error
++					r, err = regexp.Compile(patternValue.(string))
++					if err != nil {
++						panic(fmt.Errorf("error parsing regexp: %w", err))
++					}
++				}
++			}
++			if textValue == nil {
++				vm.push(nil)
++				break
++			}
++			text := textValue.(string)
++			matches := r.FindAllStringSubmatchIndex(text, limit)
++			if len(matches) == 0 {
++				vm.push(text)
++				break
++			}
++			vm.ip += 1
++
++			vm.push(r)
++			ctx := builtin.ReplaceCtx{Text: text, Matches: matches}
++			vm.push(ctx)
++			vm.push(0)
++			vm.push("")
++			vm.push(0)
++
++			m := builtin.BuildMatchMap(r, text, matches[0], 0)
++			s := vm.allocScope()
++			s.Anys = []any{m}
++			s.Len = 1
++			s.Index = 0
++			vm.Scopes = append(vm.Scopes, s)
++			vm.currScope = s
++
++		case OpEndReplace:
++			closureResultValue := vm.pop()
++			closureResult, ok := closureResultValue.(string)
++			if !ok {
++				panic(fmt.Sprintf("replacePattern closure must return string, got %T", closureResultValue))
++			}
++			lastEnd := vm.pop().(int)
++			acc := vm.pop().(string)
++			matchIndex := vm.pop().(int)
++			ctx := vm.pop().(builtin.ReplaceCtx)
++			r := vm.pop().(*regexp.Regexp)
++
++			match := ctx.Matches[matchIndex]
++			acc += ctx.Text[lastEnd:match[0]] + closureResult
++			lastEnd = match[1]
++
++			matchIndex++
++			if matchIndex < len(ctx.Matches) {
++				vm.push(r)
++				vm.push(ctx)
++				vm.push(matchIndex)
++				vm.push(acc)
++				vm.push(lastEnd)
++				m := builtin.BuildMatchMap(r, ctx.Text, ctx.Matches[matchIndex], matchIndex)
++				vm.currScope.Anys[0] = m
++				vm.ip -= int(arg)
++			} else {
++				acc += ctx.Text[lastEnd:]
++				vm.push(acc)
++
++				vm.Scopes = vm.Scopes[:len(vm.Scopes)-1]
++				if len(vm.Scopes) > 0 {
++					vm.currScope = vm.Scopes[len(vm.Scopes)-1]
++				} else {
++					vm.currScope = nil
++				}
++			}
++
++		case OpBeginCaptureAll, OpBeginCaptureAllConst:
++			var textValue any
++			var r *regexp.Regexp
++			if op == OpBeginCaptureAllConst {
++				textValue = vm.pop()
++				r = program.Constants[arg].(*regexp.Regexp)
++			} else {
++				patternValue := vm.pop()
++				textValue = vm.pop()
++				if textValue != nil {
++					var err error
++					r, err = regexp.Compile(patternValue.(string))
++					if err != nil {
++						panic(fmt.Errorf("error parsing regexp: %w", err))
++					}
++				}
++			}
++			if textValue == nil {
++				vm.push(nil)
++				break
++			}
++			text := textValue.(string)
++			matches := r.FindAllStringSubmatchIndex(text, -1)
++			if len(matches) == 0 {
++				vm.push(make([]any, 0))
++				break
++			}
++			vm.ip += 1
++
++			vm.push(r)
++			ctx := builtin.ReplaceCtx{Text: text, Matches: matches}
++			vm.push(ctx)
++			vm.push(0)
++			vm.push(make([]any, 0, len(matches)))
++
++			m := builtin.BuildMatchMap(r, text, matches[0], 0)
++			s := vm.allocScope()
++			s.Anys = []any{m}
++			s.Len = 1
++			s.Index = 0
++			vm.Scopes = append(vm.Scopes, s)
++			vm.currScope = s
++
++		case OpEndCaptureAll:
++			closureResult := vm.pop()
++			results := vm.pop().([]any)
++			matchIndex := vm.pop().(int)
++			ctx := vm.pop().(builtin.ReplaceCtx)
++			r := vm.pop().(*regexp.Regexp)
++
++			results = append(results, closureResult)
++
++			matchIndex++
++			if matchIndex < len(ctx.Matches) {
++				vm.push(r)
++				vm.push(ctx)
++				vm.push(matchIndex)
++				vm.push(results)
++				m := builtin.BuildMatchMap(r, ctx.Text, ctx.Matches[matchIndex], matchIndex)
++				vm.currScope.Anys[0] = m
++				vm.ip -= int(arg)
++			} else {
++				vm.push(results)
++
++				vm.Scopes = vm.Scopes[:len(vm.Scopes)-1]
++				if len(vm.Scopes) > 0 {
++					vm.currScope = vm.Scopes[len(vm.Scopes)-1]
++				} else {
++					vm.currScope = nil
++				}
++			}
++
+ 		case OpEnd:
+ 			vm.Scopes = vm.Scopes[:len(vm.Scopes)-1]
+ 			if len(vm.Scopes) > 0 {

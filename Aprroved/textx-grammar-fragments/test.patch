@@ -1,0 +1,1476 @@
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000..9372b9f
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,65 @@
++#!/usr/bin/env bash
++set -uo pipefail
++cd "$(dirname "$0")"
++
++MODE=""
++OUTPUT_PATH=""
++while [ $# -gt 0 ]; do
++  case "$1" in
++    --output_path)
++      OUTPUT_PATH="$2"
++      shift 2
++      ;;
++    --output_path=*)
++      OUTPUT_PATH="${1#--output_path=}"
++      shift
++      ;;
++    base|new)
++      MODE="$1"
++      shift
++      ;;
++    *)
++      echo "Usage: ./test.sh [--output_path <path>] {base|new}"
++      exit 1
++      ;;
++  esac
++done
++
++if [ -z "$MODE" ]; then
++  echo "Usage: ./test.sh [--output_path <path>] {base|new}"
++  exit 1
++fi
++
++JUNIT_ARGS=()
++if [ -n "$OUTPUT_PATH" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")" || exit 1
++  JUNIT_ARGS=(--junitxml="$OUTPUT_PATH")
++fi
++
++NEW_TESTS="tests/functional/test_grammar_fragments_7abc3e.py"
++
++case "$MODE" in
++  base)
++    python -m pytest tests/functional \
++      --ignore="$NEW_TESTS" \
++      -p no:cacheprovider \
++      --continue-on-collection-errors \
++      "${JUNIT_ARGS[@]}"
++    ;;
++  new)
++    python -m pytest "$NEW_TESTS" \
++      -p no:cacheprovider \
++      --continue-on-collection-errors \
++      "${JUNIT_ARGS[@]}"
++    ;;
++esac
++STATUS=$?
++
++if [ -n "$OUTPUT_PATH" ]; then
++  if [ ! -s "$OUTPUT_PATH" ] || ! grep -q "<testcase" "$OUTPUT_PATH"; then
++    echo "No test results were produced in mode $MODE." >&2
++    exit 1
++  fi
++fi
++
++exit $STATUS
+diff --git a/tests/functional/test_grammar_fragments_7abc3e.py b/tests/functional/test_grammar_fragments_7abc3e.py
+new file mode 100644
+index 0000000..4876e65
+--- /dev/null
++++ b/tests/functional/test_grammar_fragments_7abc3e.py
+@@ -0,0 +1,1399 @@
++import io
++import re
++
++import pytest
++
++from textx import (
++    const,
++    get_children_of_type,
++    get_parent_of_type,
++    metamodel_for_language,
++    metamodel_from_file,
++    metamodel_from_str,
++)
++from textx.exceptions import TextXSemanticError, TextXSyntaxError
++from textx.export import PlantUmlRenderer, metamodel_export_tofile
++
++
++def mm(grammar, **kwargs):
++    return metamodel_from_str(grammar, **kwargs)
++
++
++def attrs(meta, rule):
++    return list(meta[rule]._tx_attrs)
++
++
++def mult(meta, rule, name):
++    return meta[rule]._tx_attrs[name].mult
++
++
++def target(meta, rule, name):
++    return meta[rule]._tx_attrs[name].cls.__name__
++
++
++def owner(meta, rule, name):
++    return meta[rule]._tx_attrs[name].defined_by.__name__
++
++
++def frags(meta, rule):
++    return [fragment.__name__ for fragment in meta[rule]._tx_fragments]
++
++
++def value_shape(value):
++    if not hasattr(value, "_tx_position"):
++        return type(value).__name__, value
++    own = {
++        name: item
++        for name, item in vars(value).items()
++        if not name.startswith("_") and name != "parent"
++    }
++    return type(value).__name__, sorted(own.items())
++
++
++def rule_type(meta, rule):
++    return meta[rule]._tx_type
++
++
++def export(meta, renderer=None):
++    buffer = io.StringIO()
++    metamodel_export_tofile(meta, buffer, renderer)
++    return buffer.getvalue()
++
++
++DOT_NODE = re.compile(r'(\w+)\s*\[\s*label="\{\*?([^|}]+)')
++DOT_EDGE = re.compile(r"(\w+)\s*->\s*(\w+)")
++
++
++def dot_labels(text):
++    return {node: name.strip() for node, name in DOT_NODE.findall(text)}
++
++
++def dot_nodes(text):
++    return set(dot_labels(text).values())
++
++
++def dot_edges(text):
++    labels = dot_labels(text)
++    return {
++        (labels.get(source, source), labels.get(target, target))
++        for source, target in DOT_EDGE.findall(text)
++    }
++
++
++def grammar_model(grammar):
++    return metamodel_for_language("textx").grammar_model_from_str(grammar)
++
++
++def rule_named(model, name):
++    return next(rule for rule in model.rules if rule.name == name)
++
++
++def expect_error(grammar, **kwargs):
++    with pytest.raises(TextXSemanticError):
++        metamodel_from_str(grammar, **kwargs)
++
++
++def write_grammar(directory, name, text):
++    path = directory / name
++    path.write_text(text, encoding="utf-8")
++    return str(path)
++
++
++SIMPLE = "Model: 'm' F;\nfragment F: 'x' x=INT;"
++
++SHAPES = "Prefix: 'p' 'q';\nInner: 'i' n=INT;\nOther: 'o' k=ID;"
++
++
++def value_of(meta, text):
++    value = meta.model_from_str(text).v
++    if isinstance(value, str):
++        return value
++    return (type(value).__name__, getattr(value, "n", None))
++
++
++def through_a_fragment(body, text):
++    return value_of(
++        mm(f"Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: {body};\n{SHAPES}"), text
++    )
++
++
++def written_out(body, text):
++    return value_of(mm(f"Model: 'm' v=Wrap;\nWrap: 'w' {body};\n{SHAPES}"), text)
++
++
++def with_a_fragment(body, rest, text):
++    return value_of(
++        mm(f"Model: 'm' v=Wrap;\nWrap: 'w' {rest};\nfragment F: {body};\n{SHAPES}"), text
++    )
++
++
++def with_it_written_out(body, rest, text):
++    written = rest.replace("F", f"({body})", 1)
++    return value_of(mm(f"Model: 'm' v=Wrap;\nWrap: 'w' {written};\n{SHAPES}"), text)
++
++
++def test_fragment_rule_has_its_own_rule_type():
++    assert rule_type(mm(SIMPLE), "F") == const.RULE_FRAGMENT
++
++
++def test_fragment_rule_stays_in_the_metamodel():
++    assert "F" in mm(SIMPLE)
++
++
++def test_fragment_is_never_instantiated():
++    meta = mm(SIMPLE)
++    model = meta.model_from_str("m x 3")
++    assert get_children_of_type("F", model) == []
++
++
++def test_no_fragment_in_a_chain_is_instantiated():
++    meta = mm(
++        "Model: 'm' A;\nfragment A: 'a' B;\nfragment B: 'b' C;\nfragment C: 'c' n=INT;"
++    )
++    model = meta.model_from_str("m a b c 7")
++    assert [get_children_of_type(name, model) for name in ("A", "B", "C")] == [
++        [],
++        [],
++        [],
++    ]
++    assert model.n == 7
++
++
++def test_an_imported_fragment_writing_the_same_type_keeps_it(tmp_path):
++    write_grammar(tmp_path, "base.tx", "fragment F: 'f' v=INT;\nSpare: 's';")
++    main = write_grammar(tmp_path, "main.tx", "import base\nModel: 'm' v=INT F;")
++
++    assert target(metamodel_from_file(main), "Model", "v") == "INT"
++
++
++def test_a_fragment_writing_first_declares_the_attribute():
++    meta = mm("Model: 'm' F v=INT;\nfragment F: v=INT;")
++
++    assert owner(meta, "Model", "v") == "F"
++
++
++def test_export_keeps_the_stereotypes_of_the_rules_around_a_fragment():
++    meta = mm(
++        "Model: 'm' c=Choice F;\nChoice: A|B;\n"
++        "A: 'a' n=INT;\nB: 'b' s=STRING;\nfragment F: 'f' v=INT;"
++    )
++    text = export(meta, PlantUmlRenderer())
++
++    assert any(
++        "class Choice" in line and "<<abstract>>" in line for line in text.splitlines()
++    )
++    assert any("class A" in line and "<<" not in line for line in text.splitlines())
++    assert any("class F" in line and "<<fragment>>" in line for line in text.splitlines())
++
++
++@pytest.mark.parametrize(
++    ("first", "second"),
++    [
++        ("v=INT", "v+=INT"),
++        ("v+=INT", "v=INT"),
++        ("v=INT", "v*=INT"),
++        ("v*=INT", "v=INT"),
++        ("v+=INT", "v*=INT"),
++        ("v*=INT", "v+=INT"),
++        ("v*=INT", "v*=INT"),
++    ],
++)
++def test_two_writes_of_one_attribute_fold_the_multiplicity_as_writing_them_out_does(
++    first, second
++):
++    written_in = mm(f"Model: 'm' {first} F;\nfragment F: {second};")
++    written_out = mm(f"Model: 'm' {first} {second};")
++
++    assert mult(written_in, "Model", "v") == mult(written_out, "Model", "v")
++
++
++@pytest.mark.parametrize(
++    ("first", "second"),
++    [("v+=INT", "v*=INT"), ("v*=INT", "v+=INT"), ("v=INT", "v*=INT")],
++)
++def test_a_nested_fragment_folds_the_multiplicity_as_writing_it_out_does(first, second):
++    written_in = mm(f"Model: 'm' {first} F;\nfragment F: G;\nfragment G: {second};")
++    written_out = mm(f"Model: 'm' {first} {second};")
++
++    assert mult(written_in, "Model", "v") == mult(written_out, "Model", "v")
++
++
++@pytest.mark.parametrize(
++    "grammar",
++    [
++        "Model: 'm' v=INT F;\nfragment F: G;\nfragment G: v?='x';",
++        "Model: 'm' F v=INT;\nfragment F: G;\nfragment G: v?='x';",
++        "Model: 'm' v=INT F;\nfragment F: G;\nfragment G: H;\nfragment H: v?='x';",
++        "Model: 'm' F E;\nfragment F: G;\nfragment G: v?='x';\nfragment E: v=INT;",
++    ],
++)
++def test_a_bool_write_reached_through_a_chain_of_fragments_is_rejected(grammar):
++    expect_error(grammar)
++
++
++@pytest.mark.parametrize(
++    "link",
++    [
++        "ref=[F]",
++        "refs+=[F]",
++        "ref=[G]",
++        "ref=[F|MatchName]",
++        "ref=[Item|F]",
++        "ref=[Item|G]",
++        "refs+=[Item|F]",
++    ],
++)
++def test_a_link_can_not_point_at_a_fragment(link):
++    expect_error(
++        f"Model: 'm' items+=Item 'r' {link};\nItem: 'i' name=ID;\n"
++        "fragment F: 'f' name=ID;\nfragment G: F;\nMatchName: /[a-z]+/;"
++    )
++
++
++def test_a_bool_write_from_an_imported_fragment_is_rejected(tmp_path):
++    write_grammar(tmp_path, "base.tx", "fragment B: v?='x';\nSpare: 's';")
++    main = write_grammar(tmp_path, "main.tx", "import base\nModel: 'm' v=INT B;")
++
++    with pytest.raises(TextXSemanticError):
++        metamodel_from_file(main)
++
++
++def test_a_lone_bool_write_reached_through_a_chain_is_allowed():
++    meta = mm("Model: 'm' F;\nfragment F: G;\nfragment G: v?='x';")
++
++    assert meta.model_from_str("m x").v is True
++    assert meta.model_from_str("m").v is False
++
++
++@pytest.mark.parametrize(
++    ("written_in", "written_out", "text"),
++    [
++        (
++            "Model: 'm' F;\nfragment F: !'stop' name=ID;",
++            "Model: 'm' !'stop' name=ID;",
++            "m abc",
++        ),
++        (
++            "Model: 'm' F;\nfragment F: !'stop' name=ID;",
++            "Model: 'm' !'stop' name=ID;",
++            "m stop",
++        ),
++        (
++            "Model: 'm' F;\nfragment F: &'go' word=ID;",
++            "Model: 'm' &'go' word=ID;",
++            "m go",
++        ),
++        (
++            "Model: 'm' v=S;\nfragment F: 'k'- ID;\nS: F;",
++            "Model: 'm' v=S;\nS: 'k'- ID;",
++            "m k abc",
++        ),
++        (
++            "Model: 'm' v=Q;\nfragment F: '\"'?- ID '\"'?-;\nQ: F;",
++            "Model: 'm' v=Q;\nQ: '\"'?- ID '\"'?-;",
++            'm "abc"',
++        ),
++    ],
++)
++def test_a_fragment_body_of_predicates_or_suppression_matches_the_body_written_out(
++    written_in, written_out, text
++):
++    def outcome(grammar):
++        meta = mm(grammar)
++        try:
++            model = meta.model_from_str(text)
++        except TextXSyntaxError as error:
++            return type(error).__name__
++        return {
++            name: item
++            for name, item in vars(model).items()
++            if not name.startswith("_") and name != "parent"
++        }
++
++    assert outcome(written_in) == outcome(written_out)
++
++
++def test_a_rule_reached_through_a_fragment_still_runs_its_processor():
++    def collecting():
++        seen = []
++        return seen, lambda value: seen.append(value)
++
++    through_seen, through = collecting()
++    meta = mm("Model: n=INT F;\nfragment F: W;\nW: /[a-z]+/;")
++    meta.register_obj_processors({"W": through})
++    written_seen, written = collecting()
++    direct = mm("Model: n=INT W;\nW: /[a-z]+/;")
++    direct.register_obj_processors({"W": written})
++
++    meta.model_from_str("1 abc")
++    direct.model_from_str("1 abc")
++    assert through_seen == written_seen == ["abc"]
++
++
++def test_the_rule_writing_before_the_fragment_declares_the_attribute():
++    meta = mm("Model: v=INT F;\nfragment F: v=INT;")
++
++    assert owner(meta, "Model", "v") == "Model"
++
++
++@pytest.mark.parametrize(
++    ("fragments", "written", "text"),
++    [
++        ("fragment F: G;\nfragment G: /[a-z]+/;", "/[a-z]+/", "abc"),
++        ("fragment F: G;\nfragment G: 'a';", "'a'", "a"),
++        ("fragment F: /[a-z]+/;", "/[a-z]+/", "abc"),
++    ],
++)
++def test_a_fragment_chain_ending_in_a_terminal_keeps_the_rule_its_processor(
++    fragments, written, text
++):
++    def parsed(grammar):
++        meta = mm(grammar)
++        meta.register_obj_processors({"M": lambda value: str(value).upper()})
++        return meta.model_from_str(text).value
++
++    assert parsed(f"Model: value=M;\nM: F;\n{fragments}") == parsed(
++        f"Model: value=M;\nM: {written};"
++    )
++
++
++def test_a_fragment_chain_ending_in_a_rule_still_collapses_into_it():
++    fired = []
++    meta = mm(
++        "Model: value=M;\nM: F;\nfragment F: G;\nfragment G: Leaf;\nLeaf: /[a-z]+/;"
++    )
++    meta.register_obj_processors({"F": lambda value: fired.append("F")})
++    written = mm("Model: value=M;\nM: Leaf;\nLeaf: /[a-z]+/;")
++
++    assert meta.model_from_str("abc").value == written.model_from_str("abc").value
++    assert fired == []
++
++
++@pytest.mark.parametrize(
++    ("written_in", "written_out", "text"),
++    [
++        ("'m' ('a' F | 'b') v+=INT", "'m' ('a' v=INT | 'b') v+=INT", "m a 1 2"),
++        ("'m' ('a' F | 'b' F)", "'m' ('a' v=INT | 'b' v=INT)", "m a 1"),
++        ("'m' ('a' F)? v+=INT", "'m' ('a' v=INT)? v+=INT", "m a 1 2"),
++    ],
++)
++def test_a_fragment_written_into_a_choice_folds_as_the_body_written_out(
++    written_in, written_out, text
++):
++    fragment = mm(f"Model: {written_in};\nfragment F: v=INT;")
++    direct = mm(f"Model: {written_out};")
++
++    assert mult(fragment, "Model", "v") == mult(direct, "Model", "v")
++    assert fragment.model_from_str(text).v == direct.model_from_str(text).v
++
++
++@pytest.mark.parametrize(
++    ("fragments", "text"),
++    [
++        ("fragment F: 'x';", "m x"),
++        ("fragment F: /[a-z]+/;", "m abc"),
++        ("fragment F: G;\nfragment G: 'x';", "m x"),
++    ],
++)
++def test_no_processor_registered_for_a_fragment_is_ever_run(fragments, text):
++    seen = []
++    meta = mm(f"Model: 'm' F;\n{fragments}")
++    meta.register_obj_processors(
++        {
++            name: (lambda value, name=name: seen.append(name))
++            for name in ("F", "G")
++            if name in meta
++        }
++    )
++    meta.model_from_str(text)
++
++    assert seen == []
++
++
++def test_a_root_rule_whose_whole_body_is_a_fragment_is_still_instantiated():
++    meta = mm("Model: F;\nfragment F: x=INT;")
++    model = meta.model_from_str("1")
++
++    assert type(model).__name__ == "Model"
++    assert model.x == 1
++    assert get_children_of_type("F", model) == []
++
++
++def test_a_grammar_whose_first_local_rule_is_a_fragment_is_rejected(tmp_path):
++    write_grammar(tmp_path, "base.tx", "Base: 'b';")
++    main = write_grammar(tmp_path, "main.tx", "import base\nfragment F: 'f';\nModel: F;")
++
++    with pytest.raises(TextXSemanticError):
++        metamodel_from_file(main)
++
++
++@pytest.mark.parametrize(
++    "body",
++    ["(F)*", "(F)+"],
++)
++def test_a_bool_assignment_from_a_fragment_under_a_repetition_is_rejected(body):
++    expect_error(f"Model: {body};\nfragment F: flag?='x';")
++
++
++@pytest.mark.parametrize(
++    "name",
++    ["fragmentX", "fragments", "fragmentary"],
++)
++def test_a_fragment_stands_beside_a_rule_whose_name_begins_with_fragment(name):
++    meta = mm(f"Model: 'm' F v={name};\nfragment F: 'f' n=INT;\n{name}: 'x';")
++
++    assert rule_type(meta, "F") == const.RULE_FRAGMENT
++    assert rule_type(meta, name) == const.RULE_MATCH
++    model = meta.model_from_str("m f 1 x")
++    assert model.n == 1
++    assert model.v == "x"
++
++
++@pytest.mark.parametrize(
++    ("fragments", "listed"),
++    [
++        ("fragment F: 'a' G;\nfragment G: 'b';", ["F", "G"]),
++        ("fragment F: G 'c';\nfragment G: 'a' 'b';", ["F", "G"]),
++        ("fragment F: G H;\nfragment G: 'a';\nfragment H: 'b';", ["F", "G", "H"]),
++        (
++            "fragment F: G 'd';\nfragment G: H 'c';\nfragment H: 'a' 'b';",
++            ["F", "G", "H"],
++        ),
++        ("fragment F: 'a' 'b';", ["F"]),
++        (
++            "fragment F: G H;\nfragment G: 'a' I;\nfragment I: 'c';\nfragment H: 'b';",
++            ["F", "G", "I", "H"],
++        ),
++        (
++            "fragment F: G H J;\nfragment G: I 'a';\nfragment I: 'c';"
++            "\nfragment H: 'b';\nfragment J: 'd';",
++            ["F", "G", "I", "H", "J"],
++        ),
++    ],
++)
++def test_a_fragment_on_an_assignment_right_side_is_listed_with_the_ones_inside_it(
++    fragments, listed
++):
++    through = mm(f"Model: 'm' v=F;\n{fragments}")
++    bare = mm(f"Model: 'm' F;\n{fragments}")
++
++    assert frags(through, "Model") == listed
++    assert frags(through, "Model") == frags(bare, "Model")
++    edges = dot_edges(export(through))
++    for name in listed:
++        assert ("Model", name) in edges
++
++
++@pytest.mark.parametrize(
++    ("fragments", "written", "text"),
++    [
++        ("fragment F: 'a' G;\nfragment G: 'b';", "'a' 'b'", "m a b"),
++        ("fragment F: G 'c';\nfragment G: 'a' 'b';", "'a' 'b' 'c'", "m a b c"),
++        ("fragment F: G H;\nfragment G: 'a';\nfragment H: 'b';", "'a' 'b'", "m a b"),
++        ("fragment F: ('a' | G);\nfragment G: 'b';", "('a' | 'b')", "m b"),
++        (
++            "fragment F: G 'd';\nfragment G: H 'c';\nfragment H: 'a' 'b';",
++            "'a' 'b' 'c' 'd'",
++            "m a b c d",
++        ),
++    ],
++)
++def test_an_assignment_reads_a_fragment_written_into_a_matches_only_body(
++    fragments, written, text
++):
++    through = mm(f"Model: 'm' v=F;\n{fragments}")
++    direct = mm(f"Model: 'm' v=Multi;\nMulti: {written};")
++
++    assert through.model_from_str(text).v == direct.model_from_str(text).v
++
++
++@pytest.mark.parametrize(
++    ("rule", "fragments", "written", "text"),
++    [
++        ("Multi: 'x' F;", "fragment F: /y([a-z]+)/;", "Multi: 'x' /y([a-z]+)/;", "xyabc"),
++        ("Multi: F;", "fragment F: /y([a-z]+)/;", "Multi: /y([a-z]+)/;", "yabc"),
++        (
++            "Multi: F 'z';",
++            "fragment F: /y([a-z]+)/;",
++            "Multi: /y([a-z]+)/ 'z';",
++            "yabc z",
++        ),
++        (
++            "Multi: 'x' F;",
++            "fragment F: G;\nfragment G: /y([a-z]+)/;",
++            "Multi: 'x' /y([a-z]+)/;",
++            "xyabc",
++        ),
++    ],
++)
++def test_a_fragment_in_a_match_rule_joins_its_text_where_writing_it_out_joins_it(
++    rule, fragments, written, text
++):
++    through = mm(f"Model: v=Multi;\n{rule}\n{fragments}", use_regexp_group=True)
++    direct = mm(f"Model: v=Multi;\n{written}", use_regexp_group=True)
++
++    assert through.model_from_str(text).v == direct.model_from_str(text).v
++
++
++def test_a_fragment_regex_of_two_groups_keeps_the_whole_text():
++    through = mm("Model: v=F;\nfragment F: /x([a-z]+)([0-9])/;", use_regexp_group=True)
++    direct = mm("Model: v=/x([a-z]+)([0-9])/;", use_regexp_group=True)
++
++    assert (
++        through.model_from_str("xabc1").v == direct.model_from_str("xabc1").v == "xabc1"
++    )
++
++
++@pytest.mark.parametrize(
++    "fragments",
++    [
++        "fragment F: /x([a-z]+)/;",
++        "fragment F: G;\nfragment G: /x([a-z]+)/;",
++    ],
++)
++def test_a_fragment_gives_the_regex_group_where_writing_it_out_gives_it(fragments):
++    through = mm(f"Model: v=F;\n{fragments}", use_regexp_group=True)
++    direct = mm("Model: v=/x([a-z]+)/;", use_regexp_group=True)
++
++    assert through.model_from_str("xabc").v == direct.model_from_str("xabc").v == "abc"
++
++
++@pytest.mark.parametrize(
++    ("body", "text"),
++    [
++        ("'x' x=ID", "x abc"),
++        ("'x' x=ID n=INT", "x abc 3"),
++        ("'x' xs+=ID", "x a b"),
++    ],
++)
++def test_an_operator_on_a_fragment_reference_reaches_the_body_written_out(body, text):
++    through = mm(f"Model: F-;\nfragment F: {body};")
++    direct = mm(f"Model: ({body})-;")
++
++    assert value_shape(through.model_from_str(text)) == value_shape(
++        direct.model_from_str(text)
++    )
++
++
++def test_an_imported_fragment_of_one_reference_is_an_assignment_right_side(tmp_path):
++    write_grammar(tmp_path, "base.tx", "fragment F: Inner;\nInner: 'i' n=INT;")
++    main = write_grammar(tmp_path, "main.tx", "import base\nModel: 'm' value=F;")
++    meta = metamodel_from_file(main)
++    model = meta.model_from_str("m i 7")
++
++    assert target(meta, "Model", "value") == "Inner"
++    assert model.value.n == 7
++
++
++@pytest.mark.parametrize(
++    ("body", "text"),
++    [
++        ("'a' 'b'", "m a b"),
++        ("/[a-z]+/ 'b'", "m aa b"),
++        ("'a' ('b' | 'c')", "m a c"),
++        ("'a'* 'b'", "m a a b"),
++    ],
++)
++def test_an_assignment_reads_a_matches_only_fragment_as_that_text(body, text):
++    through = mm(f"Model: 'm' v=F;\nfragment F: {body};")
++    direct = mm(f"Model: 'm' v=Multi;\nMulti: {body};")
++
++    assert through.model_from_str(text).v == direct.model_from_str(text).v
++
++
++@pytest.mark.parametrize(
++    "body",
++    [
++        "'a' n=INT",
++        "'a' Inner",
++        "n=INT",
++        "Inner Other",
++        "Inner Other 'x'",
++        "Inner | Other",
++        "'a' Word",
++        "'a' Phrase",
++        "Word 'a'",
++        "(Inner)?",
++        "Inner*",
++        "Inner+",
++        "(Word)?",
++        "(Phrase)?",
++        "(Inner | Other)*",
++    ],
++)
++def test_an_assignment_refuses_a_fragment_that_assigns_or_names_a_rule_midway(body):
++    expect_error(
++        f"Model: 'm' v=F;\nfragment F: {body};\n"
++        "Inner: 'i' n=INT;\nOther: 'o' s=ID;\n"
++        "Word: /[a-z]+/;\nPhrase: 'x' 'y';"
++    )
++
++
++@pytest.mark.parametrize(
++    ("fragments", "written", "text"),
++    [
++        ("fragment F: Inner;\nInner: 'i' n=INT;", "Inner", "i 7"),
++        ("fragment F: G;\nfragment G: Inner;\nInner: 'i' n=INT;", "Inner", "i 7"),
++        ("fragment F: INT;", "INT", "7"),
++        ("fragment F: /[a-z]+/;", "/[a-z]+/", "abc"),
++        ("fragment F: 'x';", "'x'", "x"),
++    ],
++)
++def test_an_assignment_whose_right_side_is_a_fragment_takes_what_it_stands_for(
++    fragments, written, text
++):
++    tail = fragments.split("\n", 1)[1] if "\n" in fragments else ""
++    written_in = mm(f"Model: v=F;\n{fragments}")
++    written_out = mm(f"Model: v={written};\n{tail}")
++
++    assert target(written_in, "Model", "v") == target(written_out, "Model", "v")
++    assert value_shape(written_in.model_from_str(text).v) == value_shape(
++        written_out.model_from_str(text).v
++    )
++
++
++@pytest.mark.parametrize(
++    ("fragments", "text"),
++    [
++        ("fragment F: 'x';", "m x 3"),
++        ("fragment F: /[a-z]+/;", "m abc 3"),
++        ("fragment F: G;\nfragment G: /[a-z]+/;", "m abc 3"),
++    ],
++)
++def test_a_terminal_fragment_beside_an_attribute_runs_no_processor(fragments, text):
++    seen = []
++    meta = mm(f"Model: 'm' F n=INT;\n{fragments}")
++    meta.register_obj_processors(
++        {
++            name: (lambda value, name=name: seen.append(name))
++            for name in ("F", "G")
++            if name in meta
++        }
++    )
++    meta.model_from_str(text)
++
++    assert seen == []
++
++
++@pytest.mark.parametrize(
++    ("fragments", "text"),
++    [
++        ("fragment F: 'x';", "x"),
++        ("fragment F: /[a-z]+/;", "abc"),
++        ("fragment F: G;\nfragment G: 'x';", "x"),
++    ],
++)
++def test_a_fragment_standing_as_a_whole_body_runs_no_processor(fragments, text):
++    seen = []
++    meta = mm(f"Model: F;\n{fragments}")
++    meta.register_obj_processors(
++        {
++            name: (lambda value, name=name: seen.append(name))
++            for name in ("F", "G")
++            if name in meta
++        }
++    )
++    meta.model_from_str(text)
++
++    assert seen == []
++
++
++def test_referencing_rule_is_instantiated():
++    meta = mm(SIMPLE)
++    assert type(meta.model_from_str("m x 3")).__name__ == "Model"
++
++
++def test_fragment_with_rule_params_keeps_its_type():
++    meta = mm("Model: 'm' /\\s*/ F;\nfragment F[noskipws]: 'a' 'b';")
++    assert rule_type(meta, "F") == const.RULE_FRAGMENT
++    assert meta.model_from_str("m ab") is not None
++
++
++def test_a_rule_named_fragment_with_modifiers_is_not_a_fragment():
++    meta = mm("Model: 'm' fragment;\nfragment[noskipws]: 'f';")
++    assert rule_type(meta, "fragment") != const.RULE_FRAGMENT
++
++
++def test_rule_may_still_be_named_fragment():
++    meta = mm("Model: 'm' f=fragment F;\nfragment: 'k'|'j';\nfragment F: 'n' n=INT;")
++    assert rule_type(meta, "fragment") == const.RULE_MATCH
++    assert rule_type(meta, "F") == const.RULE_FRAGMENT
++    assert meta.model_from_str("m k n 1").f == "k"
++
++
++def test_single_fragment_contributes_its_attributes():
++    assert attrs(mm(SIMPLE), "Model") == ["x"]
++
++
++def test_fragment_declared_after_the_referencing_rule():
++    meta = mm("Model: 'm' items+=Item;\nItem: 'i' F;\nfragment F: 'x' x=INT;")
++    assert attrs(meta, "Item") == ["x"]
++    assert [item.x for item in meta.model_from_str("m i x 1 i x 2").items] == [1, 2]
++
++
++def test_fragment_declared_before_the_referencing_rule():
++    meta = mm("Model: 'm' items+=Item;\nfragment F: 'x' x=INT;\nItem: 'i' F;")
++    assert attrs(meta, "Item") == ["x"]
++    assert [item.x for item in meta.model_from_str("m i x 1 i x 2").items] == [1, 2]
++
++
++def test_two_fragments_in_one_rule():
++    meta = mm("Model: 'm' A B;\nfragment A: 'a' a=INT;\nfragment B: 'b' b=ID;")
++    assert attrs(meta, "Model") == ["a", "b"]
++
++
++def test_nested_fragment_contributes_through_the_outer_one():
++    meta = mm("Model: 'm' A;\nfragment A: 'a' a=INT B;\nfragment B: 'b' b=ID;")
++    assert attrs(meta, "Model") == ["a", "b"]
++    model = meta.model_from_str("m a 1 b two")
++    assert (model.a, model.b) == (1, "two")
++
++
++def test_deeply_nested_fragments():
++    meta = mm(
++        "Model: 'm' A;\nfragment A: a=INT B;\nfragment B: b=INT C;\nfragment C: c=INT;"
++    )
++    assert attrs(meta, "Model") == ["a", "b", "c"]
++    model = meta.model_from_str("m 1 2 3")
++    assert (model.a, model.b, model.c) == (1, 2, 3)
++
++
++def test_same_fragment_used_by_two_rules():
++    meta = mm(
++        "Model: 'm' one=First two=Second;\n"
++        "First: 'one' F;\n"
++        "Second: 'two' F 's' s=ID;\n"
++        "fragment F: 'x' x=INT;"
++    )
++    assert attrs(meta, "First") == ["x"]
++    assert attrs(meta, "Second") == ["x", "s"]
++
++
++def test_fragment_used_twice_in_one_rule():
++    meta = mm("Model: 'm' F 'and' F;\nfragment F: x=INT;")
++    assert attrs(meta, "Model") == ["x"]
++    assert meta.model_from_str("m 1 and 2").x == [1, 2]
++
++
++def test_fragment_without_assignments_contributes_nothing():
++    meta = mm("Model: 'm' n=INT F;\nfragment F: 'end';")
++    assert attrs(meta, "Model") == ["n"]
++    assert meta.model_from_str("m 4 end").n == 4
++
++
++def test_fragment_attributes_land_on_the_referencing_object():
++    meta = mm("Model: 'm' items+=Item;\nItem: 'i' name=ID F;\nfragment F: 'v' v=INT;")
++    model = meta.model_from_str("m i a v 1 i b v 2")
++    assert [(item.name, item.v) for item in model.items] == [("a", 1), ("b", 2)]
++
++
++def test_fragment_body_takes_the_place_of_the_reference():
++    meta = mm("Model: 'm' a=INT F 'z' d=STRING;\nfragment F: 'b' b=ID 'c' c=INT;")
++    assert attrs(meta, "Model") == ["a", "b", "c", "d"]
++
++
++def test_fragment_first_then_own_assignment():
++    meta = mm("Model: 'm' F z=STRING;\nfragment F: a=INT b=ID;")
++    assert attrs(meta, "Model") == ["a", "b", "z"]
++
++
++def test_own_assignment_first_then_fragment():
++    meta = mm("Model: 'm' z=STRING F;\nfragment F: a=INT b=ID;")
++    assert attrs(meta, "Model") == ["z", "a", "b"]
++
++
++def test_two_fragments_keep_the_order_they_are_written_in():
++    meta = mm("Model: 'm' B A;\nfragment A: a=INT;\nfragment B: b=ID;")
++    assert attrs(meta, "Model") == ["b", "a"]
++
++
++def test_nested_fragment_keeps_its_place_inside_the_outer_body():
++    meta = mm("Model: 'm' A z=STRING;\nfragment A: a=INT B c=INT;\nfragment B: b=ID;")
++    assert attrs(meta, "Model") == ["a", "b", "c", "z"]
++
++
++def test_attribute_written_twice_keeps_its_first_place():
++    meta = mm("Model: 'm' v=INT b=ID F;\nfragment F: 'again' v=INT;")
++    assert attrs(meta, "Model") == ["v", "b"]
++
++
++def test_order_inside_an_ordered_choice_branch():
++    meta = mm("Model: 'm' (F z=STRING | q=ID);\nfragment F: a=INT;")
++    assert attrs(meta, "Model") == ["a", "z", "q"]
++
++
++def test_fragment_under_zero_or_more():
++    meta = mm("Model: 'm' (F)*;\nfragment F: 'i' v=INT;")
++    assert mult(meta, "Model", "v") == const.MULT_ZEROORMORE
++    assert meta.model_from_str("m i 1 i 2").v == [1, 2]
++
++
++def test_fragment_under_one_or_more():
++    meta = mm("Model: 'm' (F)+;\nfragment F: 'i' v=INT;")
++    assert mult(meta, "Model", "v") == const.MULT_ONEORMORE
++
++
++def test_fragment_under_an_unordered_group_matches_the_body_written_out():
++    fragment_form = mm("Model: 'm' (F 'z')#;\nfragment F: 'f' v=INT;")
++    written = mm("Model: 'm' ('f' v=INT 'z')#;")
++    assert mult(fragment_form, "Model", "v") == mult(written, "Model", "v")
++    assert (
++        fragment_form.model_from_str("m z f 1").v == written.model_from_str("m z f 1").v
++    )
++
++
++def test_fragment_under_an_optional_group_stays_single():
++    meta = mm("Model: 'm' (F)?;\nfragment F: 'i' v=INT;")
++    assert mult(meta, "Model", "v") == const.MULT_ONE
++
++
++def test_fragment_referenced_twice_makes_a_list():
++    meta = mm("Model: 'm' F F;\nfragment F: v=INT;")
++    assert mult(meta, "Model", "v") == const.MULT_ONEORMORE
++
++
++def test_one_or_more_assignment_inside_a_fragment_stays_a_list():
++    meta = mm("Model: 'm' F;\nfragment F: items+=Item;\nItem: 'i' n=INT;")
++    assert mult(meta, "Model", "items") == const.MULT_ONEORMORE
++    assert [item.n for item in meta.model_from_str("m i 1 i 2").items] == [1, 2]
++
++
++def test_list_assignment_inside_a_fragment_stays_a_list():
++    meta = mm("Model: 'm' F;\nfragment F: 'v' v*=INT[','];")
++    assert mult(meta, "Model", "v") == const.MULT_ZEROORMORE
++    assert meta.model_from_str("m v 1, 2, 3").v == [1, 2, 3]
++
++
++def test_list_assignment_inside_a_repeated_fragment():
++    meta = mm("Model: 'm' (F)+;\nfragment F: 'v' v*=INT[','];")
++    assert mult(meta, "Model", "v") == const.MULT_ONEORMORE
++
++
++def test_bool_assignment_inside_a_fragment_is_optional():
++    meta = mm("Model: 'm' F;\nfragment F: flag?='flag' n=INT;")
++    assert mult(meta, "Model", "flag") == const.MULT_OPTIONAL
++
++
++def test_bool_assignment_inside_a_fragment_defaults_to_false():
++    meta = mm("Model: 'm' F;\nfragment F: flag?='flag' n=INT;")
++    assert meta.model_from_str("m 1").flag is False
++    assert meta.model_from_str("m flag 1").flag is True
++
++
++def test_attribute_from_a_fragment_on_one_choice_branch_stays_single():
++    meta = mm("Model: 'm' ('a' F | 'b' v=INT);\nfragment F: v=INT;")
++    assert mult(meta, "Model", "v") == const.MULT_ONE
++    assert (meta.model_from_str("m a 1").v, meta.model_from_str("m b 2").v) == (1, 2)
++
++
++def test_a_fragment_widens_an_attribute_the_rule_wrote_narrowly():
++    meta = mm("Model: 'm' v=INT 'and' F;\nfragment F: v*=INT[','];")
++    written = mm("Model: 'm' v=INT 'and' (v*=INT[',']);")
++    assert mult(meta, "Model", "v") == mult(written, "Model", "v")
++    assert mult(meta, "Model", "v") == const.MULT_ZEROORMORE
++
++
++def test_widest_multiplicity_wins_when_two_rules_write_one_attribute():
++    meta = mm("Model: 'm' v*=INT[','] 'and' F;\nfragment F: v=INT;")
++    assert mult(meta, "Model", "v") == const.MULT_ZEROORMORE
++
++
++def test_list_attribute_from_a_fragment_starts_as_a_list():
++    meta = mm("Model: 'm' (F)*;\nfragment F: 'i' v=INT;")
++    assert meta.model_from_str("m").v == []
++
++
++def test_one_type_written_twice_is_kept():
++    meta = mm("Model: 'm' v=INT 'and' F;\nfragment F: v=INT;")
++    assert target(meta, "Model", "v") == "INT"
++
++
++def test_two_written_types_fall_back_to_object():
++    meta = mm(
++        "Model: 'm' v=A 'and' F;\nfragment F: v=B;\nA: 'a' n=INT;\nB: 'b' s=STRING;"
++    )
++    assert target(meta, "Model", "v") == "OBJECT"
++
++
++def test_reference_attribute_written_by_a_fragment():
++    meta = mm(
++        "Model: 'm' items+=Item;\n"
++        "Item: 'i' name=ID F;\n"
++        "fragment F: ('like' like=[Item])?;"
++    )
++    model = meta.model_from_str("m i a i b like a")
++    assert model.items[1].like is model.items[0]
++
++
++def test_rule_with_attributes_only_from_a_fragment_is_common():
++    assert rule_type(mm(SIMPLE), "Model") == const.RULE_COMMON
++
++
++def test_rule_using_an_assignment_free_fragment_stays_a_match_rule():
++    meta = mm("Model: 'm' k=Kind;\nKind: 'k' K;\nfragment K: 'a'|'b';")
++    assert rule_type(meta, "Kind") == const.RULE_MATCH
++
++
++def test_match_only_fragment_yields_the_matched_text():
++    meta = mm("Model: 'm' k=Kind;\nKind: 'k' K;\nfragment K: 'a'|'b';")
++    assert meta.model_from_str("m k a").k == "ka"
++
++
++def test_rule_using_a_fragment_with_a_common_rule_is_abstract():
++    meta = mm("Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: Inner;\nInner: 'i' n=INT;")
++    assert rule_type(meta, "Wrap") == const.RULE_ABSTRACT
++
++
++def test_abstract_rule_through_a_fragment_yields_the_inner_object():
++    meta = mm("Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: Inner;\nInner: 'i' n=INT;")
++    model = meta.model_from_str("m w i 3")
++    assert (type(model.v).__name__, model.v.n) == ("Inner", 3)
++
++
++def test_abstract_rule_through_a_fragment_with_a_match_yields_the_inner_object():
++    meta = mm(
++        "Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: 'p' Inner;\nInner: 'i' n=INT;"
++    )
++    model = meta.model_from_str("m w p i 3")
++    assert (type(model.v).__name__, model.v.n) == ("Inner", 3)
++
++
++def test_abstract_rule_through_nested_fragments_yields_the_inner_object():
++    meta = mm(
++        "Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: 'p' G;\n"
++        "fragment G: 'q' Inner;\nInner: 'i' n=INT;"
++    )
++    model = meta.model_from_str("m w p q i 3")
++    assert (type(model.v).__name__, model.v.n) == ("Inner", 3)
++
++
++def test_object_reached_through_a_fragment_matches_the_body_written_out():
++    through = mm(
++        "Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: 'p' Inner;\nInner: 'i' n=INT;"
++    )
++    written = mm("Model: 'm' v=Wrap;\nWrap: 'w' 'p' Inner;\nInner: 'i' n=INT;")
++    one = through.model_from_str("m w p i 3").v
++    other = written.model_from_str("m w p i 3").v
++    assert (type(one).__name__, one.n, type(one.parent).__name__) == (
++        type(other).__name__,
++        other.n,
++        type(other.parent).__name__,
++    )
++
++
++@pytest.mark.parametrize(
++    ("body", "text"),
++    [
++        ("Prefix Inner", "m w p q i 3"),
++        ("Prefix Inner Other", "m w p q i 3 o k"),
++        ("(Prefix)? Inner", "m w p q i 3"),
++        ("Inner Prefix", "m w i 3 p q"),
++        ("'z' Inner", "m w z i 3"),
++        ("Inner", "m w i 3"),
++        ("Inner Other", "m w i 3 o k"),
++        ("Prefix", "m w p q"),
++        ("'z' 'y'", "m w z y"),
++    ],
++)
++def test_fragment_gives_what_the_same_body_written_out_gives(body, text):
++    assert through_a_fragment(body, text) == written_out(body, text)
++
++
++def test_nested_fragment_gives_what_the_same_body_written_out_gives():
++    meta = mm(
++        "Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: 'n' G;\n"
++        f"fragment G: Prefix Inner;\n{SHAPES}"
++    )
++    assert value_of(meta, "m w n p q i 3") == written_out(
++        "'n' Prefix Inner", "m w n p q i 3"
++    )
++
++
++@pytest.mark.parametrize(
++    ("body", "rest", "text"),
++    [
++        ("'p'", "F Inner", "m w p i 1"),
++        ("'p' 'q'", "F Inner", "m w p q i 1"),
++        ("'p' 'q' 'r'", "F Inner", "m w p q r i 1"),
++        ("'p' 'q'", "F Inner Other", "m w p q i 1 o k"),
++        ("'p' 'q'", "'z' F Inner", "m w z p q i 1"),
++        ("('p')?", "F Inner", "m w p i 1"),
++        ("'p'*", "F Inner", "m w p p i 1"),
++        ("'p'|'q'", "F Inner", "m w p i 1"),
++        ("Prefix", "F Inner", "m w p q i 1"),
++        ("Inner", "F Other", "m w i 1 o k"),
++    ],
++)
++def test_fragment_before_the_rest_of_a_body_gives_what_writing_it_out_gives(
++    body, rest, text
++):
++    assert with_a_fragment(body, rest, text) == with_it_written_out(body, rest, text)
++
++
++def test_terminal_only_fragment_does_not_swallow_the_rule_after_it():
++    meta = mm(
++        "Model: v=Wrap;\nWrap: 'w' F Inner;\nfragment F: 'p' 'q';\nInner: 'i' n=INT;"
++    )
++    model = meta.model_from_str("w p q i 1")
++    assert (type(model.v).__name__, model.v.n) == ("Inner", 1)
++
++
++def test_object_inside_a_fragment_gets_the_referencing_object_as_parent():
++    meta = mm(
++        "Model: 'm' items+=Item;\n"
++        "Item: 'i' name=ID F;\n"
++        "fragment F: 'sub' subs+=Sub;\n"
++        "Sub: 'p' name=ID;"
++    )
++    item = meta.model_from_str("m i a sub p q p r").items[0]
++    assert [sub.parent.name for sub in item.subs] == ["a", "a"]
++
++
++@pytest.mark.parametrize(
++    "body",
++    [
++        "'f' (inner=Inner)?",
++        "'f' (inner=Inner | 'alt' inner=Inner)",
++    ],
++)
++def test_parent_for_an_object_under_a_branch_inside_a_fragment(body):
++    meta = mm(f"Model: 'm' F;\nfragment F: {body};\nInner: 'i' n=INT;")
++    model = meta.model_from_str("m f i 1")
++    assert get_children_of_type("Inner", model)[0].parent is model
++
++
++def test_parent_through_a_nested_fragment():
++    meta = mm(
++        "Model: 'm' items+=Item;\n"
++        "Item: 'i' name=ID A;\n"
++        "fragment A: 'wrap' B;\n"
++        "fragment B: 'sub' sub=Sub;\n"
++        "Sub: 'p' name=ID;"
++    )
++    item = meta.model_from_str("m i a wrap sub p q").items[0]
++    assert type(item.sub.parent).__name__ == "Item"
++
++
++def test_parent_for_objects_under_a_repeated_fragment():
++    meta = mm("Model: 'm' name=ID (F)*;\nfragment F: 'sub' subs+=Sub;\nSub: 'p' name=ID;")
++    model = meta.model_from_str("m top sub p a sub p b")
++    assert [sub.parent.name for sub in model.subs] == ["top", "top"]
++
++
++def test_get_parent_of_type_across_a_fragment():
++    meta = mm(
++        "Model: 'm' items+=Item;\n"
++        "Item: 'i' name=ID F;\n"
++        "fragment F: 'sub' subs+=Sub;\n"
++        "Sub: 'p' name=ID;"
++    )
++    item = meta.model_from_str("m i a sub p q").items[0]
++    assert get_parent_of_type("Item", item.subs[0]).name == "a"
++
++
++def test_rrel_parent_navigation_across_a_fragment():
++    meta = mm(
++        "Model: 'm' packages*=Package;\n"
++        "Package: 'package' name=ID '{' Content '}';\n"
++        "fragment Content: classes*=Class;\n"
++        "Class: 'class' name=ID ('like' like=[Class:ID|parent(Package).classes])?;"
++    )
++    model = meta.model_from_str("m package P { class A class B like A }")
++    assert model.packages[0].classes[1].like.name == "A"
++
++
++def test_export_draws_a_fragment_reached_through_an_imported_grammar(tmp_path):
++    write_grammar(tmp_path, "deep.tx", "fragment Deep: 'd' dv=INT;\nDeepSpare: 'ds';")
++    write_grammar(tmp_path, "mid.tx", "import deep\nMidRule: 'mid' Deep;")
++    top = write_grammar(tmp_path, "top.tx", "import mid\nModel: 'm' m=MidRule;")
++    meta = metamodel_from_file(top)
++
++    assert frags(meta, "MidRule") == ["Deep"]
++    assert "Deep" in dot_nodes(export(meta))
++    assert ("MidRule", "Deep") in dot_edges(export(meta))
++    plant = export(meta, PlantUmlRenderer())
++    assert any(
++        "class deep.Deep" in line and "<<fragment>>" in line
++        for line in plant.splitlines()
++    )
++    assert "mid.MidRule ..> deep.Deep : fragment" in plant
++
++
++def test_reference_resolved_across_a_fragment_boundary():
++    meta = mm(
++        "Model: 'm' packages*=Package;\n"
++        "Package: 'package' name=ID '{' Content '}';\n"
++        "fragment Content: classes*=Class;\n"
++        "Class: 'class' name=ID ('like' like=[Class:FQN|^packages*.classes])?;\n"
++        "FQN: ID('.'ID)*;"
++    )
++    model = meta.model_from_str("m package P { class A class B like P.A }")
++    assert model.packages[0].classes[1].like.name == "A"
++
++
++def test_fragments_are_listed_in_the_order_they_are_written_out():
++    meta = mm("Model: 'm' B A;\nfragment A: a=INT;\nfragment B: b=ID;")
++    assert frags(meta, "Model") == ["B", "A"]
++
++
++def test_fragment_whose_body_is_one_rule_reference_is_listed():
++    meta = mm("Model: 'm' F;\nfragment F: Inner;\nInner: 'i' n=INT;")
++    assert frags(meta, "Model") == ["F"]
++
++
++def test_nested_fragments_are_listed():
++    meta = mm("Model: 'm' A;\nfragment A: a=INT B;\nfragment B: b=ID;")
++    assert frags(meta, "Model") == ["A", "B"]
++
++
++def test_fragment_used_twice_is_listed_once():
++    meta = mm("Model: 'm' F 'and' F;\nfragment F: v=INT;")
++    assert frags(meta, "Model") == ["F"]
++
++
++def test_rule_without_fragments_lists_none():
++    meta = mm("Model: 'm' items+=Item;\nItem: 'i' F;\nfragment F: x=INT;")
++    assert frags(meta, "Model") == []
++
++
++def test_assignment_free_fragment_is_still_listed():
++    meta = mm("Model: 'm' n=INT F;\nfragment F: 'end';")
++    assert frags(meta, "Model") == ["F"]
++
++
++def test_fragment_list_is_kept_per_rule():
++    meta = mm(
++        "Model: 'm' one=First two=Second;\n"
++        "First: 'one' A;\n"
++        "Second: 'two' B;\n"
++        "fragment A: a=INT;\n"
++        "fragment B: b=ID;"
++    )
++    assert (frags(meta, "First"), frags(meta, "Second")) == (["A"], ["B"])
++
++
++def test_own_assignment_is_declared_by_its_own_rule():
++    meta = mm("Model: 'm' n=INT F;\nfragment F: 'x' x=ID;")
++    assert owner(meta, "Model", "n") == "Model"
++
++
++def test_written_in_assignment_is_declared_by_the_fragment():
++    meta = mm("Model: 'm' n=INT F;\nfragment F: 'x' x=ID;")
++    assert owner(meta, "Model", "x") == "F"
++
++
++def test_nested_assignment_is_declared_by_the_inner_fragment():
++    meta = mm("Model: 'm' A;\nfragment A: a=INT B;\nfragment B: b=ID;")
++    assert owner(meta, "Model", "b") == "B"
++
++
++def test_grammar_starting_with_a_fragment_is_rejected():
++    expect_error("fragment Model: 'm' v=INT;\nOther: 'o';")
++
++
++def test_a_user_class_for_the_rule_a_fragment_is_written_into_is_allowed():
++    class Model:
++        def __init__(self, x):
++            self.x = x
++
++    model = mm(SIMPLE, classes=[Model]).model_from_str("m x 3")
++    assert isinstance(model, Model)
++    assert model.x == 3
++
++
++def test_a_user_class_provider_for_the_referring_rule_is_allowed():
++    class Model:
++        def __init__(self, x):
++            self.x = x
++
++    def provider(name):
++        return Model if name == "Model" else None
++
++    model = mm(SIMPLE, classes=provider).model_from_str("m x 3")
++    assert isinstance(model, Model)
++    assert model.x == 3
++
++
++def test_writing_one_attribute_with_and_without_bool_assignment_is_rejected():
++    expect_error("Model: 'm' flag?='f' F;\nfragment F: flag=ID;")
++
++
++def test_bool_written_by_the_fragment_and_plain_by_the_rule_is_rejected():
++    expect_error("Model: 'm' F flag=ID;\nfragment F: flag?='f';")
++
++
++def test_one_rule_writing_an_attribute_with_and_without_bool_is_rejected():
++    expect_error("Model: 'm' flag?='f' flag=ID;")
++    expect_error("Model: 'm' flag=ID flag?='f';")
++
++
++def test_bool_then_plain_assignment_inside_one_fragment_is_rejected():
++    expect_error("Model: 'm' F;\nfragment F: flag?='f' flag=ID;")
++
++
++def test_plain_then_bool_assignment_inside_one_fragment_is_rejected():
++    expect_error("Model: 'm' F;\nfragment F: flag=ID flag?='f';")
++
++
++def test_bool_attribute_written_by_one_fragment_twice_is_rejected():
++    expect_error("Model: 'm' F F;\nfragment F: flag?='f';")
++
++
++def test_bool_attribute_written_by_two_fragments_is_rejected():
++    expect_error("Model: 'm' F G;\nfragment F: flag?='f';\nfragment G: flag?='g';")
++
++
++def test_bool_written_by_the_rule_and_by_a_fragment_is_rejected():
++    expect_error("Model: 'm' flag?='f' F;\nfragment F: flag?='g';")
++
++
++def test_bool_attribute_written_on_both_choice_branches_is_rejected():
++    expect_error("Model: 'm' ('a' F | 'b' F);\nfragment F: flag?='f';")
++
++
++def test_fragment_referring_to_a_plain_rule_is_allowed():
++    meta = mm("Model: 'm' F;\nfragment F: Inner;\nInner: 'i' n=INT;")
++    assert frags(meta, "Model") == ["F"]
++
++
++def test_plain_rule_recursion_beside_a_fragment_is_still_allowed():
++    meta = mm("Model: 'm' r=R F;\nR: 'r' inner=R | 'x';\nfragment F: 'f' n=INT;")
++    assert attrs(meta, "Model") == ["r", "n"]
++    assert meta.model_from_str("m r x f 3").n == 3
++
++
++def test_recursive_common_rule_is_still_allowed():
++    meta = mm("Model: 'm' item=Item;\nItem: 'i' F (inner=Item)?;\nfragment F: n=INT;")
++    model = meta.model_from_str("m i 1 i 2")
++    assert (model.item.n, model.item.inner.n) == (1, 2)
++
++
++def test_grammar_model_marks_a_fragment_rule():
++    model = grammar_model(SIMPLE)
++    assert rule_named(model, "F").fragment is True
++
++
++def test_grammar_model_marks_a_plain_rule():
++    model = grammar_model(SIMPLE)
++    assert rule_named(model, "Model").fragment is False
++
++
++def test_grammar_model_of_a_rule_named_fragment():
++    model = grammar_model("Model: 'm' f=fragment F;\nfragment: 'k';\nfragment F: n=INT;")
++    assert rule_named(model, "fragment").fragment is False
++
++
++def test_plantuml_export_links_a_rule_to_the_fragment_written_into_it():
++    meta = mm("Model: 'm' items+=Item;\nItem: 'i' name=ID F;\nfragment F: 'v' v=INT;")
++    assert "Item ..> F : fragment" in export(meta, PlantUmlRenderer())
++
++
++def test_a_fragment_written_into_an_abstract_rule_is_linked_and_drawn():
++    meta = mm("Model: 'm' v=Wrap;\nWrap: 'w' F;\nfragment F: Inner;\nInner: 'i' n=INT;")
++    text = export(meta, PlantUmlRenderer())
++
++    assert "Wrap ..> F : fragment" in text
++    assert "Wrap <|-- Inner" in text
++    assert any("class F" in line and "<<fragment>>" in line for line in text.splitlines())
++
++
++def test_plantuml_export_draws_the_fragment_as_its_own_node():
++    meta = mm("Model: 'm' items+=Item;\nItem: 'i' name=ID F;\nfragment F: 'v' v=INT;")
++    assert "class F" in export(meta, PlantUmlRenderer())
++
++
++def test_plantuml_export_links_every_rule_a_fragment_is_written_into():
++    meta = mm(
++        "Model: 'm' one=First two=Second;"
++        "First: 'one' F;"
++        "Second: 'two' G;"
++        "fragment G: 'g' F;"
++        "fragment F: 'v' v=INT;"
++    )
++    text = export(meta, PlantUmlRenderer())
++    assert sorted(line for line in text.splitlines() if line.endswith(": fragment")) == [
++        "First ..> F : fragment",
++        "G ..> F : fragment",
++        "Second ..> F : fragment",
++        "Second ..> G : fragment",
++    ]
++
++
++def test_plantuml_export_links_a_fragment_whose_body_is_one_rule_reference():
++    meta = mm("Model: 'm' F;\nfragment F: Inner;\nInner: 'i' n=INT;")
++    assert "Model ..> F : fragment" in export(meta, PlantUmlRenderer())
++
++
++def test_plantuml_export_links_only_the_rules_using_the_fragment():
++    meta = mm("Model: 'm' items+=Item;\nItem: 'i' name=ID F;\nfragment F: 'v' v=INT;")
++    text = export(meta, PlantUmlRenderer())
++    assert text.count(": fragment") == 1
++
++
++def test_dot_export_links_every_rule_a_fragment_is_written_into():
++    with_fragments = mm(
++        "Model: 'm' one=First two=Second;"
++        "First: 'one' F;"
++        "Second: 'two' G;"
++        "fragment G: 'g' F;"
++        "fragment F: 'v' v=INT;"
++    )
++    written_out = mm(
++        "Model: 'm' one=First two=Second;"
++        "First: 'one' 'v' v=INT;"
++        "Second: 'two' 'g' 'v' v=INT;"
++    )
++    added = dot_edges(export(with_fragments)) - dot_edges(export(written_out))
++    assert sorted(added) == [
++        ("First", "F"),
++        ("G", "F"),
++        ("Second", "F"),
++        ("Second", "G"),
++    ]
++
++
++def test_dot_export_draws_the_fragment_as_a_node_of_its_own():
++    meta = mm("Model: 'm' items+=Item;\nItem: 'i' name=ID F;\nfragment F: 'v' v=INT;")
++
++    assert dot_nodes(export(meta)) == {"Model", "Item", "F"}
++
++
++def test_attribute_from_an_imported_fragment_names_that_fragment(tmp_path):
++    write_grammar(tmp_path, "base.tx", "fragment Named: 'name' name=ID;\nDummy: 'd';")
++    path = write_grammar(
++        tmp_path, "main.tx", "import base\nModel: 'm' items+=Item;\nItem: 'i' Named;"
++    )
++    assert owner(metamodel_from_file(path), "Item", "name") == "Named"
++
++
++def test_fragment_from_an_imported_grammar(tmp_path):
++    write_grammar(tmp_path, "base.tx", "fragment Named: 'name' name=ID;\nDummy: 'd';")
++    main = write_grammar(
++        tmp_path, "main.tx", "import base\nModel: 'm' items+=Item;\nItem: 'i' Named;"
++    )
++    meta = metamodel_from_file(main)
++    assert attrs(meta, "Item") == ["name"]
++    assert [item.name for item in meta.model_from_str("m i name a i name b").items] == [
++        "a",
++        "b",
++    ]
++
++
++def test_grammar_file_starting_with_a_fragment_is_rejected(tmp_path):
++    path = write_grammar(tmp_path, "g.tx", "fragment F: 'f' v=INT;\nModel: 'm' F;")
++    with pytest.raises(TextXSemanticError):
++        metamodel_from_file(path)
++
++
++def test_imported_grammar_may_start_with_a_fragment(tmp_path):
++    write_grammar(tmp_path, "base.tx", "fragment Named: 'name' name=ID;\nDummy: 'd';")
++    main = write_grammar(tmp_path, "main.tx", "import base\nModel: 'm' Named;")
++    assert metamodel_from_file(main).model_from_str("m name a").name == "a"
++
++
++def test_fragment_from_an_imported_grammar_is_listed(tmp_path):
++    write_grammar(tmp_path, "base.tx", "fragment Named: 'name' name=ID;\nDummy: 'd';")
++    main = write_grammar(
++        tmp_path, "main.tx", "import base\nModel: 'm' items+=Item;\nItem: 'i' Named;"
++    )
++    assert frags(metamodel_from_file(main), "Item") == ["Named"]

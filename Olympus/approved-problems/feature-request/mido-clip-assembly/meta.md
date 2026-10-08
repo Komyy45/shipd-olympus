@@ -1,0 +1,15 @@
+# Add concatenation and overlay assembly to MIDI files
+
+`mido.concat_files(files)` concatenates a non-empty iterable of files. `mido.overlay_files(files)` combines them so they play at once. Both return type 1 files keeping the shared resolution. An empty iterable, a type 2 file, or differing resolutions raises `ValueError`; so does overlay with no free port, or a first file opening at tempo zero.
+
+A message's position is the cumulative sum of delta `time` values through that message. A track's length is its last position, a file's the largest, `end_of_track` included. When a file ends with notes open, release each there with a velocity-zero `note_off`, oldest first. A `note_on` above velocity zero opens a strike. A `note_off`, or a `note_on` at velocity zero, closes the oldest open strike of that channel and note, and nothing when none is open.
+
+For each track, keep the latest `program_change`, `pitchwheel` and `aftertouch` for each channel, and the latest `control_change` for each channel and control pair. Also keep its latest `track_name`, `instrument_name`, `midi_port` and `channel_prefix`. For file state, keep the latest `set_tempo`, `time_signature` and `key_signature` across tracks, ordered by position then track.
+
+Concatenation gives each file its own length, so the next starts where the last ended. A later track joins the output track whose first `track_name` matches its own first one, or the one at its own place when no name matches. Source tracks joining one output share its state, applied in position then source order. An output track that no later track joins keeps its body and gains releases and `end_of_track`. Releases come before the next file and at the end. At position 0 in a later file, drop a repeated state message. Compare `set_tempo`, `time_signature` and `key_signature` with the accumulated file state, and every other state message with the accumulated state for that track. One `end_of_track` closes each track at the total length.
+
+Overlay keeps every input track in file order, starts each at 0, and ends every track at the longest converted length. The result runs at the tempo the first file opens under. For each later file, convert its positions and its length using its own tempo map and that opening tempo, rounding each converted position once. A file with no tempo reads as 500000 microseconds per beat. Only the first file's tempo, meter and key survive.
+
+A track belongs to the port its first `midi_port` names, or port 0 when it names none. Treat the tracks of one file that share a source port as one allocation group; allocate different source ports independently. The first file keeps its ports and channels.
+
+Each later group takes the lowest port from 0 to 15 with enough free melodic channels. Take its channels in ascending order and give each the lowest free channel on that port. Channel 9 is shared, never moved, and costs no free channel. A channel is used when any message names it, `channel_prefix` included. Every file's `midi_port` messages are dropped, and a group on a port other than 0 opens each of its tracks with one `midi_port` naming it.

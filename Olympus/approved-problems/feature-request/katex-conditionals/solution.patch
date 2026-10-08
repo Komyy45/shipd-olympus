@@ -1,0 +1,1112 @@
+diff --git a/src/MacroExpander.ts b/src/MacroExpander.ts
+index 548724ad..ddfe1dde 100644
+--- a/src/MacroExpander.ts
++++ b/src/MacroExpander.ts
+@@ -31,8 +31,10 @@ export default class MacroExpander implements MacroContextInterface {
+     expansionCount: number;
+     lexer!: Lexer;
+     macros: Namespace<MacroDefinition>;
++    registers: Namespace<number>;
+     stack: Token[];
+     mode: Mode;
++    conditionalDepth: number;
+ 
+     constructor(input: string, settings: Settings, mode: Mode) {
+         this.settings = settings;
+@@ -40,8 +42,10 @@ export default class MacroExpander implements MacroContextInterface {
+         this.feed(input);
+         // Make new global namespace
+         this.macros = new Namespace(macros, settings.macros);
++        this.registers = new Namespace<number>();
+         this.mode = mode;
+         this.stack = []; // contains tokens in REVERSE order
++        this.conditionalDepth = 0;
+     }
+ 
+     /**
+@@ -64,6 +68,7 @@ export default class MacroExpander implements MacroContextInterface {
+      */
+     beginGroup() {
+         this.macros.beginGroup();
++        this.registers.beginGroup();
+     }
+ 
+     /**
+@@ -71,6 +76,7 @@ export default class MacroExpander implements MacroContextInterface {
+      */
+     endGroup() {
+         this.macros.endGroup();
++        this.registers.endGroup();
+     }
+ 
+     /**
+@@ -79,6 +85,7 @@ export default class MacroExpander implements MacroContextInterface {
+      */
+     endGroups() {
+         this.macros.endGroups();
++        this.registers.endGroups();
+     }
+ 
+     /**
+@@ -279,6 +286,12 @@ export default class MacroExpander implements MacroContextInterface {
+     expandOnce(expandableOnly?: boolean): number | boolean {
+         const topToken = this.popToken();
+         const name = topToken.text;
++        if (name === "\\expandafter") {
++            const nextTok = this.popToken();
++            this.expandOnce();
++            this.pushToken(nextTok);
++            return 1;
++        }
+         const expansion = !topToken.noexpand ? this._getExpansion(name) : null;
+         if (expansion == null || (expandableOnly && expansion.unexpandable)) {
+             if (expandableOnly && expansion == null &&
+@@ -344,11 +357,33 @@ export default class MacroExpander implements MacroContextInterface {
+                 if (token.treatAsRelax) {
+                     token.text = "\\relax";
+                 }
++                if (token.text === "EOF" && this.conditionalDepth > 0) {
++                    throw new ParseError("Missing \\fi");
++                }
+                 return token;
+             }
+         }
+     }
+ 
++    beginConditional(): void {
++        this.conditionalDepth++;
++    }
++
++    endConditional(): void {
++        if (this.conditionalDepth > 0) {
++            this.conditionalDepth--;
++        }
++    }
++
++    getRegister(name: string): number {
++        const val = this.registers.get(name);
++        return val != null ? val : 0;
++    }
++
++    setRegister(name: string, value: number, global: boolean = false): void {
++        this.registers.set(name, value, global);
++    }
++
+     /**
+      * Fully expand the given macro name and return the resulting list of
+      * tokens, or return `undefined` if no such macro is defined.
+diff --git a/src/defineMacro.ts b/src/defineMacro.ts
+index aee9bf23..41ff2d5e 100644
+--- a/src/defineMacro.ts
++++ b/src/defineMacro.ts
+@@ -91,6 +91,24 @@ export interface MacroContextInterface {
+      * Determine whether a command is expandable.
+      */
+     isExpandable(name: string): boolean;
++
++    /**
++     * Add a given token to the token stack.
++     */
++    pushToken(token: Token): void;
++
++    /**
++     * Append an array of tokens to the token stack.
++     */
++    pushTokens(tokens: Token[]): void;
++
++    beginConditional(): void;
++
++    endConditional(): void;
++
++    getRegister(name: string): number;
++
++    setRegister(name: string, value: number, global?: boolean): void;
+ }
+ 
+ export type MacroArg = {
+diff --git a/src/functions.ts b/src/functions.ts
+index bb0a155d..d58b92db 100644
+--- a/src/functions.ts
++++ b/src/functions.ts
+@@ -13,6 +13,7 @@ import "./functions/pmb";
+ import "./environments/cd";
+ import "./functions/char";
+ import "./functions/color";
++import "./functions/count";
+ import "./functions/cr";
+ import "./functions/def";
+ import "./functions/delimsizing";
+diff --git a/src/macros.ts b/src/macros.ts
+index ad2fe52f..0545a113 100644
+--- a/src/macros.ts
++++ b/src/macros.ts
+@@ -13,6 +13,7 @@ import functions from "./functions";
+ import symbols from "./symbols";
+ import {makeEm} from "./units";
+ import ParseError from "./ParseError";
++import {Token} from "./Token";
+ 
+ import type {MacroContextInterface} from "./defineMacro";
+ 
+@@ -1035,3 +1036,238 @@ defineMacro("\\grayH", "\\textcolor{##3b3e40}{#1}");
+ defineMacro("\\grayI", "\\textcolor{##21242c}{#1}");
+ defineMacro("\\kaBlue", "\\textcolor{##314453}{#1}");
+ defineMacro("\\kaGreen", "\\textcolor{##71B307}{#1}");
++
++import {
++    parseInteger,
++    collectBranchTokens,
++    skipUntilElseOrFi,
++    skipToFi,
++    evaluateIfnum,
++    evaluateIfdim,
++    evaluateIfx,
++    evaluateIfodd,
++    evaluateIfcsname,
++    handleIfcase,
++    handleNewif,
++    integerToRoman,
++    integerToTokens,
++    stringifyToken,
++    handleCountAssignment,
++    handleAdvance,
++    handleMultiply,
++    handleDivide,
++    handleThe,
++} from "./conditionals";
++
++defineMacro("\\iftrue", function(context) {
++    context.beginConditional();
++    const tokens = collectBranchTokens(context);
++    return {tokens, numArgs: 0};
++});
++
++defineMacro("\\iffalse", function(context) {
++    context.beginConditional();
++    skipUntilElseOrFi(context);
++    return {tokens: [], numArgs: 0};
++});
++
++defineMacro("\\ifnum", function(context) {
++    context.beginConditional();
++    const result = evaluateIfnum(context);
++    if (result) {
++        const tokens = collectBranchTokens(context);
++        return {tokens, numArgs: 0};
++    } else {
++        skipUntilElseOrFi(context);
++        return {tokens: [], numArgs: 0};
++    }
++});
++
++defineMacro("\\ifdim", function(context) {
++    context.beginConditional();
++    const result = evaluateIfdim(context);
++    if (result) {
++        const tokens = collectBranchTokens(context);
++        return {tokens, numArgs: 0};
++    } else {
++        skipUntilElseOrFi(context);
++        return {tokens: [], numArgs: 0};
++    }
++});
++
++defineMacro("\\ifx", function(context) {
++    context.beginConditional();
++    const result = evaluateIfx(context);
++    if (result) {
++        const tokens = collectBranchTokens(context);
++        return {tokens, numArgs: 0};
++    } else {
++        skipUntilElseOrFi(context);
++        return {tokens: [], numArgs: 0};
++    }
++});
++
++defineMacro("\\ifmmode", function(context) {
++    context.beginConditional();
++    if (context.mode === "math") {
++        const tokens = collectBranchTokens(context);
++        return {tokens, numArgs: 0};
++    } else {
++        skipUntilElseOrFi(context);
++        return {tokens: [], numArgs: 0};
++    }
++});
++
++defineMacro("\\ifodd", function(context) {
++    context.beginConditional();
++    const result = evaluateIfodd(context);
++    if (result) {
++        const tokens = collectBranchTokens(context);
++        return {tokens, numArgs: 0};
++    } else {
++        skipUntilElseOrFi(context);
++        return {tokens: [], numArgs: 0};
++    }
++});
++
++defineMacro("\\ifcase", function(context) {
++    context.beginConditional();
++    const caseNum = parseInteger(context);
++    const branchFound = handleIfcase(context, caseNum);
++    if (branchFound) {
++        const tokens = collectBranchTokens(context, true);
++        return {tokens, numArgs: 0};
++    }
++    return {tokens: [], numArgs: 0};
++});
++
++defineMacro("\\ifcsname", function(context) {
++    context.beginConditional();
++    const result = evaluateIfcsname(context);
++    if (result) {
++        const tokens = collectBranchTokens(context);
++        return {tokens, numArgs: 0};
++    } else {
++        skipUntilElseOrFi(context);
++        return {tokens: [], numArgs: 0};
++    }
++});
++
++defineMacro("\\fi", function(context) {
++    context.endConditional();
++    return {tokens: [], numArgs: 0};
++});
++
++defineMacro("\\else", function(context) {
++    skipToFi(context);
++    return {tokens: [], numArgs: 0};
++});
++
++defineMacro("\\or", function(context) {
++    let result = skipUntilElseOrFi(context, true);
++    while (result.foundOr) {
++        result = skipUntilElseOrFi(context, true);
++    }
++    return {tokens: [], numArgs: 0};
++});
++
++defineMacro("\\unless", function(context) {
++    context.beginConditional();
++    const tok = context.popToken();
++    const text = tok.text;
++
++    if (text === "\\iftrue") {
++        skipUntilElseOrFi(context);
++        return {tokens: [], numArgs: 0};
++    } else if (text === "\\iffalse") {
++        const tokens = collectBranchTokens(context);
++        return {tokens, numArgs: 0};
++    } else if (text === "\\ifnum") {
++        const result = evaluateIfnum(context);
++        if (result) {
++            skipUntilElseOrFi(context);
++            return {tokens: [], numArgs: 0};
++        } else {
++            const tokens = collectBranchTokens(context);
++            return {tokens, numArgs: 0};
++        }
++    } else if (text === "\\ifdim") {
++        const result = evaluateIfdim(context);
++        if (result) {
++            skipUntilElseOrFi(context);
++            return {tokens: [], numArgs: 0};
++        } else {
++            const tokens = collectBranchTokens(context);
++            return {tokens, numArgs: 0};
++        }
++    } else if (text === "\\ifx") {
++        const result = evaluateIfx(context);
++        if (result) {
++            skipUntilElseOrFi(context);
++            return {tokens: [], numArgs: 0};
++        } else {
++            const tokens = collectBranchTokens(context);
++            return {tokens, numArgs: 0};
++        }
++    } else if (text === "\\ifmmode") {
++        if (context.mode === "math") {
++            skipUntilElseOrFi(context);
++            return {tokens: [], numArgs: 0};
++        } else {
++            const tokens = collectBranchTokens(context);
++            return {tokens, numArgs: 0};
++        }
++    } else if (text === "\\ifodd") {
++        const result = evaluateIfodd(context);
++        if (result) {
++            skipUntilElseOrFi(context);
++            return {tokens: [], numArgs: 0};
++        } else {
++            const tokens = collectBranchTokens(context);
++            return {tokens, numArgs: 0};
++        }
++    } else if (text === "\\ifcsname") {
++        const result = evaluateIfcsname(context);
++        if (result) {
++            skipUntilElseOrFi(context);
++            return {tokens: [], numArgs: 0};
++        } else {
++            const tokens = collectBranchTokens(context);
++            return {tokens, numArgs: 0};
++        }
++    }
++
++    throw new ParseError("\\unless must be followed by a conditional");
++});
++
++defineMacro("\\newif", function(context) {
++    handleNewif(context);
++    return {tokens: [], numArgs: 0};
++});
++
++defineMacro("\\endcsname", function(context) {
++    throw new ParseError("Extra \\endcsname");
++});
++
++defineMacro("\\romannumeral", function(context) {
++    const num = parseInteger(context);
++    const tokens = integerToRoman(num);
++    return {tokens, numArgs: 0};
++});
++
++defineMacro("\\number", function(context) {
++    const num = parseInteger(context);
++    const tokens = integerToTokens(num);
++    return {tokens, numArgs: 0};
++});
++
++defineMacro("\\string", function(context) {
++    const tok = context.popToken();
++    const tokens = stringifyToken(tok);
++    return {tokens, numArgs: 0};
++});
++
++defineMacro("\\the", function(context) {
++    const tokens = handleThe(context);
++    return {tokens, numArgs: 0};
++});
+diff --git a/src/conditionals.ts b/src/conditionals.ts
+new file mode 100644
+index 00000000..13ec4af9
+--- /dev/null
++++ b/src/conditionals.ts
+@@ -0,0 +1,640 @@
++import ParseError from "./ParseError";
++import {Token} from "./Token";
++
++import type {MacroContextInterface} from "./defineMacro";
++
++const ptPerUnit: Record<string, number> = {
++    "pt": 1,
++    "mm": 7227 / 2540,
++    "cm": 7227 / 254,
++    "in": 72.27,
++    "bp": 803 / 800,
++    "pc": 12,
++    "dd": 1238 / 1157,
++    "cc": 14856 / 1157,
++    "nd": 685 / 642,
++    "nc": 1370 / 107,
++    "sp": 1 / 65536,
++    "px": 803 / 800,
++    "ex": 4.30554,
++    "em": 10,
++    "mu": 10 / 18,
++};
++
++const conditionalPrimitives = [
++    "\\iftrue", "\\iffalse", "\\ifnum", "\\ifdim",
++    "\\ifx", "\\ifmmode", "\\ifcase", "\\ifodd",
++    "\\ifcsname",
++];
++
++function isConditionalPrimitive(text: string): boolean {
++    if (conditionalPrimitives.indexOf(text) !== -1) {
++        return true;
++    }
++    return isNewifConditional(text);
++}
++
++function isNewifConditional(text: string): boolean {
++    return text.length > 3 && text.startsWith("\\if") &&
++        /^\\if[a-zA-Z]+$/.test(text);
++}
++
++function skipSpaces(context: MacroContextInterface): void {
++    while (context.future().text === " ") {
++        context.popToken();
++    }
++}
++
++export function parseInteger(context: MacroContextInterface): number {
++    let sign = 1;
++    skipSpaces(context);
++
++    let tok = context.future();
++    if (tok.text === "-") {
++        sign = -1;
++        context.popToken();
++        skipSpaces(context);
++    } else if (tok.text === "+") {
++        context.popToken();
++        skipSpaces(context);
++    }
++
++    tok = context.future();
++    if (tok.text === "`") {
++        context.popToken();
++        const charTok = context.popToken();
++        let charText = charTok.text;
++        if (charText.startsWith("\\") && charText.length > 1) {
++            charText = charText.charAt(1);
++        }
++        if (charText.length !== 1) {
++            throw new ParseError(
++                "Invalid character token after backtick: '" + charTok.text + "'");
++        }
++        return sign * charText.charCodeAt(0);
++    }
++
++    if (tok.text === "\\count") {
++        context.popToken();
++        const regNum = parseRegisterNumber(context);
++        return sign * context.getRegister("count" + regNum);
++    }
++
++    let numberStr = "";
++    while (true) {
++        const ch = context.future().text;
++        if (/^[0-9]$/.test(ch)) {
++            numberStr += context.popToken().text;
++        } else {
++            break;
++        }
++    }
++
++    if (numberStr === "") {
++        throw new ParseError("Expected integer");
++    }
++
++    return sign * parseInt(numberStr, 10);
++}
++
++function parseDimension(context: MacroContextInterface): number {
++    let sign = 1;
++    skipSpaces(context);
++
++    let tok = context.future();
++    if (tok.text === "-") {
++        sign = -1;
++        context.popToken();
++        skipSpaces(context);
++    } else if (tok.text === "+") {
++        context.popToken();
++        skipSpaces(context);
++    }
++
++    let numberStr = "";
++    while (true) {
++        const ch = context.future().text;
++        if (/^[0-9.]$/.test(ch)) {
++            numberStr += context.popToken().text;
++        } else {
++            break;
++        }
++    }
++
++    if (numberStr === "" || numberStr === ".") {
++        throw new ParseError("Expected dimension");
++    }
++
++    const number = parseFloat(numberStr);
++
++    skipSpaces(context);
++
++    let unit = "";
++    for (let i = 0; i < 2; i++) {
++        const ch = context.future().text;
++        if (/^[a-z]$/i.test(ch)) {
++            unit += context.popToken().text.toLowerCase();
++        } else {
++            break;
++        }
++    }
++
++    if (unit === "") {
++        throw new ParseError("Expected unit");
++    }
++
++    const ptPerThisUnit = ptPerUnit[unit];
++    if (ptPerThisUnit === undefined) {
++        throw new ParseError("Invalid unit: '" + unit + "'");
++    }
++
++    return sign * number * ptPerThisUnit;
++}
++
++function parseRelation(context: MacroContextInterface): string {
++    skipSpaces(context);
++
++    const tok = context.popToken();
++    if (tok.text === "<" || tok.text === "=" || tok.text === ">") {
++        return tok.text;
++    }
++
++    throw new ParseError("Expected <, =, or >, got '" + tok.text + "'");
++}
++
++function compareNumbers(a: number, rel: string, b: number): boolean {
++    switch (rel) {
++        case "<":
++            return a < b;
++        case "=":
++            return a === b;
++        case ">":
++            return a > b;
++        default:
++            throw new ParseError("Invalid relation: '" + rel + "'");
++    }
++}
++
++function compareDimensions(
++    a: number,
++    rel: string,
++    b: number
++): boolean {
++    const epsilon = 0.00001;
++    switch (rel) {
++        case "<":
++            return a < b - epsilon;
++        case "=":
++            return Math.abs(a - b) < epsilon;
++        case ">":
++            return a > b + epsilon;
++        default:
++            throw new ParseError("Invalid relation: '" + rel + "'");
++    }
++}
++
++export function skipUntilElseOrFi(
++    context: MacroContextInterface,
++    allowOr: boolean = false
++): {foundElse: boolean; foundOr: boolean; foundFi: boolean} {
++    let depth = 1;
++    let foundElse = false;
++    let foundOr = false;
++    let foundFi = false;
++
++    while (depth > 0) {
++        const tok = context.popToken();
++        const text = tok.text;
++
++        if (text === "EOF") {
++            throw new ParseError("Missing \\fi");
++        }
++
++        if (isConditionalPrimitive(text)) {
++            depth++;
++        } else if (text === "\\fi") {
++            depth--;
++            if (depth === 0) {
++                foundFi = true;
++                context.endConditional();
++            }
++        } else if (depth === 1 && text === "\\else") {
++            foundElse = true;
++            break;
++        } else if (depth === 1 && allowOr && text === "\\or") {
++            foundOr = true;
++            break;
++        }
++    }
++
++    return {foundElse, foundOr, foundFi};
++}
++
++export function skipToFi(context: MacroContextInterface): void {
++    let depth = 1;
++
++    while (depth > 0) {
++        const tok = context.popToken();
++        const text = tok.text;
++
++        if (text === "EOF") {
++            throw new ParseError("Missing \\fi");
++        }
++
++        if (isConditionalPrimitive(text)) {
++            depth++;
++        } else if (text === "\\fi") {
++            depth--;
++        }
++    }
++
++    context.endConditional();
++}
++
++export function collectBranchTokens(
++    context: MacroContextInterface,
++    stopAtOr: boolean = false
++): Token[] {
++    const tokens: Token[] = [];
++    let depth = 1;
++
++    while (depth > 0) {
++        const tok = context.popToken();
++        const text = tok.text;
++
++        if (text === "EOF") {
++            throw new ParseError("Missing \\fi");
++        }
++
++        if (isConditionalPrimitive(text)) {
++            depth++;
++            tokens.push(tok);
++        } else if (text === "\\fi") {
++            depth--;
++            if (depth > 0) {
++                tokens.push(tok);
++            } else {
++                context.endConditional();
++            }
++        } else if (depth === 1 && text === "\\else") {
++            skipToEndOfBranch(context);
++            break;
++        } else if (depth === 1 && stopAtOr && text === "\\or") {
++            skipToEndOfBranch(context);
++            break;
++        } else {
++            tokens.push(tok);
++        }
++    }
++
++    tokens.reverse();
++    return tokens;
++}
++
++function skipToEndOfBranch(context: MacroContextInterface): void {
++    let depth = 1;
++
++    while (depth > 0) {
++        const tok = context.popToken();
++        const text = tok.text;
++
++        if (text === "EOF") {
++            throw new ParseError("Missing \\fi");
++        }
++
++        if (isConditionalPrimitive(text)) {
++            depth++;
++        } else if (text === "\\fi") {
++            depth--;
++        }
++    }
++
++    context.endConditional();
++}
++
++export function evaluateIfnum(context: MacroContextInterface): boolean {
++    const num1 = parseInteger(context);
++    const rel = parseRelation(context);
++    const num2 = parseInteger(context);
++    return compareNumbers(num1, rel, num2);
++}
++
++export function evaluateIfdim(context: MacroContextInterface): boolean {
++    const dim1 = parseDimension(context);
++    const rel = parseRelation(context);
++    const dim2 = parseDimension(context);
++    return compareDimensions(dim1, rel, dim2);
++}
++
++export function evaluateIfx(context: MacroContextInterface): boolean {
++    const tok1 = context.popToken();
++    const tok2 = context.popToken();
++
++    const def1 = context.macros.get(tok1.text);
++    const def2 = context.macros.get(tok2.text);
++
++    if (def1 === undefined && def2 === undefined) {
++        if (tok1.text[0] === "\\" && tok2.text[0] === "\\") {
++            const isDefined1 = context.isDefined(tok1.text);
++            const isDefined2 = context.isDefined(tok2.text);
++            if (!isDefined1 && !isDefined2) {
++                return true;
++            }
++            if (isDefined1 && isDefined2) {
++                return tok1.text === tok2.text;
++            }
++            return false;
++        }
++        return tok1.text === tok2.text;
++    }
++
++    if (def1 == null || def2 == null) {
++        return false;
++    }
++
++    if (typeof def1 === "string" && typeof def2 === "string") {
++        return def1 === def2;
++    }
++
++    if (typeof def1 === "function" || typeof def2 === "function") {
++        return false;
++    }
++
++    if (typeof def1 === "object" && typeof def2 === "object" &&
++        def1 !== null && def2 !== null &&
++        "numArgs" in def1 && "numArgs" in def2 &&
++        "tokens" in def1 && "tokens" in def2) {
++        if (def1.numArgs !== def2.numArgs) {
++            return false;
++        }
++        if (def1.tokens.length !== def2.tokens.length) {
++            return false;
++        }
++        for (let i = 0; i < def1.tokens.length; i++) {
++            if (def1.tokens[i].text !== def2.tokens[i].text) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    return false;
++}
++
++export function evaluateIfodd(context: MacroContextInterface): boolean {
++    const num = parseInteger(context);
++    return Math.abs(num) % 2 === 1;
++}
++
++export function evaluateIfcsname(context: MacroContextInterface): boolean {
++    let name = "\\";
++    while (true) {
++        const tok = context.popToken();
++        if (tok.text === "\\endcsname") {
++            break;
++        }
++        if (tok.text === "EOF") {
++            throw new ParseError("Missing \\endcsname");
++        }
++        if (tok.text === "{" || tok.text === "}") {
++            throw new ParseError(
++                "Unexpected " + tok.text + " in \\ifcsname");
++        }
++        name += tok.text;
++    }
++    return context.isDefined(name);
++}
++
++export function handleIfcase(
++    context: MacroContextInterface,
++    caseNum: number
++): boolean {
++    if (caseNum < 0) {
++        let result = skipUntilElseOrFi(context, true);
++        while (result.foundOr) {
++            result = skipUntilElseOrFi(context, true);
++        }
++        if (result.foundElse) {
++            return true;
++        }
++        return false;
++    }
++
++    let currentCase = 0;
++
++    if (caseNum === 0) {
++        return true;
++    }
++
++    while (currentCase < caseNum) {
++        const result = skipUntilElseOrFi(context, true);
++        if (result.foundFi) {
++            return false;
++        }
++        if (result.foundElse) {
++            return true;
++        }
++        if (result.foundOr) {
++            currentCase++;
++            if (currentCase === caseNum) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++export function handleNewif(context: MacroContextInterface): void {
++    const tok = context.popToken();
++    const name = tok.text;
++
++    if (!name.startsWith("\\if") || name.length <= 3) {
++        throw new ParseError(
++            "\\newif must be followed by a conditional name starting with \\if");
++    }
++
++    const baseName = name.slice(3);
++    const trueName = "\\" + baseName + "true";
++    const falseName = "\\" + baseName + "false";
++
++    context.macros.set(name, function(ctx: MacroContextInterface) {
++        skipUntilElseOrFi(ctx);
++        return {tokens: [], numArgs: 0};
++    });
++
++    context.macros.set(trueName, function() {
++        context.macros.set(name, function(ctx: MacroContextInterface) {
++            const tokens = collectBranchTokens(ctx);
++            return {tokens, numArgs: 0};
++        });
++        return {tokens: [], numArgs: 0};
++    });
++
++    context.macros.set(falseName, function() {
++        context.macros.set(name, function(ctx: MacroContextInterface) {
++            skipUntilElseOrFi(ctx);
++            return {tokens: [], numArgs: 0};
++        });
++        return {tokens: [], numArgs: 0};
++    });
++}
++
++const romanNumerals: [number, string][] = [
++    [1000, "m"], [900, "cm"], [500, "d"], [400, "cd"],
++    [100, "c"], [90, "xc"], [50, "l"], [40, "xl"],
++    [10, "x"], [9, "ix"], [5, "v"], [4, "iv"], [1, "i"],
++];
++
++export function integerToRoman(n: number): Token[] {
++    if (n <= 0) {
++        return [];
++    }
++    let result = "";
++    for (const [value, numeral] of romanNumerals) {
++        while (n >= value) {
++            result += numeral;
++            n -= value;
++        }
++    }
++    const tokens: Token[] = [];
++    for (let i = result.length - 1; i >= 0; i--) {
++        tokens.push(new Token(result[i]));
++    }
++    return tokens;
++}
++
++export function integerToTokens(n: number): Token[] {
++    const str = String(n);
++    const tokens: Token[] = [];
++    for (let i = str.length - 1; i >= 0; i--) {
++        tokens.push(new Token(str[i]));
++    }
++    return tokens;
++}
++
++export function stringifyToken(tok: Token): Token[] {
++    const text = tok.text;
++    const tokens: Token[] = [];
++    if (text.startsWith("\\") && text.length > 1) {
++        const name = text.slice(1);
++        for (let i = name.length - 1; i >= 0; i--) {
++            tokens.push(new Token(name[i]));
++        }
++    } else {
++        tokens.push(new Token(text));
++    }
++    return tokens;
++}
++
++function parseRegisterNumber(context: MacroContextInterface): number {
++    skipSpaces(context);
++    let numberStr = "";
++    while (true) {
++        const ch = context.future().text;
++        if (/^[0-9]$/.test(ch)) {
++            numberStr += context.popToken().text;
++        } else {
++            break;
++        }
++    }
++    if (numberStr === "") {
++        throw new ParseError("Expected register number");
++    }
++    const num = parseInt(numberStr, 10);
++    if (num < 0 || num > 255) {
++        throw new ParseError(
++            "Register number must be between 0 and 255, got " + num);
++    }
++    return num;
++}
++
++function consumeOptionalBy(context: MacroContextInterface): void {
++    skipSpaces(context);
++    if (context.future().text === "b") {
++        const savedTok = context.popToken();
++        if (context.future().text === "y") {
++            context.popToken();
++            skipSpaces(context);
++        } else {
++            context.pushToken(savedTok);
++        }
++    }
++}
++
++function consumeOptionalEquals(context: MacroContextInterface): void {
++    skipSpaces(context);
++    if (context.future().text === "=") {
++        context.popToken();
++    }
++}
++
++export function handleCountAssignment(
++    context: MacroContextInterface
++): void {
++    const regNum = parseRegisterNumber(context);
++    consumeOptionalEquals(context);
++    const value = parseInteger(context);
++    context.setRegister("count" + regNum, value);
++}
++
++export function handleAdvance(
++    context: MacroContextInterface
++): void {
++    const tok = context.popToken();
++    if (tok.text !== "\\count") {
++        throw new ParseError(
++            "\\advance must be followed by a register (\\count)");
++    }
++    const regNum = parseRegisterNumber(context);
++    consumeOptionalBy(context);
++    const increment = parseInteger(context);
++    const current = context.getRegister("count" + regNum);
++    context.setRegister("count" + regNum, current + increment);
++}
++
++export function handleMultiply(
++    context: MacroContextInterface
++): void {
++    const tok = context.popToken();
++    if (tok.text !== "\\count") {
++        throw new ParseError(
++            "\\multiply must be followed by a register (\\count)");
++    }
++    const regNum = parseRegisterNumber(context);
++    consumeOptionalBy(context);
++    const factor = parseInteger(context);
++    const current = context.getRegister("count" + regNum);
++    context.setRegister("count" + regNum, current * factor);
++}
++
++export function handleDivide(
++    context: MacroContextInterface
++): void {
++    const tok = context.popToken();
++    if (tok.text !== "\\count") {
++        throw new ParseError(
++            "\\divide must be followed by a register (\\count)");
++    }
++    const regNum = parseRegisterNumber(context);
++    consumeOptionalBy(context);
++    const divisor = parseInteger(context);
++    if (divisor === 0) {
++        throw new ParseError("Division by zero");
++    }
++    const current = context.getRegister("count" + regNum);
++    context.setRegister("count" + regNum, Math.trunc(current / divisor));
++}
++
++export function handleThe(
++    context: MacroContextInterface
++): Token[] {
++    skipSpaces(context);
++    const tok = context.popToken();
++    if (tok.text === "\\count") {
++        const regNum = parseRegisterNumber(context);
++        const value = context.getRegister("count" + regNum);
++        return integerToTokens(value);
++    }
++    throw new ParseError(
++        "\\the must be followed by a register (\\count)");
++}
+diff --git a/src/functions/count.ts b/src/functions/count.ts
+new file mode 100644
+index 00000000..660128c4
+--- /dev/null
++++ b/src/functions/count.ts
+@@ -0,0 +1,71 @@
++import defineFunction from "../defineFunction";
++import {
++    handleCountAssignment,
++    handleAdvance,
++    handleMultiply,
++    handleDivide,
++} from "../conditionals";
++
++defineFunction({
++    type: "internal",
++    names: ["\\count"],
++    props: {
++        numArgs: 0,
++        allowedInText: true,
++    },
++    handler({parser}) {
++        handleCountAssignment(parser.gullet);
++        return {
++            type: "internal",
++            mode: parser.mode,
++        };
++    },
++});
++
++defineFunction({
++    type: "internal",
++    names: ["\\advance"],
++    props: {
++        numArgs: 0,
++        allowedInText: true,
++    },
++    handler({parser}) {
++        handleAdvance(parser.gullet);
++        return {
++            type: "internal",
++            mode: parser.mode,
++        };
++    },
++});
++
++defineFunction({
++    type: "internal",
++    names: ["\\multiply"],
++    props: {
++        numArgs: 0,
++        allowedInText: true,
++    },
++    handler({parser}) {
++        handleMultiply(parser.gullet);
++        return {
++            type: "internal",
++            mode: parser.mode,
++        };
++    },
++});
++
++defineFunction({
++    type: "internal",
++    names: ["\\divide"],
++    props: {
++        numArgs: 0,
++        allowedInText: true,
++    },
++    handler({parser}) {
++        handleDivide(parser.gullet);
++        return {
++            type: "internal",
++            mode: parser.mode,
++        };
++    },
++});

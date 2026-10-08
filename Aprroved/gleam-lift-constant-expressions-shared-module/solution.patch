@@ -1,0 +1,1363 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -9,30 +9,36 @@
+ 
+ ### Compiler
+ 
+ - When compiling to JavaScript any case clauses found to be unreachable will no
+   longer generate any code.
+   ([Jack Programs](https://github.com/jackprogramsjp))
+ 
+ - The compiler now has a specific error message for when trying to use
+   procedural operators that do not exist in Gleam, such as `+=` and `++`.
+   ([0xda157](https://github.com/0xda157))
+ 
+ - The error message for calling a function in a guard expression or constant
+   expression now points to the entire function call.
+   ([mmustafasenoglu](https://github.com/mmustafasenoglu))
+ 
++- When the `lift_constants` option of the `javascript` section of `gleam.toml`
++  is enabled, constant expressions found in function bodies are lifted into
++  shared module level constants on the JavaScript target, so they are
++  allocated once when the module is loaded rather than every time a function
++  is called.
++
+ ### Build tool
+ 
+ - The build tool now stores its build cache in a more compact binary format,
+   making the cache files noticeably smaller.
+   ([Andrey Kozhev](httos://github.com/ankddev))
+ 
+ ### Language server
+ 
+ - The "Generate dynamic decoder" code action is now only offered when the
+   `gleam_stdlib` package is available.
+   ([0xda157](https://github.com/0xda157))
+ 
+ ### Formatter
+ 
+ ### Bug fixes
+diff --git a/compiler-core/src/build/package_compiler.rs b/compiler-core/src/build/package_compiler.rs
+--- a/compiler-core/src/build/package_compiler.rs
++++ b/compiler-core/src/build/package_compiler.rs
+@@ -123,30 +123,31 @@ where
+         existing_modules: &mut im::HashMap<EcoString, type_::ModuleInterface>,
+         already_defined_modules: &mut im::HashMap<EcoString, DefinedModuleOrigin>,
+         stale_modules: &mut StaleTracker,
+         incomplete_modules: &mut HashSet<EcoString>,
+         telemetry: &dyn Telemetry,
+     ) -> Outcome<Compiled, Error> {
+         let span = tracing::info_span!("compile", package = %self.config.name.as_str());
+         let _enter = span.enter();
+ 
+         // Ensure that the package is compatible with this version of Gleam
+         if let Err(error) = self.config.check_gleam_compatibility() {
+             return error.into();
+         }
+ 
+         let artefact_directory = self.out.join(paths::ARTEFACT_DIRECTORY_NAME);
++
+         let codegen_required = if self.perform_codegen {
+             CodegenRequired::Yes
+         } else {
+             CodegenRequired::No
+         };
+ 
+         let loader = PackageLoader::new(
+             self.io.clone(),
+             self.ids.clone(),
+             self.mode,
+             self.root,
+             self.cached_warnings,
+             warnings,
+             codegen_required,
+             &artefact_directory,
+@@ -437,30 +438,31 @@ where
+         prelude_location: &Utf8Path,
+     ) -> Result<(), Error> {
+         let mut written = HashSet::new();
+         let typescript = if typescript {
+             TypeScriptDeclarations::Emit
+         } else {
+             TypeScriptDeclarations::None
+         };
+         JavaScript::new(
+             self.out,
+             typescript,
+             sourcemaps,
+             prelude_location,
+             self.root,
+         )
++        .lifting_constants(self.config.javascript.lift_constants)
+         .render(&self.io, modules, self.stdlib_package())?;
+ 
+         if self.copy_native_files {
+             self.copy_project_native_files(self.out, &mut written)?;
+         } else {
+             tracing::debug!("skipping_native_file_copying");
+         }
+ 
+         // Source maps files include a reference to the source Gleam file, so if
+         // we are generating source maps we need to make the source file available
+         // in the build directory next to the JavaScript file and the source map.
+         if sourcemaps {
+             for module in modules {
+                 self.link_module_source_file_to_out(module)?;
+             }
+diff --git a/compiler-core/src/build/project_compiler.rs b/compiler-core/src/build/project_compiler.rs
+--- a/compiler-core/src/build/project_compiler.rs
++++ b/compiler-core/src/build/project_compiler.rs
+@@ -247,30 +247,31 @@ where
+     /// before continuing. This will ensure that upgrading gleam will not
+     /// leave one with confusing or hard to debug states, and changing
+     /// config won't result in anything being missing.
+     pub fn check_gleam_version_and_build_configuration(&self) -> Result<(), Error> {
+         let build_path = self
+             .paths
+             .build_directory_for_target(self.mode(), self.target());
+         let path = self
+             .paths
+             .build_configuration_fingerprint(self.mode(), self.target());
+ 
+         let js = self.target().is_javascript();
+         let mut flags = BitFlags::new();
+         flags.set(0, js && self.config.javascript.typescript_declarations);
+         flags.set(1, js && self.config.javascript.source_maps);
++        flags.set(2, js && self.config.javascript.lift_constants);
+ 
+         let fingerprint = format!("{COMPILER_VERSION} {}", flags.bits);
+ 
+         if self.io.is_file(&path) {
+             let previous = self.io.read(&path)?;
+             if previous == fingerprint {
+                 return Ok(());
+             }
+         }
+ 
+         // Either file is missing our the config does not match. Time to rebuild
+         tracing::info!("removing_build_state_for_differing_configuration");
+         self.io.delete_directory(&build_path)?;
+ 
+         // Recreate build directory with new updated version file
+diff --git a/compiler-core/src/codegen.rs b/compiler-core/src/codegen.rs
+--- a/compiler-core/src/codegen.rs
++++ b/compiler-core/src/codegen.rs
+@@ -171,49 +171,58 @@ impl<'a> ErlangApp<'a> {
+ }
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum TypeScriptDeclarations {
+     None,
+     Emit,
+ }
+ 
+ #[derive(Debug)]
+ pub struct JavaScript<'a> {
+     output_directory: &'a Utf8Path,
+     prelude_location: &'a Utf8Path,
+     project_root: &'a Utf8Path,
+     typescript: TypeScriptDeclarations,
+     source_map: bool,
++    lift_constants: bool,
+ }
+ 
+ impl<'a> JavaScript<'a> {
+     pub fn new(
+         output_directory: &'a Utf8Path,
+         typescript: TypeScriptDeclarations,
+         source_map: bool,
+         prelude_location: &'a Utf8Path,
+         project_root: &'a Utf8Path,
+     ) -> Self {
+         Self {
+             prelude_location,
+             output_directory,
+             project_root,
+             typescript,
+             source_map,
++            lift_constants: false,
+         }
+     }
+ 
++    /// Lift constant expressions found in function bodies into shared module
++    /// level constants.
++    pub fn lifting_constants(mut self, lift_constants: bool) -> Self {
++        self.lift_constants = lift_constants;
++        self
++    }
++
+     pub fn render(
+         &self,
+         writer: &impl FileSystemWriter,
+         modules: &[Module],
+         stdlib_package: StdlibPackage,
+     ) -> Result<()> {
+         for module in modules {
+             let js_name = module.name.clone();
+             if self.typescript == TypeScriptDeclarations::Emit {
+                 self.ts_declaration(writer, module, &js_name)?;
+             }
+             self.js_module(writer, module, &js_name, stdlib_package)?;
+         }
+         self.write_prelude(writer)?;
+         Ok(())
+@@ -257,40 +266,45 @@ impl<'a> JavaScript<'a> {
+         let output = javascript::ts_declaration(&module.ast);
+         tracing::debug!(name = ?js_name, "Generated TS declaration");
+         writer.write(&path, &output)
+     }
+ 
+     fn js_module(
+         &self,
+         writer: &impl FileSystemWriter,
+         module: &Module,
+         js_name: &str,
+         stdlib_package: StdlibPackage,
+     ) -> Result<()> {
+         let name = format!("{js_name}.mjs");
+         let path = self.output_directory.join(name);
+         let line_numbers = LineNumbers::new(&module.code);
+-        let (output, source_map) = javascript::module(ModuleConfig {
++        let config = ModuleConfig {
+             module: &module.ast,
+             line_numbers: &line_numbers,
+             path: &module.input_path,
+             project_root: self.project_root,
+             src: &module.code,
+             typescript: self.typescript,
+             source_map: self.source_map,
+             stdlib_package,
+-        });
++        };
++        let (output, source_map) = if self.lift_constants {
++            javascript::module_lifting_constants(config)
++        } else {
++            javascript::module(config)
++        };
+         tracing::debug!(name = ?js_name, "Generated js module");
+         writer.write(&path, &output)?;
+ 
+         if let Some(source_map) = source_map {
+             let mut output = Vec::new();
+             // We first write to a vector then build a string, hoping that
+             // the `sourcemap` crate generated a valid sourcemap. If it
+             // did not, it is a bug that should be reported.
+             //
+             // SourceMap currently does not support being written directly
+             // to a string.
+             source_map
+                 .to_writer(&mut output)
+                 .expect("Failed to write sourcemap to memory.");
+             let content =
+diff --git a/compiler-core/src/config.rs b/compiler-core/src/config.rs
+--- a/compiler-core/src/config.rs
++++ b/compiler-core/src/config.rs
+@@ -750,30 +750,35 @@ pub struct ErlangConfig {
+     /// The argument for the start module start function. If not set then `[]` is used as the
+     /// default argument.
+     /// Erlang syntax.
+     #[serde(default)]
+     pub application_start_argument: Option<EcoString>,
+     #[serde(default)]
+     pub extra_applications: Vec<EcoString>,
+ }
+ 
+ #[derive(Deserialize, Serialize, Debug, PartialEq, Default, Clone)]
+ pub struct JavaScriptConfig {
+     #[serde(default)]
+     pub typescript_declarations: bool,
+     #[serde(default)]
+     pub source_maps: bool,
++    /// When enabled, constant expressions inside function bodies are lifted
++    /// into shared module level constants so they are allocated once rather
++    /// than every time the enclosing function is called.
++    #[serde(default)]
++    pub lift_constants: bool,
+     #[serde(default = "default_javascript_runtime")]
+     pub runtime: Runtime,
+     #[serde(default, rename = "deno")]
+     pub deno: DenoConfig,
+ }
+ 
+ #[derive(Deserialize, Debug, PartialEq, Eq, Clone)]
+ pub enum DenoFlag {
+     AllowAll,
+     Allow(Vec<String>),
+ }
+ 
+ impl Default for DenoFlag {
+     fn default() -> Self {
+         Self::Allow(Vec::new())
+diff --git a/compiler-core/src/javascript.rs b/compiler-core/src/javascript.rs
+--- a/compiler-core/src/javascript.rs
++++ b/compiler-core/src/javascript.rs
+@@ -1,18 +1,19 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // SPDX-FileCopyrightText: 2021 The Gleam contributors
+ 
++mod constant_lifting;
+ mod decision;
+ mod expression;
+ mod import;
+ #[cfg(test)]
+ mod tests;
+ mod typescript;
+ 
+ use std::cell::RefCell;
+ use std::collections::{HashMap, HashSet};
+ use std::rc::Rc;
+ 
+ use debug_ignore::DebugIgnore;
+ use num_bigint::BigInt;
+ use num_traits::ToPrimitive;
+ use sourcemap::SourceMap;
+@@ -20,30 +21,31 @@ use sourcemap::SourceMap;
+ use crate::build::Target;
+ use crate::build::package_compiler::StdlibPackage;
+ use crate::codegen::TypeScriptDeclarations;
+ use crate::line_numbers::LineColumn;
+ use crate::type_::{PRELUDE_MODULE_NAME, RecordAccessor};
+ use crate::{
+     ast::{Import, *},
+     line_numbers::LineNumbers,
+ };
+ use camino::Utf8Path;
+ use ecow::{EcoString, eco_format};
+ use expression::Context;
+ use itertools::Itertools;
+ use pretty_arena::*;
+ 
++use self::constant_lifting::ConstantLifter;
+ use self::import::{Imports, Member};
+ 
+ const INDENT: isize = 2;
+ 
+ pub const PRELUDE: &str = include_str!("../templates/prelude.mjs");
+ pub const PRELUDE_TS_DEF: &str = include_str!("../templates/prelude.d.mts");
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum JavaScriptCodegenTarget {
+     JavaScript,
+     TypeScriptDeclarations,
+ }
+ 
+ /// A cursor position observer that does nothing.
+ /// Mainly used to allow us to create a cursor position observer that does
+@@ -98,30 +100,33 @@ impl CursorPositionObserver for SourceMapCursorPositionObserver {
+ 
+ #[derive(Debug)]
+ pub struct Generator<'a> {
+     line_numbers: &'a LineNumbers,
+     module: &'a TypedModule,
+     tracker: UsageTracker,
+     module_scope: im::HashMap<EcoString, usize>,
+     current_module_name_segments_count: usize,
+     typescript: TypeScriptDeclarations,
+     // Debug ignored since SourceMapBuilder doesn't implement debug
+     source_map_builder: Option<Rc<RefCell<DebugIgnore<sourcemap::SourceMapBuilder>>>>,
+     stdlib_package: StdlibPackage,
+     /// Relative path to the module, surrounded in `"`s to make it a string, and with `\`s escaped
+     /// to `\\`.
+     src_path: EcoString,
++    /// The constant expressions lifted out of the module's function bodies
++    /// into shared module level constants.
++    lifter: ConstantLifter<'a>,
+ }
+ 
+ impl<'a, 'doc> Generator<'a> {
+     pub fn new(config: ModuleConfig<'a>) -> Self {
+         let ModuleConfig {
+             typescript,
+             source_map,
+             stdlib_package,
+             module,
+             line_numbers,
+             src: _,
+             path: _,
+             project_root,
+         } = config;
+         let current_module_name_segments_count = module.name.split('/').count();
+@@ -140,33 +145,41 @@ impl<'a, 'doc> Generator<'a> {
+             tracker: UsageTracker::default(),
+             module_scope: im::HashMap::new(),
+             typescript,
+             source_map_builder: if source_map {
+                 let module_name = module.name.clone();
+                 let output_path = format!("{module_name}.mjs");
+                 let module_alias = module_name.split('/').next_back().unwrap_or(&module_name);
+                 let input_path = format!("{module_alias}.gleam",);
+                 let mut source_map_builder = sourcemap::SourceMapBuilder::new(Some(&output_path));
+                 let _ = source_map_builder.add_source(&input_path);
+                 Some(Rc::new(RefCell::new(DebugIgnore(source_map_builder))))
+             } else {
+                 None
+             },
+             stdlib_package,
++            lifter: ConstantLifter::new(false),
+         }
+     }
+ 
++    /// Lift constant expressions found in function bodies into shared module
++    /// level constants.
++    pub fn lifting_constants(mut self, lift_constants: bool) -> Self {
++        self.lifter = ConstantLifter::new(lift_constants);
++        self
++    }
++
+     fn type_reference(&self, arena: &'doc DocumentArena<'a, 'doc>) -> Document<'a, 'doc> {
+         if self.typescript == TypeScriptDeclarations::None {
+             return EMPTY_DOCUMENT;
+         }
+ 
+         // Get the name of the module relative the directory (similar to basename)
+         let module = self
+             .module
+             .name
+             .as_str()
+             .split('/')
+             .next_back()
+             .expect("JavaScript generator could not identify imported module name.");
+ 
+         docvec![
+@@ -936,36 +949,60 @@ impl<'a, 'doc> Generator<'a> {
+     fn definitions(&mut self, arena: &'doc DocumentArena<'a, 'doc>) -> Vec<Document<'a, 'doc>> {
+         let mut definitions = vec![];
+ 
+         for custom_type in &self.module.definitions.custom_types {
+             if let Some(mut new_definitions) = self.custom_type_definition(arena, custom_type) {
+                 definitions.append(&mut new_definitions);
+             }
+         }
+ 
+         for constant in &self.module.definitions.constants {
+             if let Some(definition) = self.module_constant(arena, constant) {
+                 definitions.push(definition);
+             }
+         }
+ 
++        let mut functions = vec![];
+         for function in &self.module.definitions.functions {
+             if let Some(definition) = self.module_function(arena, function) {
+-                definitions.push(definition);
++                functions.push(definition);
++            }
++        }
++
++        // Generating the functions registers the constants lifted out of
++        // their bodies, whose definitions are placed after the module's own
++        // constants and before its functions, in the order they were first
++        // used.
++        let lifted = self.lifter.finish();
++        if !lifted.is_empty() {
++            let mut generator = expression::Generator::new(
++                self.module.name.clone(),
++                self.src_path.clone(),
++                self.line_numbers,
++                "".into(),
++                vec![],
++                &mut self.tracker,
++                self.module_scope.clone(),
++                self.source_map_builder.clone(),
++                &mut self.lifter,
++            );
++            for constant in &lifted {
++                definitions.push(generator.lifted_constant_definition(arena, constant));
+             }
+         }
+ 
++        definitions.append(&mut functions);
+         definitions
+     }
+ 
+     fn collect_imports(&mut self, arena: &'doc DocumentArena<'a, 'doc>) -> Imports<'a, 'doc> {
+         let mut imports = Imports::new();
+ 
+         for Import {
+             module,
+             as_name,
+             unqualified_values,
+             package,
+             ..
+         } in &self.module.definitions.imports
+         {
+             self.register_import(
+@@ -1104,30 +1141,31 @@ impl<'a, 'doc> Generator<'a> {
+         let head = if publicity.is_private() {
+             CONST_SPACE_DOCUMENT
+         } else {
+             EXPORT_CONST_SPACE_DOCUMENT
+         };
+ 
+         let mut generator = expression::Generator::new(
+             self.module.name.clone(),
+             self.src_path.clone(),
+             self.line_numbers,
+             "".into(),
+             vec![],
+             &mut self.tracker,
+             self.module_scope.clone(),
+             self.source_map_builder.clone(),
++            &mut self.lifter,
+         );
+ 
+         let document = generator.constant_expression(arena, Context::Constant, value);
+ 
+         let jsdoc = if let Some((start, documentation)) = documentation {
+             docvec![
+                 arena,
+                 // 3 is the length of the "///" documentation marker.
+                 // Start is the index of the actual content, so we need to subtract
+                 // the length of the marker.
+                 self.source_map_tracker(arena, *start - 3),
+                 jsdoc_comment(arena, documentation, *publicity),
+                 LINE_DOCUMENT
+             ]
+         } else {
+@@ -1200,30 +1238,31 @@ impl<'a, 'doc> Generator<'a> {
+                     jsdoc_comment(arena, documentation, function.publicity),
+                     LINE_DOCUMENT
+                 ]
+             }
+         };
+ 
+         let mut generator = expression::Generator::new(
+             self.module.name.clone(),
+             self.src_path.clone(),
+             self.line_numbers,
+             name.clone(),
+             argument_names,
+             &mut self.tracker,
+             self.module_scope.clone(),
+             self.source_map_builder.clone(),
++            &mut self.lifter,
+         );
+ 
+         let head = if function.publicity.is_private() {
+             FUNCTION_SPACE_DOCUMENT
+         } else {
+             EXPORT_FUNCTION_SPACE_DOCUMENT
+         };
+ 
+         let body = generator.function_body(
+             arena,
+             function.body.as_slice(),
+             function.arguments.as_slice(),
+         );
+ 
+         Some(docvec![
+@@ -1337,33 +1376,46 @@ fn jsdoc_comment<'a, 'doc>(
+ }
+ 
+ #[derive(Debug)]
+ pub struct ModuleConfig<'a> {
+     pub module: &'a TypedModule,
+     pub line_numbers: &'a LineNumbers,
+     pub src: &'a EcoString,
+     pub typescript: TypeScriptDeclarations,
+     pub source_map: bool,
+     pub stdlib_package: StdlibPackage,
+     pub path: &'a Utf8Path,
+     pub project_root: &'a Utf8Path,
+ }
+ 
+ pub fn module(config: ModuleConfig<'_>) -> (String, Option<SourceMap>) {
++    compile_module(config, false)
++}
++
++/// Generate the module with constant expressions found in function bodies
++/// lifted into shared module level constants, as enabled by the
++/// `lift_constants` field of the `javascript` section of the package
++/// configuration.
++///
++pub fn module_lifting_constants(config: ModuleConfig<'_>) -> (String, Option<SourceMap>) {
++    compile_module(config, true)
++}
++
++fn compile_module(config: ModuleConfig<'_>, lift_constants: bool) -> (String, Option<SourceMap>) {
+     let (output, sourcemap_builder) = {
+         let arena = DocumentArena::new();
+-        let mut generator = Generator::new(config);
++        let mut generator = Generator::new(config).lifting_constants(lift_constants);
+         let document = generator.compile(&arena).to_pretty_string(80);
+         let builder = generator.source_map_builder;
+         (document, builder)
+     };
+ 
+     let source_map = sourcemap_builder.map(|builder| {
+         // We have completed the generation of the module, so we can now take ownership
+         // of the builder.
+         Rc::try_unwrap(builder)
+             .expect("Failed to take ownership of sourcemap builder")
+             .into_inner()
+             .0
+             .into_sourcemap()
+     });
+     (output, source_map)
+diff --git a/compiler-core/src/javascript/constant_lifting.rs b/compiler-core/src/javascript/constant_lifting.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler-core/src/javascript/constant_lifting.rs
+@@ -0,0 +1,333 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++//! Lifting of constant expressions found in function bodies into shared
++//! module level JavaScript constants, so that they are allocated once when
++//! the module is initialised rather than every time a function is called.
++
++use std::collections::HashMap;
++
++use ecow::{EcoString, eco_format};
++use num_bigint::BigInt;
++
++use crate::ast::TypedExpr;
++use crate::type_::{ModuleValueConstructor, ValueConstructor, ValueConstructorVariant};
++
++/// The registry of constant expressions that have been lifted out of the
++/// function bodies of a module.
++///
++/// Only the outermost constant expression is ever lifted: the definition of
++/// a lifted constant inlines its constant sub-expressions rather than
++/// referencing other lifted constants.
++///
++#[derive(Debug, Default)]
++pub(crate) struct ConstantLifter<'ast> {
++    enabled: bool,
++    constants: Vec<LiftedConstant<'ast>>,
++    indexes: HashMap<LiftKey, usize>,
++}
++
++#[derive(Debug)]
++pub(crate) struct LiftedConstant<'ast> {
++    pub name: EcoString,
++    pub expression: &'ast TypedExpr,
++}
++
++impl<'ast> ConstantLifter<'ast> {
++    pub fn new(enabled: bool) -> Self {
++        Self {
++            enabled,
++            constants: Vec::new(),
++            indexes: HashMap::new(),
++        }
++    }
++
++    /// Attempt to lift an expression, returning the name of the module level
++    /// constant to reference in its place.
++    ///
++    /// An expression is lifted when it is an allocating literal (a non-empty
++    /// list without a tail, a tuple, or a record construction) built entirely
++    /// from compile time constant parts. Structurally equal expressions share
++    /// a single constant, so the same name may be returned for two different
++    /// expressions.
++    ///
++    pub fn lift(&mut self, expression: &'ast TypedExpr) -> Option<EcoString> {
++        if !self.enabled || !allocates(expression) {
++            return None;
++        }
++        let key = lift_key(expression)?;
++        let index = match self.indexes.get(&key) {
++            Some(index) => *index,
++            None => {
++                let index = self.constants.len();
++                self.constants.push(LiftedConstant {
++                    name: eco_format!("$constant${index}"),
++                    expression,
++                });
++                let _ = self.indexes.insert(key, index);
++                index
++            }
++        };
++        self.constants
++            .get(index)
++            .map(|constant| constant.name.clone())
++    }
++
++    /// Take the lifted constants out of the lifter so their definitions can
++    /// be generated.
++    ///
++    pub fn finish(&mut self) -> Vec<LiftedConstant<'ast>> {
++        std::mem::take(&mut self.constants)
++    }
++}
++
++/// Whether evaluating this expression allocates a new object on the
++/// JavaScript target. Only allocating expressions are worth lifting: scalars
++/// like ints, floats and strings are represented as JavaScript primitives,
++/// the empty list is already a shared singleton, and fieldless variants are
++/// already generated as shared singleton constants.
++///
++fn allocates(expression: &TypedExpr) -> bool {
++    match expression {
++        TypedExpr::List { elements, .. } => !elements.is_empty(),
++
++        TypedExpr::Tuple { .. } => true,
++
++        TypedExpr::Call { fun, .. } => constructor_identity(fun).is_some(),
++
++        TypedExpr::Int { .. }
++        | TypedExpr::Float { .. }
++        | TypedExpr::String { .. }
++        | TypedExpr::Block { .. }
++        | TypedExpr::Pipeline { .. }
++        | TypedExpr::Var { .. }
++        | TypedExpr::Fn { .. }
++        | TypedExpr::BinOp { .. }
++        | TypedExpr::Case { .. }
++        | TypedExpr::RecordAccess { .. }
++        | TypedExpr::PositionalAccess { .. }
++        | TypedExpr::ModuleSelect { .. }
++        | TypedExpr::TupleIndex { .. }
++        | TypedExpr::Todo { .. }
++        | TypedExpr::Panic { .. }
++        | TypedExpr::Echo { .. }
++        | TypedExpr::BitArray { .. }
++        | TypedExpr::RecordUpdate { .. }
++        | TypedExpr::NegateBool { .. }
++        | TypedExpr::NegateInt { .. }
++        | TypedExpr::Invalid { .. } => false,
++    }
++}
++
++/// The identity of a lifted constant, used to detect structurally equal
++/// expressions so they can share a single definition.
++///
++/// Values are compared semantically rather than by their source text: two
++/// integer literals written in different bases share a constant, as do two
++/// string literals whose escape sequences decode to the same text.
++///
++#[derive(Debug, PartialEq, Eq, Hash)]
++enum LiftKey {
++    Int(BigInt),
++    /// The bits of the float value, so that `-0.0` and `0.0` remain distinct.
++    Float(u64),
++    /// The decoded contents of the string, with escape sequences resolved.
++    String(EcoString),
++    True,
++    False,
++    Nil,
++    EmptyList,
++    List(Vec<LiftKey>),
++    Tuple(Vec<LiftKey>),
++    Record {
++        module: EcoString,
++        name: EcoString,
++        arguments: Vec<LiftKey>,
++    },
++}
++
++/// Compute the identity key for a constant expression, or return `None` if
++/// the expression is not a compile time constant and so cannot be lifted.
++///
++fn lift_key(expression: &TypedExpr) -> Option<LiftKey> {
++    match expression {
++        TypedExpr::Int { int_value, .. } => Some(LiftKey::Int(int_value.clone())),
++
++        TypedExpr::Float { float_value, .. } => Some(LiftKey::Float(float_value.value().to_bits())),
++
++        TypedExpr::String { value, .. } => Some(LiftKey::String(
++            crate::strings::convert_string_escape_chars(value),
++        )),
++
++        TypedExpr::List { elements, tail, .. } => {
++            // A list that spreads onto a tail is never a compile time
++            // constant.
++            if tail.is_some() {
++                return None;
++            }
++            let elements = elements.iter().map(lift_key).collect::<Option<Vec<_>>>()?;
++            if elements.is_empty() {
++                return Some(LiftKey::EmptyList);
++            }
++            Some(LiftKey::List(elements))
++        }
++
++        TypedExpr::Tuple { elements, .. } => {
++            let elements = elements.iter().map(lift_key).collect::<Option<Vec<_>>>()?;
++            Some(LiftKey::Tuple(elements))
++        }
++
++        TypedExpr::Call { fun, arguments, .. } => {
++            let (module, name) = constructor_identity(fun)?;
++            let arguments = arguments
++                .iter()
++                .map(|argument| lift_key(&argument.value))
++                .collect::<Option<Vec<_>>>()?;
++            Some(LiftKey::Record {
++                module: module.clone(),
++                name: name.clone(),
++                arguments,
++            })
++        }
++
++        TypedExpr::Var {
++            constructor, name, ..
++        } => var_key(constructor, name),
++
++        TypedExpr::ModuleSelect {
++            module_name,
++            constructor,
++            ..
++        } => module_select_key(module_name, constructor),
++
++        // Anything else is not a compile time constant: it may reference
++        // local variables, perform side effects like `echo` or `panic`, or
++        // produce a different value each time it is evaluated.
++        TypedExpr::Block { .. }
++        | TypedExpr::Pipeline { .. }
++        | TypedExpr::Fn { .. }
++        | TypedExpr::BinOp { .. }
++        | TypedExpr::Case { .. }
++        | TypedExpr::RecordAccess { .. }
++        | TypedExpr::PositionalAccess { .. }
++        | TypedExpr::TupleIndex { .. }
++        | TypedExpr::Todo { .. }
++        | TypedExpr::Panic { .. }
++        | TypedExpr::Echo { .. }
++        | TypedExpr::BitArray { .. }
++        | TypedExpr::RecordUpdate { .. }
++        | TypedExpr::NegateBool { .. }
++        | TypedExpr::NegateInt { .. }
++        | TypedExpr::Invalid { .. } => None,
++    }
++}
++
++fn var_key(constructor: &ValueConstructor, name: &EcoString) -> Option<LiftKey> {
++    match &constructor.variant {
++        // References to module level values are not constant parts, only the
++        // literal data they might point at is.
++        ValueConstructorVariant::LocalVariable { .. }
++        | ValueConstructorVariant::ModuleConstant { .. }
++        | ValueConstructorVariant::ModuleFn { .. } => None,
++
++        ValueConstructorVariant::Record {
++            name: variant_name,
++            module,
++            arity,
++            ..
++        } => {
++            if constructor.type_.is_bool() && name == "True" {
++                Some(LiftKey::True)
++            } else if constructor.type_.is_bool() {
++                Some(LiftKey::False)
++            } else if constructor.type_.is_nil() {
++                Some(LiftKey::Nil)
++            } else if *arity == 0 {
++                Some(LiftKey::Record {
++                    module: module.clone(),
++                    name: variant_name.clone(),
++                    arguments: Vec::new(),
++                })
++            } else {
++                // A constructor with fields referenced as a function value.
++                None
++            }
++        }
++    }
++}
++
++fn module_select_key(
++    module_name: &EcoString,
++    constructor: &ModuleValueConstructor,
++) -> Option<LiftKey> {
++    match constructor {
++        // References to module level values are not constant parts.
++        ModuleValueConstructor::Fn { .. } | ModuleValueConstructor::Constant { .. } => None,
++
++        ModuleValueConstructor::Record { name, arity, .. } => {
++            if *arity == 0 {
++                Some(LiftKey::Record {
++                    module: module_name.clone(),
++                    name: name.clone(),
++                    arguments: Vec::new(),
++                })
++            } else {
++                None
++            }
++        }
++    }
++}
++
++/// The module and constructor name of a record construction call, or `None`
++/// if the called value is not a record constructor. Calling anything other
++/// than a record constructor may perform side effects, so such calls are
++/// never constant.
++///
++fn constructor_identity(fun: &TypedExpr) -> Option<(&EcoString, &EcoString)> {
++    match fun {
++        TypedExpr::Var {
++            constructor:
++                ValueConstructor {
++                    variant:
++                        ValueConstructorVariant::Record {
++                            name: variant_name,
++                            module,
++                            ..
++                        },
++                    ..
++                },
++            ..
++        } => Some((module, variant_name)),
++
++        TypedExpr::ModuleSelect {
++            constructor: ModuleValueConstructor::Record { name, .. },
++            module_name,
++            ..
++        } => Some((module_name, name)),
++
++        TypedExpr::Int { .. }
++        | TypedExpr::Float { .. }
++        | TypedExpr::String { .. }
++        | TypedExpr::Block { .. }
++        | TypedExpr::Pipeline { .. }
++        | TypedExpr::Var { .. }
++        | TypedExpr::Fn { .. }
++        | TypedExpr::List { .. }
++        | TypedExpr::Call { .. }
++        | TypedExpr::BinOp { .. }
++        | TypedExpr::Case { .. }
++        | TypedExpr::RecordAccess { .. }
++        | TypedExpr::PositionalAccess { .. }
++        | TypedExpr::ModuleSelect { .. }
++        | TypedExpr::Tuple { .. }
++        | TypedExpr::TupleIndex { .. }
++        | TypedExpr::Todo { .. }
++        | TypedExpr::Panic { .. }
++        | TypedExpr::Echo { .. }
++        | TypedExpr::BitArray { .. }
++        | TypedExpr::RecordUpdate { .. }
++        | TypedExpr::NegateBool { .. }
++        | TypedExpr::NegateInt { .. }
++        | TypedExpr::Invalid { .. } => None,
++    }
++}
+diff --git a/compiler-core/src/javascript/expression.rs b/compiler-core/src/javascript/expression.rs
+--- a/compiler-core/src/javascript/expression.rs
++++ b/compiler-core/src/javascript/expression.rs
+@@ -1,21 +1,22 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // SPDX-FileCopyrightText: 2021 The Gleam contributors
+ 
+ use num_bigint::BigInt;
+ use vec1::Vec1;
+ 
++use super::constant_lifting::{ConstantLifter, LiftedConstant};
+ use super::{decision::ASSIGNMENT_VAR, *};
+ use crate::{
+     ast::*,
+     exhaustiveness::StringEncoding,
+     line_numbers::LineNumbers,
+     type_::{
+         ModuleValueConstructor, Type, TypedCallArg, ValueConstructor, ValueConstructorVariant,
+     },
+ };
+ use pretty_arena::*;
+ use std::sync::Arc;
+ 
+ #[derive(Debug, Clone)]
+ pub enum Position {
+     /// We are compiling the last expression in a function, meaning that it should
+@@ -264,71 +265,77 @@ pub(crate) struct Generator<'module, 'ast, 'doc> {
+     /// ```javascript
+     /// let _block;
+     /// {...}
+     /// let a = _block;
+     /// ```
+     ///
+     statement_level: Vec<Document<'ast, 'doc>>,
+ 
+     /// This will be true if we've generated a `let assert` statement that we know
+     /// is guaranteed to throw.
+     /// This means we can stop code generation for all the following statements
+     /// in the same block!
+     pub let_assert_always_panics: bool,
+ 
+     pub source_map_builder: Option<Rc<RefCell<DebugIgnore<sourcemap::SourceMapBuilder>>>>,
++
++    /// The module's registry of constant expressions lifted out of function
++    /// bodies into shared module level constants.
++    lifter: &'module mut ConstantLifter<'ast>,
+ }
+ 
+ impl<'module, 'a, 'doc> Generator<'module, 'a, 'doc> {
+     #[allow(clippy::too_many_arguments)] // TODO: FIXME
+     pub fn new(
+         module_name: EcoString,
+         src_path: EcoString,
+         line_numbers: &'module LineNumbers,
+         function_name: EcoString,
+         function_arguments: Vec<Option<&'module EcoString>>,
+         tracker: &'module mut UsageTracker,
+         initial_scope_vars: im::HashMap<EcoString, usize>,
+         source_map_builder: Option<Rc<RefCell<DebugIgnore<sourcemap::SourceMapBuilder>>>>,
++        lifter: &'module mut ConstantLifter<'a>,
+     ) -> Self {
+         let mut current_scope = Scope::new(initial_scope_vars);
+         let mut current_function = CurrentFunction::Module;
+         for &name in function_arguments.iter().flatten() {
+             // Initialise the function arguments
+             current_scope.set_counter(name, 0);
+ 
+             // If any of the function arguments shadow the current function then
+             // recursion is no longer possible.
+             if function_name.as_str() == name {
+                 current_function = CurrentFunction::ModuleWithShadowingArgument;
+             }
+         }
+         Self {
+             tracker,
+             module_name,
+             src_path,
+             line_numbers,
+             function_name,
+             function_arguments,
+             tail_recursion_used: false,
+             current_scope,
+             current_function,
+             function_position: Position::Tail,
+             scope_position: Position::Tail,
+             statement_level: Vec::new(),
+             let_assert_always_panics: false,
+             source_map_builder,
++            lifter,
+         }
+     }
+ 
+     pub fn local_var(&mut self, name: &EcoString) -> EcoString {
+         match self.current_scope.counter(name) {
+             None => {
+                 self.current_scope.set_counter(name, 0);
+                 maybe_escape_identifier(name)
+             }
+             Some(0) => maybe_escape_identifier(name),
+             Some(n) if name == "$" => eco_format!("${n}"),
+             Some(n) => eco_format!("{name}${n}"),
+         }
+     }
+ 
+@@ -402,30 +409,33 @@ impl<'module, 'a, 'doc> Generator<'module, 'a, 'doc> {
+     ) -> Document<'a, 'doc> {
+         if self.statement_level.is_empty() {
+             expression
+         } else {
+             let mut statements = std::mem::take(&mut self.statement_level);
+             statements.push(expression);
+             arena.join(statements, LINE_DOCUMENT)
+         }
+     }
+ 
+     pub fn expression(
+         &mut self,
+         arena: &'doc DocumentArena<'a, 'doc>,
+         expression: &'a TypedExpr,
+     ) -> Document<'a, 'doc> {
++        if let Some(document) = self.lifted_constant_reference(arena, expression) {
++            return document;
++        }
+         let mut document = match expression {
+             TypedExpr::String { value, .. } => string(arena, value),
+ 
+             TypedExpr::Int { value, .. } => int(arena, value),
+             TypedExpr::Float { float_value, .. } => float_from_value(arena, float_value.value()),
+ 
+             TypedExpr::List { elements, tail, .. } => {
+                 self.not_in_tail_position(Some(Ordering::Strict), |this| match tail {
+                     Some(tail) => {
+                         this.tracker.prepend_used = true;
+                         let tail = this.wrap_expression(arena, tail);
+                         prepend(
+                             arena,
+                             elements
+                                 .iter()
+@@ -564,30 +574,220 @@ impl<'module, 'a, 'doc> Generator<'module, 'a, 'doc> {
+             docvec![
+                 arena,
+                 self.source_map_tracker(arena, expression.location().start),
+                 self.wrap_return(arena, document)
+             ]
+         }
+     }
+ 
+     /// Return the singleton empty list; all empty lists are the same underlying
+     /// reference, which makes comparison faster.
+     fn empty_list(&mut self) -> Document<'a, 'doc> {
+         self.tracker.list_empty_const_used = true;
+         DOLLAR_LIST_DOLLAR_EMPTY_DOLLAR_CONST_DOCUMENT
+     }
+ 
++    /// If this expression is a constant that gets lifted into a module level
++    /// constant, generate a reference to the shared constant in place of the
++    /// expression itself.
++    ///
++    fn lifted_constant_reference(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        expression: &'a TypedExpr,
++    ) -> Option<Document<'a, 'doc>> {
++        let name = self.lifter.lift(expression)?;
++        let mut document = name.to_doc(arena);
++
++        // A call to a record constructor is responsible for its own return
++        // statement, which the reference must now provide in its place.
++        if expression.handles_own_return() {
++            document = self.wrap_return(arena, document);
++        }
++        if let Position::Statement = self.scope_position
++            && expression_requires_semicolon(expression)
++        {
++            document = document.append(arena, SEMICOLON_DOCUMENT);
++        }
++        let document = docvec![
++            arena,
++            self.source_map_tracker(arena, expression.location().start),
++            if expression.handles_own_return() {
++                document
++            } else {
++                self.wrap_return(arena, document)
++            }
++        ];
++        Some(document)
++    }
++
++    /// Generate the definition of a constant that was lifted out of the
++    /// module's function bodies.
++    ///
++    pub(super) fn lifted_constant_definition(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        constant: &LiftedConstant<'a>,
++    ) -> Document<'a, 'doc> {
++        let value = self.not_in_tail_position(Some(Ordering::Strict), |this| {
++            this.lifted_constant_value(arena, constant.expression)
++        });
++        docvec![
++            arena,
++            self.source_map_tracker(arena, constant.expression.location().start),
++            CONST_SPACE_DOCUMENT,
++            constant.name.clone(),
++            SPACE_EQUAL_SPACE_DOCUMENT,
++            value,
++            SEMICOLON_DOCUMENT,
++        ]
++    }
++
++    /// Generate the value of a lifted constant. This mirrors the generated
++    /// code for module constants: allocating constructs are annotated as pure
++    /// so that bundlers can tree shake unused constants, and a list with a
++    /// literal list tail is flattened into a single list.
++    ///
++    /// Constant sub-expressions are inlined rather than being replaced with
++    /// references to other lifted constants, so this never registers new
++    /// constants with the lifter.
++    ///
++    fn lifted_constant_value(
++        &mut self,
++        arena: &'doc DocumentArena<'a, 'doc>,
++        expression: &'a TypedExpr,
++    ) -> Document<'a, 'doc> {
++        match expression {
++            TypedExpr::String { value, .. } => string(arena, value),
++            TypedExpr::Int { value, .. } => int(arena, value),
++            TypedExpr::Float { float_value, .. } => float_from_value(arena, float_value.value()),
++
++            TypedExpr::List { elements, .. } => {
++                if elements.is_empty() {
++                    return self.empty_list();
++                }
++                self.tracker.list_used = true;
++                let list = list(
++                    arena,
++                    elements
++                        .iter()
++                        .map(|element| self.lifted_constant_value(arena, element)),
++                );
++                docvec![arena, PURE_JAVASCRIPT_COMMENT_DOCUMENT, list]
++            }
++
++            TypedExpr::Tuple { elements, .. } => array(
++                arena,
++                elements
++                    .iter()
++                    .map(|element| self.lifted_constant_value(arena, element)),
++            ),
++
++            TypedExpr::Call { fun, arguments, .. } => {
++                let arguments = arguments
++                    .iter()
++                    .map(|argument| self.lifted_constant_value(arena, &argument.value))
++                    .collect_vec();
++                let record = match fun.as_ref() {
++                    TypedExpr::ModuleSelect {
++                        constructor: ModuleValueConstructor::Record { name, .. },
++                        module_alias,
++                        ..
++                    } => construct_record(arena, Some(module_alias), name, arguments),
++
++                    TypedExpr::Var {
++                        constructor:
++                            ValueConstructor {
++                                variant: ValueConstructorVariant::Record { .. },
++                                type_,
++                                ..
++                            },
++                        name,
++                        ..
++                    } => {
++                        if type_.is_result_constructor() {
++                            if name == "Ok" {
++                                self.tracker.ok_used = true;
++                            } else if name == "Error" {
++                                self.tracker.error_used = true;
++                            }
++                        }
++                        construct_record(arena, None, name, arguments)
++                    }
++
++                    TypedExpr::Int { .. }
++                    | TypedExpr::Float { .. }
++                    | TypedExpr::String { .. }
++                    | TypedExpr::Block { .. }
++                    | TypedExpr::Pipeline { .. }
++                    | TypedExpr::Var { .. }
++                    | TypedExpr::Fn { .. }
++                    | TypedExpr::List { .. }
++                    | TypedExpr::Call { .. }
++                    | TypedExpr::BinOp { .. }
++                    | TypedExpr::Case { .. }
++                    | TypedExpr::RecordAccess { .. }
++                    | TypedExpr::PositionalAccess { .. }
++                    | TypedExpr::ModuleSelect { .. }
++                    | TypedExpr::Tuple { .. }
++                    | TypedExpr::TupleIndex { .. }
++                    | TypedExpr::Todo { .. }
++                    | TypedExpr::Panic { .. }
++                    | TypedExpr::Echo { .. }
++                    | TypedExpr::BitArray { .. }
++                    | TypedExpr::RecordUpdate { .. }
++                    | TypedExpr::NegateBool { .. }
++                    | TypedExpr::NegateInt { .. }
++                    | TypedExpr::Invalid { .. } => {
++                        unreachable!("non-constructor call lifted to a constant")
++                    }
++                };
++                docvec![arena, PURE_JAVASCRIPT_COMMENT_DOCUMENT, record]
++            }
++
++            TypedExpr::Var {
++                name, constructor, ..
++            } => self.variable(arena, name, constructor),
++
++            TypedExpr::ModuleSelect {
++                module_alias,
++                label,
++                constructor,
++                ..
++            } => self.module_select(arena, module_alias, label, constructor),
++
++            TypedExpr::Block { .. }
++            | TypedExpr::Pipeline { .. }
++            | TypedExpr::Fn { .. }
++            | TypedExpr::BinOp { .. }
++            | TypedExpr::Case { .. }
++            | TypedExpr::RecordAccess { .. }
++            | TypedExpr::PositionalAccess { .. }
++            | TypedExpr::TupleIndex { .. }
++            | TypedExpr::Todo { .. }
++            | TypedExpr::Panic { .. }
++            | TypedExpr::Echo { .. }
++            | TypedExpr::BitArray { .. }
++            | TypedExpr::RecordUpdate { .. }
++            | TypedExpr::NegateBool { .. }
++            | TypedExpr::NegateInt { .. }
++            | TypedExpr::Invalid { .. } => {
++                unreachable!("non-constant expression lifted to a constant")
++            }
++        }
++    }
++
+     fn negate_with(
+         &mut self,
+         arena: &'doc DocumentArena<'a, 'doc>,
+         with: Document<'a, 'doc>,
+         value: &'a TypedExpr,
+     ) -> Document<'a, 'doc> {
+         self.not_in_tail_position(None, |this| {
+             docvec![arena, with, this.wrap_expression(arena, value)]
+         })
+     }
+ 
+     fn bit_array(
+         &mut self,
+         arena: &'doc DocumentArena<'a, 'doc>,
+         segments: &'a [TypedExprBitArraySegment],
+diff --git a/compiler-core/src/snapshots/gleam_core__config__barebones_package_config_to_json.snap b/compiler-core/src/snapshots/gleam_core__config__barebones_package_config_to_json.snap
+--- a/compiler-core/src/snapshots/gleam_core__config__barebones_package_config_to_json.snap
++++ b/compiler-core/src/snapshots/gleam_core__config__barebones_package_config_to_json.snap
+@@ -19,30 +19,31 @@ version = "1.0.0"
+   "documentation": {
+     "pages": []
+   },
+   "dependencies": {},
+   "dev_dependencies": {},
+   "repository": null,
+   "links": [],
+   "erlang": {
+     "application_start_module": null,
+     "application_start_argument": null,
+     "extra_applications": []
+   },
+   "javascript": {
+     "typescript_declarations": false,
+     "source_maps": false,
++    "lift_constants": false,
+     "runtime": "nodejs",
+     "deno": {
+       "allow_env": [],
+       "allow_sys": false,
+       "allow_hrtime": false,
+       "allow_net": [],
+       "allow_ffi": false,
+       "allow_read": [],
+       "allow_run": [],
+       "allow_write": [],
+       "allow_all": false,
+       "unstable": false,
+       "location": null
+     }
+   },
+diff --git a/compiler-core/src/snapshots/gleam_core__config__package_config_to_json.snap b/compiler-core/src/snapshots/gleam_core__config__package_config_to_json.snap
+--- a/compiler-core/src/snapshots/gleam_core__config__package_config_to_json.snap
++++ b/compiler-core/src/snapshots/gleam_core__config__package_config_to_json.snap
+@@ -86,30 +86,31 @@ allow_read = ["./database.sqlite"]
+       "title": "Home page",
+       "href": "https://example.com/"
+     }
+   ],
+   "erlang": {
+     "application_start_module": "my_app/application",
+     "application_start_argument": null,
+     "extra_applications": [
+       "inets",
+       "ssl"
+     ]
+   },
+   "javascript": {
+     "typescript_declarations": true,
+     "source_maps": true,
++    "lift_constants": false,
+     "runtime": "nodejs",
+     "deno": {
+       "allow_env": [
+         "DATABASE_URL"
+       ],
+       "allow_sys": false,
+       "allow_hrtime": false,
+       "allow_net": [
+         "example.com:443"
+       ],
+       "allow_ffi": true,
+       "allow_read": [
+         "./database.sqlite"
+       ],
+       "allow_run": [],

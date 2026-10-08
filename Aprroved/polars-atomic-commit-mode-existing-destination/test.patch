@@ -1,0 +1,3350 @@
+diff --git a/crates/polars-lazy/tests/sink_commit_h7qd2v.rs b/crates/polars-lazy/tests/sink_commit_h7qd2v.rs
+new file mode 100644
+index 0000000000..ab50fb2939
+--- /dev/null
++++ b/crates/polars-lazy/tests/sink_commit_h7qd2v.rs
+@@ -0,0 +1,3034 @@
++#![cfg(all(feature = "ipc", feature = "streaming"))]
++
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Barrier, Mutex};
++
++use polars_config::Engine;
++use polars_core::df;
++use polars_core::error::{PolarsResult, polars_err};
++use polars_core::frame::DataFrame;
++use polars_io::prelude::{IpcReader, SerReader};
++#[cfg(feature = "csv")]
++use polars_io::prelude::CsvReader;
++#[cfg(feature = "parquet")]
++use polars_io::prelude::ParquetReader;
++use polars_io::utils::file::Writable;
++use polars_lazy::prelude::*;
++use polars_plan::dsl::file_provider::{FileProviderArgs, FileProviderReturn, FileProviderType};
++use polars_plan::dsl::sink::{SinkedPathsCallback, SinkedPathsCallbackArgs};
++use polars_plan::dsl::{
++    CommitMode, FileWriteFormat, OnExisting, PartitionStrategy, SinkDestination, SinkTarget,
++    SpecialEq, UnifiedSinkArgs,
++};
++use polars_utils::pl_path::PlRefPath;
++
++// ---------------------------------------------------------------------------
++// Fixtures
++// ---------------------------------------------------------------------------
++
++static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
++
++struct TempDir {
++    path: PathBuf,
++}
++
++impl TempDir {
++    fn new(tag: &str) -> Self {
++        let n = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
++        let path = std::env::temp_dir().join(format!(
++            "polars-sink-commit-{}-{tag}-{n}",
++            std::process::id()
++        ));
++        let _ = std::fs::remove_dir_all(&path);
++        std::fs::create_dir_all(&path).unwrap();
++        Self { path }
++    }
++
++    fn join(&self, name: &str) -> PathBuf {
++        self.path.join(name)
++    }
++
++    fn plpath(&self, name: &str) -> PlRefPath {
++        PlRefPath::try_from_pathbuf(self.join(name)).unwrap()
++    }
++
++    fn base(&self) -> PlRefPath {
++        PlRefPath::try_from_pathbuf(self.path.clone()).unwrap()
++    }
++}
++
++impl Drop for TempDir {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.path);
++    }
++}
++
++/// The listing once the run's scratch space is gone. Deleting a staged file can
++/// lag the call returning on a platform where an open handle blocks removal, so
++/// this waits for that specific condition instead of a fixed pause; a scratch
++/// directory that is really left behind still fails the assertion that follows.
++fn settled_entries(dir: &Path) -> Vec<String> {
++    for _ in 0..1500 {
++        let e = entries(dir);
++        if !e.iter().any(|x| x.starts_with(".polars-commit-")) {
++            return e;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(10));
++    }
++    entries(dir)
++}
++
++/// Every entry of `dir`, hidden ones included, sorted by name.
++fn entries(dir: &Path) -> Vec<String> {
++    let mut out: Vec<String> = std::fs::read_dir(dir)
++        .unwrap()
++        .map(|e| e.unwrap().file_name().to_str().unwrap().to_owned())
++        .collect();
++    out.sort();
++    out
++}
++
++/// The working directory belongs to the process, not to a test, so the two
++/// tests that move it take turns. nextest runs each test in its own process and
++/// would not need this; the plain `cargo test` fallback shares one.
++static CWD_LOCK: Mutex<()> = Mutex::new(());
++
++/// Puts the working directory back when it goes out of scope.
++struct RestoreCwd(std::path::PathBuf);
++
++impl Drop for RestoreCwd {
++    fn drop(&mut self) {
++        let _ = std::env::set_current_dir(&self.0);
++    }
++}
++
++fn six_rows() -> DataFrame {
++    df!(
++        "id" => [0i64, 1, 2, 3, 4, 5],
++        "name" => ["a", "b", "c", "d", "e", "f"],
++    )
++    .unwrap()
++}
++
++/// The rows a partitioned sink puts in the file starting at `first`. Sliced out
++/// of the input rather than restated, so the expectation cannot contradict it.
++fn two_rows(first: i64) -> DataFrame {
++    six_rows().slice(first, 2)
++}
++
++fn read_ipc(path: &Path) -> DataFrame {
++    let f = std::fs::File::open(path).unwrap();
++    IpcReader::new(f).finish().unwrap()
++}
++
++/// Reads a published file back, whatever format it was written in, so that a
++/// cross-format check can compare rows rather than byte counts.
++#[cfg(all(feature = "csv", feature = "parquet"))]
++fn read_format(path: &Path, ext: &str) -> DataFrame {
++    let open = || {
++        std::fs::File::open(path)
++            .unwrap_or_else(|e| panic!("could not open {}: {e}", path.display()))
++    };
++
++    match ext {
++        "csv" => CsvReader::new(open()).finish().unwrap(),
++        "parquet" => ParquetReader::new(open()).finish().unwrap(),
++        // NDJSON has no eager reader here; the scan is how the repository's own
++        // tests read one back.
++        #[cfg(feature = "json")]
++        "jsonl" => LazyJsonLineReader::new(PlRefPath::new(
++            path.to_str().unwrap().replace(char::from(92u8), "/"),
++        ))
++        .finish()
++        .unwrap()
++        .collect()
++        .unwrap(),
++        "ipc" => IpcReader::new(open()).finish().unwrap(),
++        other => panic!("no reader wired for .{other}; the format list grew"),
++    }
++}
++
++fn args(commit_mode: CommitMode, on_existing: OnExisting) -> UnifiedSinkArgs {
++    UnifiedSinkArgs {
++        commit_mode,
++        on_existing,
++        ..Default::default()
++    }
++}
++
++fn file_sink(df: &DataFrame, target: SinkTarget, args: UnifiedSinkArgs) -> PolarsResult<LazyFrame> {
++    df.clone().lazy().sink(
++        SinkDestination::File { target },
++        FileWriteFormat::Ipc(IpcWriterOptions::default()),
++        args,
++    )
++}
++
++fn run_file_sink(df: &DataFrame, path: &Path, args: UnifiedSinkArgs) -> PolarsResult<()> {
++    let target = SinkTarget::Path(PlRefPath::try_from_pathbuf(path.to_path_buf()).unwrap());
++    file_sink(df, target, args)?
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++}
++
++/// A path provider that names files `part-<n>.ipc` and refuses the file at
++/// `fail_at`, so a partitioned sink fails after earlier files are complete.
++fn provider(prefix: &'static str, fail_at: Option<usize>) -> FileProviderType {
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |a: FileProviderArgs| {
++            if Some(a.index_in_partition) == fail_at {
++                return Err(polars_err!(ComputeError: "planted file provider failure"));
++            }
++            Ok(FileProviderReturn::Path(format!(
++                "{prefix}part-{}.ipc",
++                a.index_in_partition
++            )))
++        });
++
++    FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f)))
++}
++
++/// Splits `six_rows()` into three files of two rows each.
++fn partitioned_sink(
++    base: &PlRefPath,
++    file_path_provider: FileProviderType,
++    args: UnifiedSinkArgs,
++) -> PolarsResult<LazyFrame> {
++    six_rows().lazy().sink(
++        SinkDestination::Partitioned {
++            base_path: base.clone(),
++            file_path_provider: Some(file_path_provider),
++            partition_strategy: PartitionStrategy::FileSize,
++            max_rows_per_file: 2,
++            approximate_bytes_per_file: 0,
++        },
++        FileWriteFormat::Ipc(IpcWriterOptions::default()),
++        args,
++    )
++}
++
++fn run_partitioned_sink(
++    base: &PlRefPath,
++    file_path_provider: FileProviderType,
++    args: UnifiedSinkArgs,
++) -> PolarsResult<()> {
++    partitioned_sink(base, file_path_provider, args)?
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++}
++
++fn recording_callback() -> (SinkedPathsCallback, Arc<Mutex<Vec<Vec<(String, bool)>>>>) {
++    let seen: Arc<Mutex<Vec<Vec<(String, bool)>>>> = Arc::default();
++    let sink = Arc::clone(&seen);
++
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(move |a: SinkedPathsCallbackArgs| {
++            // Records the reported path together with whether it was readable at
++            // the moment the callback ran.
++            sink.lock().unwrap().push(
++                a.path_info_list
++                    .iter()
++                    .map(|i| {
++                        (
++                            i.path.as_str().to_owned(),
++                            i.path.as_std_path().is_file(),
++                        )
++                    })
++                    .collect(),
++            );
++            Ok(())
++        });
++
++    (
++        SinkedPathsCallback::Callback(PlanCallback::Rust(SpecialEq::new(f))),
++        seen,
++    )
++}
++
++/// A refusal has to happen before any row is written, which does not say at
++/// which point in the API it surfaces. Take the error from building the plan or
++/// from running it, so that validating either way passes.
++fn expect_refused(plan: PolarsResult<LazyFrame>) -> polars_core::error::PolarsError {
++    match plan {
++        Err(e) => e,
++        Ok(lf) => match lf.collect_with_engine(Engine::Streaming) {
++            Err(e) => e,
++            Ok(_) => panic!("expected the sink to be refused, but it ran"),
++        },
++    }
++}
++
++/// The prose names two failure classes. Each is matched as a class of equivalent
++/// wordings rather than one literal phrase, so a reference that rewords its
++/// diagnostic stays green while a swap between the two classes still fails.
++fn names_occupied_destination(msg: &str) -> bool {
++    let msg = msg.to_lowercase();
++    ["exists", "existing", "occupied"].iter().any(|w| msg.contains(w))
++}
++
++fn names_commit_mode(msg: &str) -> bool {
++    msg.to_lowercase().contains("atomic")
++}
++
++// ---------------------------------------------------------------------------
++// Publishing a successful sink
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_publishes_a_single_file() {
++    let dir = TempDir::new("single-ok");
++    let df = six_rows();
++
++    run_file_sink(&df, &dir.join("out.ipc"), args(CommitMode::Atomic, OnExisting::Overwrite))
++        .unwrap();
++
++    // Exactly the destination: no staged file is left behind.
++    assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++    assert!(read_ipc(&dir.join("out.ipc")).equals(&df));
++}
++
++#[test]
++fn sink_commit_atomic_publishes_every_partition_file() {
++    let dir = TempDir::new("part-ok");
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&dir.join("part-0.ipc")).equals(&two_rows(0)));
++    assert!(read_ipc(&dir.join("part-1.ipc")).equals(&two_rows(2)));
++    assert!(read_ipc(&dir.join("part-2.ipc")).equals(&two_rows(4)));
++}
++
++#[test]
++fn sink_commit_atomic_publishes_an_empty_frame() {
++    let dir = TempDir::new("empty");
++    let df = six_rows().head(Some(0));
++
++    run_file_sink(&df, &dir.join("out.ipc"), args(CommitMode::Atomic, OnExisting::Overwrite))
++        .unwrap();
++
++    assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++    let read = read_ipc(&dir.join("out.ipc"));
++    assert_eq!(read.height(), 0);
++    assert_eq!(
++        read.get_column_names()
++            .iter()
++            .map(|c| c.as_str())
++            .collect::<Vec<_>>(),
++        vec!["id", "name"]
++    );
++}
++
++#[test]
++fn sink_commit_direct_publishes_an_empty_frame() {
++    // The empty-input rule is stated for the input, not for a commit mode, and
++    // direct has no publish step whose absence could excuse the file.
++    let dir = TempDir::new("direct-empty");
++    let df = six_rows().head(Some(0));
++
++    run_file_sink(&df, &dir.join("out.ipc"), args(CommitMode::Direct, OnExisting::Overwrite))
++        .unwrap();
++
++    assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++    let read = read_ipc(&dir.join("out.ipc"));
++    assert_eq!(read.height(), 0);
++    assert_eq!(
++        read.get_column_names()
++            .iter()
++            .map(|c| c.as_str())
++            .collect::<Vec<_>>(),
++        vec!["id", "name"]
++    );
++}
++
++#[test]
++fn sink_commit_atomic_accepts_a_relative_plain_local_path() {
++    // A plain local path is not always absolute. A sink pointed at "out/" is
++    // as ordinary as sinks get, and the staging that atomic mode adds beside
++    // the destination has to survive a base with no leading root -- walking
++    // such a path's parents reaches "", which is not a directory to create.
++    // Run from a scratch working directory of its own, so nothing lands in
++    // the checkout; every other test in this suite uses absolute fixtures and
++    // does not care what the working directory is.
++    let _serialised = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++    let scratch = TempDir::new("relative-cwd");
++    let _restore = RestoreCwd(std::env::current_dir().unwrap());
++    std::env::set_current_dir(&scratch.path).unwrap();
++
++    // A partitioned sink whose base is a bare relative directory.
++    run_partitioned_sink(
++        &PlRefPath::new("rel-out".to_string()),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++    assert_eq!(
++        settled_entries(&scratch.join("rel-out")),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&scratch.join("rel-out/part-0.ipc")).equals(&two_rows(0)));
++
++    // And a single-file sink to a relative nested path with directory creation.
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.mkdir = true;
++    file_sink(
++        &six_rows(),
++        SinkTarget::Path(PlRefPath::new("rel-deep/sub/out.ipc".to_string())),
++        a,
++    )
++    .unwrap()
++    .collect_with_engine(Engine::Streaming)
++    .map(drop)
++    .unwrap();
++    assert!(read_ipc(&scratch.join("rel-deep/sub/out.ipc")).equals(&six_rows()));
++}
++
++#[test]
++fn sink_commit_atomic_stages_beside_each_destination_not_at_the_base() {
++    // The rule is that staging happens in the directory a destination is in.
++    // When every destination sits at the base, staging at the base satisfies
++    // that by accident, so this run puts them further down: the provider names
++    // "deep/er/part-N.ipc", and the directory each file belongs to is
++    // base/deep/er. A run that keeps one staging directory at the base -- the
++    // natural shortcut, and invisible to a check that only looks above the base
++    // -- shows up here, because the base and the level between would then hold a
++    // reserved entry that does not belong to them.
++    //
++    // Watched from outside at every provider call: nothing requires staging to
++    // be in any particular place, only that these two levels stay clean.
++    let dir = TempDir::new("scratch-nesting");
++    let base = dir.path.clone();
++    let middle = dir.join("deep");
++
++    let seen: Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>> = Arc::default();
++    let recorder = Arc::clone(&seen);
++
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |a: FileProviderArgs| {
++            let at_base = entries(&base);
++            let at_middle = if middle.is_dir() {
++                entries(&middle)
++            } else {
++                Vec::new()
++            };
++            recorder.lock().unwrap().push((at_base, at_middle));
++
++            Ok(FileProviderReturn::Path(format!(
++                "deep/er/part-{}.ipc",
++                a.index_in_partition
++            )))
++        });
++
++    run_partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    for (i, (at_base, at_middle)) in seen.lock().unwrap().iter().enumerate() {
++        assert!(
++            !at_base.iter().any(|e| e.starts_with(".polars-commit-")),
++            "the base holds staging that belongs further down, while opening file {i}: {at_base:?}"
++        );
++        assert!(
++            !at_middle.iter().any(|e| e.starts_with(".polars-commit-")),
++            "\"deep\" holds staging that belongs in \"deep/er\", while opening file {i}: {at_middle:?}"
++        );
++    }
++
++    // And the output arrived where it was named, with nothing left over.
++    let leaf = dir.join("deep").join("er");
++    assert_eq!(
++        settled_entries(&leaf),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&leaf.join("part-0.ipc")).equals(&two_rows(0)));
++    assert_eq!(settled_entries(&dir.path), vec!["deep".to_string()]);
++}
++
++#[test]
++fn sink_commit_atomic_keeps_its_scratch_inside_the_destination_directories() {
++    // Scratch belongs in the directories the output goes to. Staging somewhere
++    // above the base instead is invisible to a test that only looks inside the
++    // base, and it is not a harmless difference: a base that is a mount root,
++    // or whose parent is unwritable or on another filesystem, then fails before
++    // a row is written, or publishes by a rename across devices.
++    //
++    // The check is made from outside: the directory holding the base must never
++    // acquire a reserved entry, watched at every provider call and again once
++    // the run has settled. Nothing here requires scratch to be in any
++    // particular place, only that it is not up there.
++    let root = TempDir::new("scratch-placement");
++    let base = root.join("base");
++    std::fs::create_dir_all(&base).unwrap();
++
++    let watched = root.path.clone();
++    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
++    let recorder = Arc::clone(&seen);
++
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |a: FileProviderArgs| {
++            recorder.lock().unwrap().push(entries(&watched));
++            Ok(FileProviderReturn::Path(format!(
++                "part-{}.ipc",
++                a.index_in_partition
++            )))
++        });
++
++    run_partitioned_sink(
++        &PlRefPath::try_from_pathbuf(base.clone()).unwrap(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    for (i, snapshot) in seen.lock().unwrap().iter().enumerate() {
++        assert_eq!(
++            snapshot,
++            &vec!["base".to_string()],
++            "the directory holding the base gained an entry while opening file {i}: {snapshot:?}"
++        );
++    }
++    assert_eq!(settled_entries(&root.path), vec!["base".to_string()]);
++
++    // And the output itself is there, whole.
++    assert_eq!(
++        settled_entries(&base),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&base.join("part-0.ipc")).equals(&two_rows(0)));
++}
++
++#[test]
++fn sink_commit_atomic_takes_a_relative_path_that_climbs_out_of_the_directory() {
++    // "absolute or relative" includes a relative path with a parent component
++    // in it, which is an ordinary way to name a sibling directory. Staging has
++    // to sit beside the destination the path actually reaches; a staged path
++    // built by joining the relative one onto a root keeps the "..", resolves
++    // back onto the destination itself, and the publish then renames a file
++    // that is no longer where it was left.
++    let _serialised = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++    let scratch = TempDir::new("relative-climbing");
++    let work = scratch.join("work");
++    std::fs::create_dir_all(&work).unwrap();
++    let _restore = RestoreCwd(std::env::current_dir().unwrap());
++    std::env::set_current_dir(&work).unwrap();
++
++    let df = six_rows();
++    file_sink(
++        &df,
++        SinkTarget::Path(PlRefPath::new("../out.ipc".to_string())),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap()
++    .collect_with_engine(Engine::Streaming)
++    .map(drop)
++    .unwrap();
++
++    // The rows are at the place the path names, and nothing was left behind in
++    // the directory the run was started from.
++    assert!(read_ipc(&scratch.join("out.ipc")).equals(&df));
++    assert!(
++        settled_entries(&work).is_empty(),
++        "left behind: {:?}",
++        settled_entries(&work)
++    );
++}
++
++#[test]
++fn sink_commit_atomic_publishes_into_a_nested_provider_path() {
++    let dir = TempDir::new("nested");
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("a/b/", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    assert_eq!(settled_entries(&dir.path), vec!["a".to_string()]);
++    assert_eq!(
++        settled_entries(&dir.join("a").join("b")),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&dir.join("a").join("b").join("part-0.ipc")).equals(&two_rows(0)));
++}
++
++#[test]
++fn sink_commit_atomic_leaves_unrelated_files_alone() {
++    let dir = TempDir::new("bystander");
++    std::fs::write(dir.join(".keep"), b"keep me").unwrap();
++    std::fs::write(dir.join("other.ipc"), b"not mine").unwrap();
++
++    run_file_sink(
++        &six_rows(),
++        &dir.join("out.ipc"),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            ".keep".to_string(),
++            "other.ipc".to_string(),
++            "out.ipc".to_string()
++        ]
++    );
++    assert_eq!(std::fs::read(dir.join(".keep")).unwrap(), b"keep me");
++    assert_eq!(std::fs::read(dir.join("other.ipc")).unwrap(), b"not mine");
++}
++
++// ---------------------------------------------------------------------------
++// Rolling back a failed sink
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_leaves_nothing_when_a_later_file_fails() {
++    let dir = TempDir::new("rollback");
++
++    let err = run_partitioned_sink(
++        &dir.base(),
++        provider("", Some(2)),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++    assert!(
++        err.to_string().contains("planted file provider failure"),
++        "unexpected error: {err}"
++    );
++
++    // The two files that were finished before the failure never appear, and no
++    // staged file survives either.
++    assert!(
++        settled_entries(&dir.path).is_empty(),
++        "destination not empty: {:?}",
++        settled_entries(&dir.path)
++    );
++}
++
++#[test]
++fn sink_commit_direct_keeps_files_written_before_a_failure() {
++    let dir = TempDir::new("no-rollback");
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", Some(2)),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    // Without an atomic commit nothing is taken back: whatever the run managed
++    // to open stays. How far a run gets before the failure is not fixed by the
++    // contract, so the assertion is that every survivor is this run's own
++    // output and is whole, not that a particular number of files survived.
++    //
++    // This is deliberately tolerant of an empty set, and both of the obvious
++    // ways to make it demand a survivor are unfair. Requiring one would need the
++    // failure planted only once an earlier file had certainly closed, and the
++    // only way to know that is to watch the file appear -- from inside the
++    // provider, which pins when providers are called relative to file creation,
++    // or from a thread racing the run to plant an obstruction. Requiring the
++    // survivors to be readable is no better: a direct run takes nothing back, so
++    // a file it had opened and not yet finished is a legitimate thing to leave
++    // behind, and an IPC file without its footer does not parse. Both would fail
++    // an implementation that satisfies every stated rule.
++    let left = settled_entries(&dir.path);
++    assert!(
++        left.iter()
++            .all(|e| ["part-0.ipc", "part-1.ipc"].contains(&e.as_str())),
++        "unexpected leftovers: {left:?}"
++    );
++}
++
++#[test]
++fn sink_commit_atomic_keeps_an_occupied_destination_intact_when_a_later_file_fails() {
++    let dir = TempDir::new("rollback-occupied");
++    std::fs::write(dir.join("part-1.ipc"), b"previous contents").unwrap();
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", Some(2)),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    assert_eq!(settled_entries(&dir.path), vec!["part-1.ipc".to_string()]);
++    assert_eq!(
++        std::fs::read(dir.join("part-1.ipc")).unwrap(),
++        b"previous contents"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// The occupied-destination policy
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_errors_on_an_occupied_destination_in_both_modes() {
++    for mode in [CommitMode::Direct, CommitMode::Atomic] {
++        let dir = TempDir::new("occupied-error");
++        std::fs::write(dir.join("out.ipc"), b"previous contents").unwrap();
++
++        let err = run_file_sink(
++            &six_rows(),
++            &dir.join("out.ipc"),
++            args(mode, OnExisting::Error),
++        )
++        .unwrap_err();
++
++        assert!(
++            names_occupied_destination(&err.to_string()),
++            "{mode:?}: error does not name an occupied destination: {err}"
++        );
++        assert!(
++            err.to_string().contains(dir.plpath("out.ipc").as_str()),
++            "{mode:?}: error does not name the destination: {err}"
++        );
++        assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++        assert_eq!(
++            std::fs::read(dir.join("out.ipc")).unwrap(),
++            b"previous contents",
++            "{mode:?}: the refused destination was written to"
++        );
++    }
++}
++
++#[test]
++fn sink_commit_writes_an_absent_destination_under_the_error_policy() {
++    for mode in [CommitMode::Direct, CommitMode::Atomic] {
++        let dir = TempDir::new("absent-error-policy");
++        let df = six_rows();
++
++        run_file_sink(&df, &dir.join("out.ipc"), args(mode, OnExisting::Error)).unwrap();
++
++        assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++        assert!(read_ipc(&dir.join("out.ipc")).equals(&df));
++    }
++}
++
++#[test]
++fn sink_commit_overwrites_an_occupied_destination_in_both_modes() {
++    for mode in [CommitMode::Direct, CommitMode::Atomic] {
++        let dir = TempDir::new("occupied-overwrite");
++        std::fs::write(dir.join("out.ipc"), b"previous contents").unwrap();
++        let df = six_rows();
++
++        run_file_sink(&df, &dir.join("out.ipc"), args(mode, OnExisting::Overwrite)).unwrap();
++
++        assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++        assert!(read_ipc(&dir.join("out.ipc")).equals(&df));
++    }
++}
++
++#[test]
++fn sink_commit_direct_errors_on_an_occupied_partition_file_and_keeps_what_it_wrote() {
++    // The occupied-partition refusal is pinned for an atomic run, where the
++    // answer is that nothing survives. A direct run answers differently: it
++    // keeps what it had already written, refuses the occupied destination
++    // without touching it, and reports nothing.
++    let dir = TempDir::new("direct-occupied-partition");
++    std::fs::write(dir.join("part-2.ipc"), b"previous contents").unwrap();
++
++    let (callback, seen) = recording_callback();
++    let mut a = args(CommitMode::Direct, OnExisting::Error);
++    a.sinked_paths_callback = Some(callback);
++
++    let err = run_partitioned_sink(&dir.base(), provider("", None), a).unwrap_err();
++
++    assert!(
++        names_occupied_destination(&err.to_string()),
++        "error does not name an occupied destination: {err}"
++    );
++    assert!(
++        err.to_string().contains(dir.plpath("part-2.ipc").as_str()),
++        "error does not name the destination: {err}"
++    );
++
++    // A failed sink reports nothing, in this mode as in the other.
++    assert!(
++        seen.lock().unwrap().is_empty(),
++        "a refused direct sink reported destinations"
++    );
++
++    // The refused destination was not written to, and whatever the run finished
++    // before reaching it is still there. How many that is depends on how the
++    // engine scheduled the files, so only their names are pinned.
++    assert_eq!(
++        std::fs::read(dir.join("part-2.ipc")).unwrap(),
++        b"previous contents"
++    );
++    let left = settled_entries(&dir.path);
++    assert!(
++        left.iter()
++            .all(|e| ["part-0.ipc", "part-1.ipc", "part-2.ipc"].contains(&e.as_str())),
++        "the direct run left something not its own: {left:?}"
++    );
++    assert!(
++        left.contains(&"part-2.ipc".to_string()),
++        "the occupied destination went missing: {left:?}"
++    );
++}
++
++#[cfg(feature = "csv")]
++#[test]
++fn sink_commit_atomic_leaves_an_occupied_destination_alone_when_the_writer_refuses() {
++    // The writer-refusal coverage starts from an empty directory, so it says
++    // nothing about what happens to a destination that was already occupied. A
++    // writer that refuses does so before anything is published, which is exactly
++    // why the occupied file must come through untouched: the run never reached
++    // the point of moving it aside.
++    let poisoned = df!(
++        "g" => [0i64, 1, 2, 3, 4, 5],
++        "id" => [0i64, 1, 2, 3, 4, 5],
++    )
++    .unwrap()
++    .lazy()
++    .group_by([col("g")])
++    .agg([col("id").alias("nested")])
++    .sort(["g"], Default::default())
++    .collect()
++    .unwrap();
++
++    let dir = TempDir::new("writer-refusal-occupied");
++    std::fs::write(dir.join("part-1.ipc"), b"previous contents").unwrap();
++
++    poisoned
++        .lazy()
++        .sink(
++            SinkDestination::Partitioned {
++                base_path: dir.base(),
++                file_path_provider: Some(provider("", None)),
++                partition_strategy: PartitionStrategy::FileSize,
++                max_rows_per_file: 2,
++                approximate_bytes_per_file: 0,
++            },
++            FileWriteFormat::Csv(CsvWriterOptions::default()),
++            args(CommitMode::Atomic, OnExisting::Overwrite),
++        )
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++        .unwrap_err();
++
++    // The destination that was there keeps its bytes, and the run left nothing
++    // of its own beside it.
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec!["part-1.ipc".to_string()],
++        "the atomic run left something behind after the writer refused"
++    );
++    assert_eq!(
++        std::fs::read(dir.join("part-1.ipc")).unwrap(),
++        b"previous contents"
++    );
++}
++
++#[test]
++fn sink_commit_errors_on_an_occupied_partition_file_and_rolls_back() {
++    let dir = TempDir::new("occupied-partition");
++    std::fs::write(dir.join("part-2.ipc"), b"previous contents").unwrap();
++
++    let err = run_partitioned_sink(
++        &dir.base(),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Error),
++    )
++    .unwrap_err();
++
++    assert!(
++        names_occupied_destination(&err.to_string()),
++        "error does not name an occupied destination: {err}"
++    );
++    assert!(
++        err.to_string().contains(dir.plpath("part-2.ipc").as_str()),
++        "error does not name the destination: {err}"
++    );
++    assert_eq!(settled_entries(&dir.path), vec!["part-2.ipc".to_string()]);
++    assert_eq!(
++        std::fs::read(dir.join("part-2.ipc")).unwrap(),
++        b"previous contents"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// Destinations an atomic commit cannot serve
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_rejects_a_destination_with_a_scheme() {
++    let df = six_rows();
++
++    let err = expect_refused(file_sink(
++        &df,
++        SinkTarget::Path(PlRefPath::new("s3://bucket/out.ipc")),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++    assert!(err.to_string().contains("s3"), "{err}");
++
++    // The same rule holds for the base path of a partitioned sink. How the run
++    // reaches the refusal is its own business, so only the refusal is pinned.
++    let err = expect_refused(partitioned_sink(
++        &PlRefPath::new("s3://bucket/out"),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++    assert!(err.to_string().contains("s3"), "{err}");
++
++    // A direct sink to the same destination is still accepted.
++    let _accepted = file_sink(
++        &df,
++        SinkTarget::Path(PlRefPath::new("s3://bucket/out.ipc")),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )
++    .unwrap();
++}
++
++#[test]
++fn sink_commit_atomic_rejects_a_scheme_before_writing_anything() {
++    // The scheme refusal is pinned with s3, where nothing can be looked at
++    // afterwards, so "before any row is written" rests on the error alone. A
++    // file: URI is refused by the same rule and names a place on this disk, so
++    // here the claim is checked rather than taken: the destination the URI
++    // points at must not exist, and its directory must be as empty as it was.
++    let dir = TempDir::new("scheme-writes-nothing");
++    let target = dir.join("out.ipc");
++
++    let err = expect_refused(file_sink(
++        &six_rows(),
++        SinkTarget::Path(PlRefPath::new(file_uri(&target))),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++    assert!(err.to_string().contains("file"), "{err}");
++
++    assert!(!target.exists(), "the refused destination was created anyway");
++    assert!(
++        settled_entries(&dir.path).is_empty(),
++        "the refused sink left something behind: {:?}",
++        settled_entries(&dir.path)
++    );
++
++    // The same for the other half of the rule. A partitioned sink refused for
++    // the scheme on its base path has written nothing under that base either,
++    // which the s3 spelling of this refusal cannot show.
++    let base = TempDir::new("scheme-base-writes-nothing");
++
++    let err = expect_refused(partitioned_sink(
++        &PlRefPath::new(file_uri(&base.path)),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++    assert!(err.to_string().contains("file"), "{err}");
++
++    assert!(
++        settled_entries(&base.path).is_empty(),
++        "the refused partitioned sink left something behind: {:?}",
++        settled_entries(&base.path)
++    );
++}
++
++#[test]
++fn sink_commit_atomic_rejects_a_writer_target() {
++    let dir = TempDir::new("writer-target");
++    let df = six_rows();
++
++    let writer = Writable::Local(std::fs::File::create(dir.join("out.ipc")).unwrap());
++    let target = SinkTarget::Dyn(SpecialEq::new(Arc::new(Mutex::new(Some(writer)))));
++
++    let err = expect_refused(file_sink(
++        &df,
++        target,
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++
++    // Refused the same way a scheme is: the message says which mode turned the
++    // run away, so a caller who did not choose the mode can tell why.
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++
++    // Refused before any row reached it, whenever the refusal surfaced.
++    assert_eq!(std::fs::metadata(dir.join("out.ipc")).unwrap().len(), 0);
++
++    // A direct sink to a writer target keeps working.
++    let writer = Writable::Local(std::fs::File::create(dir.join("direct.ipc")).unwrap());
++    let target = SinkTarget::Dyn(SpecialEq::new(Arc::new(Mutex::new(Some(writer)))));
++    file_sink(&df, target, args(CommitMode::Direct, OnExisting::Overwrite))
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .unwrap();
++
++    assert!(read_ipc(&dir.join("direct.ipc")).equals(&df));
++}
++
++#[test]
++fn sink_commit_atomic_rejects_a_writer_a_provider_hands_back() {
++    // A provider may answer with an open writer instead of a path. An atomic
++    // commit has nowhere to stage such a thing and nothing to publish or take
++    // back, so the rule that refuses a writer given as the destination has to
++    // reach this answer too -- otherwise the run would quietly write straight
++    // through it and the mode would mean nothing for that file.
++    let dir = TempDir::new("atomic-provider-writer");
++    let out = dir.join("provided.ipc");
++    let handed = out.clone();
++
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |_| {
++            Ok(FileProviderReturn::Writable(Writable::Local(
++                std::fs::File::create(&handed).unwrap(),
++            )))
++        });
++
++    let err = expect_refused(partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++
++    // The writer the provider opened never received a row, and the run left no
++    // staged output of its own beside it.
++    assert_eq!(std::fs::metadata(&out).unwrap().len(), 0);
++    assert_eq!(settled_entries(&dir.path), vec!["provided.ipc".to_string()]);
++}
++
++#[test]
++fn sink_commit_atomic_takes_the_run_back_when_a_later_provider_answer_cannot_be_staged() {
++    // The provider refusals so far all arrive on the first answer, so the run
++    // has nothing staged when it is turned away and nothing to undo. Here the
++    // first answers are ordinary local names and the refusal comes later, once
++    // files have been written and a destination has already been displaced.
++    // Refusing is then only half of it: what was displaced has to come back, and
++    // nothing the run made may survive.
++    for bad in ["s3://bucket/late.ipc".to_string(), String::new()] {
++        let dir = TempDir::new("late-unstageable");
++        std::fs::write(dir.join("part-0.ipc"), b"previous contents").unwrap();
++
++        // The empty string stands for a second shape of unstageable answer: a
++        // name that does not name a file. Both are refused mid-run.
++        let late = bad.clone();
++        let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++            Arc::new(move |a: FileProviderArgs| {
++                Ok(FileProviderReturn::Path(if a.index_in_partition == 2 {
++                    late.clone()
++                } else {
++                    format!("part-{}.ipc", a.index_in_partition)
++                }))
++            });
++
++        run_partitioned_sink(
++            &dir.base(),
++            FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++            args(CommitMode::Atomic, OnExisting::Overwrite),
++        )
++        .unwrap_err();
++
++        // The destination the run displaced is back with the bytes it had, and
++        // the files the run wrote before the refusal are gone along with its
++        // scratch.
++        assert_eq!(
++            settled_entries(&dir.path),
++            vec!["part-0.ipc".to_string()],
++            "{bad:?}: the run left something of its own behind"
++        );
++        assert_eq!(
++            std::fs::read(dir.join("part-0.ipc")).unwrap(),
++            b"previous contents",
++            "{bad:?}: the displaced destination was not restored"
++        );
++    }
++}
++
++#[test]
++fn sink_commit_atomic_rejects_a_scheme_a_provider_hands_back() {
++    // An atomic commit needs a plain local path, and that is said of the
++    // destinations it writes, not only of the one it was handed at the start. A
++    // provider naming a scheme mid-run reaches the same rule.
++    let dir = TempDir::new("atomic-provider-scheme");
++
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(|_| Ok(FileProviderReturn::Path("s3://bucket/out.ipc".to_string())));
++
++    let err = expect_refused(partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++    // The same diagnostic the rule promises anywhere else it is applied: the
++    // mode that refused, and the scheme it refused.
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++    assert!(err.to_string().contains("s3"), "{err}");
++
++    // Refused before anything was written, and with nothing left under the base.
++    assert!(
++        settled_entries(&dir.path).is_empty(),
++        "left behind: {:?}",
++        settled_entries(&dir.path)
++    );
++}
++
++// ---------------------------------------------------------------------------
++// Directory creation
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_creates_the_destination_directory_when_asked() {
++    let dir = TempDir::new("mkdir-on");
++    let df = six_rows();
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.mkdir = true;
++
++    run_file_sink(&df, &dir.join("deep").join("er").join("out.ipc"), a).unwrap();
++
++    assert_eq!(
++        settled_entries(&dir.join("deep").join("er")),
++        vec!["out.ipc".to_string()]
++    );
++    assert!(read_ipc(&dir.join("deep").join("er").join("out.ipc")).equals(&df));
++}
++
++#[test]
++fn sink_commit_atomic_refuses_a_local_path_it_cannot_stage() {
++    // A path can be plain, local and still impossible to stage: here a regular
++    // file sits where the destination's directory would have to be, so neither
++    // the directory nor the staging space beside it can be made. Asking for
++    // directory creation does not help -- the name is taken by a file.
++    //
++    // This is the third shape of "cannot stage": the other two are a scheme and
++    // a writer object, and both are refused before any row is written. So is
++    // this one, and it leaves the file that was in the way exactly as it found
++    // it.
++    let dir = TempDir::new("unstageable");
++    std::fs::write(dir.join("taken"), b"a file, not a directory").unwrap();
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.mkdir = true;
++
++    file_sink(
++        &six_rows(),
++        SinkTarget::Path(PlRefPath::try_from_pathbuf(dir.join("taken").join("out.ipc")).unwrap()),
++        a,
++    )
++    .and_then(|lf| lf.collect_with_engine(Engine::Streaming).map(drop))
++    .unwrap_err();
++
++    // Nothing was written, nothing was created, and the obstruction is intact.
++    assert_eq!(settled_entries(&dir.path), vec!["taken".to_string()]);
++    assert_eq!(
++        std::fs::read(dir.join("taken")).unwrap(),
++        b"a file, not a directory"
++    );
++}
++
++#[test]
++fn sink_commit_atomic_restores_a_single_file_when_its_callback_fails() {
++    // Callback rollback is covered for partitioned runs, where the destinations
++    // arrive through a provider. A single-file sink reaches publication by its
++    // own route, and the case worth pinning is the one where publication had
++    // something to displace: the callback refuses after the new bytes are in
++    // place, and what has to come back is the file that was there before.
++    let dir = TempDir::new("single-file-callback");
++    std::fs::write(dir.join("out.ipc"), b"previous contents").unwrap();
++
++    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
++    let recorder = Arc::clone(&seen);
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(move |a: SinkedPathsCallbackArgs| {
++            for info in a.path_info_list.iter() {
++                recorder
++                    .lock()
++                    .unwrap()
++                    .push((info.path.as_str().to_owned(), info.path.as_std_path().is_file()));
++            }
++            Err(polars_err!(ComputeError: "planted callback failure"))
++        });
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(SinkedPathsCallback::Callback(PlanCallback::Rust(
++        SpecialEq::new(f),
++    )));
++
++    let err = run_file_sink(&six_rows(), &dir.join("out.ipc"), a).unwrap_err();
++    assert!(
++        err.to_string().contains("planted callback failure"),
++        "unexpected error: {err}"
++    );
++
++    // The callback saw the published file, so the rollback below undoes a
++    // publication that had really happened.
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(
++        seen,
++        vec![(dir.plpath("out.ipc").as_str().to_owned(), true)]
++    );
++
++    // And the bytes that were displaced are back.
++    assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++    assert_eq!(
++        std::fs::read(dir.join("out.ipc")).unwrap(),
++        b"previous contents"
++    );
++}
++
++#[test]
++fn sink_commit_atomic_fails_on_a_missing_directory_without_mkdir() {
++    let dir = TempDir::new("mkdir-off");
++
++    run_file_sink(
++        &six_rows(),
++        &dir.join("missing").join("out.ipc"),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    assert!(settled_entries(&dir.path).is_empty());
++    assert!(!dir.join("missing").exists());
++}
++
++// ---------------------------------------------------------------------------
++// Reporting
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_reports_destinations_only_once_they_are_in_place() {
++    let dir = TempDir::new("callback-ok");
++    let (callback, seen) = recording_callback();
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(callback);
++
++    run_file_sink(&six_rows(), &dir.join("out.ipc"), a).unwrap();
++
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(seen.len(), 1, "callback ran {} times", seen.len());
++    assert_eq!(
++        seen[0],
++        vec![(
++            dir.plpath("out.ipc").as_str().to_owned(),
++            // Readable at the moment it was reported, so the destination is not
++            // announced before it exists, and the reported path is the
++            // destination rather than wherever the rows were staged.
++            true
++        )]
++    );
++}
++
++#[test]
++fn sink_commit_atomic_reports_every_partition_destination() {
++    let dir = TempDir::new("callback-part");
++    let (callback, seen) = recording_callback();
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(callback);
++
++    // Emitted c, a, b. Which order they come back in is the implementation's
++    // business; that all three come back, each readable where it says it is, is
++    // not, so the comparison is made order-independent.
++    let names = ["part-c.ipc", "part-a.ipc", "part-b.ipc"];
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |x: FileProviderArgs| {
++            Ok(FileProviderReturn::Path(names[x.index_in_partition].to_string()))
++        });
++
++    run_partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        a,
++    )
++    .unwrap();
++
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(seen.len(), 1);
++    let mut reported = seen[0].clone();
++    reported.sort();
++    assert_eq!(
++        reported,
++        vec![
++            (dir.plpath("part-a.ipc").as_str().to_owned(), true),
++            (dir.plpath("part-b.ipc").as_str().to_owned(), true),
++            (dir.plpath("part-c.ipc").as_str().to_owned(), true),
++        ]
++    );
++}
++
++#[test]
++fn sink_commit_atomic_reports_nothing_when_the_sink_fails() {
++    let dir = TempDir::new("callback-fail");
++    let (callback, seen) = recording_callback();
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(callback);
++
++    run_partitioned_sink(&dir.base(), provider("", Some(2)), a).unwrap_err();
++
++    assert!(
++        seen.lock().unwrap().is_empty(),
++        "destinations were reported for a sink that failed"
++    );
++    assert!(settled_entries(&dir.path).is_empty());
++}
++
++#[test]
++fn sink_commit_a_sink_refused_before_it_opens_anything_reports_nothing() {
++    // "Nothing if it fails" is observed for failures during a run and for the
++    // per-open occupancy refusal. The refusals that happen before any file is
++    // opened at all -- a scheme an atomic commit cannot stage to, and a writer
++    // object it cannot stage at all -- are the remaining shape of failure, and
++    // a callback must hear about them exactly as little.
++    let dir = TempDir::new("preflight-callback");
++
++    let (callback, seen) = recording_callback();
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(callback);
++
++    expect_refused(file_sink(
++        &six_rows(),
++        SinkTarget::Path(PlRefPath::new("s3://bucket/out.ipc")),
++        a,
++    ));
++    assert!(
++        seen.lock().unwrap().is_empty(),
++        "destinations were reported for a sink refused for its scheme"
++    );
++
++    let (callback, seen) = recording_callback();
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(callback);
++
++    let writer = Writable::Local(std::fs::File::create(dir.join("out.ipc")).unwrap());
++    let target = SinkTarget::Dyn(SpecialEq::new(Arc::new(Mutex::new(Some(writer)))));
++
++    expect_refused(file_sink(&six_rows(), target, a));
++    assert!(
++        seen.lock().unwrap().is_empty(),
++        "destinations were reported for a sink refused for its writer object"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// Concurrency
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_error_refusal_reports_no_paths_in_either_mode() {
++    // A callback reports destinations once they are in place and nothing when
++    // the sink fails. A sink refused for occupancy is a failed sink, so the
++    // refusal that runs just before the file opens must reach the callback the
++    // same way any failure does: not at all. Covered for provider failures
++    // already; this observes it on the per-open refusal itself.
++    for mode in [CommitMode::Direct, CommitMode::Atomic] {
++        let dir = TempDir::new("error-refusal-callback");
++        std::fs::write(dir.join("out.ipc"), b"previous contents").unwrap();
++
++        let (callback, seen) = recording_callback();
++        let mut a = args(mode, OnExisting::Error);
++        a.sinked_paths_callback = Some(callback);
++
++        let err = run_file_sink(&six_rows(), &dir.join("out.ipc"), a).unwrap_err();
++        assert!(
++            names_occupied_destination(&err.to_string()),
++            "{mode:?}: {err}"
++        );
++
++        assert!(
++            seen.lock().unwrap().is_empty(),
++            "{mode:?}: a refused sink reported paths: {:?}",
++            seen.lock().unwrap()
++        );
++        assert_eq!(
++            std::fs::read(dir.join("out.ipc")).unwrap(),
++            b"previous contents",
++            "{mode:?}"
++        );
++    }
++}
++
++#[test]
++fn sink_commit_atomic_stages_each_file_of_one_sink_separately() {
++    // Two files of the same sink live in the same directory at the same time, so
++    // a staged name that is derived from the sink alone would collide.
++    let dir = TempDir::new("same-dir-many");
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    // Separation shows in the result rather than in the names: if two of these
++    // files had shared one staged path they would have been written over each
++    // other, and publishing the second would have had nothing left to move. All
++    // three destinations carrying their own rows is only possible if each was
++    // staged somewhere of its own.
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&dir.join("part-0.ipc")).equals(&two_rows(0)));
++    assert!(read_ipc(&dir.join("part-1.ipc")).equals(&two_rows(2)));
++    assert!(read_ipc(&dir.join("part-2.ipc")).equals(&two_rows(4)));
++}
++
++// ---------------------------------------------------------------------------
++// Nothing partial is visible while the run is in progress
++// ---------------------------------------------------------------------------
++
++/// Entries of `dir` that are not scratch space of a commit in progress.
++fn published_entries(dir: &Path) -> Vec<String> {
++    entries(dir)
++        .into_iter()
++        .filter(|e| !e.starts_with(".polars-commit-"))
++        .collect()
++}
++
++#[test]
++fn sink_commit_direct_keeps_no_scratch_while_it_writes() {
++    // A direct run keeps no scratch: whatever it puts in the destination
++    // directory while it works is a destination, under the name it will keep.
++    // That is the half of "rows go straight to their destinations" that can be
++    // observed from outside.
++    //
++    // The other half -- that output is *visible* partway through -- is not
++    // pinned here, and deliberately. When a file appears relative to the
++    // provider calls is the engine's business: it may ask for every name before
++    // opening anything, and this reference does. Requiring output at a chosen
++    // moment would fail an implementation that is doing nothing wrong.
++    let dir = TempDir::new("direct-in-flight");
++    let watched = dir.path.clone();
++    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
++    let recorder = Arc::clone(&seen);
++
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |a: FileProviderArgs| {
++            recorder.lock().unwrap().push(entries(&watched));
++            Ok(FileProviderReturn::Path(format!(
++                "part-{}.ipc",
++                a.index_in_partition
++            )))
++        });
++
++    run_partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(seen.len(), 3);
++
++    // Whatever is there is under a destination's own name -- a direct run has no
++    // scratch -- and by the last file at least one of them has appeared.
++    for (i, snapshot) in seen.iter().enumerate() {
++        assert!(
++            snapshot
++                .iter()
++                .all(|e| ["part-0.ipc", "part-1.ipc", "part-2.ipc"].contains(&e.as_str())),
++            "a direct run put something other than its destinations in place at file {i}: {snapshot:?}"
++        );
++    }
++    // And when it has finished, the destinations are there under their own
++    // names with their own rows -- no staging directory was ever involved.
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&dir.join("part-0.ipc")).equals(&two_rows(0)));
++}
++
++#[cfg(feature = "csv")]
++#[test]
++fn sink_commit_atomic_single_file_takes_itself_back_when_the_writer_refuses() {
++    // Writer-failure rollback is exercised through partitioned sinks. A
++    // single-file sink stages and publishes by its own route, so it gets the
++    // same two questions: what happens to a destination that was already there,
++    // and what happens to the directories the run had to dig to reach it.
++    let poisoned = || {
++        df!(
++            "g" => [0i64, 1, 2, 3, 4, 5],
++            "id" => [0i64, 1, 2, 3, 4, 5],
++        )
++        .unwrap()
++        .lazy()
++        .group_by([col("g")])
++        .agg([col("id").alias("nested")])
++        .sort(["g"], Default::default())
++        .collect()
++        .unwrap()
++    };
++
++    // An occupied destination keeps its bytes.
++    let dir = TempDir::new("single-writer-refusal");
++    std::fs::write(dir.join("out.csv"), b"previous contents").unwrap();
++
++    poisoned()
++        .lazy()
++        .sink(
++            SinkDestination::File {
++                target: SinkTarget::Path(
++                    PlRefPath::try_from_pathbuf(dir.join("out.csv")).unwrap(),
++                ),
++            },
++            FileWriteFormat::Csv(CsvWriterOptions::default()),
++            args(CommitMode::Atomic, OnExisting::Overwrite),
++        )
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++        .unwrap_err();
++
++    assert_eq!(settled_entries(&dir.path), vec!["out.csv".to_string()]);
++    assert_eq!(
++        std::fs::read(dir.join("out.csv")).unwrap(),
++        b"previous contents"
++    );
++
++    // And the directories the run made for a destination that never arrived go
++    // with it.
++    let nested = TempDir::new("single-writer-refusal-mkdir");
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.mkdir = true;
++
++    poisoned()
++        .lazy()
++        .sink(
++            SinkDestination::File {
++                target: SinkTarget::Path(
++                    PlRefPath::try_from_pathbuf(nested.join("deep").join("er").join("out.csv"))
++                        .unwrap(),
++                ),
++            },
++            FileWriteFormat::Csv(CsvWriterOptions::default()),
++            a,
++        )
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++        .unwrap_err();
++
++    assert!(
++        settled_entries(&nested.path).is_empty(),
++        "the run left the directories it dug: {:?}",
++        settled_entries(&nested.path)
++    );
++}
++
++#[test]
++fn sink_commit_atomic_shows_no_output_until_the_query_finishes() {
++    let dir = TempDir::new("in-flight");
++    std::fs::write(dir.join("existing.txt"), b"bystander").unwrap();
++
++    // Watches the destination directory from inside the run, at the moment each
++    // output file is opened. Whether an entry is a directory is recorded there
++    // and then rather than looked up afterwards, because the run's own scratch
++    // space is gone by the time it returns.
++    let seen: Arc<Mutex<Vec<Vec<(String, bool)>>>> = Arc::default();
++    let watcher = Arc::clone(&seen);
++    let base = dir.path.clone();
++
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |a: FileProviderArgs| {
++            watcher.lock().unwrap().push(
++                entries(&base)
++                    .into_iter()
++                    .map(|e| {
++                        let is_dir = base.join(&e).is_dir();
++                        (e, is_dir)
++                    })
++                    .collect(),
++            );
++            Ok(FileProviderReturn::Path(format!(
++                "part-{}.ipc",
++                a.index_in_partition
++            )))
++        });
++
++    run_partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(seen.len(), 3);
++
++    for (i, snapshot) in seen.iter().enumerate() {
++        let published: Vec<&String> = snapshot
++            .iter()
++            .filter(|(e, _)| !e.starts_with(".polars-commit-"))
++            .map(|(e, _)| e)
++            .collect();
++
++        // Whatever extra entries exist are the run's own scratch space, and
++        // scratch is a directory sitting inside the destination directory.
++        for (e, is_dir) in snapshot.iter().filter(|(e, _)| e.starts_with(".polars-commit-")) {
++            assert!(*is_dir, "scratch entry {e} is not a directory");
++        }
++
++        // Rows written earlier in the same run are nowhere to be seen under a
++        // destination name, and the only extra entries are the run's own
++        // scratch space.
++        assert_eq!(
++            published,
++            vec![&"existing.txt".to_string()],
++            "output was visible while opening file {i}: {snapshot:?}"
++        );
++    }
++
++    assert_eq!(
++        published_entries(&dir.path),
++        vec![
++            "existing.txt".to_string(),
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    // The scratch space is gone once the run has published.
++    assert_eq!(settled_entries(&dir.path), published_entries(&dir.path));
++}
++
++// ---------------------------------------------------------------------------
++// Replacing the destination content
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_overwrite_keeps_files_left_by_an_earlier_run() {
++    let dir = TempDir::new("no-replace");
++    std::fs::write(dir.join("part-7.ipc"), b"stale").unwrap();
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    // Without the replacing policy the earlier file is none of the sink's
++    // business.
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string(),
++            "part-7.ipc".to_string()
++        ]
++    );
++    assert_eq!(std::fs::read(dir.join("part-7.ipc")).unwrap(), b"stale");
++}
++
++// ---------------------------------------------------------------------------
++// Directories the run brought into existence
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_takes_back_directories_it_created_when_the_run_fails() {
++    let dir = TempDir::new("dir-rollback");
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("deep/er/", Some(2)),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    // Neither the output nor the directories opened for it survive.
++    assert!(
++        settled_entries(&dir.path).is_empty(),
++        "left behind: {:?}",
++        settled_entries(&dir.path)
++    );
++}
++
++#[test]
++fn sink_commit_atomic_keeps_a_directory_that_was_already_there() {
++    let dir = TempDir::new("dir-keep");
++    std::fs::create_dir_all(dir.join("deep").join("er")).unwrap();
++    std::fs::write(dir.join("deep").join("er").join("keep.txt"), b"mine").unwrap();
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("deep/er/", Some(2)),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    assert_eq!(settled_entries(&dir.path), vec!["deep".to_string()]);
++    assert_eq!(
++        settled_entries(&dir.join("deep").join("er")),
++        vec!["keep.txt".to_string()]
++    );
++    assert_eq!(
++        std::fs::read(dir.join("deep").join("er").join("keep.txt")).unwrap(),
++        b"mine"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// A publish that cannot finish
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_restores_every_destination_when_a_publish_fails() {
++    let dir = TempDir::new("publish-fail");
++
++    // A directory standing where an output file belongs cannot be replaced, so
++    // the publish gets part of the way and then has to fail.
++    std::fs::create_dir_all(dir.join("part-1.ipc")).unwrap();
++    std::fs::write(dir.join("part-1.ipc").join("inner.txt"), b"in the way").unwrap();
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    // The file that had already been moved into place is taken back, and the
++    // obstruction is untouched.
++    assert_eq!(settled_entries(&dir.path), vec!["part-1.ipc".to_string()]);
++    assert!(dir.join("part-1.ipc").is_dir());
++    assert_eq!(
++        std::fs::read(dir.join("part-1.ipc").join("inner.txt")).unwrap(),
++        b"in the way"
++    );
++}
++
++// ---------------------------------------------------------------------------
++// Destinations a run may not ask for
++// ---------------------------------------------------------------------------
++
++#[test]
++fn sink_commit_atomic_rolls_back_a_single_file_blocked_by_a_directory() {
++    // The obstruction cases so far are all partitioned. A single-file sink
++    // reaches publication by a route of its own, and a directory standing where
++    // its destination belongs is the one thing publication cannot replace, so
++    // this is where that route has to take itself back.
++    let dir = TempDir::new("single-file-obstruction");
++    std::fs::create_dir_all(dir.join("out.ipc")).unwrap();
++    std::fs::write(dir.join("out.ipc").join("inner.txt"), b"in the way").unwrap();
++
++    run_file_sink(
++        &six_rows(),
++        &dir.join("out.ipc"),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    // The obstruction is what it was, and the run left nothing of its own --
++    // no staged file under another name, no scratch directory.
++    assert!(dir.join("out.ipc").is_dir(), "the obstruction stopped being a directory");
++    assert_eq!(
++        std::fs::read(dir.join("out.ipc").join("inner.txt")).unwrap(),
++        b"in the way"
++    );
++    assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++    assert_eq!(
++        settled_entries(&dir.join("out.ipc")),
++        vec!["inner.txt".to_string()]
++    );
++}
++
++#[test]
++fn sink_commit_defaults_to_direct_and_overwrite() {
++    let dir = TempDir::new("defaults");
++    std::fs::write(dir.join("out.ipc"), b"previous contents").unwrap();
++    let df = six_rows();
++
++    // Asking for nothing has to keep behaving the way it does without the
++    // setting: the destination is replaced in place.
++    run_file_sink(&df, &dir.join("out.ipc"), UnifiedSinkArgs::default()).unwrap();
++
++    assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++    assert!(read_ipc(&dir.join("out.ipc")).equals(&df));
++
++    // And a failure under the default leaves the finished files where they were
++    // written, which is what Direct means.
++    let part = TempDir::new("defaults-partition");
++    run_partitioned_sink(&part.base(), provider("", Some(2)), UnifiedSinkArgs::default())
++        .unwrap_err();
++
++    let left = settled_entries(&part.path);
++    assert!(
++        left.iter()
++            .all(|e| ["part-0.ipc", "part-1.ipc"].contains(&e.as_str())),
++        "unexpected leftovers under the default: {left:?}"
++    );
++
++    // The survivor set above tolerates emptiness, which an atomic default would
++    // also produce. A failing path callback separates the modes exactly: it
++    // runs only once every file is written, and a direct run keeps what it
++    // wrote while an atomic one takes it back. Under the default, the files
++    // must stay.
++    let kept = TempDir::new("defaults-callback");
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(|_| Err(polars_err!(ComputeError: "planted callback failure")));
++    let mut default_with_callback = UnifiedSinkArgs::default();
++    default_with_callback.sinked_paths_callback = Some(SinkedPathsCallback::Callback(
++        PlanCallback::Rust(SpecialEq::new(f)),
++    ));
++
++    run_partitioned_sink(&kept.base(), provider("", None), default_with_callback).unwrap_err();
++    assert_eq!(
++        settled_entries(&kept.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ],
++        "the default commit mode did not keep its output past a callback failure"
++    );
++
++    // And the settings themselves say what asking for nothing means.
++    assert_eq!(UnifiedSinkArgs::default().commit_mode, CommitMode::Direct);
++    assert_eq!(UnifiedSinkArgs::default().on_existing, OnExisting::Overwrite);
++}
++
++#[test]
++fn sink_commit_direct_honours_the_directory_creation_setting() {
++    let df = six_rows();
++
++    // Enabled: the destination directory is made first.
++    let on = TempDir::new("direct-mkdir-on");
++    let mut a = args(CommitMode::Direct, OnExisting::Overwrite);
++    a.mkdir = true;
++    run_file_sink(&df, &on.join("deep").join("er").join("out.ipc"), a).unwrap();
++    assert_eq!(
++        settled_entries(&on.join("deep").join("er")),
++        vec!["out.ipc".to_string()]
++    );
++    assert!(read_ipc(&on.join("deep").join("er").join("out.ipc")).equals(&df));
++
++    // Disabled: a missing one fails the sink and creates nothing.
++    let off = TempDir::new("direct-mkdir-off");
++    run_file_sink(
++        &df,
++        &off.join("missing").join("out.ipc"),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++    assert!(settled_entries(&off.path).is_empty());
++    assert!(!off.join("missing").exists());
++}
++
++/// A writer that accepts a few bytes and then refuses, from the format
++/// writer's own point of view: mid-emission, not between files.
++struct FailingWritable {
++    accepted: usize,
++}
++
++impl std::io::Write for FailingWritable {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        if self.accepted >= 16 {
++            return Err(std::io::Error::other("planted mid-write failure"));
++        }
++        let take = buf.len().min(16 - self.accepted);
++        self.accepted += take;
++        Ok(take)
++    }
++    fn flush(&mut self) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
++impl polars_io::utils::file::WritableTrait for FailingWritable {
++    fn close(&mut self) -> std::io::Result<()> {
++        Ok(())
++    }
++    fn sync_all(&self) -> std::io::Result<()> {
++        Ok(())
++    }
++    fn sync_data(&self) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
++#[test]
++fn sink_commit_a_format_writer_refusal_fails_the_sink_in_both_modes() {
++    // The one failure class the other tests never reach: the format writer
++    // itself refusing, from inside the writing machinery rather than from a
++    // provider, an occupied destination, publication or a callback. CSV cannot
++    // carry nested data, so a List column is a deterministic poison through
++    // nothing but public API. A sink that fails anywhere leaves its
++    // destinations as it found them under Atomic; Direct keeps at most its own
++    // finished files and never scratch.
++    let poisoned = || {
++        df!(
++            "g" => [0i64, 1, 2, 3, 4, 5],
++            "id" => [0i64, 1, 2, 3, 4, 5],
++        )
++        .unwrap()
++        .lazy()
++        .group_by([col("g")])
++        .agg([col("id").alias("nested")])
++        .sort(["g"], Default::default())
++        .collect()
++        .unwrap()
++    };
++
++    for mode in [CommitMode::Atomic, CommitMode::Direct] {
++        let dir = TempDir::new("writer-refusal");
++
++        poisoned()
++            .lazy()
++            .sink(
++                SinkDestination::Partitioned {
++                    base_path: dir.base(),
++                    file_path_provider: Some(provider("", None)),
++                    partition_strategy: PartitionStrategy::FileSize,
++                    max_rows_per_file: 2,
++                    approximate_bytes_per_file: 0,
++                },
++                FileWriteFormat::Csv(CsvWriterOptions::default()),
++                args(mode, OnExisting::Overwrite),
++            )
++            .unwrap()
++            .collect_with_engine(Engine::Streaming)
++            .map(drop)
++            .unwrap_err();
++
++        let left = settled_entries(&dir.path);
++        match mode {
++            CommitMode::Atomic => assert!(
++                left.is_empty(),
++                "atomic left behind after a writer refusal: {left:?}"
++            ),
++            // The provider names .ipc files whatever the format writes, so
++            // those are the only names a direct run could have opened before
++            // the writer refused.
++            CommitMode::Direct => assert!(
++                left.iter()
++                    .all(|e| ["part-0.ipc", "part-1.ipc", "part-2.ipc"].contains(&e.as_str())),
++                "direct left something not its own: {left:?}"
++            ),
++        }
++    }
++}
++
++#[test]
++fn sink_commit_direct_surfaces_a_writer_that_fails_mid_emission() {
++    // Every planted failure elsewhere in this suite comes from a provider, an
++    // occupied destination, a publication step or a callback. This one comes
++    // from the format writer itself, part way through its bytes, which only a
++    // direct sink can be handed -- an atomic commit refuses writer objects.
++    // The failure has to fail the sink and carry the writer's own complaint.
++    let writer = Writable::Dyn(Box::new(FailingWritable { accepted: 0 }));
++    let target = SinkTarget::Dyn(SpecialEq::new(Arc::new(Mutex::new(Some(writer)))));
++
++    let err = file_sink(
++        &six_rows(),
++        target,
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )
++    .unwrap()
++    .collect_with_engine(Engine::Streaming)
++    .map(drop)
++    .unwrap_err();
++
++    assert!(
++        err.to_string().contains("planted mid-write failure"),
++        "the writer's own error did not surface: {err}"
++    );
++}
++
++#[test]
++fn sink_commit_direct_makes_provider_subdirectories_without_mkdir() {
++    let dir = TempDir::new("direct-nested");
++
++    // Directory creation is off; a partitioned sink still makes the
++    // subdirectories its provider names, in Direct just as in Atomic.
++    run_partitioned_sink(
++        &dir.base(),
++        provider("a/b/", None),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )
++    .unwrap();
++
++    assert_eq!(settled_entries(&dir.path), vec!["a".to_string()]);
++    assert_eq!(
++        settled_entries(&dir.join("a").join("b")),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&dir.join("a").join("b").join("part-0.ipc")).equals(&two_rows(0)));
++}
++
++// ---------------------------------------------------------------------------
++// The same commit rules under the rest of the surface
++// ---------------------------------------------------------------------------
++
++/// The same split as `partitioned_sink`, in whichever format is asked for and
++/// with the file extension that goes with it.
++fn partitioned_sink_in(
++    base: &PlRefPath,
++    format: FileWriteFormat,
++    fail_at: Option<usize>,
++    args: UnifiedSinkArgs,
++) -> PolarsResult<LazyFrame> {
++    let ext = format.extension();
++
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |a: FileProviderArgs| {
++            if Some(a.index_in_partition) == fail_at {
++                return Err(polars_err!(ComputeError: "planted file provider failure"));
++            }
++            Ok(FileProviderReturn::Path(format!(
++                "part-{}.{ext}",
++                a.index_in_partition
++            )))
++        });
++
++    six_rows().lazy().sink(
++        SinkDestination::Partitioned {
++            base_path: base.clone(),
++            file_path_provider: Some(FileProviderType::Function(PlanCallback::Rust(
++                SpecialEq::new(f),
++            ))),
++            partition_strategy: PartitionStrategy::FileSize,
++            max_rows_per_file: 2,
++            approximate_bytes_per_file: 0,
++        },
++        format,
++        args,
++    )
++}
++
++#[cfg(all(feature = "csv", feature = "parquet"))]
++#[test]
++fn sink_commit_atomic_commits_the_same_way_in_other_formats() {
++    let mut formats = vec![
++        FileWriteFormat::Csv(CsvWriterOptions::default()),
++        FileWriteFormat::Parquet(Arc::new(ParquetWriteOptions::default())),
++    ];
++
++    // NDJSON goes through the same sink pipeline, so it belongs in the same
++    // comparison rather than being taken on trust from the other three.
++    #[cfg(feature = "json")]
++    formats.push(FileWriteFormat::NDJson(
++        polars_io::ndjson::NDJsonWriterOptions::default(),
++    ));
++
++    for format in formats {
++        let ext = format.extension();
++
++        // A run that finishes publishes every file, whatever the format.
++        let ok = TempDir::new("format-ok");
++        partitioned_sink_in(
++            &ok.base(),
++            format.clone(),
++            None,
++            args(CommitMode::Atomic, OnExisting::Overwrite),
++        )
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .unwrap();
++
++        assert_eq!(
++            settled_entries(&ok.path),
++            vec![
++                format!("part-0.{ext}"),
++                format!("part-1.{ext}"),
++                format!("part-2.{ext}")
++            ],
++            "{ext}: published set"
++        );
++        // Read back rather than weighed: a published file that is the right
++        // size and the wrong rows is exactly what this would otherwise miss.
++        for i in 0..3 {
++            let part = read_format(&ok.join(&format!("part-{i}.{ext}")), ext);
++            assert_eq!(part.height(), 2, "{ext}: part-{i} row count");
++
++            let want = two_rows(i as i64 * 2);
++            for column in ["id", "name"] {
++                assert!(
++                    part.column(column)
++                        .unwrap()
++                        .equals(want.column(column).unwrap()),
++                    "{ext}: part-{i} {column} is {:?}, expected {:?}",
++                    part.column(column).unwrap(),
++                    want.column(column).unwrap()
++                );
++            }
++        }
++
++        // A run that fails publishes none of them.
++        let bad = TempDir::new("format-bad");
++        partitioned_sink_in(
++            &bad.base(),
++            format.clone(),
++            Some(2),
++            args(CommitMode::Atomic, OnExisting::Overwrite),
++        )
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++        .unwrap_err();
++
++        assert!(
++            settled_entries(&bad.path).is_empty(),
++            "{ext}: left behind {:?}",
++            settled_entries(&bad.path)
++        );
++    }
++}
++
++#[test]
++fn sink_commit_direct_reports_its_destinations_and_reports_nothing_when_it_fails() {
++    let dir = TempDir::new("direct-callback");
++    let (callback, seen) = recording_callback();
++
++    let mut a = args(CommitMode::Direct, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(callback);
++
++    // Emitted c, a, b. Which order they come back in is the implementation's
++    // business; that all three come back, each readable where it says it is, is
++    // not, so the comparison is made order-independent.
++    let names = ["part-c.ipc", "part-a.ipc", "part-b.ipc"];
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |x: FileProviderArgs| {
++            Ok(FileProviderReturn::Path(names[x.index_in_partition].to_string()))
++        });
++
++    run_partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        a,
++    )
++    .unwrap();
++
++    // Every one of them readable at the destination it names by the time the
++    // callback runs, exactly as under an atomic commit.
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(seen.len(), 1);
++    let mut reported = seen[0].clone();
++    reported.sort();
++    assert_eq!(
++        reported,
++        vec![
++            (dir.plpath("part-a.ipc").as_str().to_owned(), true),
++            (dir.plpath("part-b.ipc").as_str().to_owned(), true),
++            (dir.plpath("part-c.ipc").as_str().to_owned(), true),
++        ]
++    );
++
++    // A direct sink that fails keeps what it had written, but still reports
++    // nothing: a destination it never finished is not a destination it made.
++    let bad = TempDir::new("direct-callback-fail");
++    let (callback, seen) = recording_callback();
++
++    let mut a = args(CommitMode::Direct, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(callback);
++
++    run_partitioned_sink(&bad.base(), provider("", Some(2)), a).unwrap_err();
++
++    assert!(
++        seen.lock().unwrap().is_empty(),
++        "destinations were reported for a direct sink that failed"
++    );
++}
++
++#[test]
++fn sink_commit_atomic_takes_every_destination_back_when_a_callback_fails() {
++    let dir = TempDir::new("callback-fails");
++    std::fs::write(dir.join("part-1.ipc"), b"previous contents").unwrap();
++
++    // The callback is handed the destinations and refuses them. It runs once
++    // every file is in place, so taking the run back means undoing a publish
++    // that has already happened.
++    let seen: Arc<Mutex<Vec<Vec<(String, bool)>>>> = Arc::default();
++    let recorder = Arc::clone(&seen);
++
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(move |a: SinkedPathsCallbackArgs| {
++            recorder.lock().unwrap().push(
++                a.path_info_list
++                    .iter()
++                    .map(|i| (i.path.as_str().to_owned(), i.path.as_std_path().is_file()))
++                    .collect(),
++            );
++
++            Err(polars_err!(ComputeError: "planted callback failure"))
++        });
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(SinkedPathsCallback::Callback(PlanCallback::Rust(
++        SpecialEq::new(f),
++    )));
++
++    let err = run_partitioned_sink(&dir.base(), provider("", None), a).unwrap_err();
++    assert!(
++        err.to_string().contains("planted callback failure"),
++        "unexpected error: {err}"
++    );
++
++    // Everything it was told about was really there when it was told.
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(seen.len(), 1);
++    assert_eq!(seen[0].len(), 3);
++    assert!(seen[0].iter().all(|(_, readable)| *readable));
++
++    // And none of it is there now: the two destinations the run brought into
++    // existence are gone and the one it replaced holds what it held before.
++    assert_eq!(settled_entries(&dir.path), vec!["part-1.ipc".to_string()]);
++    assert_eq!(
++        std::fs::read(dir.join("part-1.ipc")).unwrap(),
++        b"previous contents"
++    );
++}
++
++#[test]
++fn sink_commit_atomic_takes_back_destinations_spread_over_separate_directories() {
++    // The three destinations land in three unrelated places rather than side by
++    // side: one in a directory that was already there and already occupied, and
++    // two down separate chains the run has to dig for itself. A failure has to
++    // undo all of that at once, and each location has a different correct end
++    // state, so an implementation that keeps one output directory in mind, or
++    // that unwinds only the last place it touched, or that takes every parent it
++    // saw as its own to delete, is left visible somewhere.
++    let dir = TempDir::new("scattered-rollback");
++    std::fs::create_dir_all(dir.join("alpha")).unwrap();
++    std::fs::create_dir_all(dir.join("gamma")).unwrap();
++    // `gamma` takes no output at all: it is here to be left alone.
++    std::fs::write(dir.join("alpha").join("part-0.ipc"), b"displaced").unwrap();
++
++    let places = ["alpha/", "beta/deeper/", "delta/"];
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |a: FileProviderArgs| {
++            Ok(FileProviderReturn::Path(format!(
++                "{}part-{}.ipc",
++                places[a.index_in_partition % places.len()],
++                a.index_in_partition
++            )))
++        });
++
++    // Recorded and refused in one go: the run is taken back from a point where
++    // every one of the scattered destinations was in place.
++    let seen: Arc<Mutex<Vec<Vec<(String, bool)>>>> = Arc::default();
++    let recorder = Arc::clone(&seen);
++    let cb: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(move |a: SinkedPathsCallbackArgs| {
++            recorder.lock().unwrap().push(
++                a.path_info_list
++                    .iter()
++                    .map(|i| (i.path.as_str().to_owned(), i.path.as_std_path().is_file()))
++                    .collect(),
++            );
++            Err(polars_err!(ComputeError: "planted callback failure"))
++        });
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(SinkedPathsCallback::Callback(PlanCallback::Rust(
++        SpecialEq::new(cb),
++    )));
++
++    let err = run_partitioned_sink(
++        &dir.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        a,
++    )
++    .unwrap_err();
++    assert!(
++        err.to_string().contains("planted callback failure"),
++        "unexpected error: {err}"
++    );
++
++    // All three were really in place together before the run was taken back.
++    let seen = seen.lock().unwrap().clone();
++    assert_eq!(seen.len(), 1);
++    assert_eq!(seen[0].len(), 3);
++    assert!(seen[0].iter().all(|(_, readable)| *readable));
++
++    // Both chains the run dug are gone, from the top of each down; the two
++    // directories that were already there stay, with what they held.
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec!["alpha".to_string(), "gamma".to_string()]
++    );
++    assert_eq!(
++        settled_entries(&dir.join("alpha")),
++        vec!["part-0.ipc".to_string()]
++    );
++    assert_eq!(
++        std::fs::read(dir.join("alpha").join("part-0.ipc")).unwrap(),
++        b"displaced"
++    );
++    assert!(settled_entries(&dir.join("gamma")).is_empty());
++}
++
++#[test]
++fn sink_commit_refuses_a_destination_occupied_by_a_directory_under_every_policy() {
++    // Atomic with Overwrite reaches this at publication and is covered on its
++    // own. The rest reach it earlier, and none of them may touch the directory.
++    for (mode, on_existing) in [
++        (CommitMode::Direct, OnExisting::Error),
++        (CommitMode::Atomic, OnExisting::Error),
++        (CommitMode::Direct, OnExisting::Overwrite),
++    ] {
++        let dir = TempDir::new("dir-obstruction");
++        std::fs::create_dir_all(dir.join("part-1.ipc")).unwrap();
++        std::fs::write(dir.join("part-1.ipc").join("inner.txt"), b"in the way").unwrap();
++
++        let err = run_partitioned_sink(&dir.base(), provider("", None), args(mode, on_existing))
++            .unwrap_err();
++
++        if matches!(on_existing, OnExisting::Error) {
++            assert!(
++                names_occupied_destination(&err.to_string()),
++                "{mode:?}/{on_existing:?}: {err}"
++            );
++        }
++
++        // Whatever the policy, the directory and what is under it are untouched.
++        assert!(
++            dir.join("part-1.ipc").is_dir(),
++            "{mode:?}/{on_existing:?}: the obstruction stopped being a directory"
++        );
++        assert_eq!(
++            std::fs::read(dir.join("part-1.ipc").join("inner.txt")).unwrap(),
++            b"in the way",
++            "{mode:?}/{on_existing:?}"
++        );
++
++        let left = settled_entries(&dir.path);
++
++        if matches!(mode, CommitMode::Atomic) {
++            // Nothing else survives an atomic run that failed.
++            assert_eq!(left, vec!["part-1.ipc".to_string()], "{mode:?}/{on_existing:?}");
++        } else {
++            assert!(
++                left.iter()
++                    .all(|e| ["part-0.ipc", "part-1.ipc", "part-2.ipc"].contains(&e.as_str())),
++                "{mode:?}/{on_existing:?}: unexpected leftovers: {left:?}"
++            );
++        }
++    }
++}
++
++/// The `file:` URI naming `path`, in the form that works whether or not the
++/// path already begins with a separator.
++fn file_uri(path: &Path) -> String {
++    let s = PlRefPath::try_from_pathbuf(path.to_path_buf())
++        .unwrap()
++        .as_str()
++        .to_owned();
++
++    if s.starts_with('/') {
++        format!("file://{s}")
++    } else {
++        format!("file:///{s}")
++    }
++}
++
++#[cfg(feature = "csv")]
++#[test]
++fn sink_commit_direct_policies_hold_in_other_formats() {
++    // The policies are stated of sinks, not of formats, and the cross-format
++    // test covers atomic success and rollback only. A direct CSV sink has to
++    // refuse an occupied destination without truncating it, and keep what it
++    // wrote when its callback refuses -- the same as the IPC sinks elsewhere.
++    let dir = TempDir::new("direct-csv-policies");
++
++    std::fs::write(dir.join("taken.csv"), b"previous contents").unwrap();
++    let err = six_rows()
++        .lazy()
++        .sink(
++            SinkDestination::File {
++                target: SinkTarget::Path(dir.plpath("taken.csv")),
++            },
++            FileWriteFormat::Csv(CsvWriterOptions::default()),
++            args(CommitMode::Direct, OnExisting::Error),
++        )
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++        .unwrap_err();
++
++    assert!(names_occupied_destination(&err.to_string()), "{err}");
++    assert_eq!(
++        std::fs::read(dir.join("taken.csv")).unwrap(),
++        b"previous contents"
++    );
++
++    // And a refusing callback fails the sink while its output stays.
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(|_| Err(polars_err!(ComputeError: "planted callback failure")));
++    let mut a = args(CommitMode::Direct, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(SinkedPathsCallback::Callback(PlanCallback::Rust(
++        SpecialEq::new(f),
++    )));
++
++    six_rows()
++        .lazy()
++        .sink(
++            SinkDestination::File {
++                target: SinkTarget::Path(dir.plpath("kept.csv")),
++            },
++            FileWriteFormat::Csv(CsvWriterOptions::default()),
++            a,
++        )
++        .unwrap()
++        .collect_with_engine(Engine::Streaming)
++        .map(drop)
++        .unwrap_err();
++
++    assert!(dir.join("kept.csv").is_file(), "direct dropped its own output");
++    assert!(std::fs::metadata(dir.join("kept.csv")).unwrap().len() > 0);
++}
++
++#[test]
++fn sink_commit_direct_is_not_refused_for_a_scheme_anywhere() {
++    // The plain-local-path rule belongs to the atomic mode. A direct sink is
++    // whatever it was before this change, and this test says only that: at each
++    // of the three places a path reaches the sink -- as the destination, as a
++    // partitioned base, and back from a provider mid-run -- a direct run must
++    // not be turned away by the commit mode.
++    //
++    // What a scheme-carrying path does afterwards is the repository's business
++    // and depends on how it was built, so nothing here requires the write to
++    // succeed. Only the refusal that would belong to the other mode is ruled
++    // out. A run that validates the scheme without asking which mode it is in
++    // fails all three arms; a correct one fails none of them.
++    let dir = TempDir::new("direct-scheme-allowed");
++    let df = six_rows();
++
++    let refused_by_mode = |result: PolarsResult<LazyFrame>| -> Option<String> {
++        let outcome = match result {
++            Err(e) => Err(e),
++            Ok(lf) => lf.collect_with_engine(Engine::Streaming).map(drop),
++        };
++        match outcome {
++            Ok(()) => None,
++            Err(e) => {
++                let message = e.to_string();
++                names_commit_mode(&message).then_some(message)
++            },
++        }
++    };
++
++    // 1. the destination itself
++    if let Some(message) = refused_by_mode(file_sink(
++        &df,
++        SinkTarget::Path(PlRefPath::new(file_uri(&dir.join("out.ipc")))),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )) {
++        panic!("a direct sink was refused for its destination's scheme: {message}");
++    }
++
++    // 2. a partitioned sink's base path
++    let base = TempDir::new("direct-scheme-base");
++    if let Some(message) = refused_by_mode(partitioned_sink(
++        &PlRefPath::new(file_uri(&base.path)),
++        provider("", None),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )) {
++        panic!("a direct sink was refused for its base path's scheme: {message}");
++    }
++
++    // 3. a path the provider hands back part way through
++    let provided = TempDir::new("direct-scheme-provided");
++    let target = provided.join("out.ipc");
++    let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |_| Ok(FileProviderReturn::Path(file_uri(&target))));
++
++    if let Some(message) = refused_by_mode(partitioned_sink(
++        &provided.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )) {
++        panic!("a direct sink was refused for a provider path's scheme: {message}");
++    }
++
++    // 4. a writer object, which the atomic mode refuses and this one must not.
++    let writers = TempDir::new("direct-writer-allowed");
++    let written = writers.join("provided.ipc");
++    let handed = written.clone();
++    let w: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |_| {
++            Ok(FileProviderReturn::Writable(Writable::Local(
++                std::fs::File::create(&handed).unwrap(),
++            )))
++        });
++
++    if let Some(message) = refused_by_mode(partitioned_sink(
++        &writers.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(w))),
++        args(CommitMode::Direct, OnExisting::Overwrite),
++    )) {
++        panic!("a direct sink was refused for a provider's writer object: {message}");
++    }
++
++    // 5. and the existing-destination policy has nothing to say about a scheme
++    //    either: it reads plain local paths, so an occupied destination named as
++    //    a URI is not something Error can refuse. Whether the write then
++    //    succeeds is the repository's business; being refused *for occupancy* is
++    //    not.
++    let occupied = TempDir::new("scheme-occupancy");
++    std::fs::write(occupied.join("out.ipc"), b"previous contents").unwrap();
++
++    let outcome = file_sink(
++        &df,
++        SinkTarget::Path(PlRefPath::new(file_uri(&occupied.join("out.ipc")))),
++        args(CommitMode::Direct, OnExisting::Error),
++    )
++    .and_then(|lf| lf.collect_with_engine(Engine::Streaming).map(drop));
++
++    if let Err(e) = outcome {
++        assert!(
++            !names_occupied_destination(&e.to_string()),
++            "the policy refused a destination it cannot read: {e}"
++        );
++    }
++
++    // 6. nor a writer object, which names no path to read at all -- as the
++    //    sink's own destination and as a provider's answer. Again only the
++    //    occupancy refusal is ruled out; what a writer does with the rows is
++    //    the repository's business.
++    let handed = TempDir::new("writer-under-error");
++
++    let writer = Writable::Local(std::fs::File::create(handed.join("target.ipc")).unwrap());
++    let target = SinkTarget::Dyn(SpecialEq::new(Arc::new(Mutex::new(Some(writer)))));
++    if let Err(e) = file_sink(&df, target, args(CommitMode::Direct, OnExisting::Error))
++        .and_then(|lf| lf.collect_with_engine(Engine::Streaming).map(drop))
++    {
++        assert!(
++            !names_occupied_destination(&e.to_string()),
++            "the policy refused a writer target it cannot read: {e}"
++        );
++    }
++
++    let provided = handed.join("provided.ipc");
++    let w2: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |_| {
++            Ok(FileProviderReturn::Writable(Writable::Local(
++                std::fs::File::create(&provided).unwrap(),
++            )))
++        });
++
++    if let Err(e) = partitioned_sink(
++        &handed.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(w2))),
++        args(CommitMode::Direct, OnExisting::Error),
++    )
++    .and_then(|lf| lf.collect_with_engine(Engine::Streaming).map(drop))
++    {
++        assert!(
++            !names_occupied_destination(&e.to_string()),
++            "the policy refused a provider's writer it cannot read: {e}"
++        );
++    }
++
++    // 7. and the same for a scheme the provider hands back mid-run, which is
++    //    the third way a destination the policy cannot read reaches a sink. The
++    //    place it names is occupied first, so a policy that read it would have
++    //    something to refuse.
++    let late = TempDir::new("provider-scheme-under-error");
++    let named = late.join("out.ipc");
++    std::fs::write(&named, b"previous contents").unwrap();
++    let uri = file_uri(&named);
++    let p2: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++        Arc::new(move |_| Ok(FileProviderReturn::Path(uri.clone())));
++
++    if let Err(e) = partitioned_sink(
++        &late.base(),
++        FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(p2))),
++        args(CommitMode::Direct, OnExisting::Error),
++    )
++    .and_then(|lf| lf.collect_with_engine(Engine::Streaming).map(drop))
++    {
++        assert!(
++            !names_occupied_destination(&e.to_string()),
++            "the policy refused a provider's scheme it cannot read: {e}"
++        );
++    }
++}
++
++#[test]
++fn sink_commit_atomic_refuses_a_file_scheme_and_touches_nothing() {
++    // A destination that already holds something, named as a URI. What a direct
++    // sink would do with it is the repository's business and not this change's,
++    // so only the atomic refusal is pinned: it names the mode and the scheme,
++    // and what was there before is still there afterwards.
++    let dir = TempDir::new("uri-atomic-refusal");
++    let df = six_rows();
++    std::fs::write(dir.join("out.ipc"), b"previous contents").unwrap();
++
++    let err = expect_refused(file_sink(
++        &df,
++        SinkTarget::Path(PlRefPath::new(file_uri(&dir.join("out.ipc")))),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    ));
++    assert!(names_commit_mode(&err.to_string()), "{err}");
++    assert!(err.to_string().contains("file"), "{err}");
++
++    assert_eq!(settled_entries(&dir.path), vec!["out.ipc".to_string()]);
++    assert_eq!(
++        std::fs::read(dir.join("out.ipc")).unwrap(),
++        b"previous contents"
++    );
++}
++
++#[test]
++fn sink_commit_direct_keeps_its_output_when_its_callback_fails() {
++    let dir = TempDir::new("direct-callback-fails");
++
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(|_| Err(polars_err!(ComputeError: "planted callback failure")));
++
++    let mut a = args(CommitMode::Direct, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(SinkedPathsCallback::Callback(PlanCallback::Rust(
++        SpecialEq::new(f),
++    )));
++
++    let err = run_partitioned_sink(&dir.base(), provider("", None), a).unwrap_err();
++    assert!(
++        err.to_string().contains("planted callback failure"),
++        "unexpected error: {err}"
++    );
++
++    // Taking the run back is what an atomic commit does; a direct one has
++    // nowhere to take anything back to, so the files it wrote before the
++    // callback refused them are still there, whole.
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert!(read_ipc(&dir.join("part-0.ipc")).equals(&two_rows(0)));
++    assert!(read_ipc(&dir.join("part-2.ipc")).equals(&two_rows(4)));
++}
++
++#[test]
++fn sink_commit_direct_keeps_the_replacement_when_its_callback_fails() {
++    // The destination was occupied, Overwrite replaced it, and then the callback
++    // refused the run. A direct sink keeps what it wrote, and what it wrote is
++    // the replacement: the displaced contents are not owed back, because a
++    // direct sink never held them anywhere to give back from. This is the case
++    // an implementation that quietly keeps a copy of what it overwrote -- useful
++    // for the atomic mode -- would get wrong by restoring it here.
++    let dir = TempDir::new("direct-callback-overwrote");
++    std::fs::write(dir.join("part-1.ipc"), b"previous contents").unwrap();
++
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(|_| Err(polars_err!(ComputeError: "planted callback failure")));
++
++    let mut a = args(CommitMode::Direct, OnExisting::Overwrite);
++    a.sinked_paths_callback = Some(SinkedPathsCallback::Callback(PlanCallback::Rust(
++        SpecialEq::new(f),
++    )));
++
++    let err = run_partitioned_sink(&dir.base(), provider("", None), a).unwrap_err();
++    assert!(
++        err.to_string().contains("planted callback failure"),
++        "unexpected error: {err}"
++    );
++
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++
++    // The replaced destination holds the new rows, not the bytes it held before.
++    assert!(read_ipc(&dir.join("part-1.ipc")).equals(&two_rows(2)));
++    assert!(read_ipc(&dir.join("part-0.ipc")).equals(&two_rows(0)));
++    assert!(read_ipc(&dir.join("part-2.ipc")).equals(&two_rows(4)));
++}
++
++#[test]
++fn sink_commit_publishes_one_partition_file_for_an_empty_input() {
++    // An empty input publishes a file from a partitioned sink just as it does
++    // from a single-file one, under the first name the provider gives.
++    for mode in [CommitMode::Direct, CommitMode::Atomic] {
++        let dir = TempDir::new("empty-partitioned");
++        let empty = six_rows().slice(0, 0);
++
++        // A run with no rows still has a destination, so a callback hears about
++        // exactly that one, and hears about it only once it is readable.
++        let (callback, seen) = recording_callback();
++        let mut a = args(mode, OnExisting::Overwrite);
++        a.sinked_paths_callback = Some(callback);
++
++        empty
++            .clone()
++            .lazy()
++            .sink(
++                SinkDestination::Partitioned {
++                    base_path: dir.base(),
++                    file_path_provider: Some(provider("", None)),
++                    partition_strategy: PartitionStrategy::FileSize,
++                    max_rows_per_file: 2,
++                    approximate_bytes_per_file: 0,
++                },
++                FileWriteFormat::Ipc(IpcWriterOptions::default()),
++                a,
++            )
++            .unwrap()
++            .collect_with_engine(Engine::Streaming)
++            .unwrap();
++
++        let seen = seen.lock().unwrap().clone();
++        assert_eq!(seen.len(), 1, "{mode:?}: the callback ran more than once");
++        assert_eq!(
++            seen[0],
++            vec![(dir.plpath("part-0.ipc").as_str().to_owned(), true)],
++            "{mode:?}: the empty run reported the wrong destinations"
++        );
++
++        assert_eq!(
++            settled_entries(&dir.path),
++            vec!["part-0.ipc".to_string()],
++            "{mode:?}"
++        );
++
++        // It carries the input's columns and none of its rows.
++        let published = read_ipc(&dir.join("part-0.ipc"));
++        assert_eq!(published.height(), 0, "{mode:?}");
++        assert_eq!(published.schema(), empty.schema(), "{mode:?}");
++    }
++}
++
++/// A callback that records what it was told, whether those destinations were
++/// readable at the time, and whether a set of paths belonging to somebody else
++/// were already in place too.
++fn probing_callback(
++    probes: Vec<PathBuf>,
++) -> (SinkedPathsCallback, Arc<Mutex<Vec<(Vec<String>, bool, bool)>>>) {
++    let seen: Arc<Mutex<Vec<(Vec<String>, bool, bool)>>> = Arc::default();
++    let recorder = Arc::clone(&seen);
++
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(move |a: SinkedPathsCallbackArgs| {
++            let reported: Vec<String> = a
++                .path_info_list
++                .iter()
++                .map(|i| i.path.as_str().to_owned())
++                .collect();
++            let own_in_place = a.path_info_list.iter().all(|i| i.path.as_std_path().is_file());
++            let others_in_place = probes.iter().all(|p| p.is_file());
++
++            recorder
++                .lock()
++                .unwrap()
++                .push((reported, own_in_place, others_in_place));
++
++            Ok(())
++        });
++
++    (
++        SinkedPathsCallback::Callback(PlanCallback::Rust(SpecialEq::new(f))),
++        seen,
++    )
++}
++
++#[test]
++fn sink_commit_atomic_takes_back_a_single_file_sink_s_new_directories() {
++    let out = TempDir::new("mkdir-rollback-out");
++
++    // The sink's own path callback refuses, which can only happen once the
++    // publish is in place, so the directories it asked for certainly existed
++    // before the rollback that must now remove them.
++    let f: Arc<dyn Fn(SinkedPathsCallbackArgs) -> PolarsResult<()> + Send + Sync> =
++        Arc::new(|_| Err(polars_err!(ComputeError: "planted callback failure")));
++
++    let mut a = args(CommitMode::Atomic, OnExisting::Overwrite);
++    a.mkdir = true;
++    a.sinked_paths_callback = Some(SinkedPathsCallback::Callback(PlanCallback::Rust(
++        SpecialEq::new(f),
++    )));
++
++    let nested = out.join("deep").join("er").join("out.ipc");
++    file_sink(
++        &six_rows(),
++        SinkTarget::Path(PlRefPath::try_from_pathbuf(nested).unwrap()),
++        a,
++    )
++    .unwrap()
++    .collect_with_engine(Engine::Streaming)
++    .map(drop)
++    .unwrap_err();
++
++    // The nested directories the sink created go with the rollback.
++    assert!(
++        settled_entries(&out.path).is_empty(),
++        "left behind: {:?}",
++        settled_entries(&out.path)
++    );
++}
++#[test]
++fn sink_commit_atomic_restores_every_displaced_file_when_a_publish_fails() {
++    let dir = TempDir::new("publish-fail-many");
++
++    // Two destinations already hold something, each different, and a third is
++    // blocked. Both have to be moved aside before the failure, and both have to
++    // come back as themselves: a run that kept one copy of what it displaced
++    // would put the wrong contents back somewhere.
++    std::fs::write(dir.join("part-0.ipc"), b"first previous contents").unwrap();
++    std::fs::write(dir.join("part-1.ipc"), b"second previous contents").unwrap();
++    std::fs::create_dir_all(dir.join("part-2.ipc")).unwrap();
++    std::fs::write(dir.join("part-2.ipc").join("inner.txt"), b"in the way").unwrap();
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", None),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    assert_eq!(
++        settled_entries(&dir.path),
++        vec![
++            "part-0.ipc".to_string(),
++            "part-1.ipc".to_string(),
++            "part-2.ipc".to_string()
++        ]
++    );
++    assert_eq!(
++        std::fs::read(dir.join("part-0.ipc")).unwrap(),
++        b"first previous contents"
++    );
++    assert_eq!(
++        std::fs::read(dir.join("part-1.ipc")).unwrap(),
++        b"second previous contents"
++    );
++    assert!(dir.join("part-2.ipc").is_dir());
++}
++
++#[test]
++fn sink_commit_error_refuses_an_occupied_plain_destination() {
++    let df = six_rows();
++
++    // The occupied-destination policy reads a plain local path, and this is the
++    // shape of destination it is stated for.
++    let dir = TempDir::new("uri-on-existing-plain");
++    std::fs::write(dir.join("out.ipc"), b"previous contents").unwrap();
++
++    let err = run_file_sink(
++        &df,
++        &dir.join("out.ipc"),
++        args(CommitMode::Direct, OnExisting::Error),
++    )
++    .unwrap_err();
++    assert!(names_occupied_destination(&err.to_string()), "{err}");
++    assert_eq!(
++        std::fs::read(dir.join("out.ipc")).unwrap(),
++        b"previous contents"
++    );
++}
++
++#[test]
++fn sink_commit_atomic_leaves_a_scratch_directory_it_did_not_make() {
++    // A failed run takes back the directories it created and leaves alone the
++    // ones that were already there. A directory carrying the scratch prefix is
++    // no exception: this run did not make it, so it is not this run's to sweep.
++    let dir = TempDir::new("foreign-scratch");
++    let foreign = dir.join(".polars-commit-someone-else");
++    std::fs::create_dir_all(&foreign).unwrap();
++    std::fs::write(foreign.join("leftover.txt"), b"not this run").unwrap();
++
++    run_partitioned_sink(
++        &dir.base(),
++        provider("", Some(2)),
++        args(CommitMode::Atomic, OnExisting::Overwrite),
++    )
++    .unwrap_err();
++
++    assert!(
++        foreign.is_dir(),
++        "removed a scratch directory it did not create"
++    );
++    assert_eq!(
++        std::fs::read(foreign.join("leftover.txt")).unwrap(),
++        b"not this run"
++    );
++
++    // And the run itself still left nothing of its own behind. Its scratch can
++    // lag the call returning, and the usual settling helper would wait forever
++    // on the foreign directory that is deliberately staying, so this settles on
++    // its own terms: no scratch beside the one this run did not make.
++    let own = || -> Vec<String> {
++        entries(&dir.path)
++            .into_iter()
++            .filter(|e| e != ".polars-commit-someone-else")
++            .collect()
++    };
++    for _ in 0..1500 {
++        if !own().iter().any(|e| e.starts_with(".polars-commit-")) {
++            break;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(10));
++    }
++    assert!(own().is_empty(), "left behind: {:?}", own());
++}
++
++#[test]
++fn sink_commit_atomic_refuses_a_provider_path_that_leaves_the_base() {
++    // The destinations a provider names belong under the base. Two ways out of
++    // it are checked: an absolute path somewhere else entirely, and a relative
++    // one that climbs out with "..". A single-file sink may be pointed at such a
++    // place directly -- that is its caller's choice, and it is tested elsewhere
++    // -- but a provider naming it mid-run is answering outside the base it was
++    // given.
++    //
++    // The refusal arrives after earlier files have been written and a
++    // destination displaced, so the run also has to put back what it moved and
++    // leave nothing of its own behind.
++    let outside = TempDir::new("provider-escape-target");
++    let escape = outside.join("elsewhere.ipc");
++
++    for bad in [
++        escape.to_str().unwrap().replace(char::from(92u8), "/"),
++        "../climbed-out.ipc".to_string(),
++    ] {
++        // The base is a directory inside the fixture, so the relative escape
++        // lands somewhere this test owns and can check.
++        let dir = TempDir::new("provider-escape");
++        let base = dir.join("base");
++        std::fs::create_dir_all(&base).unwrap();
++        std::fs::write(base.join("part-0.ipc"), b"previous contents").unwrap();
++        let climbed = dir.join("climbed-out.ipc");
++
++        let named = bad.clone();
++        let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++            Arc::new(move |a: FileProviderArgs| {
++                Ok(FileProviderReturn::Path(if a.index_in_partition == 2 {
++                    named.clone()
++                } else {
++                    format!("part-{}.ipc", a.index_in_partition)
++                }))
++            });
++
++        run_partitioned_sink(
++            &PlRefPath::try_from_pathbuf(base.clone()).unwrap(),
++            FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++            args(CommitMode::Atomic, OnExisting::Overwrite),
++        )
++        .unwrap_err();
++
++        // Nothing was published, the displaced destination is back with its own
++        // bytes, and the run reached neither place outside the base: not the
++        // absolute one, and not the one the relative name resolves to.
++        assert_eq!(
++            settled_entries(&base),
++            vec!["part-0.ipc".to_string()],
++            "{bad:?}: the run left something behind under its base"
++        );
++        assert_eq!(
++            std::fs::read(base.join("part-0.ipc")).unwrap(),
++            b"previous contents",
++            "{bad:?}: the displaced destination was not restored"
++        );
++        assert!(
++            !escape.exists(),
++            "{bad:?}: the run wrote to the absolute path outside the base"
++        );
++        assert!(
++            !climbed.exists(),
++            "{bad:?}: the run wrote where the relative escape points"
++        );
++        assert_eq!(
++            settled_entries(&dir.path),
++            vec!["base".to_string()],
++            "{bad:?}: the run left something beside the base"
++        );
++    }
++}
++
++#[test]
++fn sink_commit_accepts_a_provider_path_inside_the_base_in_both_modes() {
++    // Containment is what the older rule is about, so a provider naming an
++    // absolute path that does sit under the base is an ordinary destination,
++    // in either mode.
++    for mode in [CommitMode::Direct, CommitMode::Atomic] {
++        let dir = TempDir::new("provider-inside");
++        let inside = dir
++            .join("part-1.ipc")
++            .to_str()
++            .unwrap()
++            .replace(char::from(92u8), "/");
++
++        let named = inside.clone();
++        let f: Arc<dyn Fn(FileProviderArgs) -> PolarsResult<FileProviderReturn> + Send + Sync> =
++            Arc::new(move |a: FileProviderArgs| {
++                if a.index_in_partition == 1 {
++                    return Ok(FileProviderReturn::Path(named.clone()));
++                }
++                Ok(FileProviderReturn::Path(format!(
++                    "part-{}.ipc",
++                    a.index_in_partition
++                )))
++            });
++
++        run_partitioned_sink(
++            &dir.base(),
++            FileProviderType::Function(PlanCallback::Rust(SpecialEq::new(f))),
++            args(mode, OnExisting::Overwrite),
++        )
++        .unwrap_or_else(|e| panic!("{mode:?} refused a path inside its own base: {e}"));
++
++        assert_eq!(
++            settled_entries(&dir.path),
++            vec![
++                "part-0.ipc".to_string(),
++                "part-1.ipc".to_string(),
++                "part-2.ipc".to_string()
++            ],
++            "{mode:?}"
++        );
++        for i in 0..3 {
++            assert_eq!(read_ipc(&dir.join(&format!("part-{i}.ipc"))).height(), 2);
++        }
++    }
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+index 0000000000..50d035462f
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,304 @@
++#!/usr/bin/env bash
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="${2:-}"; shift 2;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++    base|new) MODE="$1"; shift;;
++    *) echo "unknown arg: $1" >&2; exit 2;;
++  esac
++done
++if [ -z "$MODE" ]; then
++  echo "usage: $0 [--output_path <p>] base|new" >&2
++  exit 2
++fi
++
++REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
++cd "$REPO_ROOT" || exit 2
++
++NEW_TARGET="sink_commit_h7qd2v"
++NEW_TEST_FILE="crates/polars-lazy/tests/${NEW_TARGET}.rs"
++# package/feature syntax, stable since cargo 1.51 and explicit about which
++# member each feature belongs to. This workspace is edition 2024, which needs
++# cargo >= 1.85, so every toolchain that can build it accepts this form.
++FEATURES="polars-lazy/ipc,polars-lazy/streaming,polars-lazy/parquet,polars-lazy/csv,polars-lazy/json,polars-lazy/dtype-categorical"
++# polars-lazy's own pre-existing suite is the one that drives the whole path
++# this change threads through: DSL sink options -> IR conversion -> the
++# streaming engine that opens and closes the files. Selecting polars-io as a
++# second root package instead resolves its features differently than it gets
++# them as a dependency here, so base would rest on cross-package feature
++# unification rather than on the tests. polars-stream and polars-python ship
++# no tests of their own.
++BASE_PACKAGES="-p polars-lazy"
++PROFILE="polarsjunit"
++
++if [ -z "$OUTPUT_PATH" ]; then
++  OUTPUT_PATH="$REPO_ROOT/report.xml"
++fi
++
++xml_escape() {
++  sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
++}
++
++# One <testcase> per id, each carrying `body` as the failure text.
++write_failing_report() {
++  local kind="$1" message="$2" body_file="$3"; shift 3
++  local ids=("$@")
++  local escaped
++  # Keep the tail of the diagnostic: enough to name the cause, bounded so that a
++  # long build log cannot turn the report into something no consumer will read.
++  # Trimmed by lines and reduced to printable ASCII first: a byte-count cut can
++  # split a multi-byte character in half, and a compiler log carries escape
++  # sequences, either of which would leave XML no parser will accept.
++  escaped="$(tail -n 400 "$body_file" | tr -cd "$(printf '\11\12\15\40-\176')" | tail -c 20000 | xml_escape)"
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo "<testsuites><testsuite name=\"${NEW_TARGET}\" tests=\"${#ids[@]}\" failures=\"0\" errors=\"${#ids[@]}\">"
++    for id in "${ids[@]}"; do
++      local classname="${id%::*}" name="${id##*::}"
++      echo "<testcase classname=\"${classname}\" name=\"${name}\">"
++      echo "<error type=\"${kind}\" message=\"${message}\">"
++      echo "${escaped}"
++      echo '</error>'
++      echo "<system-err>${escaped}</system-err>"
++      echo '</testcase>'
++    done
++    echo '</testsuite></testsuites>'
++  } > "$OUTPUT_PATH"
++}
++
++# Test ids are generated from the test sources on every run, never kept by hand,
++# so this list cannot drift away from the suite it stands in for.
++collect_new_ids() {
++  local ids=()
++  if [ -f "$NEW_TEST_FILE" ]; then
++    while IFS= read -r fn; do
++      ids+=("polars-lazy::${NEW_TARGET}::${fn}")
++    done < <(awk '
++      /^#\[test\]/ { want = 1; next }
++      want && match($0, /^[[:space:]]*fn [a-z0-9_]+/) {
++        line = $0; sub(/^[[:space:]]*fn /, "", line); sub(/\(.*$/, "", line);
++        print line; want = 0
++      }' "$NEW_TEST_FILE")
++  fi
++  if [ "${#ids[@]}" -eq 0 ]; then
++    ids=("polars-lazy::${NEW_TARGET}::build")
++  fi
++  printf '%s\n' "${ids[@]}"
++}
++
++report_ids() {
++  if [ "$MODE" = "new" ]; then
++    collect_new_ids
++  else
++    echo "polars-lazy::lib::build"
++  fi
++}
++
++mapfile -t REPORT_IDS < <(report_ids)
++
++# ---------------------------------------------------------------------------
++# Toolchain
++# ---------------------------------------------------------------------------
++CARGO=""
++for candidate in \
++  "$(command -v cargo 2>/dev/null || true)" \
++  /usr/local/bin/cargo \
++  /usr/local/cargo/bin/cargo \
++  "${CARGO_HOME:-}/bin/cargo" \
++  "$HOME/.cargo/bin/cargo" \
++  /root/.cargo/bin/cargo
++do
++  if [ -n "$candidate" ] && [ -x "$candidate" ]; then CARGO="$candidate"; break; fi
++done
++
++rm -f "$OUTPUT_PATH"
++
++if [ -z "$CARGO" ]; then
++  tmp_body="$(mktemp)"
++  echo "no cargo executable found on PATH or in the probed toolchain locations" > "$tmp_body"
++  write_failing_report "toolchain-missing" "cargo not found" "$tmp_body" "${REPORT_IDS[@]}"
++  rm -f "$tmp_body"
++  exit 127
++fi
++export PATH="$(dirname "$CARGO"):$PATH"
++
++# ---------------------------------------------------------------------------
++# Writable build directory. The checkout may be read-only to the runtime user.
++# ---------------------------------------------------------------------------
++SCRATCH="$(mktemp -d)"
++if [ -z "${CARGO_TARGET_DIR:-}" ]; then
++  if (mkdir -p "$REPO_ROOT/target" && touch "$REPO_ROOT/target/.wprobe") 2>/dev/null; then
++    rm -f "$REPO_ROOT/target/.wprobe"
++    export CARGO_TARGET_DIR="$REPO_ROOT/target"
++  else
++    export CARGO_TARGET_DIR="$SCRATCH/target"
++  fi
++fi
++if ! (mkdir -p "${CARGO_HOME:-$HOME/.cargo}" && touch "${CARGO_HOME:-$HOME/.cargo}/.wprobe") 2>/dev/null; then
++  echo "warning: CARGO_HOME is not writable; cargo may fail to take its lock" >&2
++else
++  rm -f "${CARGO_HOME:-$HOME/.cargo}/.wprobe"
++fi
++export CARGO_INCREMENTAL=0
++
++# ---------------------------------------------------------------------------
++# Provenance: which tree produced this report.
++# ---------------------------------------------------------------------------
++echo "test.sh: mode=$MODE output=$OUTPUT_PATH target_dir=$CARGO_TARGET_DIR"
++echo "test.sh: cargo=$CARGO ($("$CARGO" --version 2>&1 | head -1))"
++for f in \
++  crates/polars-io/src/utils/atomic_commit.rs \
++  crates/polars-plan/src/dsl/options/sink.rs \
++  crates/polars-stream/src/nodes/io_sinks/components/commit.rs \
++  "$NEW_TEST_FILE"
++do
++  if [ -f "$f" ]; then
++    echo "test.sh: fingerprint $(sha256sum "$f" 2>/dev/null || shasum -a 256 "$f" 2>/dev/null)"
++  else
++    echo "test.sh: fingerprint MISSING $f"
++  fi
++done
++if command -v git >/dev/null 2>&1 && [ -d .git ]; then
++  echo "test.sh: working tree changes:"
++  git status --porcelain 2>/dev/null | head -40
++fi
++# One-line probe that the feature's own wiring is present in this tree.
++if grep -q "commit_mode" crates/polars-plan/src/dsl/options/sink.rs 2>/dev/null; then
++  echo "test.sh: wiring probe: sink commit options present"
++else
++  echo "test.sh: wiring probe: sink commit options ABSENT"
++fi
++
++# ---------------------------------------------------------------------------
++# Pre-seed a failing report so that a hard crash still leaves parseable XML.
++# ---------------------------------------------------------------------------
++PRESEED_BODY="$(mktemp)"
++echo "the test runner did not produce a report; it was killed or crashed before finishing" > "$PRESEED_BODY"
++write_failing_report "runner-produced-no-report" "runner produced no report" "$PRESEED_BODY" "${REPORT_IDS[@]}"
++
++NEXTEST_CFG="$SCRATCH/nextest.toml"
++cat > "$NEXTEST_CFG" <<'EOF'
++[profile.polarsjunit]
++fail-fast = false
++
++[profile.polarsjunit.junit]
++path = "junit.xml"
++store-success-output = true
++store-failure-output = true
++EOF
++
++NEXTEST_REPORT="$CARGO_TARGET_DIR/nextest/$PROFILE/junit.xml"
++rm -f "$NEXTEST_REPORT"
++
++LOG="$SCRATCH/run.log"
++STATUS=0
++
++have_nextest=0
++if "$CARGO" nextest --version >/dev/null 2>&1; then have_nextest=1; fi
++
++if [ "$MODE" = "base" ]; then
++  # The repository's own pre-existing tests for the packages this change edits,
++  # run unfiltered so nothing is selected by name.
++  #
++  # One test at a time: nextest is process-per-test, and these suites generate
++  # their shared datasets on first use behind an in-process guard. Parallel
++  # test processes on a cold checkout can read a dataset mid-generation;
++  # sequential ones cannot, and the tests themselves are fast.
++  if [ "$have_nextest" -eq 1 ]; then
++    "$CARGO" nextest run --config-file "$NEXTEST_CFG" --profile "$PROFILE" \
++      --test-threads=1 \
++      --lib $BASE_PACKAGES --features "$FEATURES" 2>&1 | tee "$LOG"
++    STATUS=${PIPESTATUS[0]}
++  else
++    "$CARGO" test --no-fail-fast --lib $BASE_PACKAGES --features "$FEATURES" 2>&1 | tee "$LOG"
++    STATUS=${PIPESTATUS[0]}
++  fi
++else
++  if [ "$have_nextest" -eq 1 ]; then
++    "$CARGO" nextest run --config-file "$NEXTEST_CFG" --profile "$PROFILE" \
++      -p polars-lazy --test "$NEW_TARGET" --features "$FEATURES" 2>&1 | tee "$LOG"
++    STATUS=${PIPESTATUS[0]}
++  else
++    "$CARGO" test --no-fail-fast -p polars-lazy --test "$NEW_TARGET" --features "$FEATURES" 2>&1 | tee "$LOG"
++    STATUS=${PIPESTATUS[0]}
++  fi
++fi
++
++# ---------------------------------------------------------------------------
++# Report
++# ---------------------------------------------------------------------------
++produced=0
++if [ "$have_nextest" -eq 1 ] && [ -s "$NEXTEST_REPORT" ]; then
++  # nextest's own writer already carries each test's real failure output.
++  cp "$NEXTEST_REPORT" "$OUTPUT_PATH"
++  if grep -q "<testcase" "$OUTPUT_PATH"; then produced=1; fi
++fi
++
++if [ "$produced" -eq 0 ]; then
++  if [ "$have_nextest" -eq 1 ]; then
++    # nextest ran but wrote nothing: the target did not build.
++    write_failing_report "build-failure" \
++      "the test target failed to build; no test was executed" "$LOG" "${REPORT_IDS[@]}"
++    [ "$STATUS" -eq 0 ] && STATUS=1
++  else
++    # Plain runner: rebuild the report from its own output, keeping each failing
++    # test's stdout block as the failure body.
++    synthesized=0
++    python3 - "$LOG" "$OUTPUT_PATH" "$NEW_TARGET" <<'PYEOF' && synthesized=1
++import re, sys, xml.sax.saxutils as sx
++
++log_path, out_path, target = sys.argv[1], sys.argv[2], sys.argv[3]
++log = open(log_path, encoding="utf-8", errors="replace").read()
++
++results = re.findall(r"^test ([\w:]+) \.\.\. (ok|FAILED|ignored)", log, re.M)
++blocks = dict(
++    (m.group(1), m.group(2))
++    for m in re.finditer(r"---- ([\w:]+) stdout ----\n(.*?)(?=\n---- |\nfailures:|\Z)", log, re.S)
++)
++
++if not results:
++    sys.exit(1)
++
++cases = []
++for name, status in results:
++    body = blocks.get(name, "")
++    if status == "FAILED":
++        cases.append(
++            '<testcase classname="polars-lazy::%s" name="%s"><failure message="assertion failed">%s</failure>'
++            "<system-out>%s</system-out></testcase>"
++            % (target, name, sx.escape(body), sx.escape(body))
++        )
++    elif status == "ignored":
++        cases.append(
++            '<testcase classname="polars-lazy::%s" name="%s"><skipped/></testcase>' % (target, name)
++        )
++    else:
++        cases.append('<testcase classname="polars-lazy::%s" name="%s"/>' % (target, name))
++
++failures = sum(1 for _, s in results if s == "FAILED")
++with open(out_path, "w", encoding="utf-8") as fh:
++    fh.write('<?xml version="1.0" encoding="UTF-8"?>\n')
++    fh.write(
++        '<testsuites><testsuite name="%s" tests="%d" failures="%d" errors="0">\n'
++        % (target, len(results), failures)
++    )
++    fh.write("\n".join(cases))
++    fh.write("\n</testsuite></testsuites>\n")
++PYEOF
++    # The pre-seeded report already holds testcases, so the output file cannot
++    # tell a real report from the placeholder; the synthesizer's own result can.
++    if [ "$synthesized" -eq 0 ]; then
++      write_failing_report "build-failure" \
++        "the test target failed to build; no test was executed" "$LOG" "${REPORT_IDS[@]}"
++      [ "$STATUS" -eq 0 ] && STATUS=1
++    fi
++  fi
++fi
++
++rm -f "$PRESEED_BODY"
++rm -rf "$SCRATCH"
++exit "$STATUS"

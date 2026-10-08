@@ -1,0 +1,3154 @@
+diff --git a/compiler-core/tests/rebuild_cutoff_k7wq3m.rs b/compiler-core/tests/rebuild_cutoff_k7wq3m.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler-core/tests/rebuild_cutoff_k7wq3m.rs
+@@ -0,0 +1,2934 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++//! Tests for which modules a second build has to compile again.
++
++use std::cell::Cell;
++use std::collections::HashSet;
++use std::time::{Duration, SystemTime};
++
++use camino::{Utf8Path, Utf8PathBuf};
++use ecow::EcoString;
++use gleam_core::{
++    build::{
++        ErlangAppCodegenConfiguration, Mode, NullTelemetry, Outcome, PackageCompiler, StaleTracker,
++        TargetCodegenConfiguration, package_compiler::CachedWarnings,
++    },
++    config::PackageConfig,
++    io::{FileSystemReader, FileSystemWriter, memory::InMemoryFileSystem},
++    uid::UniqueIdGenerator,
++    warning::WarningEmitter,
++};
++
++const OUT: &str = "/build";
++const ARTEFACTS: &str = "/build/_gleam_artefacts";
++
++#[derive(Debug)]
++struct Build {
++    /// Modules that were analysed again, sorted.
++    compiled: Vec<EcoString>,
++    /// Modules that kept the interface they already had, sorted.
++    kept: Vec<EcoString>,
++    /// Rendered warnings, in the order they were emitted.
++    warnings: Vec<String>,
++}
++
++impl Build {
++    #[track_caller]
++    fn assert_compiled(&self, expected: &[&str]) {
++        let expected: Vec<EcoString> = expected.iter().map(|name| (*name).into()).collect();
++        assert_eq!(
++            self.compiled, expected,
++            "wrong set of modules was compiled again"
++        );
++    }
++
++    #[track_caller]
++    fn assert_kept(&self, expected: &[&str]) {
++        let expected: Vec<EcoString> = expected.iter().map(|name| (*name).into()).collect();
++        assert_eq!(self.kept, expected, "wrong set of modules was kept");
++    }
++}
++
++/// A package on an in memory file system that can be edited and built over and
++/// over, the way a programmer would.
++struct Project {
++    fs: InMemoryFileSystem,
++    config: PackageConfig,
++    /// Modification times are handed out from here rather than read from a real
++    /// clock, so that an edit is always newer than the build before it no
++    /// matter how fast the tests run.
++    clock: Cell<u64>,
++    cached_warnings: CachedWarnings,
++    write_app_file: bool,
++    /// Which target the package is built for. Where a function runs is only
++    /// visible to a caller on the target that would emit the call, so the two
++    /// are not interchangeable.
++    javascript: bool,
++}
++
++impl Project {
++    fn new() -> Self {
++        let config = PackageConfig {
++            name: "the_package".into(),
++            ..Default::default()
++        };
++        Self {
++            fs: InMemoryFileSystem::new(),
++            config,
++            clock: Cell::new(1),
++            cached_warnings: CachedWarnings::Use,
++            write_app_file: false,
++            javascript: false,
++        }
++    }
++
++    fn module(self, name: &str, source: &str) -> Self {
++        self.write(name, source);
++        self
++    }
++
++    fn write(&self, name: &str, source: &str) {
++        let path = Utf8PathBuf::from(format!("/src/{name}.gleam"));
++        self.fs.write(&path, source).expect("write module");
++        let time = self.clock.get();
++        self.clock.set(time + 1);
++        self.fs
++            .try_set_modification_time(&path, SystemTime::UNIX_EPOCH + Duration::from_secs(time))
++            .expect("set modification time");
++    }
++
++    fn delete(&self, name: &str) {
++        let path = Utf8PathBuf::from(format!("/src/{name}.gleam"));
++        self.fs.delete_file(&path).expect("delete module");
++    }
++
++    fn artefact(&self, name: &str, extension: &str) -> Utf8PathBuf {
++        Utf8PathBuf::from(format!(
++            "{ARTEFACTS}/{}.{extension}",
++            name.replace('/', "@")
++        ))
++    }
++
++    fn read(&self, path: &Utf8Path) -> String {
++        self.fs.read(path).expect("read file")
++    }
++
++    fn overwrite_bytes(&self, path: &Utf8Path, bytes: &[u8]) {
++        self.fs.write_bytes(path, bytes).expect("write bytes");
++    }
++
++    fn javascript(mut self) -> Self {
++        self.javascript = true;
++        self
++    }
++
++    /// The Erlang this build produced for a module.
++    fn generated_erlang(&self, name: &str) -> String {
++        self.read(&self.artefact(name, "erl"))
++    }
++
++    /// The JavaScript this build produced for a module.
++    fn generated_javascript(&self, name: &str) -> String {
++        self.read(&Utf8PathBuf::from(format!(
++            "{OUT}/{}.mjs",
++            name.replace('/', "@")
++        )))
++    }
++
++    fn build(&self) -> Build {
++        self.try_build().expect("the package should compile")
++    }
++
++    fn try_build(&self) -> Result<Build, String> {
++        let target = if self.javascript {
++            TargetCodegenConfiguration::JavaScript {
++                emit_typescript_definitions: false,
++                emit_source_maps: false,
++                prelude_location: Utf8PathBuf::from("/build/prelude.mjs"),
++            }
++        } else {
++            TargetCodegenConfiguration::Erlang {
++                app_file: self.write_app_file.then(|| ErlangAppCodegenConfiguration {
++                    include_dev_deps: true,
++                    package_name_overrides: Default::default(),
++                }),
++            }
++        };
++        let (emitter, warnings) = WarningEmitter::vector();
++
++        let mut compiler = PackageCompiler::new(
++            &self.config,
++            Mode::Dev,
++            Utf8Path::new("/"),
++            Utf8Path::new(OUT),
++            Utf8Path::new("/lib"),
++            &target,
++            UniqueIdGenerator::new(),
++            self.fs.clone(),
++        );
++        compiler.write_entrypoint = false;
++        compiler.copy_native_files = false;
++        compiler.compile_beam_bytecode = false;
++        compiler.cached_warnings = self.cached_warnings;
++
++        // Everything the compiler knows is thrown away between builds, exactly
++        // as it would be between two runs of the build tool. In particular the
++        // id generator starts again, so anything numbered by it comes out
++        // differently whenever a different set of modules is compiled.
++        let outcome = compiler.compile(
++            &emitter,
++            &mut im::HashMap::new(),
++            &mut im::HashMap::new(),
++            &mut StaleTracker::default(),
++            &mut HashSet::new(),
++            &NullTelemetry,
++        );
++
++        let warnings = warnings
++            .take()
++            .into_iter()
++            .map(|warning| warning.to_pretty_string())
++            .collect();
++
++        match outcome {
++            Outcome::Ok(compiled) => {
++                let mut names: Vec<EcoString> =
++                    compiled.modules.iter().map(|m| m.name.clone()).collect();
++                names.sort();
++                let mut kept = compiled.cached_module_names.clone();
++                kept.sort();
++                Ok(Build {
++                    compiled: names,
++                    kept,
++                    warnings,
++                })
++            }
++            Outcome::PartialFailure(_, error) | Outcome::TotalFailure(error) => {
++                Err(error.pretty_string())
++            }
++        }
++    }
++}
++
++// A three module chain: `two` imports `one`, `three` imports `two`.
++fn chain(one: &str, two: &str, three: &str) -> Project {
++    Project::new()
++        .module("one", one)
++        .module("two", two)
++        .module("three", three)
++}
++
++fn standard_chain() -> Project {
++    chain(
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(one.double(x)) }",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) * 2 }",
++    )
++}
++
++// --- Smoke tests -----------------------------------------------------------
++//
++// These use nothing but the pre-existing behaviour of the package compiler and
++// hold on any tree. The last three matter most: leaving a module alone must
++// never hide a change that really does break it.
++
++#[test]
++fn cutoff_smoke_k7wq3m_first_build_compiles_everything() {
++    let project = standard_chain();
++    let build = project.build();
++    build.assert_compiled(&["one", "three", "two"]);
++    build.assert_kept(&[]);
++}
++
++#[test]
++fn cutoff_smoke_k7wq3m_an_untouched_package_compiles_nothing() {
++    let project = standard_chain();
++    _ = project.build();
++    let build = project.build();
++    build.assert_compiled(&[]);
++    build.assert_kept(&["one", "three", "two"]);
++}
++
++#[test]
++fn cutoff_smoke_k7wq3m_a_type_error_fails_the_build() {
++    let project = Project::new().module("one", "pub fn f() -> Int { \"not an int\" }");
++    let error = project.try_build().expect_err("should not compile");
++    assert!(error.contains("Type mismatch"), "{error}");
++}
++
++#[test]
++fn cutoff_smoke_k7wq3m_a_signature_a_dependent_relies_on_stops_it_compiling() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Float { 0.0 }",
++    );
++
++    let error = project.try_build().expect_err("two should stop compiling");
++    assert!(error.contains("Type mismatch"), "{error}");
++}
++
++#[test]
++fn cutoff_smoke_k7wq3m_a_new_variant_makes_a_dependent_stop_compiling() {
++    let project = Project::new()
++        .module("one", "pub type Colour { Red }")
++        .module(
++            "two",
++            "import one
++pub fn name(colour: one.Colour) -> String {
++  case colour {
++    one.Red -> \"red\"
++  }
++}",
++        );
++    _ = project.build();
++
++    project.write("one", "pub type Colour { Red\n Green }");
++
++    let error = project
++        .try_build()
++        .expect_err("two's case expression is no longer exhaustive");
++    assert!(error.contains("Inexhaustive"), "{error}");
++}
++
++#[test]
++fn cutoff_smoke_k7wq3m_making_a_type_opaque_stops_a_dependent_compiling() {
++    let project = Project::new()
++        .module("one", "pub type Box { Box(Int) }")
++        .module(
++            "two",
++            "import one
++pub fn make() -> one.Box { one.Box(1) }",
++        );
++    _ = project.build();
++
++    project.write("one", "pub opaque type Box { Box(Int) }");
++
++    let error = project
++        .try_build()
++        .expect_err("two can no longer build the value");
++    assert!(!error.is_empty());
++}
++
++// --- A change that dependents cannot see -----------------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_body_does_not_reach_dependents() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_comment_does_not_reach_dependents() {
++    let project = standard_chain();
++    _ = project.build();
++
++    // Every definition below this comment shifts along by a line, so anything
++    // that remembers where things are in the file sees a difference here.
++    project.write(
++        "one",
++        "// Sizes are measured in widgets.
++//
++pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_documentation_does_not_reach_dependents() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++/// Doubles a number.
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_private_function_does_not_reach_dependents() {
++    let project = chain(
++        "fn helper(x: Int) -> Int { x * 2 }
++pub fn double(x: Int) -> Int { helper(x) }",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(one.double(x)) }",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) * 2 }",
++    );
++    _ = project.build();
++
++    project.write(
++        "one",
++        "fn helper(x: Int) -> Int { x + x }
++pub fn double(x: Int) -> Int { helper(x) }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_private_signature_does_not_reach_dependents() {
++    // Nobody outside `one` can name `helper`, so even its type moving is
++    // invisible from the other side of the module.
++    let project = chain(
++        "fn helper(x: Int) -> Int { x * 2 }
++pub fn double(x: Int) -> Int { helper(x) }",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(one.double(x)) }",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) * 2 }",
++    );
++    _ = project.build();
++
++    project.write(
++        "one",
++        "fn helper(x: Float) -> Float { x *. 2.0 }
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_reordering_definitions_does_not_reach_dependents() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub fn double(x: Int) -> Int { x * 2 }
++pub const size = 1",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++// --- A change that dependents can see --------------------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_return_type_reaches_dependents() {
++    let project = chain(
++        "pub fn double(x: Int) -> Int { x * 2 }
++pub fn count() -> Int { 1 }",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(one.double(x)) }
++pub fn how_many() -> Int {
++  let _ = one.count()
++  0
++}",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) * 2 }",
++    );
++    _ = project.build();
++
++    // `two` calls `count`, so the move reaches it. `three` only ever calls
++    // `quadruple`, whose type is untouched, so it stays put.
++    project.write(
++        "one",
++        "pub fn double(x: Int) -> Int { x * 2 }
++pub fn count() -> Float { 1.0 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++}
++
++#[test]
++fn cutoff_smoke_k7wq3m_a_removed_public_function_reaches_the_module_calling_it() {
++    let project = chain(
++        "pub fn double(x: Int) -> Int { x * 2 }
++pub fn triple(x: Int) -> Int { x * 3 }",
++        "import one
++pub fn six_times(x: Int) -> Int { one.double(one.triple(x)) }",
++        "import two
++pub fn twelve_times(x: Int) -> Int { two.six_times(x) * 2 }",
++    );
++    _ = project.build();
++
++    project.write("one", "pub fn double(x: Int) -> Int { x * 2 }");
++
++    let error = project
++        .try_build()
++        .expect_err("two calls the function that has gone");
++    assert!(!error.is_empty());
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_argument_label_reaches_dependents() {
++    // The type of `double` is `fn(Int) -> Int` before and after. Only the name
++    // callers may use for the argument moves, and `two` calls it positionally,
++    // so nothing stops compiling and the reach of the change can be measured.
++    let project = chain(
++        "pub fn double(value x: Int) -> Int { x * 2 }",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(one.double(x)) }",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) * 2 }",
++    );
++    _ = project.build();
++
++    project.write("one", "pub fn double(amount x: Int) -> Int { x * 2 }");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++
++    // And the label really did move: `two` can use the new one.
++    project.write(
++        "two",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(amount: one.double(amount: x)) }",
++    );
++    _ = project.build();
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_new_variant_reaches_dependents() {
++    let project = chain(
++        "pub type Colour { Red }
++pub fn red() -> Colour { Red }",
++        "import one
++pub fn favourite() -> one.Colour { one.red() }",
++        "import two
++pub fn best() -> Int {
++  let _ = two.favourite()
++  1
++}",
++    );
++    _ = project.build();
++
++    // A body only edit stops where it is.
++    project.write(
++        "one",
++        "pub type Colour { Red }
++pub fn red() -> Colour { let colour = Red
++colour }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    // Another variant changes the type, which `two` named and `three` did not.
++    project.write(
++        "one",
++        "pub type Colour { Red
++Green }
++pub fn red() -> Colour { Red }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_making_a_type_opaque_reaches_dependents() {
++    let project = chain(
++        "pub type Box { Box(Int) }
++pub fn boxed() -> Box { Box(1) }",
++        "import one
++pub fn make() -> one.Box { one.boxed() }",
++        "import one
++import two
++pub fn made() -> Int {
++  let one.Box(inside) = two.make()
++  inside
++}",
++    );
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub type Box { Box(Int) }
++pub fn boxed() -> Box { Box(2) }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    // Sealing the type up stops `three` taking it apart, so the change has to
++    // travel even though what `two` offers is worded identically.
++    project.write(
++        "one",
++        "pub opaque type Box { Box(Int) }
++pub fn boxed() -> Box { Box(2) }",
++    );
++    let error = project
++        .try_build()
++        .expect_err("three can no longer take the value apart");
++    assert!(!error.is_empty());
++}
++
++// --- Constants reach their callers verbatim --------------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_constant_value_reaches_dependents() {
++    let project = chain(
++        "pub const size = 1",
++        "import one
++pub fn get() -> Int { one.size }",
++        "import two
++pub fn twice() -> Int { two.get() * 2 }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    // The type of `size` is `Int` before and after. Only its value moves, and
++    // that value is written into everything that mentions it.
++    project.write("one", "pub const size = 2");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++
++    let after = project.generated_erlang("two");
++    assert_ne!(
++        before, after,
++        "the code generated for two still holds the old value"
++    );
++    assert!(after.contains('2'), "{after}");
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_string_constant_reaches_dependents() {
++    let project = chain(
++        "pub const greeting = \"hello\"",
++        "import one
++pub fn get() -> String { one.greeting }",
++        "import two
++pub fn shout() -> String { two.get() }",
++    );
++    _ = project.build();
++
++    project.write("one", "pub const greeting = \"goodbye\"");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert!(project.generated_erlang("two").contains("goodbye"));
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_list_constant_reaches_dependents() {
++    let project = chain(
++        "pub const sizes = [1, 2]",
++        "import one
++pub fn get() -> List(Int) { one.sizes }",
++        "import two
++pub fn also_get() -> List(Int) { two.get() }",
++    );
++    _ = project.build();
++
++    project.write("one", "pub const sizes = [1, 2, 3]");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++}
++
++// --- The cascade stops where the change stops ------------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_the_cascade_stops_at_an_unchanged_interface() {
++    // `one`'s offer moves, so `two` compiles again. What `two` offers `three`
++    // is exactly what it offered before, so `three` stays where it is.
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }
++pub fn triple(x: Int) -> Int { x * 3 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_the_cascade_runs_the_whole_way_when_every_interface_moves() {
++    let project = chain(
++        "pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(one.double(x)) }",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) * 2 }",
++    );
++    _ = project.build();
++
++    // Each module's own signature moves, and each is called by the next, so
++    // the change travels the whole length of the chain.
++    project.write("one", "pub fn double(x: Float) -> Float { x *. 2.0 }");
++    project.write(
++        "two",
++        "import one
++pub fn quadruple(x: Float) -> Float { one.double(one.double(x)) }",
++    );
++    project.write(
++        "three",
++        "import two
++pub fn eight_times(x: Float) -> Float { two.quadruple(x) *. 2.0 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "three", "two"]);
++    build.assert_kept(&[]);
++
++    // The same three modules edited again, this time only inside the function
++    // bodies, travel nowhere.
++    project.write("one", "pub fn double(x: Float) -> Float { x +. x }");
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_module_kept_is_still_there_for_the_ones_after_it() {
++    // `two` is kept while `three`, which imports it, is compiled again. That
++    // only works if what `two` offers is still available to the analyser.
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++    project.write(
++        "three",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) + two.quadruple(x) }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "three"]);
++    build.assert_kept(&["two"]);
++}
++
++// --- Numbering that must not leak into the decision ------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_generic_types_survive_a_smaller_build() {
++    // The first build compiles all three modules and the second only `two`, so
++    // whatever the compiler numbers as it goes is numbered differently in the
++    // two. `one` is what makes the two runs diverge: inferring it numbers a
++    // variable for every generic it holds, private ones included, while
++    // reading it back out of its cache numbers only the handful its interface
++    // kept. By the time `two` is reached the count is well apart.
++    let project = chain(
++        "pub fn wrap(value: a) -> List(a) { [value] }
++fn swap(a: a, b: b) -> #(b, a) { #(b, a) }
++fn wrapped(a: a) -> Result(a, b) { Ok(a) }
++fn composed(f: fn(a) -> b, g: fn(b) -> c, x: a) -> c { g(f(x)) }
++pub fn size() -> Int { 1 }",
++        "import one
++pub fn pair(value: a) -> #(a, a) { #(value, value) }
++pub fn apply(f: fn(a) -> b, value: a) -> b { f(value) }
++pub fn size() -> Int { one.size() }",
++        "import two
++pub fn double_size() -> Int { two.size() * 2 }",
++    );
++    _ = project.build();
++
++    project.write(
++        "two",
++        "import one
++pub fn pair(value: a) -> #(a, a) { #(value, value) }
++pub fn apply(f: fn(a) -> b, value: a) -> b { f(value) }
++pub fn size() -> Int { one.size() + 1 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["two"]);
++    build.assert_kept(&["one", "three"]);
++
++    // Again, so that what was written last time is what gets compared this
++    // time. The record a build writes has to be the same record the next build
++    // would arrive at, or every second build gives itself a reason to carry on.
++    project.write(
++        "two",
++        "import one
++pub fn pair(value: a) -> #(a, a) { #(value, value) }
++pub fn apply(f: fn(a) -> b, value: a) -> b { f(value) }
++pub fn size() -> Int { one.size() + 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["two"]);
++    build.assert_kept(&["one", "three"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_records_survive_a_smaller_build() {
++    // The same divergence as above, reaching a record type and its field
++    // accessors rather than a function signature.
++    let project = chain(
++        "fn swap(a: a, b: b) -> #(b, a) { #(b, a) }
++fn wrapped(a: a) -> Result(a, b) { Ok(a) }
++fn composed(f: fn(a) -> b, g: fn(b) -> c, x: a) -> c { g(f(x)) }
++pub fn noop() -> Nil {
++  let _ = swap(1, 2)
++  let _ = wrapped(1)
++  let _ = composed(fn(x) { x }, fn(y) { y }, 1)
++  Nil
++}",
++        "import one
++pub type Shape { Circle(radius: Float) Square(side: Float) }
++pub fn size() -> Int {
++  one.noop()
++  1
++}",
++        "import two
++pub fn double_size() -> Int { two.size() * 2 }",
++    );
++    _ = project.build();
++
++    project.write(
++        "two",
++        "import one
++pub type Shape { Circle(radius: Float) Square(side: Float) }
++pub fn size() -> Int {
++  one.noop()
++  2
++}",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["two"]);
++    build.assert_kept(&["one", "three"]);
++
++    project.write(
++        "two",
++        "import one
++pub type Shape { Circle(radius: Float) Square(side: Float) }
++pub fn size() -> Int {
++  one.noop()
++  3
++}",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["two"]);
++    build.assert_kept(&["one", "three"]);
++}
++
++// --- Modules that are kept behave like modules read from the cache ---------
++
++#[test]
++fn cutoff_new_k7wq3m_a_kept_module_still_reports_its_warnings() {
++    let project = Project::new()
++        .module("one", "pub fn double(x: Int) -> Int { x * 2 }")
++        .module(
++            "two",
++            "import one
++pub fn quadruple(x: Int) -> Int {
++  let _ = one.double(1)
++  todo
++}",
++        );
++    let build = project.build();
++    assert!(
++        build.warnings.iter().any(|w| w.contains("todo")),
++        "{:?}",
++        build.warnings
++    );
++
++    project.write("one", "pub fn double(x: Int) -> Int { x + x }");
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++    assert!(
++        build.warnings.iter().any(|w| w.contains("todo")),
++        "the warning belonging to two has gone missing: {:?}",
++        build.warnings
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_kept_module_reports_nothing_when_warnings_are_not_kept() {
++    // Dependency packages are compiled with their warnings thrown away, as the
++    // programmer cannot act on them.
++    let mut project = Project::new()
++        .module("one", "pub fn double(x: Int) -> Int { x * 2 }")
++        .module(
++            "two",
++            "import one
++pub fn quadruple(x: Int) -> Int {
++  let _ = one.double(1)
++  todo
++}",
++        );
++    project.cached_warnings = CachedWarnings::Ignore;
++
++    _ = project.build();
++    project.write("one", "pub fn double(x: Int) -> Int { x + x }");
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++    assert!(
++        build.warnings.is_empty(),
++        "a dependency package should stay quiet: {:?}",
++        build.warnings
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_kept_module_is_still_in_the_application_file() {
++    let mut project = standard_chain();
++    project.write_app_file = true;
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    let app = project.read(Utf8Path::new("/build/ebin/the_package.app"));
++    for module in ["one", "two", "three"] {
++        assert!(
++            app.contains(module),
++            "the application file has lost {module}: {app}"
++        );
++    }
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_kept_module_keeps_the_code_generated_for_it() {
++    let project = standard_chain();
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = project.build();
++    build.assert_kept(&["three", "two"]);
++    assert_eq!(
++        before,
++        project.generated_erlang("two"),
++        "two's code should still be there, unchanged"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_kept_module_is_not_offered_up_again_on_the_next_build() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++
++    // Nothing has been touched since, so a third build has nothing to do at
++    // all. A module that was kept but left without its cache entry would be
++    // compiled here.
++    let build = project.build();
++    build.assert_compiled(&[]);
++    build.assert_kept(&["one", "three", "two"]);
++}
++
++// --- Modules coming and going ----------------------------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_deleted_module_reaches_its_dependents() {
++    let project = standard_chain();
++    _ = project.build();
++
++    // A change inside `one` that `two` cannot see leaves `two` alone.
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++    let build = project.build();
++    build.assert_kept(&["three", "two"]);
++
++    // Deleting `one` outright is not something `two` can be left alone for.
++    project.delete("one");
++
++    let error = project
++        .try_build()
++        .expect_err("two imports a module that is no longer there");
++    assert!(error.contains("Unknown module"), "{error}");
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_new_module_does_not_disturb_anything() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write("four", "pub fn f() -> Int { 1 }");
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["four", "one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++// --- More than one package in a single run ---------------------------------
++
++/// Two packages compiled one after the other, the way the build tool does it:
++/// the dependency first, then the package that uses it, sharing everything the
++/// run has learned so far.
++struct Workspace {
++    fs: InMemoryFileSystem,
++    dependency: PackageConfig,
++    application: PackageConfig,
++    clock: Cell<u64>,
++}
++
++impl Workspace {
++    fn new() -> Self {
++        let dependency = PackageConfig {
++            name: "the_dependency".into(),
++            ..Default::default()
++        };
++
++        let mut application = PackageConfig {
++            name: "the_application".into(),
++            ..Default::default()
++        };
++        _ = application.dependencies.insert(
++            "the_dependency".into(),
++            gleam_core::requirement::Requirement::hex(">= 0.0.0").expect("requirement"),
++        );
++
++        Self {
++            fs: InMemoryFileSystem::new(),
++            dependency,
++            application,
++            clock: Cell::new(1),
++        }
++    }
++
++    fn write(&self, package: &str, name: &str, source: &str) {
++        let path = Utf8PathBuf::from(format!("/{package}/src/{name}.gleam"));
++        self.fs.write(&path, source).expect("write module");
++        let time = self.clock.get();
++        self.clock.set(time + 1);
++        self.fs
++            .try_set_modification_time(&path, SystemTime::UNIX_EPOCH + Duration::from_secs(time))
++            .expect("set modification time");
++    }
++
++    fn build(&self) -> Build {
++        let target = TargetCodegenConfiguration::Erlang { app_file: None };
++        let (emitter, warnings) = WarningEmitter::vector();
++
++        // One set of everything for the whole run, shared by both packages.
++        let mut existing = im::HashMap::new();
++        let mut defined = im::HashMap::new();
++        let mut stale = StaleTracker::default();
++        let mut incomplete = HashSet::new();
++
++        let mut compiled = Vec::new();
++        let mut kept = Vec::new();
++
++        for (config, root, out) in [
++            (&self.dependency, "/the_dependency", "/build/the_dependency"),
++            (
++                &self.application,
++                "/the_application",
++                "/build/the_application",
++            ),
++        ] {
++            let mut compiler = PackageCompiler::new(
++                config,
++                Mode::Dev,
++                Utf8Path::new(root),
++                Utf8Path::new(out),
++                Utf8Path::new("/lib"),
++                &target,
++                UniqueIdGenerator::new(),
++                self.fs.clone(),
++            );
++            compiler.write_entrypoint = false;
++            compiler.copy_native_files = false;
++            compiler.compile_beam_bytecode = false;
++
++            let outcome = compiler.compile(
++                &emitter,
++                &mut existing,
++                &mut defined,
++                &mut stale,
++                &mut incomplete,
++                &NullTelemetry,
++            );
++
++            match outcome {
++                Outcome::Ok(result) => {
++                    compiled.extend(result.modules.iter().map(|m| m.name.clone()));
++                    kept.extend(result.cached_module_names.iter().cloned());
++                }
++                Outcome::PartialFailure(_, error) | Outcome::TotalFailure(error) => {
++                    panic!("{}", error.pretty_string())
++                }
++            }
++        }
++
++        compiled.sort();
++        kept.sort();
++        Build {
++            compiled,
++            kept,
++            warnings: warnings
++                .take()
++                .into_iter()
++                .map(|w| w.to_pretty_string())
++                .collect(),
++        }
++    }
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_change_in_a_dependency_package_reaches_the_package_after_it() {
++    let workspace = Workspace::new();
++    workspace.write(
++        "the_dependency",
++        "shared",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++    workspace.write(
++        "the_application",
++        "middle",
++        "import shared
++pub fn scaled(x: Int) -> Int { shared.double(x) * shared.size }",
++    );
++    workspace.write(
++        "the_application",
++        "leaf",
++        "import middle
++pub fn twice_scaled(x: Int) -> Int { middle.scaled(x) * 2 }",
++    );
++
++    let build = workspace.build();
++    build.assert_compiled(&["leaf", "middle", "shared"]);
++
++    // The constant belongs to the other package and `middle` reads it, so the
++    // new value has to be written into `middle` again.
++    workspace.write(
++        "the_dependency",
++        "shared",
++        "pub const size = 2
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = workspace.build();
++    build.assert_compiled(&["middle", "shared"]);
++    build.assert_kept(&["leaf"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_an_unchanged_dependency_package_leaves_the_next_alone() {
++    let workspace = Workspace::new();
++    workspace.write(
++        "the_dependency",
++        "shared",
++        "pub fn double(x: Int) -> Int { x * 2 }",
++    );
++    workspace.write(
++        "the_application",
++        "middle",
++        "import shared
++pub fn quadruple(x: Int) -> Int { shared.double(shared.double(x)) }",
++    );
++
++    _ = workspace.build();
++
++    workspace.write(
++        "the_dependency",
++        "shared",
++        "pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = workspace.build();
++    build.assert_compiled(&["shared"]);
++    build.assert_kept(&["middle"]);
++}
++
++// --- Build directories that cannot be trusted ------------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_build_directory_without_records_falls_back_to_compiling() {
++    // What a build directory written before any of this existed looks like.
++    let project = standard_chain();
++    _ = project.build();
++
++    for module in ["one", "two", "three"] {
++        let path = project.artefact(module, "cache_interface");
++        if project.fs.is_file(&path) {
++            project.fs.delete_file(&path).expect("delete record");
++        }
++    }
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "three", "two"]);
++    build.assert_kept(&[]);
++
++    // That build wrote the records back, so the same kind of edit made again is
++    // now seen for what it is.
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_an_unreadable_record_falls_back_to_compiling() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project.overwrite_bytes(&project.artefact("one", "cache_interface"), b"nonsense");
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    // Nothing says what `one` used to offer, so it counts as changed and `two`
++    // is compiled again. What `two` offers is unchanged, so the cascade stops
++    // there.
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++}
++
++// --- Only the modules that reached for it ----------------------------------
++
++// --- Constants built from tuples and bit arrays ----------------------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_tuple_constant_reaches_dependents() {
++    let project = chain(
++        "pub const pair = #(1, 2)",
++        "import one
++pub fn get() -> #(Int, Int) { one.pair }",
++        "import two
++pub fn also() -> #(Int, Int) { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub const pair = #(1, 3)");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still holding the old tuple"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_bit_array_constant_reaches_dependents() {
++    let project = chain(
++        "pub const header = <<1, 2>>",
++        "import one
++pub fn get() -> BitArray { one.header }",
++        "import two
++pub fn also() -> BitArray { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub const header = <<1, 3>>");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still holding the old bit array"
++    );
++}
++
++// --- Stable records, finer-grained reaches, and the modules kept around them ---
++
++// R11 / B37 — two labels on one definition. Nothing about `one` moves that
++// `two` can see, so a second build must leave `two` and `three` alone. A label
++// map walked in whatever order the hash table hands back makes the fingerprint
++// of `Thing` and of `empty` differ between two runs over identical source.
++#[test]
++fn cutoff_new_k7wq3m_two_labels_are_fingerprinted_the_same_way_twice() {
++    let project = chain(
++        "pub type Thing { Thing(name: String, size: Int, colour: String, weight: Int) }
++pub fn empty() -> Thing { Thing(name: \"\", size: 0, colour: \"\", weight: 0) }
++pub fn unrelated() -> Int { 1 }",
++        "import one
++pub fn make() -> one.Thing { one.empty() }",
++        "import two
++pub fn made() -> Int {
++  let _ = two.make()
++  1
++}",
++    );
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub type Thing { Thing(name: String, size: Int, colour: String, weight: Int) }
++pub fn empty() -> Thing { Thing(name: \"\", size: 0, colour: \"\", weight: 0) }
++pub fn unrelated() -> Int { 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++// The same shape read directly off the record, which is the sharper statement:
++// identical source has to produce an identical record.
++#[test]
++fn cutoff_new_k7wq3m_a_record_with_several_labels_is_stable_across_builds() {
++    let project = Project::new().module(
++        "one",
++        "pub type Thing { Thing(alpha: Int, beta: Int, gamma: Int, delta: Int) }
++pub fn empty() -> Thing { Thing(alpha: 0, beta: 0, gamma: 0, delta: 0) }
++pub fn tag(alpha a: Int, beta b: Int, gamma c: Int, delta d: Int) -> Int { a + b + c + d }
++pub fn version() -> Int { 1 }",
++    );
++    _ = project.build();
++    let before = project
++        .fs
++        .read_bytes(&project.artefact("one", "cache_interface"))
++        .expect("read record");
++
++    project.write(
++        "one",
++        "pub type Thing { Thing(alpha: Int, beta: Int, gamma: Int, delta: Int) }
++pub fn empty() -> Thing { Thing(alpha: 0, beta: 0, gamma: 0, delta: 0) }
++pub fn tag(alpha a: Int, beta b: Int, gamma c: Int, delta d: Int) -> Int { a + b + c + d }
++pub fn version() -> Int { 2 }",
++    );
++    _ = project.build();
++    let after = project
++        .fs
++        .read_bytes(&project.artefact("one", "cache_interface"))
++        .expect("read record");
++
++    assert_eq!(
++        before, after,
++        "the record moved although nothing an importer can see did"
++    );
++}
++
++// R41 / B2 — "Type variable numbering is not stable between runs."
++//
++// The first build compiles three modules and the second compiles one, so
++// anything the compiler numbers as it goes is numbered differently in the two.
++// A record that moves under that renumbering makes the comparison the spec asks
++// for report a move that did not happen.
++#[test]
++fn cutoff_new_k7wq3m_a_record_survives_a_smaller_build() {
++    let project = chain(
++        "pub fn wrap(value: a) -> List(a) { [value] }
++fn helper1(a: a, b: b) -> #(a, b) { #(a, b) }
++fn helper2(a: a) -> Result(a, b) { Ok(a) }
++fn helper3(f: fn(a) -> b, g: fn(b) -> c, x: a) -> c { g(f(x)) }
++pub fn used() -> Int { 1 }",
++        "import one
++pub fn pair(value: a) -> #(a, a) { #(value, value) }
++pub fn apply(f: fn(a) -> b, value: a) -> b { f(value) }
++pub fn size() -> Int { one.used() }",
++        "import two
++pub fn double_size() -> Int { two.size() * 2 }",
++    );
++    _ = project.build();
++    let cold = project
++        .fs
++        .read_bytes(&project.artefact("two", "cache_interface"))
++        .expect("read record");
++
++    // A body-only edit, so nothing an importer of `two` can see moves.
++    project.write(
++        "two",
++        "import one
++pub fn pair(value: a) -> #(a, a) { #(value, value) }
++pub fn apply(f: fn(a) -> b, value: a) -> b { f(value) }
++pub fn size() -> Int { one.used() + 1 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["two"]);
++    build.assert_kept(&["one", "three"]);
++
++    let small = project
++        .fs
++        .read_bytes(&project.artefact("two", "cache_interface"))
++        .expect("read record");
++    assert_eq!(
++        cold, small,
++        "the record for two moved between a cold build and a smaller one, \
++         although nothing an importer of two can see changed"
++    );
++}
++
++// R4/R5/R6 — "Write the first record beside the module's cache in the artefact
++// directory, named for the module with a cache_interface extension." A module
++// in a subdirectory has its artefacts named with `@` for the separator, so the
++// record has to land beside its cache and not in a directory of its own.
++#[test]
++fn cutoff_new_k7wq3m_a_nested_module_gets_a_record_beside_its_cache() {
++    let project = Project::new()
++        .module("util/maths", "pub fn double(x: Int) -> Int { x * 2 }")
++        .module(
++            "two",
++            "import util/maths
++pub fn quadruple(x: Int) -> Int { maths.double(maths.double(x)) }",
++        );
++    _ = project.build();
++
++    assert!(
++        project
++            .fs
++            .is_file(&project.artefact("util/maths", "cache_interface")),
++        "no record beside the nested module's cache"
++    );
++
++    // And the cutoff has to work for it like any other module.
++    project.write("util/maths", "pub fn double(x: Int) -> Int { x + x }");
++    let build = project.build();
++    build.assert_compiled(&["util/maths"]);
++    build.assert_kept(&["two"]);
++}
++
++// R18 read correctly — the spec excludes PRIVATE definitions. An `@internal`
++// definition is still importable by every other module in the package, and a
++// module that reads one has that value written into it.
++#[test]
++fn cutoff_new_k7wq3m_an_internal_constant_reaches_the_module_reading_it() {
++    let project = chain(
++        "@internal
++pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn get() -> Int { one.size }",
++        "import two
++pub fn twice() -> Int { two.get() * 2 }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write(
++        "one",
++        "@internal
++pub const size = 2
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still holding the old value of an internal constant"
++    );
++}
++
++// R17 — "A public constant's value counts, since referring to one writes it
++// into the caller." A constant built out of a constructor is a value like any
++// other.
++#[test]
++fn cutoff_new_k7wq3m_a_changed_record_constant_reaches_dependents() {
++    let project = chain(
++        "pub type Point { Point(x: Int, y: Int) }
++pub const origin = Point(x: 0, y: 0)",
++        "import one
++pub fn get() -> one.Point { one.origin }",
++        "import two
++pub fn also() -> Int {
++  let _ = two.get()
++  1
++}",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write(
++        "one",
++        "pub type Point { Point(x: Int, y: Int) }
++pub const origin = Point(x: 0, y: 1)",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still holding the old record constant"
++    );
++}
++
++// R17 — a public constant defined from another constant still reaches its
++// callers by value, and the constant it is defined from may be private, in
++// which case nothing else in the record mentions it at all.
++#[test]
++fn cutoff_new_k7wq3m_a_constant_defined_from_a_private_one_reaches_dependents() {
++    let project = chain(
++        "const base = 1
++pub const size = base
++pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn get() -> Int { one.size }",
++        "import two
++pub fn twice() -> Int { two.get() * 2 }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write(
++        "one",
++        "const base = 2
++pub const size = base
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still holding the old value"
++    );
++}
++
++// R10 — a function's type includes the arguments of the types it names. A
++// caller compiled against `List(Int)` is not compiled against `List(Float)`.
++#[test]
++fn cutoff_new_k7wq3m_a_changed_type_argument_reaches_dependents() {
++    let project = Project::new()
++        .module("one", "pub fn ids() -> List(Int) { [1] }")
++        .module(
++            "two",
++            "import one
++pub fn first() -> Int {
++  case one.ids() {
++    [x, ..] -> x
++    _ -> 0
++  }
++}",
++        );
++    _ = project.build();
++
++    // A body-only edit first, so the pair is shown to be cut off otherwise.
++    project.write("one", "pub fn ids() -> List(Int) { [1, 2] }");
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++
++    project.write("one", "pub fn ids() -> List(Float) { [1.0] }");
++    let error = project
++        .try_build()
++        .expect_err("two should stop compiling against a list of floats");
++    assert!(error.contains("Type mismatch"), "{error}");
++}
++
++// R11 — "argument labels". Which position a label sits at is what a caller
++// writing that label compiles to.
++#[test]
++fn cutoff_new_k7wq3m_a_renamed_record_field_reaches_dependents() {
++    // A constructor's field names are part of what the type offers, separately
++    // from its shape: `Thing` is `Thing(String)` before and after, and only the
++    // name a dependent may use for the field moves. `two` builds the value
++    // positionally, so nothing stops compiling and the reach can be measured.
++    // `two` keeps `Thing` to itself rather than handing it on, so `three` is
++    // not borrowing it and the reach stops where the uses do.
++    let project = chain(
++        "pub type Thing { Thing(name: String) }",
++        "import one
++pub fn make() -> Int {
++  let _ = one.Thing(\"x\")
++  1
++}",
++        "import two
++pub fn go() -> Int { two.make() }",
++    );
++    _ = project.build();
++
++    project.write("one", "pub type Thing { Thing(title: String) }");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++
++    // And the field really did move: `two` can name it the new way.
++    project.write(
++        "two",
++        "import one
++pub fn make() -> Int {
++  let _ = one.Thing(title: \"x\")
++  1
++}",
++    );
++    _ = project.build();
++}
++
++#[test]
++fn cutoff_new_k7wq3m_swapping_a_records_field_labels_reaches_the_reader() {
++    // Both fields are `Int` and both names stay, so the type and the set of
++    // labels are unmoved. Only which field each label names has swapped, which
++    // changes what reading one gets back.
++    let project = chain(
++        "pub type Pair { Pair(first: Int, second: Int) }",
++        "import one
++pub fn go() -> Int { one.Pair(1, 2).first }",
++        "import two
++pub fn also() -> Int { two.go() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub type Pair { Pair(second: Int, first: Int) }");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still reading the field that used to be called first"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_swapping_two_labels_reaches_the_caller() {
++    let project = chain(
++        "pub fn f(first a: Int, second b: Int) -> Int { a - b }",
++        "import one
++pub fn go() -> Int { one.f(second: 1, first: 2) }",
++        "import two
++pub fn also() -> Int { two.go() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    // The type is the same, the labels are the same, only which argument each
++    // label names has moved.
++    project.write(
++        "one",
++        "pub fn f(second b: Int, first a: Int) -> Int { a - b }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still passing its arguments the old way round"
++    );
++}
++
++// R10/R41 — renumbering type variables must preserve which variable is which.
++// `fn(a, b) -> a` and `fn(a, b) -> b` are different functions.
++#[test]
++fn cutoff_new_k7wq3m_a_swapped_type_variable_reaches_the_caller() {
++    let project = Project::new()
++        .module("one", "pub fn pick(x: a, y: b) -> a { x }")
++        .module(
++            "two",
++            "import one
++pub fn go() -> Int { one.pick(1, \"x\") }",
++        );
++    _ = project.build();
++
++    // A body-only edit first, to pin that this pair is otherwise cut off.
++    project.write("one", "pub fn pick(x: a, y: b) -> a { let _ = y\n  x }");
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++
++    project.write("one", "pub fn pick(x: a, y: b) -> b { y }");
++
++    let error = project
++        .try_build()
++        .expect_err("two should stop compiling once pick returns the other one");
++    assert!(error.contains("Type mismatch"), "{error}");
++}
++
++// R22 — a module's own record says what it OFFERS, not what it used. Whether
++// that record is readable has nothing to do with whether anything the module
++// reached for has moved.
++#[test]
++fn cutoff_new_k7wq3m_a_module_may_be_kept_without_a_record_of_its_own() {
++    let project = standard_chain();
++    _ = project.build();
++
++    project
++        .fs
++        .delete_file(&project.artefact("two", "cache_interface"))
++        .expect("delete two's record");
++
++    // A body-only edit to `one`: nothing `two` used has moved.
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++// R45 — "Anything unrecorded, unreadable or deleted has to be compiled." A
++// module put forward for recompilation and never compiled, because the build
++// stopped at an error somewhere else, has to be put forward again.
++#[test]
++fn cutoff_new_k7wq3m_a_module_offered_and_never_compiled_is_offered_again() {
++    let project = Project::new()
++        .module(
++            "one",
++            "pub const size = 1
++pub fn spare() -> Int { 1 }",
++        )
++        .module(
++            "two",
++            "import one
++pub fn total() -> Int { one.size + 1 }",
++        )
++        .module("broken", "pub fn f() -> Int { 1 }");
++    _ = project.build();
++
++    // A body-only edit first, to pin that this pair is otherwise cut off.
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn spare() -> Int { 0 + 1 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["broken", "two"]);
++
++    // `one` moves in a way `two` can see, and another module stops compiling,
++    // so the build gets as far as analysing `two` and no further.
++    project.write(
++        "one",
++        "pub const size = 2
++pub fn spare() -> Int { 0 + 1 }",
++    );
++    project.write("broken", "pub fn f() -> Int { \"nope\" }");
++    _ = project.try_build().expect_err("the build should fail");
++
++    // With that repaired, `two` still has to be built: it was never written.
++    project.write("broken", "pub fn f() -> Int { 1 }");
++    let build = project.build();
++    assert!(
++        build.compiled.contains(&EcoString::from("two")),
++        "two was analysed but never written, so it has to be built again: {build:?}"
++    );
++    assert!(
++        project.generated_erlang("two").contains('2'),
++        "two is still holding the old value of one.size"
++    );
++}
++
++// The mirror image: a module that was KEPT during a failed build must not be
++// offered again either, because keeping it puts its metadata back.
++#[test]
++fn cutoff_new_k7wq3m_a_module_kept_during_a_failed_build_stays_kept() {
++    let project = Project::new()
++        .module("one", "pub fn stable() -> Int { 1 }")
++        .module(
++            "two",
++            "import one
++pub fn go() -> Int { one.stable() }",
++        )
++        .module("broken", "pub fn f() -> Int { 1 }");
++    _ = project.build();
++
++    // A body-only edit to `one`, so `two` is kept, and a break elsewhere.
++    project.write("one", "pub fn stable() -> Int { 0 + 1 }");
++    project.write("broken", "pub fn f() -> Int { \"nope\" }");
++    _ = project.try_build().expect_err("the build should fail");
++
++    project.write("broken", "pub fn f() -> Int { 1 }");
++    let build = project.build();
++    assert!(
++        !build.compiled.contains(&EcoString::from("two")),
++        "two was kept, so nothing about it needs building again: {build:?}"
++    );
++}
++
++// R21 — "nor does anything that shifts when the file does: comments,
++// documentation, position." A constant that moves down the file has not moved.
++#[test]
++fn cutoff_new_k7wq3m_a_constant_shifting_down_the_file_reaches_nobody() {
++    let project = chain(
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn get() -> Int { one.size }",
++        "import two
++pub fn twice() -> Int { two.get() * 2 }",
++    );
++    _ = project.build();
++
++    project.write(
++        "one",
++        "// Sizes are measured in widgets.
++pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++// R20 — "nor does anything that shifts when the file does: comments,
++// documentation, position." A module comment is documentation.
++#[test]
++fn cutoff_new_k7wq3m_a_module_comment_reaches_nobody() {
++    let project = chain(
++        "//// Numbers and how to double them.
++
++pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn quadruple(x: Int) -> Int { one.double(one.double(x)) }",
++        "import two
++pub fn eight_times(x: Int) -> Int { two.quadruple(x) * 2 }",
++    );
++    _ = project.build();
++
++    project.write(
++        "one",
++        "//// Numbers, and how to double them.
++
++pub const size = 1
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++// R41/R43 — renumbering keeps a definition's own type variables to itself. A
++// definition gaining a generic neighbour has not moved.
++#[test]
++fn cutoff_new_k7wq3m_a_new_generic_definition_stops_at_the_modules_importing_it() {
++    let project = Project::new()
++        .module(
++            "one",
++            "pub fn keep(value: a) -> a { value }
++pub fn size() -> Int { 1 }",
++        )
++        .module(
++            "two",
++            "import one
++pub fn go() -> Int { one.keep(1) }",
++        )
++        .module(
++            "three",
++            "import two
++pub fn also() -> Int { two.go() }",
++        );
++    _ = project.build();
++
++    // A new generic definition whose name sorts before `keep`. `one`'s offer
++    // moved, so `two` compiles again -- and its own record has to come out
++    // byte-identical despite every type variable id underneath it shifting,
++    // which is what keeps `three` still.
++    project.write(
++        "one",
++        "pub fn also(value: b) -> b { value }
++pub fn keep(value: a) -> a { value }
++pub fn size() -> Int { 1 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++}
++
++// R10 — "types". A tuple's element types are part of the signature a caller
++// compiles against.
++#[test]
++fn cutoff_new_k7wq3m_a_changed_tuple_element_type_reaches_the_caller() {
++    let project = Project::new()
++        .module("one", "pub fn point() -> #(Int, Int) { #(1, 2) }")
++        .module(
++            "two",
++            "import one
++pub fn y() -> Int {
++  let #(_, b) = one.point()
++  b + 1
++}",
++        );
++    _ = project.build();
++
++    // A body-only edit first, to pin that this pair is otherwise cut off.
++    project.write("one", "pub fn point() -> #(Int, Int) { #(3, 4) }");
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++
++    // Same arity, different elements.
++    project.write("one", "pub fn point() -> #(Int, Float) { #(1, 2.0) }");
++    let error = project
++        .try_build()
++        .expect_err("two adds one to what is now a float");
++    assert!(error.contains("Type mismatch"), "{error}");
++}
++
++// R12 — "constructors". How many variants a type has is compiled into every
++// module that matches on one of them.
++#[test]
++fn cutoff_new_k7wq3m_a_new_variant_reaches_a_module_that_never_names_the_type() {
++    let project = Project::new()
++        .module(
++            "one",
++            "pub type Colour { Red }
++pub fn unrelated() -> Int { 1 }",
++        )
++        .module(
++            "two",
++            "import one
++pub fn name(colour) -> String {
++  case colour {
++    one.Red -> \"red\"
++  }
++}",
++        );
++    _ = project.build();
++
++    // A body-only edit first, to pin that this pair is otherwise cut off.
++    project.write(
++        "one",
++        "pub type Colour { Red }
++pub fn unrelated() -> Int { 2 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++
++    project.write(
++        "one",
++        "pub type Colour { Red
++Green }
++pub fn unrelated() -> Int { 2 }",
++    );
++    let error = project
++        .try_build()
++        .expect_err("two's case is no longer exhaustive");
++    assert!(!error.is_empty(), "{error}");
++}
++
++// --- Every kind of constant counts, and an empty offer is still an offer ----
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_float_constant_reaches_dependents() {
++    let project = chain(
++        "pub const ratio = 1.5",
++        "import one
++pub fn get() -> Float { one.ratio }",
++        "import two
++pub fn also() -> Float { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub const ratio = 2.5");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still writing the old ratio"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_concatenated_constant_reaches_dependents() {
++    let project = chain(
++        "pub const url = \"http://x\" <> \"/v1\"",
++        "import one
++pub fn get() -> String { one.url }",
++        "import two
++pub fn also() -> String { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub const url = \"http://x\" <> \"/v2\"");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still writing the old url"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_module_offering_nothing_still_gets_a_record() {
++    // A record of an empty offer still says something: that nothing moved.
++    let project = Project::new()
++        .module("one", "fn helper() -> Int { 1 }")
++        .module(
++            "two",
++            "import one as _unused
++pub fn go() -> Int { 2 }",
++        );
++    _ = project.build();
++
++    project.write("one", "fn helper() -> Int { 3 }");
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_new_private_import_reaches_nobody() {
++    let project = Project::new()
++        .module("zero", "pub fn z() -> Int { 0 }")
++        .module("one", "pub fn f() -> Int { 1 }")
++        .module(
++            "two",
++            "import one
++pub fn go() -> Int { one.f() }",
++        );
++    _ = project.build();
++
++    // `one` starts leaning on `zero` for its own purposes. Nothing it offers
++    // `two` has moved, and who a module imports is not part of its offer.
++    project.write(
++        "one",
++        "import zero
++pub fn f() -> Int { zero.z() }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two", "zero"]);
++}
++
++// --- Many types, deep values, and chains three packages long ----------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_module_of_many_types_has_a_stable_record() {
++    // Six types, so a record whose traversal order is left to a hash map has
++    // seven hundred and nineteen ways to come out differently.
++    let project = Project::new()
++        .module(
++            "one",
++            "pub type A { A }
++pub type B { B }
++pub type C { C }
++pub type D { D }
++pub type E { E }
++pub type F { F }
++pub fn go() -> Int { 1 }",
++        )
++        .module(
++            "two",
++            "import one
++pub fn use_them(a: one.A, b: one.B) -> Int { one.go() }",
++        );
++    _ = project.build();
++    let before = project
++        .fs
++        .read_bytes(&project.artefact("one", "cache_interface"))
++        .expect("read record");
++
++    project.write(
++        "one",
++        "pub type A { A }
++pub type B { B }
++pub type C { C }
++pub type D { D }
++pub type E { E }
++pub type F { F }
++pub fn go() -> Int { 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++    assert_eq!(
++        before,
++        project
++            .fs
++            .read_bytes(&project.artefact("one", "cache_interface"))
++            .expect("read record"),
++        "the record moved though nothing offered did"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_change_inside_a_nested_constant_reaches_dependents() {
++    let project = chain(
++        "pub const pairs = [#(\"a\", 1)]",
++        "import one
++pub fn get() -> List(#(String, Int)) { one.pairs }",
++        "import two
++pub fn also() -> List(#(String, Int)) { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub const pairs = [#(\"a\", 2)]");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still writing the old pair"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_changed_bit_array_width_reaches_dependents() {
++    let project = chain(
++        "pub const header = <<1:size(8)>>",
++        "import one
++pub fn get() -> BitArray { one.header }",
++        "import two
++pub fn also() -> BitArray { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    // The value is unchanged; only how many bits carry it moves.
++    project.write("one", "pub const header = <<1:size(16)>>");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still writing the old width"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_module_kept_earlier_still_cuts_off_later_builds() {
++    // Three builds. `two` is kept in the second; whatever the second build did
++    // to it, the third still has to be able to tell that `two` offered the
++    // same thing as ever.
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { x + x }
++pub fn spare() -> Int { 3 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_change_two_packages_back_still_reaches_the_third() {
++    // Three packages in one run. The middle one rebuilds nothing of interest;
++    // what moved lives two packages back, and the third imports it directly.
++    let fs = InMemoryFileSystem::new();
++    let clock = Cell::new(1u64);
++    let write = |package: &str, name: &str, source: &str| {
++        let path = Utf8PathBuf::from(format!("/{package}/src/{name}.gleam"));
++        fs.write(&path, source).expect("write module");
++        let time = clock.get();
++        clock.set(time + 1);
++        fs.try_set_modification_time(&path, SystemTime::UNIX_EPOCH + Duration::from_secs(time))
++            .expect("set modification time");
++    };
++
++    let base = PackageConfig {
++        name: "base".into(),
++        ..Default::default()
++    };
++    let mut middle = PackageConfig {
++        name: "middle".into(),
++        ..Default::default()
++    };
++    _ = middle.dependencies.insert(
++        "base".into(),
++        gleam_core::requirement::Requirement::hex(">= 0.0.0").expect("requirement"),
++    );
++    let mut top = PackageConfig {
++        name: "top".into(),
++        ..Default::default()
++    };
++    _ = top.dependencies.insert(
++        "middle".into(),
++        gleam_core::requirement::Requirement::hex(">= 0.0.0").expect("requirement"),
++    );
++
++    write(
++        "base",
++        "shared",
++        "pub const size = 1
++pub fn noop() -> Int { 1 }",
++    );
++    write(
++        "middle",
++        "relay",
++        "import shared
++pub fn scaled(x: Int) -> Int { x * shared.size }",
++    );
++    write(
++        "top",
++        "leaf",
++        "import shared
++pub fn total() -> Int { shared.size + 1 }",
++    );
++
++    let run = |fs: &InMemoryFileSystem| -> (Vec<EcoString>, Vec<EcoString>) {
++        let target = TargetCodegenConfiguration::Erlang { app_file: None };
++        let (emitter, _warnings) = WarningEmitter::vector();
++        let mut existing = im::HashMap::new();
++        let mut defined = im::HashMap::new();
++        let mut stale = StaleTracker::default();
++        let mut incomplete = HashSet::new();
++        let mut compiled = Vec::new();
++        let mut kept = Vec::new();
++        for (config, root, out) in [
++            (&base, "/base", "/build/base"),
++            (&middle, "/middle", "/build/middle"),
++            (&top, "/top", "/build/top"),
++        ] {
++            let mut compiler = PackageCompiler::new(
++                config,
++                Mode::Dev,
++                Utf8Path::new(root),
++                Utf8Path::new(out),
++                Utf8Path::new("/lib"),
++                &target,
++                UniqueIdGenerator::new(),
++                fs.clone(),
++            );
++            compiler.write_entrypoint = false;
++            compiler.copy_native_files = false;
++            compiler.compile_beam_bytecode = false;
++            match compiler.compile(
++                &emitter,
++                &mut existing,
++                &mut defined,
++                &mut stale,
++                &mut incomplete,
++                &NullTelemetry,
++            ) {
++                Outcome::Ok(result) => {
++                    compiled.extend(result.modules.iter().map(|m| m.name.clone()));
++                    kept.extend(result.cached_module_names.iter().cloned());
++                }
++                Outcome::PartialFailure(_, error) | Outcome::TotalFailure(error) => {
++                    panic!("{}", error.pretty_string())
++                }
++            }
++        }
++        compiled.sort();
++        kept.sort();
++        (compiled, kept)
++    };
++
++    _ = run(&fs);
++
++    // A body-only edit first, to pin that the chain is otherwise cut off.
++    write(
++        "base",
++        "shared",
++        "pub const size = 1
++pub fn noop() -> Int { 0 + 1 }",
++    );
++    let (compiled, kept) = run(&fs);
++    assert_eq!(compiled, vec![EcoString::from("shared")]);
++    assert_eq!(
++        kept,
++        vec![EcoString::from("leaf"), EcoString::from("relay")]
++    );
++
++    // The value of the shared constant moves. The relay recompiles but offers
++    // the same thing; the leaf, two packages along, imported the moved module
++    // itself and has to follow however many package boundaries are in between.
++    write(
++        "base",
++        "shared",
++        "pub const size = 2
++pub fn noop() -> Int { 0 + 1 }",
++    );
++    let (compiled, kept) = run(&fs);
++    assert_eq!(
++        compiled,
++        vec![
++            EcoString::from("leaf"),
++            EcoString::from("relay"),
++            EcoString::from("shared")
++        ],
++        "the change two packages back never reached the top: kept {kept:?}"
++    );
++}
++
++// --- Records sit inert between compilations; warnings replay on every keep --
++
++#[test]
++fn cutoff_new_k7wq3m_a_missing_record_alone_disturbs_nobody() {
++    // A record has one moment of use; between compilations of the module it
++    // describes, it sits inert, and losing it moves nothing. `four` and `five`
++    // stand apart from the edited chain, so nothing offers them up, and
++    // `four`'s lost record must not either.
++    let project = Project::new()
++        .module("one", "pub fn double(x: Int) -> Int { x * 2 }")
++        .module(
++            "two",
++            "import one
++pub fn go() -> Int { one.double(2) }",
++        )
++        .module("four", "pub fn spare() -> Int { 4 }")
++        .module(
++            "five",
++            "import four
++pub fn also() -> Int { four.spare() }",
++        );
++    _ = project.build();
++
++    project
++        .fs
++        .delete_file(&project.artefact("four", "cache_interface"))
++        .expect("delete four's record");
++    project.write("one", "pub fn double(x: Int) -> Int { x + x }");
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["five", "four", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_change_at_the_bottom_of_a_deep_constant_reaches_dependents() {
++    // Three containers down, so a walk that stops at any fixed depth misses it.
++    let project = chain(
++        "pub const table = [[#(\"a\", [1])]]",
++        "import one
++pub fn get() -> List(List(#(String, List(Int)))) { one.table }",
++        "import two
++pub fn also() -> List(List(#(String, List(Int)))) { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub const table = [[#(\"a\", [2])]]");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still writing the old table"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_change_in_a_later_sibling_of_a_deep_constant_reaches_dependents() {
++    // The moved value is the second child of a second child, so a walk that
++    // only follows first children misses it however deep it goes.
++    let project = chain(
++        "pub const table = #(1, [[1], [2]])",
++        "import one
++pub fn get() -> #(Int, List(List(Int))) { one.table }",
++        "import two
++pub fn also() -> #(Int, List(List(Int))) { two.get() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    project.write("one", "pub const table = #(1, [[1], [3]])");
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still writing the old table"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_kept_module_reports_its_warnings_every_time() {
++    // Two keeps in a row. The warnings are read from the cache each time, not
++    // handed over once and spent.
++    let project = Project::new()
++        .module("one", "pub fn double(x: Int) -> Int { x * 2 }")
++        .module(
++            "two",
++            "import one
++pub fn slack() -> Int { todo }
++pub fn go() -> Int { one.double(2) }",
++        );
++    _ = project.build();
++
++    project.write("one", "pub fn double(x: Int) -> Int { x + x }");
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++    assert!(
++        build
++            .warnings
++            .iter()
++            .any(|warning| warning.contains("todo")),
++        "the first keep already lost the warning: {:?}",
++        build.warnings
++    );
++
++    project.write("one", "pub fn double(x: Int) -> Int { 2 * x }");
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++    assert!(
++        build
++            .warnings
++            .iter()
++            .any(|warning| warning.contains("todo")),
++        "the second keep lost the warning: {:?}",
++        build.warnings
++    );
++}
++
++// --- Where a function's implementation comes from is part of its offer ------
++
++#[test]
++fn cutoff_new_k7wq3m_a_moved_external_destination_reaches_its_callers() {
++    let project = chain(
++        "@external(erlang, \"one_ffi\", \"now\")
++pub fn now() -> Int {
++  1
++}
++pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn stamp() -> Int { one.now() }",
++        "import two
++pub fn also() -> Int { two.stamp() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    // A body-only edit first, to pin that the pair is otherwise cut off.
++    project.write(
++        "one",
++        "@external(erlang, \"one_ffi\", \"now\")
++pub fn now() -> Int {
++  2
++}
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    // The destination moves. `two`'s generated code names it directly, so
++    // keeping `two` would leave it calling a module `one` no longer uses.
++    project.write(
++        "one",
++        "@external(erlang, \"other_ffi\", \"now\")
++pub fn now() -> Int {
++  2
++}
++pub fn double(x: Int) -> Int { x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still calling the old destination"
++    );
++    assert!(
++        project.generated_erlang("two").contains("other_ffi"),
++        "two's call does not name the new destination"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_function_losing_this_target_reaches_its_callers() {
++    let project = chain(
++        "@external(javascript, \"./a.mjs\", \"now\")
++pub fn now() -> Int {
++  1
++}",
++        "import one
++pub fn stamp() -> Int { one.now() }",
++        "import two
++pub fn also() -> Int { two.stamp() }",
++    );
++    _ = project.build();
++
++    // A body-only edit first, to pin that the pair is otherwise cut off.
++    project.write(
++        "one",
++        "@external(javascript, \"./a.mjs\", \"now\")
++pub fn now() -> Int {
++  2
++}",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    // The fallback body goes, and with it the function's place on this
++    // target. `two` inherits that loss through its call, and `three` through
++    // `two`, so the change runs the whole way down.
++    project.write(
++        "one",
++        "@external(javascript, \"./a.mjs\", \"now\")
++pub fn now() -> Int",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "three", "two"]);
++    build.assert_kept(&[]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_an_ffi_module_is_still_cut_off_by_its_record() {
++    let project = chain(
++        "@external(erlang, \"one_ffi\", \"now\")
++pub fn now() -> Int
++pub fn double(x: Int) -> Int { x * 2 }",
++        "import one
++pub fn stamp() -> Int { one.now() }",
++        "import two
++pub fn also() -> Int { two.stamp() }",
++    );
++    _ = project.build();
++
++    // A body-only edit beside the external. Nothing offered has moved, and
++    // reaching for foreign code is no reason to stop believing the record.
++    project.write(
++        "one",
++        "@external(erlang, \"one_ffi\", \"now\")
++pub fn now() -> Int
++pub fn double(x: Int) -> Int { x + x }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_adding_an_echo_reaches_nobody() {
++    // `echo` is a debugging aid inside a body; whether a module contains one
++    // is nothing to its importers.
++    let project = standard_chain();
++    _ = project.build();
++
++    project.write(
++        "one",
++        "pub const size = 1
++pub fn double(x: Int) -> Int { echo x * 2 }",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++}
++
++#[test]
++fn cutoff_new_k7wq3m_the_cutoff_holds_on_a_javascript_build() {
++    // The same machinery, aimed at the other target. The stopping half also
++    // pins that a kept module's generated JavaScript stays byte for byte.
++    let project = Project::new()
++        .javascript()
++        .module(
++            "one",
++            "@external(javascript, \"./a.mjs\", \"now\")
++pub fn now() -> Int {
++  1
++}",
++        )
++        .module(
++            "two",
++            "import one
++pub fn stamp() -> Int { one.now() }",
++        )
++        .module(
++            "three",
++            "import two
++pub fn also() -> Int { two.stamp() }",
++        );
++    _ = project.build();
++    let before = project.generated_javascript("two");
++
++    // A body-only edit first: the pair is cut off, and two's output is kept
++    // untouched.
++    project.write(
++        "one",
++        "@external(javascript, \"./a.mjs\", \"now\")
++pub fn now() -> Int {
++  2
++}",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++    assert_eq!(
++        before,
++        project.generated_javascript("two"),
++        "two was kept but its generated JavaScript moved"
++    );
++
++    // The destination moves. `one`'s generated import must follow, and its
++    // callers must be compiled against the change.
++    project.write(
++        "one",
++        "@external(javascript, \"./b.mjs\", \"now\")
++pub fn now() -> Int {
++  2
++}",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert!(
++        project.generated_javascript("one").contains("./b.mjs"),
++        "one is still importing the old destination"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_corrupt_record_alone_disturbs_nobody() {
++    // The corrupt twin of the missing-record case: between compilations of
++    // the module it describes, a record sits inert however damaged it is.
++    let project = Project::new()
++        .module("one", "pub fn double(x: Int) -> Int { x * 2 }")
++        .module(
++            "two",
++            "import one
++pub fn go() -> Int { one.double(2) }",
++        )
++        .module("four", "pub fn spare() -> Int { 4 }")
++        .module(
++            "five",
++            "import four
++pub fn also() -> Int { four.spare() }",
++        );
++    _ = project.build();
++
++    project.overwrite_bytes(&project.artefact("four", "cache_interface"), b"scrambled");
++    project.write("one", "pub fn double(x: Int) -> Int { x + x }");
++
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["five", "four", "two"]);
++}
++
++// --- The parts of a definition a caller leans on directly -------------------
++
++#[test]
++fn cutoff_new_k7wq3m_a_moved_external_function_reaches_its_callers() {
++    // Only the function half of the destination moves; the foreign module
++    // stays put. A caller's generated code names both halves.
++    let project = chain(
++        "@external(erlang, \"one_ffi\", \"now\")
++pub fn now() -> Int {
++  1
++}",
++        "import one
++pub fn stamp() -> Int { one.now() }",
++        "import two
++pub fn also() -> Int { two.stamp() }",
++    );
++    _ = project.build();
++    let before = project.generated_erlang("two");
++
++    // A body-only edit first, to pin that the pair is otherwise cut off.
++    project.write(
++        "one",
++        "@external(erlang, \"one_ffi\", \"now\")
++pub fn now() -> Int {
++  2
++}",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    project.write(
++        "one",
++        "@external(erlang, \"one_ffi\", \"later\")
++pub fn now() -> Int {
++  2
++}",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert_ne!(
++        before,
++        project.generated_erlang("two"),
++        "two is still calling the old function"
++    );
++    assert!(
++        project.generated_erlang("two").contains("later"),
++        "two's call does not name the new function"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_moved_javascript_function_still_counts_on_a_javascript_build() {
++    let project = Project::new()
++        .javascript()
++        .module(
++            "one",
++            "@external(javascript, \"./a.mjs\", \"now\")
++pub fn now() -> Int {
++  1
++}",
++        )
++        .module(
++            "two",
++            "import one
++pub fn stamp() -> Int { one.now() }",
++        )
++        .module(
++            "three",
++            "import two
++pub fn also() -> Int { two.stamp() }",
++        );
++    _ = project.build();
++
++    // A body-only edit first, to pin that the pair is otherwise cut off.
++    project.write(
++        "one",
++        "@external(javascript, \"./a.mjs\", \"now\")
++pub fn now() -> Int {
++  2
++}",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["three", "two"]);
++
++    // Only the function half of the destination moves.
++    project.write(
++        "one",
++        "@external(javascript, \"./a.mjs\", \"later\")
++pub fn now() -> Int {
++  2
++}",
++    );
++
++    let build = project.build();
++    build.assert_compiled(&["one", "two"]);
++    build.assert_kept(&["three"]);
++    assert!(
++        project.generated_javascript("one").contains("later"),
++        "one's import does not name the new function"
++    );
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_constructor_payload_changing_type_reaches_its_builder() {
++    // The constructor keeps its name and its arity; only what it carries
++    // changes, and whoever builds one has to hear about it.
++    let project = Project::new()
++        .module(
++            "one",
++            "pub type Box { Box(Int) }
++pub fn poke() -> Int { 1 }",
++        )
++        .module(
++            "two",
++            "import one
++pub fn wrap() -> one.Box { one.Box(1) }",
++        );
++    _ = project.build();
++
++    // A body-only edit first, to pin that the pair is otherwise cut off.
++    project.write(
++        "one",
++        "pub type Box { Box(Int) }
++pub fn poke() -> Int { 0 + 1 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++
++    project.write(
++        "one",
++        "pub type Box { Box(String) }
++pub fn poke() -> Int { 0 + 1 }",
++    );
++
++    let error = project
++        .try_build()
++        .expect_err("two is still building a Box out of an Int");
++    assert!(!error.is_empty());
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_constructor_gaining_an_argument_reaches_its_builder() {
++    let project = Project::new()
++        .module(
++            "one",
++            "pub type Box { Box(Int) }
++pub fn poke() -> Int { 1 }",
++        )
++        .module(
++            "two",
++            "import one
++pub fn wrap() -> one.Box { one.Box(1) }",
++        );
++    _ = project.build();
++
++    // A body-only edit first, to pin that the pair is otherwise cut off.
++    project.write(
++        "one",
++        "pub type Box { Box(Int) }
++pub fn poke() -> Int { 0 + 1 }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++
++    project.write(
++        "one",
++        "pub type Box { Box(Int, Int) }
++pub fn poke() -> Int { 0 + 1 }",
++    );
++
++    let error = project
++        .try_build()
++        .expect_err("two is still building a Box with one argument");
++    assert!(!error.is_empty());
++}
++
++#[test]
++fn cutoff_new_k7wq3m_a_retargeted_type_alias_reaches_the_modules_naming_it() {
++    // The alias keeps its name; only what it expands to moves.
++    let project = Project::new()
++        .module(
++            "one",
++            "pub type Thing { Thing(Int) }
++pub type Other { Other }
++pub type Alias = Thing
++pub fn make() -> Thing { Thing(1) }",
++        )
++        .module(
++            "two",
++            "import one
++pub fn get() -> one.Alias { one.make() }",
++        );
++    _ = project.build();
++
++    // A body-only edit first, to pin that the pair is otherwise cut off.
++    project.write(
++        "one",
++        "pub type Thing { Thing(Int) }
++pub type Other { Other }
++pub type Alias = Thing
++pub fn make() -> Thing { Thing(2) }",
++    );
++    let build = project.build();
++    build.assert_compiled(&["one"]);
++    build.assert_kept(&["two"]);
++
++    project.write(
++        "one",
++        "pub type Thing { Thing(Int) }
++pub type Other { Other }
++pub type Alias = Other
++pub fn make() -> Thing { Thing(2) }",
++    );
++
++    let error = project
++        .try_build()
++        .expect_err("two is returning a Thing where the alias now means Other");
++    assert!(!error.is_empty());
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,210 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: 2026 The Gleam contributors
++#
++# Runs the test suite and writes a JUnit XML report.
++#
++#   ./test.sh base
++#   ./test.sh new
++#   ./test.sh --output_path /tmp/report.xml base
++#
++# `base` runs the repository's own tests for the area the change touches, plus
++# the smoke tests added alongside the new ones. `new` runs only the behavioural
++# tests added by the test patch.
++#
++# The runner is plain `cargo test` and its textual output is turned into JUnit
++# by the awk program below, so nothing beyond the toolchain and a POSIX shell is
++# needed. Everything is fetched and compiled into the image at build time, so
++# this works with the network off.
++
++set -u
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="${2:-}"; shift 2;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift;;
++    base|new) MODE="$1"; shift;;
++    *) echo "unknown arg: $1" >&2; exit 2;;
++  esac
++done
++
++if [ -z "$MODE" ]; then
++  echo "usage: $0 [--output_path <path>] base|new" >&2
++  exit 2
++fi
++
++cd "$(cd "$(dirname "$0")" && pwd)" || exit 2
++
++if [ -z "$OUTPUT_PATH" ]; then
++  OUTPUT_PATH="$(pwd)/report.xml"
++fi
++
++TEST_SOURCE="compiler-core/tests/rebuild_cutoff_k7wq3m.rs"
++NEW_TARGET="rebuild_cutoff_k7wq3m"
++NEW_PREFIX="cutoff_new_k7wq3m_"
++SMOKE_PREFIX="cutoff_smoke_k7wq3m_"
++
++# ---------------------------------------------------------------- toolchain
++
++CARGO=""
++for candidate in \
++  "${CARGO_BIN:-}" \
++  "$(command -v cargo 2>/dev/null || true)" \
++  /usr/local/bin/cargo \
++  /usr/local/cargo/bin/cargo \
++  /usr/bin/cargo \
++  "$HOME/.cargo/bin/cargo" \
++  /root/.cargo/bin/cargo
++do
++  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
++    CARGO="$candidate"
++    break
++  fi
++done
++
++write_toolchain_error() {
++  mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++  {
++    echo '<?xml version="1.0" encoding="UTF-8"?>'
++    echo '<testsuites><testsuite name="rebuild_cutoff" tests="1" failures="0" errors="1" skipped="0">'
++    echo '<testcase name="toolchain" classname="rebuild_cutoff"><error message="toolchain missing">cargo could not be found in any of the probed locations</error></testcase>'
++    echo '</testsuite></testsuites>'
++  } > "$OUTPUT_PATH"
++}
++
++if [ -z "$CARGO" ]; then
++  write_toolchain_error
++  echo "cargo could not be found" >&2
++  exit 127
++fi
++
++export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
++export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
++export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
++
++# ---------------------------------------------------------------- scrub
++
++rm -f "$OUTPUT_PATH" 2>/dev/null
++rm -f ./report.xml ./target/report.xml 2>/dev/null
++WORK="$(mktemp -d)"
++trap 'rm -rf "$WORK"' EXIT
++
++# ---------------------------------------------------------------- running
++
++# Runs one cargo invocation, appending its output to the combined log and
++# keeping the worst exit status seen.
++STATUS=0
++run() {
++  label="$1"; shift
++  echo "### $label" >> "$WORK/output.txt"
++  "$CARGO" test -j 1 "$@" -- --test-threads=1 >> "$WORK/output.txt" 2>&1
++  code=$?
++  if [ "$code" -ne 0 ]; then
++    STATUS="$code"
++  fi
++  echo "### end $label" >> "$WORK/output.txt"
++}
++
++: > "$WORK/output.txt"
++
++case "$MODE" in
++  base)
++    # The repository's own tests for the area this change touches: the module
++    # and package loaders that decide what is compiled, the package compiler
++    # that drives them, the metadata encoding the caches are written with, and
++    # the documentation builder that reads a compiled package back. Selected by
++    # module path so that every one of them runs, none filtered by name.
++    run "gleam-core build" -p gleam-core --lib build::
++    run "gleam-core metadata" -p gleam-core --lib metadata::
++    run "gleam-core docs" -p gleam-core --lib docs::
++    # Smoke tests, supplementing the above rather than replacing them.
++    run "smoke" -p gleam-core --test "$NEW_TARGET" "$SMOKE_PREFIX"
++    ;;
++  new)
++    run "new" -p gleam-core --test "$NEW_TARGET" "$NEW_PREFIX"
++    ;;
++esac
++
++# ---------------------------------------------------------------- reporting
++
++# Turns the combined `cargo test` output into JUnit. Each failed test's own
++# output block, which cargo prints under `---- <name> stdout ----`, becomes the
++# body of its <failure> element. When nothing ran at all, which normally means
++# the crate did not build, a failing report is written whose cases carry the
++# ids the real run would have emitted, read out of the test source, so that a
++# verifier can still map them.
++awk -v mode="$MODE" -v source_file="$TEST_SOURCE" '
++function esc(s) {
++  gsub(/&/, "\\&amp;", s)
++  gsub(/</, "\\&lt;", s)
++  gsub(/>/, "\\&gt;", s)
++  gsub(/"/, "\\&quot;", s)
++  return s
++}
++function first_line(s,   parts, i, count, t) {
++  count = split(s, parts, "\n")
++  for (i = 1; i <= count; i++) {
++    t = parts[i]
++    gsub(/^[ \t]+|[ \t]+$/, "", t)
++    if (t != "") return t
++  }
++  return "test failed"
++}
++{ all = all $0 "\n" }
++/^test .* \.\.\. ok$/       { n++; name[n] = $2; res[n] = "ok";      collecting = 0; next }
++/^test .* \.\.\. FAILED$/   { n++; name[n] = $2; res[n] = "FAILED";  collecting = 0; next }
++/^test .* \.\.\. ignored$/  { n++; name[n] = $2; res[n] = "ignored"; collecting = 0; next }
++/^---- .* stdout ----$/     { current = $2; collecting = 1; body[current] = ""; next }
++/^failures:$/               { collecting = 0; next }
++/^test result:/             { collecting = 0; next }
++/^### /                     { collecting = 0; next }
++collecting                  { body[current] = body[current] $0 "\n"; next }
++END {
++  if (n == 0) {
++    wanted = (mode == "new") ? "cutoff_new_k7wq3m_" : "cutoff_smoke_k7wq3m_"
++    while ((getline line < source_file) > 0) {
++      if (match(line, /^fn [A-Za-z0-9_]+\(/)) {
++        found = substr(line, 4, RLENGTH - 4)
++        if (index(found, wanted) == 1) {
++          n++; name[n] = found; res[n] = "FAILED"; body[found] = all
++        }
++      }
++    }
++    if (n == 0) {
++      n = 1; name[1] = "suite_did_not_build"; res[1] = "FAILED"
++      body["suite_did_not_build"] = all
++    }
++  }
++
++  failures = 0; skipped = 0
++  for (i = 1; i <= n; i++) {
++    if (res[i] == "FAILED") failures++
++    if (res[i] == "ignored") skipped++
++  }
++
++  printf "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++  printf "<testsuites><testsuite name=\"rebuild_cutoff\" tests=\"%d\" failures=\"%d\" errors=\"0\" skipped=\"%d\">\n", n, failures, skipped
++  for (i = 1; i <= n; i++) {
++    printf "<testcase name=\"%s\" classname=\"rebuild_cutoff\">", esc(name[i])
++    if (res[i] == "FAILED") {
++      printf "<failure message=\"%s\">%s</failure>", esc(substr(first_line(body[name[i]]), 1, 300)), esc(body[name[i]])
++    } else if (res[i] == "ignored") {
++      printf "<skipped/>"
++    }
++    printf "</testcase>\n"
++  }
++  printf "</testsuite></testsuites>\n"
++}
++' "$WORK/output.txt" > "$OUTPUT_PATH"
++
++REPORT_STATUS=$?
++cat "$WORK/output.txt"
++
++if [ "$REPORT_STATUS" -ne 0 ] || [ ! -s "$OUTPUT_PATH" ]; then
++  echo "could not turn the runner output into a report" >&2
++  exit 1
++fi
++
++exit "$STATUS"

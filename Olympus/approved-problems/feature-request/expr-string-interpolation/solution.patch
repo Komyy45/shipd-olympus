@@ -1,0 +1,925 @@
+diff --git a/ast/node.go b/ast/node.go
+index fbb9ae8..19a3671 100644
+--- a/ast/node.go
++++ b/ast/node.go
+@@ -249,3 +249,10 @@ type PairNode struct {
+ 	Key   Node // Key of the pair.
+ 	Value Node // Value of the pair.
+ }
++
++// StringInterpolationNode represents an f-string with interpolated expressions.
++type StringInterpolationNode struct {
++	base
++	Parts       []Node   // Alternating literal strings and expressions.
++	FormatSpecs []string // Format specifier for each expression, empty string if none.
++}
+diff --git a/ast/print.go b/ast/print.go
+index 1c19744..c35198d 100644
+--- a/ast/print.go
++++ b/ast/print.go
+@@ -265,3 +265,23 @@ func (n *PairNode) String() string {
+ 	}
+ 	return fmt.Sprintf("(%s): %s", n.Key.String(), n.Value.String())
+ }
++
++func (n *StringInterpolationNode) String() string {
++	var b strings.Builder
++	b.WriteString("f\"")
++	for i, part := range n.Parts {
++		if s, ok := part.(*StringNode); ok {
++			b.WriteString(s.Value)
++		} else {
++			b.WriteString("${")
++			b.WriteString(part.String())
++			if i < len(n.FormatSpecs) && n.FormatSpecs[i] != "" {
++				b.WriteByte(':')
++				b.WriteString(n.FormatSpecs[i])
++			}
++			b.WriteString("}")
++		}
++	}
++	b.WriteString("\"")
++	return b.String()
++}
+diff --git a/ast/visitor.go b/ast/visitor.go
+index ef23758..c50e353 100644
+--- a/ast/visitor.go
++++ b/ast/visitor.go
+@@ -71,6 +71,10 @@ func Walk(node *Node, v Visitor) {
+ 	case *PairNode:
+ 		Walk(&n.Key, v)
+ 		Walk(&n.Value, v)
++	case *StringInterpolationNode:
++		for i := range n.Parts {
++			Walk(&n.Parts[i], v)
++		}
+ 	default:
+ 		panic(fmt.Sprintf("undefined node type (%T)", node))
+ 	}
+diff --git a/checker/checker.go b/checker/checker.go
+index 3620f20..456334b 100644
+--- a/checker/checker.go
++++ b/checker/checker.go
+@@ -229,6 +229,8 @@ func (v *Checker) visit(node ast.Node) Nature {
+ 		nt = v.mapNode(n)
+ 	case *ast.PairNode:
+ 		nt = v.pairNode(n)
++	case *ast.StringInterpolationNode:
++		nt = v.stringInterpolationNode(n)
+ 	default:
+ 		panic(fmt.Sprintf("undefined node type (%T)", node))
+ 	}
+@@ -1342,3 +1344,22 @@ func (v *Checker) pairNode(node *ast.PairNode) Nature {
+ 	v.visit(node.Value)
+ 	return v.config.NtCache.NatureOf(nil)
+ }
++
++func (v *Checker) stringInterpolationNode(node *ast.StringInterpolationNode) Nature {
++	for _, part := range node.Parts {
++		partNature := v.visit(part)
++		partType := partNature.Type
++		if partType == nil {
++			continue
++		}
++		switch partType.Kind() {
++		case reflect.Func:
++			v.error(part, "cannot interpolate function value")
++		case reflect.Chan:
++			v.error(part, "cannot interpolate channel value")
++		default:
++			continue
++		}
++	}
++	return v.config.NtCache.FromType(stringType)
++}
+diff --git a/compiler/compiler.go b/compiler/compiler.go
+index f66cf9e..88ea656 100644
+--- a/compiler/compiler.go
++++ b/compiler/compiler.go
+@@ -288,6 +288,8 @@ func (c *compiler) compile(node ast.Node) {
+ 		c.MapNode(n)
+ 	case *ast.PairNode:
+ 		c.PairNode(n)
++	case *ast.StringInterpolationNode:
++		c.StringInterpolationNode(n)
+ 	default:
+ 		panic(fmt.Sprintf("undefined node type (%T)", node))
+ 	}
+@@ -1353,3 +1355,22 @@ func kind(t reflect.Type) reflect.Kind {
+ 	}
+ 	return t.Kind()
+ }
++
++func (c *compiler) StringInterpolationNode(node *ast.StringInterpolationNode) {
++	for _, part := range node.Parts {
++		c.compile(part)
++	}
++	hasFormatSpecs := false
++	for _, spec := range node.FormatSpecs {
++		if spec != "" {
++			hasFormatSpecs = true
++			break
++		}
++	}
++	if hasFormatSpecs {
++		specsIndex := c.addConstant(node.FormatSpecs)
++		c.emit(OpStringFormat, specsIndex)
++	} else {
++		c.emit(OpStringConcat, len(node.Parts))
++	}
++}
+diff --git a/parser/lexer/lexer.go b/parser/lexer/lexer.go
+index 0e75942..ff1cdad 100644
+--- a/parser/lexer/lexer.go
++++ b/parser/lexer/lexer.go
+@@ -37,6 +37,12 @@ func New() *Lexer {
+ 	}
+ }
+ 
++type fstringLevel struct {
++	quote      rune
++	braceDepth int
++	parenDepth int
++}
++
+ type Lexer struct {
+ 	state      stateFn
+ 	source     file.Source
+@@ -45,16 +51,26 @@ type Lexer struct {
+ 	start, end struct {
+ 		byte, rune int
+ 	}
+-	eof bool
++	eof          bool
++	fstringStack []fstringLevel
+ 	// When true, keywords `if`/`else` are not treated as operators and
+ 	// will be emitted as identifiers instead (for compatibility with custom if()).
+ 	DisableIfOperator bool
+ }
+ 
++func (l *Lexer) inFString() bool {
++	return len(l.fstringStack) > 0
++}
++
++func (l *Lexer) fstringTop() *fstringLevel {
++	return &l.fstringStack[len(l.fstringStack)-1]
++}
++
+ func (l *Lexer) Reset(source file.Source) {
+ 	l.source = source
+ 	l.tokens.Reset()
+ 	l.state = root
++	l.fstringStack = l.fstringStack[:0]
+ }
+ 
+ func (l *Lexer) Next() (Token, error) {
+diff --git a/parser/lexer/state.go b/parser/lexer/state.go
+index d606258..2c61283 100644
+--- a/parser/lexer/state.go
++++ b/parser/lexer/state.go
+@@ -46,12 +46,43 @@ func root(l *Lexer) stateFn {
+ 		l.accept("|")
+ 		l.emit(Operator)
+ 	case r == ':':
++		if l.inFString() && l.fstringTop().braceDepth == 0 && l.fstringTop().parenDepth == 0 {
++			return fstringFormatSpec
++		}
+ 		l.accept(":")
+ 		l.emit(Operator)
+ 	case strings.ContainsRune("([{", r):
++		if l.inFString() {
++			top := l.fstringTop()
++			if r == '{' {
++				top.braceDepth++
++			} else if r == '(' {
++				top.parenDepth++
++			}
++		}
+ 		l.emit(Bracket)
+ 	case strings.ContainsRune(")]}", r):
+-		l.emit(Bracket)
++		if l.inFString() {
++			top := l.fstringTop()
++			if r == ')' {
++				if top.parenDepth > 0 {
++					top.parenDepth--
++				}
++				l.emit(Bracket)
++			} else if r == '}' {
++				if top.braceDepth > 0 {
++					top.braceDepth--
++					l.emit(Bracket)
++				} else {
++					l.skip()
++					return fstringBody
++				}
++			} else {
++				l.emit(Bracket)
++			}
++		} else {
++			l.emit(Bracket)
++		}
+ 	case strings.ContainsRune(",;%+-^", r): // single rune operator
+ 		l.emit(Operator)
+ 	case strings.ContainsRune("&!=*<>", r): // possible double rune operator
+@@ -134,7 +165,15 @@ loop:
+ 			// absorb
+ 		default:
+ 			l.backup()
+-			switch l.word() {
++			word := l.word()
++			if word == "f" {
++				p := l.peek()
++				if p == '"' || p == '\'' {
++					l.skip()
++					return fstringStart
++				}
++			}
++			switch word {
+ 			case "not":
+ 				return not
+ 			case "in", "or", "and", "matches", "contains", "startsWith", "endsWith", "let":
+@@ -238,3 +277,96 @@ func pointer(l *Lexer) stateFn {
+ 		}
+ 	}
+ }
++
++func fstringStart(l *Lexer) stateFn {
++	quote := l.next()
++	l.skip()
++	l.fstringStack = append(l.fstringStack, fstringLevel{quote: quote})
++	l.emitValue(FStringStart, "")
++	return fstringBody
++}
++
++func fstringBody(l *Lexer) stateFn {
++	top := l.fstringTop()
++	var buf strings.Builder
++	for {
++		r := l.next()
++		if r == eof {
++			return l.error("unterminated interpolated string")
++		}
++		if r == top.quote {
++			if buf.Len() > 0 {
++				l.emitValue(FStringText, buf.String())
++			}
++			l.skip()
++			l.emitValue(FStringEnd, "")
++			l.fstringStack = l.fstringStack[:len(l.fstringStack)-1]
++			return root
++		}
++		if r == '\\' {
++			nx := l.peek()
++			if nx == '$' {
++				l.next()
++				buf.WriteByte('$')
++				continue
++			}
++			if nx == top.quote {
++				l.next()
++				buf.WriteRune(top.quote)
++				continue
++			}
++			if nx == '\\' {
++				l.next()
++				buf.WriteByte('\\')
++				continue
++			}
++			if nx == 'n' {
++				l.next()
++				buf.WriteByte('\n')
++				continue
++			}
++			if nx == 't' {
++				l.next()
++				buf.WriteByte('\t')
++				continue
++			}
++			buf.WriteByte('\\')
++			continue
++		}
++		if r == '$' && l.peek() == '{' {
++			l.next()
++			if l.peek() == '}' {
++				return l.error("empty interpolation expression")
++			}
++			if buf.Len() > 0 {
++				l.emitValue(FStringText, buf.String())
++			}
++			l.skip()
++			top.braceDepth = 0
++			top.parenDepth = 0
++			return root
++		}
++		if r == '\n' {
++			return l.error("unterminated interpolated string")
++		}
++		buf.WriteRune(r)
++	}
++}
++
++func fstringFormatSpec(l *Lexer) stateFn {
++	l.skip()
++	var buf strings.Builder
++	for {
++		r := l.next()
++		if r == eof {
++			return l.error("unterminated format specifier")
++		}
++		if r == '}' {
++			spec := buf.String()
++			l.emitValue(FStringFormatSpec, spec)
++			l.skip()
++			return fstringBody
++		}
++		buf.WriteRune(r)
++	}
++}
+diff --git a/parser/lexer/token.go b/parser/lexer/token.go
+index 1041784..c47f765 100644
+--- a/parser/lexer/token.go
++++ b/parser/lexer/token.go
+@@ -9,13 +9,17 @@ import (
+ type Kind string
+ 
+ const (
+-	Identifier Kind = "Identifier"
+-	Number     Kind = "Number"
+-	String     Kind = "String"
+-	Bytes      Kind = "Bytes"
+-	Operator   Kind = "Operator"
+-	Bracket    Kind = "Bracket"
+-	EOF        Kind = "EOF"
++	Identifier        Kind = "Identifier"
++	Number            Kind = "Number"
++	String            Kind = "String"
++	Bytes             Kind = "Bytes"
++	Operator          Kind = "Operator"
++	Bracket           Kind = "Bracket"
++	FStringStart      Kind = "FStringStart"
++	FStringText       Kind = "FStringText"
++	FStringEnd        Kind = "FStringEnd"
++	FStringFormatSpec Kind = "FStringFormatSpec"
++	EOF               Kind = "EOF"
+ )
+ 
+ type Token struct {
+diff --git a/parser/parser.go b/parser/parser.go
+index 9e24a71..1875b39 100644
+--- a/parser/parser.go
++++ b/parser/parser.go
+@@ -538,7 +538,9 @@ func (p *Parser) parseSecondary() Node {
+ 		}
+ 
+ 	default:
+-		if token.Is(Bracket, "[") {
++		if token.Is(FStringStart) {
++			node = p.parseFString(token)
++		} else if token.Is(Bracket, "[") {
+ 			node = p.parseArrayExpression(token)
+ 		} else if token.Is(Bracket, "{") {
+ 			node = p.parseMapExpression(token)
+@@ -938,3 +940,45 @@ func (p *Parser) parseComparison(left Node, token Token, precedence int) Node {
+ 	}
+ 	return rootNode
+ }
++
++func (p *Parser) parseFString(token Token) Node {
++	p.next()
++	var parts []Node
++	var formatSpecs []string
++	for p.err == nil {
++		if p.current.Is(FStringEnd) {
++			if len(parts) == 0 {
++				parts = append(parts, p.createNode(&StringNode{Value: ""}, token.Location))
++				formatSpecs = append(formatSpecs, "")
++			}
++			p.next()
++			break
++		}
++		if p.current.Is(FStringText) {
++			parts = append(parts, p.createNode(&StringNode{Value: p.current.Value}, p.current.Location))
++			formatSpecs = append(formatSpecs, "")
++			p.next()
++			continue
++		}
++		if p.current.Is(EOF) {
++			p.error("unterminated interpolated string")
++			break
++		}
++		expr := p.parseExpression(0)
++		if expr != nil {
++			spec := ""
++			if p.current.Is(FStringFormatSpec) {
++				spec = p.current.Value
++				p.next()
++			}
++			parts = append(parts, expr)
++			formatSpecs = append(formatSpecs, spec)
++		}
++	}
++	if len(parts) == 1 && formatSpecs[0] == "" {
++		if s, ok := parts[0].(*StringNode); ok {
++			return s
++		}
++	}
++	return p.createNode(&StringInterpolationNode{Parts: parts, FormatSpecs: formatSpecs}, token.Location)
++}
+diff --git a/vm/opcodes.go b/vm/opcodes.go
+index 5fca0fa..672ba96 100644
+--- a/vm/opcodes.go
++++ b/vm/opcodes.go
+@@ -86,5 +86,7 @@ const (
+ 	OpBegin
+ 	OpAnd
+ 	OpOr
++	OpStringConcat
++	OpStringFormat
+ 	OpEnd // This opcode must be at the end of this list.
+ )
+diff --git a/vm/program.go b/vm/program.go
+index 7eb96bd..65bc7fe 100644
+--- a/vm/program.go
++++ b/vm/program.go
+@@ -381,6 +381,12 @@ func (program *Program) DisassembleWriter(w io.Writer) {
+ 		case OpOr:
+ 			code("OpOr")
+ 
++		case OpStringConcat:
++			argument("OpStringConcat")
++
++		case OpStringFormat:
++			argument("OpStringFormat")
++
+ 		case OpEnd:
+ 			code("OpEnd")
+ 
+diff --git a/vm/runtime/strings.go b/vm/runtime/strings.go
+new file mode 100644
+index 0000000..1fbc792
+--- /dev/null
++++ b/vm/runtime/strings.go
+@@ -0,0 +1,434 @@
++package runtime
++
++import (
++	"fmt"
++	"reflect"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++)
++
++func StringConcat(parts []any) string {
++	if len(parts) == 0 {
++		return ""
++	}
++	if len(parts) == 1 {
++		return ToString(parts[0])
++	}
++	var size int
++	strs := make([]string, len(parts))
++	for i, part := range parts {
++		s := ToString(part)
++		strs[i] = s
++		size += len(s)
++	}
++	var b strings.Builder
++	b.Grow(size)
++	for _, s := range strs {
++		b.WriteString(s)
++	}
++	return b.String()
++}
++
++func StringConcatWithFormat(parts []any, specs []string) string {
++	if len(parts) == 0 {
++		return ""
++	}
++	strs := make([]string, len(parts))
++	var size int
++	for i, part := range parts {
++		var s string
++		if i < len(specs) && specs[i] != "" {
++			s = FormatValue(part, specs[i])
++		} else {
++			s = ToString(part)
++		}
++		strs[i] = s
++		size += len(s)
++	}
++	var b strings.Builder
++	b.Grow(size)
++	for _, s := range strs {
++		b.WriteString(s)
++	}
++	return b.String()
++}
++
++type formatSpec struct {
++	fill      rune
++	align     byte
++	sign      byte
++	altForm   bool
++	grouping  bool
++	width     int
++	precision int
++	typChar   byte
++}
++
++func parseFormatSpec(spec string) formatSpec {
++	fs := formatSpec{
++		fill:      ' ',
++		precision: -1,
++	}
++	if len(spec) == 0 {
++		return fs
++	}
++	runes := []rune(spec)
++	pos := 0
++	if len(runes) >= 2 && (runes[1] == '<' || runes[1] == '>' || runes[1] == '^') {
++		fs.fill = runes[0]
++		fs.align = byte(runes[1])
++		pos = 2
++	} else if len(runes) >= 1 && (runes[0] == '<' || runes[0] == '>' || runes[0] == '^') {
++		fs.align = byte(runes[0])
++		pos = 1
++	}
++	if pos < len(runes) && (runes[pos] == '+' || runes[pos] == '-' || runes[pos] == ' ') {
++		fs.sign = byte(runes[pos])
++		pos++
++	}
++	if pos < len(runes) && runes[pos] == '#' {
++		fs.altForm = true
++		pos++
++	}
++	if pos < len(runes) && runes[pos] == ',' {
++		fs.grouping = true
++		pos++
++	}
++	widthStart := pos
++	for pos < len(runes) && runes[pos] >= '0' && runes[pos] <= '9' {
++		pos++
++	}
++	if pos > widthStart {
++		w, _ := strconv.Atoi(string(runes[widthStart:pos]))
++		fs.width = w
++	}
++	if pos < len(runes) && runes[pos] == '.' {
++		pos++
++		precStart := pos
++		for pos < len(runes) && runes[pos] >= '0' && runes[pos] <= '9' {
++			pos++
++		}
++		if pos > precStart {
++			p, _ := strconv.Atoi(string(runes[precStart:pos]))
++			fs.precision = p
++		} else {
++			fs.precision = 0
++		}
++	}
++	if pos < len(runes) {
++		fs.typChar = byte(runes[pos])
++	}
++	return fs
++}
++
++func FormatValue(v any, spec string) string {
++	fs := parseFormatSpec(spec)
++	var result string
++	switch fs.typChar {
++	case 'd':
++		n := toInt64(v)
++		result = formatInt(n, fs)
++		if fs.grouping {
++			result = addGrouping(result)
++		}
++	case 'f':
++		f := toFloat64(v)
++		prec := fs.precision
++		if prec < 0 {
++			prec = 6
++		}
++		result = strconv.FormatFloat(f, 'f', prec, 64)
++		result = applySign(result, f >= 0, fs)
++		if fs.grouping {
++			result = addGrouping(result)
++		}
++	case 'e':
++		f := toFloat64(v)
++		prec := fs.precision
++		if prec < 0 {
++			prec = 6
++		}
++		result = strconv.FormatFloat(f, 'e', prec, 64)
++		result = applySign(result, f >= 0, fs)
++	case '%':
++		f := toFloat64(v) * 100
++		prec := fs.precision
++		if prec < 0 {
++			prec = 6
++		}
++		result = strconv.FormatFloat(f, 'f', prec, 64)
++		result = applySign(result, f >= 0, fs)
++		if fs.grouping {
++			result = addGrouping(result)
++		}
++		result = result + "%"
++	case 'b':
++		n := toInt64(v)
++		if n < 0 {
++			result = "-" + strconv.FormatInt(-n, 2)
++		} else {
++			result = strconv.FormatInt(n, 2)
++		}
++		if fs.altForm {
++			if n < 0 {
++				result = "-0b" + result[1:]
++			} else {
++				result = "0b" + result
++			}
++		}
++		if n >= 0 {
++			result = applySign(result, true, fs)
++		}
++	case 'o':
++		n := toInt64(v)
++		if n < 0 {
++			result = "-" + strconv.FormatInt(-n, 8)
++		} else {
++			result = strconv.FormatInt(n, 8)
++		}
++		if fs.altForm {
++			if n < 0 {
++				result = "-0o" + result[1:]
++			} else {
++				result = "0o" + result
++			}
++		}
++		if n >= 0 {
++			result = applySign(result, true, fs)
++		}
++	case 'x':
++		n := toInt64(v)
++		if n < 0 {
++			result = "-" + strconv.FormatInt(-n, 16)
++		} else {
++			result = strconv.FormatInt(n, 16)
++		}
++		if fs.altForm {
++			if n < 0 {
++				result = "-0x" + result[1:]
++			} else {
++				result = "0x" + result
++			}
++		}
++		if n >= 0 {
++			result = applySign(result, true, fs)
++		}
++	case 'X':
++		n := toInt64(v)
++		if n < 0 {
++			result = "-" + strings.ToUpper(strconv.FormatInt(-n, 16))
++		} else {
++			result = strings.ToUpper(strconv.FormatInt(n, 16))
++		}
++		if fs.altForm {
++			if n < 0 {
++				result = "-0X" + result[1:]
++			} else {
++				result = "0X" + result
++			}
++		}
++		if n >= 0 {
++			result = applySign(result, true, fs)
++		}
++	case 's':
++		result = ToString(v)
++		if fs.precision >= 0 {
++			runes := []rune(result)
++			if fs.precision < len(runes) {
++				result = string(runes[:fs.precision])
++			}
++		}
++	default:
++		result = ToString(v)
++	}
++	return padString(result, fs)
++}
++
++func addGrouping(s string) string {
++	hasSign := false
++	if len(s) > 0 && (s[0] == '-' || s[0] == '+' || s[0] == ' ') {
++		hasSign = true
++	}
++	prefix := ""
++	if hasSign {
++		prefix = string(s[0])
++		s = s[1:]
++	}
++	intPart := s
++	fracPart := ""
++	if idx := strings.IndexByte(s, '.'); idx >= 0 {
++		intPart = s[:idx]
++		fracPart = s[idx:]
++	}
++	if len(intPart) <= 3 {
++		return prefix + intPart + fracPart
++	}
++	var b strings.Builder
++	remainder := len(intPart) % 3
++	if remainder > 0 {
++		b.WriteString(intPart[:remainder])
++	}
++	for i := remainder; i < len(intPart); i += 3 {
++		if b.Len() > 0 {
++			b.WriteByte(',')
++		}
++		b.WriteString(intPart[i : i+3])
++	}
++	return prefix + b.String() + fracPart
++}
++
++func formatInt(n int64, fs formatSpec) string {
++	s := strconv.FormatInt(n, 10)
++	if n < 0 {
++		return s
++	}
++	return applySign(s, true, fs)
++}
++
++func applySign(s string, positive bool, fs formatSpec) string {
++	if !positive {
++		return s
++	}
++	switch fs.sign {
++	case '+':
++		return "+" + s
++	case ' ':
++		return " " + s
++	default:
++		return s
++	}
++}
++
++func padString(s string, fs formatSpec) string {
++	if fs.width <= 0 {
++		return s
++	}
++	runeLen := utf8.RuneCountInString(s)
++	if runeLen >= fs.width {
++		return s
++	}
++	padding := fs.width - runeLen
++	fill := fs.fill
++	align := fs.align
++	if align == 0 {
++		align = '>'
++	}
++	switch align {
++	case '<':
++		return s + strings.Repeat(string(fill), padding)
++	case '^':
++		left := (padding + 1) / 2
++		right := padding - left
++		return strings.Repeat(string(fill), left) + s + strings.Repeat(string(fill), right)
++	default:
++		return strings.Repeat(string(fill), padding) + s
++	}
++}
++
++func toInt64(v any) int64 {
++	if v == nil {
++		return 0
++	}
++	switch val := v.(type) {
++	case bool:
++		if val {
++			return 1
++		}
++		return 0
++	case string:
++		n, _ := strconv.ParseInt(val, 10, 64)
++		return n
++	}
++	rv := reflect.ValueOf(v)
++	switch rv.Kind() {
++	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
++		return rv.Int()
++	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
++		return int64(rv.Uint())
++	case reflect.Float32, reflect.Float64:
++		return int64(rv.Float())
++	}
++	return 0
++}
++
++func toFloat64(v any) float64 {
++	if v == nil {
++		return 0
++	}
++	switch val := v.(type) {
++	case bool:
++		if val {
++			return 1
++		}
++		return 0
++	case string:
++		f, _ := strconv.ParseFloat(val, 64)
++		return f
++	}
++	rv := reflect.ValueOf(v)
++	switch rv.Kind() {
++	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
++		return float64(rv.Int())
++	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
++		return float64(rv.Uint())
++	case reflect.Float32, reflect.Float64:
++		return rv.Float()
++	}
++	return 0
++}
++
++func ToString(v any) string {
++	if v == nil {
++		return "<nil>"
++	}
++	switch val := v.(type) {
++	case string:
++		return val
++	case bool:
++		if val {
++			return "true"
++		}
++		return "false"
++	case int:
++		return strconv.Itoa(val)
++	case int8:
++		return strconv.FormatInt(int64(val), 10)
++	case int16:
++		return strconv.FormatInt(int64(val), 10)
++	case int32:
++		return strconv.FormatInt(int64(val), 10)
++	case int64:
++		return strconv.FormatInt(val, 10)
++	case uint:
++		return strconv.FormatUint(uint64(val), 10)
++	case uint8:
++		return strconv.FormatUint(uint64(val), 10)
++	case uint16:
++		return strconv.FormatUint(uint64(val), 10)
++	case uint32:
++		return strconv.FormatUint(uint64(val), 10)
++	case uint64:
++		return strconv.FormatUint(val, 10)
++	case float32:
++		return strconv.FormatFloat(float64(val), 'f', -1, 32)
++	case float64:
++		return strconv.FormatFloat(val, 'f', -1, 64)
++	case []byte:
++		return string(val)
++	case []rune:
++		return string(val)
++	case fmt.Stringer:
++		return val.String()
++	case error:
++		return val.Error()
++	}
++	rv := reflect.ValueOf(v)
++	if rv.Kind() == reflect.Ptr {
++		if rv.IsNil() {
++			return "<nil>"
++		}
++		return ToString(rv.Elem().Interface())
++	}
++	return fmt.Sprint(v)
++}
+diff --git a/vm/vm.go b/vm/vm.go
+index ba3b538..f9e8501 100644
+--- a/vm/vm.go
++++ b/vm/vm.go
+@@ -646,6 +646,23 @@ func (vm *VM) Run(program *Program, env any) (_ any, err error) {
+ 				vm.currScope = nil
+ 			}
+ 
++		case OpStringConcat:
++			size := arg
++			parts := make([]any, size)
++			for i := size - 1; i >= 0; i-- {
++				parts[i] = vm.pop()
++			}
++			vm.push(runtime.StringConcat(parts))
++
++		case OpStringFormat:
++			specs := program.Constants[arg].([]string)
++			size := len(specs)
++			parts := make([]any, size)
++			for i := size - 1; i >= 0; i-- {
++				parts[i] = vm.pop()
++			}
++			vm.push(runtime.StringConcatWithFormat(parts, specs))
++
+ 		default:
+ 			panic(fmt.Sprintf("unknown bytecode %#x", op))
+ 		}

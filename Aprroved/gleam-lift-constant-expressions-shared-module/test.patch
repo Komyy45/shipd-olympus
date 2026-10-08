@@ -1,0 +1,2061 @@
+diff --git a/compiler-core/tests/constant_lifting_ynxq.rs b/compiler-core/tests/constant_lifting_ynxq.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler-core/tests/constant_lifting_ynxq.rs
+@@ -0,0 +1,1784 @@
++// SPDX-License-Identifier: Apache-2.0
++// SPDX-FileCopyrightText: 2026 The Gleam contributors
++
++use std::rc::Rc;
++
++use camino::Utf8Path;
++use gleam_core::{
++    Error,
++    analyse::TargetSupport,
++    build::{Codegen, Compile, Mode, NullTelemetry, Options, ProjectCompiler, Target, Telemetry},
++    config::PackageConfig,
++    io::{FileSystemReader, FileSystemWriter, memory::InMemoryFileSystem},
++    manifest::{ManifestPackage, ManifestPackageSource},
++    paths::ProjectPaths,
++    warning::VectorWarningEmitterIO,
++};
++use hexpm::version::Version;
++
++const LIFTING_CONFIG: &str = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "javascript"
++
++[javascript]
++lift_constants = true
++"#;
++
++const PLAIN_CONFIG: &str = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "javascript"
++"#;
++
++const LIFTING_TYPESCRIPT_CONFIG: &str = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "javascript"
++
++[javascript]
++lift_constants = true
++typescript_declarations = true
++"#;
++
++const LIFTING_SOURCE_MAPS_CONFIG: &str = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "javascript"
++
++[javascript]
++lift_constants = true
++source_maps = true
++"#;
++
++const ERLANG_LIFTING_CONFIG: &str = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "erlang"
++
++[javascript]
++lift_constants = true
++"#;
++
++const ERLANG_PLAIN_CONFIG: &str = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "erlang"
++"#;
++
++fn options() -> Options {
++    Options {
++        mode: Mode::Dev,
++        target: None,
++        compile: Compile::All,
++        codegen: Codegen::All,
++        warnings_as_errors: false,
++        root_target_support: TargetSupport::Enforced,
++        no_print_progress: true,
++    }
++}
++
++/// Compile a package from its configuration and sources, exactly the way a
++/// build driven by the project compiler would.
++fn try_compile_package(
++    config_toml: &str,
++    modules: &[(&str, &str)],
++) -> (InMemoryFileSystem, Result<(), Error>) {
++    let fs = InMemoryFileSystem::new();
++    fs.write(Utf8Path::new("/gleam.toml"), config_toml)
++        .expect("write package config");
++    for (name, source) in modules {
++        fs.write(Utf8Path::new(&format!("/src/{name}.gleam")), source)
++            .expect("write module source");
++    }
++    let config = match PackageConfig::read(Utf8Path::new("/gleam.toml"), &fs) {
++        Ok(config) => config,
++        Err(error) => return (fs, Err(error)),
++    };
++    let telemetry: &'static dyn Telemetry = &NullTelemetry;
++    let compiler = ProjectCompiler::new(
++        config,
++        options(),
++        vec![],
++        telemetry,
++        Rc::new(VectorWarningEmitterIO::default()),
++        ProjectPaths::new("/".into()),
++        fs.clone(),
++    );
++    let result = compiler.compile().map(|_| ());
++    (fs, result)
++}
++
++fn compile_package(config_toml: &str, modules: &[(&str, &str)]) -> InMemoryFileSystem {
++    let (fs, result) = try_compile_package(config_toml, modules);
++    let _ = result.expect("compilation to succeed");
++    fs
++}
++
++/// Compile a single module named `mymod` with constant lifting enabled and
++/// return the generated JavaScript.
++fn lifted(source: &str) -> String {
++    let fs = compile_package(LIFTING_CONFIG, &[("mymod", source)]);
++    read(&fs, "/build/dev/javascript/thepackage/mymod.mjs")
++}
++
++/// Compile several modules with constant lifting enabled and return the
++/// generated JavaScript of the `mymod` module.
++fn lifted_with_modules(modules: &[(&str, &str)]) -> String {
++    let fs = compile_package(LIFTING_CONFIG, modules);
++    read(&fs, "/build/dev/javascript/thepackage/mymod.mjs")
++}
++
++fn read(fs: &InMemoryFileSystem, path: &str) -> String {
++    fs.read(Utf8Path::new(path)).expect("read generated file")
++}
++
++fn occurrences(haystack: &str, needle: &str) -> usize {
++    haystack.matches(needle).count()
++}
++
++/// The number of lifted constant definitions in the generated module.
++fn definition_count(js: &str) -> usize {
++    occurrences(js, "const $constant$")
++}
++
++#[track_caller]
++fn assert_contains(js: &str, needle: &str) {
++    assert!(
++        js.contains(needle),
++        "expected generated JavaScript to contain {needle:?}:
++
++{js}"
++    );
++}
++
++#[track_caller]
++fn assert_not_contains(js: &str, needle: &str) {
++    assert!(
++        !js.contains(needle),
++        "expected generated JavaScript to not contain {needle:?}:
++
++{js}"
++    );
++}
++
++#[track_caller]
++fn assert_before(js: &str, first: &str, second: &str) {
++    let first_index = js.find(first).unwrap_or_else(|| {
++        panic!(
++            "expected generated JavaScript to contain {first:?}:
++
++{js}"
++        )
++    });
++    let second_index = js.find(second).unwrap_or_else(|| {
++        panic!(
++            "expected generated JavaScript to contain {second:?}:
++
++{js}"
++        )
++    });
++    assert!(
++        first_index < second_index,
++        "expected {first:?} to come before {second:?}:
++
++{js}"
++    );
++}
++
++// -- What gets lifted ------------------------------------------------------
++
++#[test]
++fn exceptional_float_values_cannot_be_literals() {
++    // Gleam has no literal syntax for infinity or NaN: an over-range float
++    // literal is rejected outright, so float identity only ever compares
++    // finite values.
++    for source in ["pub fn go() { [1.0e400] }", "pub fn go() { [-1.0e400] }"] {
++        let (_, result) = try_compile_package(LIFTING_CONFIG, &[("mymod", source)]);
++        assert!(result.is_err(), "expected {source:?} to be rejected");
++    }
++
++    // Dividing by zero yields zero in Gleam rather than an infinity, and
++    // the division is an operator, so the list stays inline.
++    let js = lifted(
++        "pub fn go() { [1.0 /. 0.0] }
++pub fn anchor() { [2.0] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([2.0]);");
++    assert_contains(&js, "return toList([0.0]);");
++}
++
++#[test]
++fn list_literal_is_lifted() {
++    let js = lifted("pub fn go() { [1, 2] }");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return $constant$0;");
++    assert_eq!(occurrences(&js, "toList([1, 2])"), 1, "{js}");
++}
++
++#[test]
++fn tuple_literal_is_lifted() {
++    let js = lifted("pub fn go() { #(1, \"a\") }");
++    assert_contains(&js, "const $constant$0 = [1, \"a\"];");
++    assert_contains(&js, "return $constant$0;");
++}
++
++#[test]
++fn empty_tuple_is_lifted() {
++    let js = lifted("pub fn go() { #() }");
++    assert_contains(&js, "const $constant$0 = [];");
++    assert_contains(&js, "return $constant$0;");
++}
++
++#[test]
++fn record_construction_is_lifted() {
++    let js = lifted(
++        "pub type Wibble { Wibble(Int) }
++pub fn go() { Wibble(1) }",
++    );
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ new Wibble(1);");
++    assert_contains(&js, "return $constant$0;");
++}
++
++#[test]
++fn result_construction_is_lifted() {
++    let js = lifted("pub fn go() { Ok(1) }");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ new Ok(1);");
++    assert_contains(&js, "return $constant$0;");
++}
++
++#[test]
++fn only_outermost_expression_is_lifted() {
++    let js = lifted("pub fn go() { [[1, 2], [1, 2]] }");
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([\n  /* @__PURE__ */ toList([1, 2]),\n  /* @__PURE__ */ toList([1, 2]),\n]);",
++    );
++    assert_not_contains(&js, "$constant$1");
++}
++
++#[test]
++fn constant_nested_in_non_constant_expression_is_lifted() {
++    let js = lifted("pub fn go(x) { [x, [1, 2]] }");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "toList([x, $constant$0])");
++}
++
++#[test]
++fn two_constants_in_one_non_constant_parent_are_lifted_independently() {
++    let js = lifted("pub fn go(x) { #(x, [1, 2], [3, 4]) }");
++    assert_eq!(definition_count(&js), 2, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "const $constant$1 = /* @__PURE__ */ toList([3, 4]);");
++    assert_contains(&js, "return [x, $constant$0, $constant$1];");
++}
++
++#[test]
++fn eligible_children_of_echo_todo_and_panic_are_lifted() {
++    // The surrounding expression is never lifted, but a constant argument
++    // of one still is.
++    let js = lifted(
++        "pub fn echoed() { echo [1, 2] }
++pub fn todoed() { todo as \"nope\" }
++pub fn panicked() { panic as \"boom\" }
++pub fn shared() { [1, 2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "echo($constant$0");
++    assert_eq!(occurrences(&js, "$constant$0"), 3, "{js}");
++}
++
++#[test]
++fn case_clause_bodies_are_traversed() {
++    // A clause body is ordinary expression position, so constants in one are
++    // lifted and shared with the rest of the module.
++    let js = lifted(
++        "pub fn go(x) {
++  case x {
++    True -> [1, 2]
++    False -> [3, 4]
++  }
++}
++pub fn also() { [1, 2] }",
++    );
++    assert_eq!(definition_count(&js), 2, "{js}");
++    assert_contains(&js, "= /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "= /* @__PURE__ */ toList([3, 4]);");
++    // Two clause bodies plus the sibling function, and the clause body
++    // holding the repeated literal shares its definition with that function.
++    assert_eq!(occurrences(&js, "return $constant$"), 3, "{js}");
++}
++
++#[test]
++fn literal_inside_a_private_function_is_lifted() {
++    // Traversal does not depend on publicity: a private function's body is
++    // lifted the same way, and shares with a public one.
++    let js = lifted(
++        "fn hidden() { [1, 2] }
++pub fn go() { hidden() }
++pub fn also() { [1, 2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "function hidden()");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn literal_inside_anonymous_function_is_lifted() {
++    let js = lifted("pub fn go() { fn() { [9, 8] } }");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([9, 8]);");
++    assert_contains(&js, "return $constant$0;");
++}
++
++#[test]
++fn case_subject_is_lifted() {
++    let js = lifted("pub fn go(x) { case #(1, 2) { _ -> x } }");
++    assert_contains(&js, "const $constant$0 = [1, 2];");
++    // Once for the definition, once for the use site.
++    assert_eq!(occurrences(&js, "$constant$0"), 2, "{js}");
++}
++
++#[test]
++fn pipeline_argument_is_lifted() {
++    let js = lifted(
++        "pub fn same(x) { x }
++pub fn go() { [1, 2] |> same }",
++    );
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "let _pipe = $constant$0;");
++}
++
++#[test]
++fn echoed_expression_is_lifted() {
++    let js = lifted("pub fn go() { echo [1, 2] }");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "echo($constant$0");
++}
++
++// -- Constant parts --------------------------------------------------------
++
++#[test]
++fn fieldless_variants_are_constant_parts() {
++    let js = lifted(
++        "pub type Colour { Red Green }
++pub fn go() { [Red, Red, Green] }",
++    );
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([\n  Colour$Red$const,\n  Colour$Red$const,\n  Colour$Green$const,\n]);",
++    );
++}
++
++#[test]
++fn bools_and_nil_are_constant_parts() {
++    let js = lifted("pub fn go() { #(True, False, Nil) }");
++    assert_contains(&js, "const $constant$0 = [true, false, undefined];");
++}
++
++// -- Sharing ---------------------------------------------------------------
++
++#[test]
++fn equal_literals_in_one_function_share_a_constant() {
++    let js = lifted(
++        "pub fn go() {
++  let a = [1, 2]
++  let b = [1, 2]
++  #(a, b)
++}",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "let a = $constant$0;");
++    assert_contains(&js, "let b = $constant$0;");
++}
++
++#[test]
++fn equal_literals_across_functions_share_a_constant() {
++    let js = lifted(
++        "pub fn go() { [1, 2] }
++pub fn again() { [1, 2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn different_literals_get_their_own_constants() {
++    let js = lifted(
++        "pub fn go() { [1, 2] }
++pub fn again() { [1, 3] }",
++    );
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "const $constant$1 = /* @__PURE__ */ toList([1, 3]);");
++}
++
++#[test]
++fn ints_in_different_bases_share_a_constant() {
++    let js = lifted(
++        "pub fn go() { [16, 1] }
++pub fn again() { [0x10, 1] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([16, 1]);");
++    assert_not_contains(&js, "0x10");
++}
++
++#[test]
++fn negative_ints_in_different_spellings_share_a_constant() {
++    let js = lifted(
++        "pub fn go() { [-16, 1] }
++pub fn again() { [-0x10, 1] }
++pub fn more() { [-1_6, 1] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([-16, 1]);");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 3, "{js}");
++}
++
++#[test]
++fn ints_in_every_base_share_a_constant() {
++    let js = lifted(
++        "pub fn decimal() { [16, 1] }
++pub fn hex() { [0x10, 1] }
++pub fn octal() { [0o20, 1] }
++pub fn binary() { [0b10000, 1] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([16, 1]);");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 4, "{js}");
++}
++
++#[test]
++fn very_large_ints_compare_exactly() {
++    // Values beyond the range of a machine integer or float must still
++    // compare exactly: these two differ by one and are equal as f64.
++    let js = lifted(
++        "pub fn go() { [18446744073709551616] }
++pub fn again() { [18446744073709551617] }
++pub fn same() { [18_446_744_073_709_551_616] }",
++    );
++    assert_eq!(definition_count(&js), 2, "{js}");
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([18446744073709551616]);",
++    );
++    assert_contains(
++        &js,
++        "const $constant$1 = /* @__PURE__ */ toList([18446744073709551617]);",
++    );
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn ints_with_underscores_share_a_constant() {
++    let js = lifted(
++        "pub fn go() { [1_000] }
++pub fn again() { [1000] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++}
++
++#[test]
++fn equal_floats_written_differently_share_a_constant() {
++    let js = lifted(
++        "pub fn go() { [100.0] }
++pub fn again() { [1.0e2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([100.0]);");
++}
++
++#[test]
++fn floats_with_underscores_share_a_constant() {
++    let js = lifted(
++        "pub fn go() { [1_000.5] }
++pub fn again() { [1000.5] }",
++    );
++    // Only the sharing is asserted: how a float literal's separators are
++    // rendered is the generator's existing business, not this feature's.
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn negative_zero_float_is_distinct_from_zero() {
++    let js = lifted(
++        "pub fn go() { [0.0] }
++pub fn again() { [-0.0] }",
++    );
++    assert_eq!(definition_count(&js), 2, "{js}");
++}
++
++#[test]
++fn strings_with_equivalent_escapes_share_a_constant() {
++    let js = lifted(
++        "pub fn go() { [\"\\u{41}\"] }
++pub fn again() { [\"A\"] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([\"\\u{41}\"]);",
++    );
++}
++
++#[test]
++fn strings_with_different_contents_get_their_own_constants() {
++    let js = lifted(
++        "pub fn go() { [\"\\n\"] }
++pub fn again() { [\"n\"] }",
++    );
++    assert_eq!(definition_count(&js), 2, "{js}");
++}
++
++#[test]
++fn qualified_and_unqualified_construction_share_a_constant() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Wibble { Wibble(Int) }"),
++        (
++            "mymod",
++            "import other.{Wibble}
++pub fn go() { Wibble(1) }
++pub fn again() { other.Wibble(1) }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn same_named_constructors_from_different_modules_are_distinct() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Wibble { Wibble(Int) }"),
++        (
++            "mymod",
++            "import other
++pub type Wibble { Wibble(Int) }
++pub fn go() { Wibble(1) }
++pub fn again() { other.Wibble(1) }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 2, "{js}");
++    assert_contains(&js, "new Wibble(1)");
++    assert_contains(&js, "new $other.Wibble(1)");
++}
++
++#[test]
++fn labelled_arguments_in_any_order_share_a_constant() {
++    let js = lifted(
++        "pub type Pair { Pair(first: Int, second: Int) }
++pub fn go() { Pair(first: 1, second: 2) }
++pub fn again() { Pair(second: 2, first: 1) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ new Pair(1, 2);");
++}
++
++// -- What must not be lifted -----------------------------------------------
++
++#[test]
++fn expression_referencing_a_local_variable_is_not_lifted() {
++    let js = lifted(
++        "pub fn go(x) { #(x, 1) }
++pub fn anchor() { #(2, 3) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = [2, 3];");
++    assert_contains(&js, "return [x, 1];");
++}
++
++#[test]
++fn references_are_not_constant_parts() {
++    let js = lifted(
++        "pub const scale = 3
++pub fn helper(x: Int) { x }
++pub fn go() { [scale, 1] }
++pub fn also() { [helper] }
++pub fn anchor() { [2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([2]);");
++    assert_contains(&js, "return toList([scale, 1]);");
++    assert_contains(&js, "return toList([helper]);");
++}
++
++#[test]
++fn constructor_values_are_not_constant_parts() {
++    let js = lifted(
++        "pub type Wibble { Wibble(Int) }
++pub fn go() { [Wibble] }
++pub fn anchor() { [2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([2]);");
++    // The constructor value stays inline in the function body, as a list
++    // holding the constructor function.
++    assert_contains(&js, "return toList([(");
++}
++
++#[test]
++fn imported_constant_references_are_not_constant_parts() {
++    let js = lifted_with_modules(&[
++        ("other", "pub const wibble = [5]"),
++        (
++            "mymod",
++            "import other
++pub fn go() { [other.wibble, [1, 2]] }
++pub fn anchor() { [3] }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 2, "{js}");
++    // The imported reference disqualifies the outer list, but the eligible
++    // sibling child is still lifted on its own.
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "const $constant$1 = /* @__PURE__ */ toList([3]);");
++    assert_contains(&js, "return toList([$other.wibble, $constant$0]);");
++}
++
++#[test]
++fn eligible_child_of_a_runtime_record_construction_is_lifted() {
++    // One runtime field disqualifies the record itself, but its constant
++    // sibling argument is still lifted on its own.
++    let js = lifted(
++        "pub type Wibble { Wibble(Int, List(Int)) }
++pub fn go(x) { Wibble(x, [1, 2]) }
++pub fn shared() { [1, 2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return new Wibble(x, $constant$0);");
++    assert_eq!(occurrences(&js, "$constant$0"), 3, "{js}");
++}
++
++#[test]
++fn eligible_child_under_a_reference_parent_is_lifted() {
++    let js = lifted(
++        "pub const scale = [3]
++pub fn go() { [scale, [1, 2]] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return toList([scale, $constant$0]);");
++}
++
++#[test]
++fn expression_containing_a_call_is_not_lifted() {
++    let js = lifted(
++        "pub fn f() { 1 }
++pub fn go() { [f(), 2] }
++pub fn anchor() { [3, 4] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3, 4]);");
++    assert_contains(&js, "toList([f(), 2])");
++}
++
++#[test]
++fn expression_containing_an_operator_is_not_lifted() {
++    let js = lifted(
++        "pub fn go() { [1 + 2, 3] }
++pub fn anchor() { [4, 5] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([4, 5]);");
++    assert_contains(&js, "toList([1 + 2, 3])");
++}
++
++#[test]
++fn expressions_containing_comparison_or_boolean_operators_are_not_lifted() {
++    let js = lifted(
++        "pub fn compare() { #(1 == 2, 3) }
++pub fn combine() { #(True && False, 4) }
++pub fn anchor() { [9] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([9]);");
++    assert_contains(&js, "1 === 2");
++    assert_contains(&js, "true && false");
++}
++
++#[test]
++fn expression_containing_a_panic_is_not_lifted() {
++    let js = lifted(
++        "pub fn go() { #(panic, 1) }
++pub fn anchor() { #(2, 3) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = [2, 3];");
++    assert_contains(&js, "makeError");
++}
++
++#[test]
++fn expression_containing_a_todo_is_not_lifted() {
++    let js = lifted(
++        "pub fn go() { #(todo, 1) }
++pub fn anchor() { #(2, 3) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = [2, 3];");
++    assert_contains(&js, "makeError");
++}
++
++#[test]
++fn expression_containing_an_echo_is_not_lifted() {
++    let js = lifted(
++        "pub fn go() { #(echo 1, 2) }
++pub fn anchor() { #(3, 4) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = [3, 4];");
++    assert_contains(&js, "echo(");
++}
++
++#[test]
++fn bit_arrays_are_not_lifted() {
++    let js = lifted(
++        "pub fn go() { <<1, 2>> }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_contains(&js, "return toBitArray([1, 2]);");
++}
++
++#[test]
++fn lists_with_tails_are_not_lifted() {
++    let js = lifted(
++        "pub const rest = [2]
++pub fn go() { [1, ..rest] }
++pub fn literal_tail() { [1, ..[2]] }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 2, "{js}");
++    // The spread itself stays inline, referencing its tail.
++    assert_contains(&js, "return listPrepend(1, rest);");
++    // A literal tail is still a constant nested in a non-constant parent,
++    // so it is lifted on its own.
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([2]);");
++    assert_contains(&js, "return listPrepend(1, $constant$0);");
++    assert_contains(&js, "const $constant$1 = /* @__PURE__ */ toList([3]);");
++}
++
++#[test]
++fn string_concatenation_is_not_lifted() {
++    let js = lifted(
++        "pub fn go() { [\"a\" <> \"b\"] }
++pub fn anchor() { [\"c\"] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([\"c\"]);");
++    assert_contains(&js, "\"a\" + \"b\"");
++}
++
++#[test]
++fn empty_list_is_not_lifted() {
++    let js = lifted(
++        "pub fn go() { [] }
++pub fn anchor() { [1] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1]);");
++    assert_contains(&js, "$List$Empty$const");
++}
++
++#[test]
++fn scalar_literals_are_not_lifted() {
++    let js = lifted(
++        "pub fn int() { 1 }
++pub fn float() { 1.5 }
++pub fn string() { \"hello\" }
++pub fn anchor() { [1] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1]);");
++    assert_contains(&js, "return 1;");
++    assert_contains(&js, "return 1.5;");
++    assert_contains(&js, "return \"hello\";");
++}
++
++#[test]
++fn anonymous_function_elements_are_not_constant() {
++    let js = lifted(
++        "pub fn go() { [fn() { 1 }] }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_contains(&js, "() => {");
++}
++
++#[test]
++fn block_elements_are_not_constant() {
++    // The block renders to the same JavaScript as a plain literal would, but
++    // it is not a constant expression, so the list stays inline.
++    let js = lifted(
++        "pub fn go() { [{ 1 }, 2] }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_contains(&js, "return toList([1, 2]);");
++}
++
++#[test]
++fn different_kinds_with_equal_parts_stay_distinct() {
++    let js = lifted(
++        "pub fn list() { [1, 2] }
++pub fn tuple() { #(1, 2) }
++pub fn int() { [1] }
++pub fn float() { [1.0] }",
++    );
++    assert_eq!(definition_count(&js), 4, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "const $constant$1 = [1, 2];");
++    assert_contains(&js, "const $constant$2 = /* @__PURE__ */ toList([1]);");
++    assert_contains(&js, "const $constant$3 = /* @__PURE__ */ toList([1.0]);");
++}
++
++#[test]
++fn zero_field_constructor_calls_are_rejected() {
++    // A fieldless variant is a value, not a function: there is no such thing
++    // as a zero-field record construction, so the record-construction rule
++    // has no empty case to define.
++    let (_, result) = try_compile_package(
++        LIFTING_CONFIG,
++        &[(
++            "mymod",
++            "pub type Wibble { Wibble }
++pub fn go() { Wibble() }",
++        )],
++    );
++    assert!(result.is_err(), "expected the call to be rejected");
++
++    // The variant used as a value lifts as a constant part as usual.
++    let js = lifted(
++        "pub type Wibble { Wibble }
++pub fn go() { [Wibble] }",
++    );
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([Wibble$Wibble$const]);",
++    );
++}
++
++#[test]
++fn fieldless_variant_alone_is_not_lifted() {
++    // A bare fieldless variant does not allocate: it is already a shared
++    // singleton, so there is nothing to lift.
++    let js = lifted(
++        "pub type Colour { Red Green }
++pub fn go() { Red }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_contains(&js, "return Colour$Red$const;");
++}
++
++#[test]
++fn eligible_children_of_calls_operators_and_updates_are_lifted() {
++    let js = lifted(
++        "pub type Wibble { Wibble(a: List(Int), b: Int) }
++pub fn same(x) { x }
++pub fn call() { same([1, 2]) }
++pub fn compare(x) { [1, 2] == x }
++pub fn update(w: Wibble) { Wibble(..w, a: [1, 2]) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return same($constant$0);");
++    assert_contains(&js, "isEqual($constant$0, x)");
++    assert_contains(&js, "new Wibble($constant$0, w.b)");
++}
++
++#[test]
++fn nested_spread_disqualifies_the_outer_list() {
++    let js = lifted(
++        "pub const rest = [2]
++pub fn go() { [[1, ..rest], [3]] }
++pub fn anchor() { [4] }",
++    );
++    assert_eq!(definition_count(&js), 2, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_contains(&js, "const $constant$1 = /* @__PURE__ */ toList([4]);");
++    assert_contains(&js, "return toList([listPrepend(1, rest), $constant$0]);");
++}
++
++#[test]
++fn discarded_literal_statement_is_lifted() {
++    let js = lifted(
++        "pub fn go() {
++  [1, 2]
++  Nil
++}",
++    );
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(
++        &js,
++        "
++  $constant$0;
++",
++    );
++}
++
++#[test]
++fn nested_empty_list_is_a_constant_part() {
++    let js = lifted("pub fn go() { [[], [1]] }");
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([
++  $List$Empty$const,
++  /* @__PURE__ */ toList([1]),
++]);",
++    );
++}
++
++#[test]
++fn module_constants_are_not_rewritten() {
++    let js = lifted(
++        "pub const xs = [1, 2]
++pub fn go() { xs }",
++    );
++    assert_eq!(definition_count(&js), 0, "{js}");
++    assert_contains(&js, "export const xs = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return xs;");
++    // Lifting is enabled for this module: the same literal is lifted when it
++    // appears inside a function body instead.
++    let js = lifted(
++        "pub const xs = [1, 2]
++pub fn go() { xs }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++}
++
++#[test]
++fn module_constant_with_the_same_value_stays_independent() {
++    let js = lifted(
++        "pub const xs = [1, 2]
++pub fn go() { [1, 2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "export const xs = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return $constant$0;");
++    // The module constant keeps its own value: once for it, once for the
++    // lifted definition.
++    assert_eq!(occurrences(&js, "toList([1, 2])"), 2, "{js}");
++}
++
++#[test]
++fn case_clause_guards_are_not_rewritten() {
++    let js = lifted(
++        "pub fn go(x) { case x { _ if x == [1, 2] -> 1 _ -> 2 } }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_contains(&js, "isEqual(x, toList([1, 2]))");
++}
++
++// -- Placement, naming, and determinism ------------------------------------
++
++#[test]
++fn guards_are_excluded_throughout_their_whole_subtree() {
++    // The nested-in-non-constant rule does not apply inside guards: even a
++    // liftable child nested in a guard expression stays inline.
++    let js = lifted(
++        "pub fn go(x) { case x { _ if x == #(1, [2, 3]) -> 1 _ -> 2 } }
++pub fn anchor() { [9] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([9]);");
++    assert_not_contains(&js, "$constant$1");
++    assert_contains(&js, "isEqual(x, [1, toList([2, 3])])");
++}
++
++#[test]
++fn definitions_are_placed_between_constants_and_functions() {
++    let js = lifted(
++        "pub type Wibble { Wibble(Int) }
++pub const scale = 3
++pub fn go() { [1, 2] }",
++    );
++    assert_before(&js, "export class Wibble", "export const scale = 3;");
++    assert_before(&js, "export const scale = 3;", "const $constant$0");
++    assert_before(&js, "const $constant$0", "export function go()");
++}
++
++#[test]
++fn excluded_regions_do_not_consume_constant_indexes() {
++    // Literals inside guards and patterns are never lifted, so the first
++    // lifted expression after them still takes the first index.
++    let js = lifted(
++        "pub fn go(x) { case x { [9, 9] -> 1 _ if x == [8, 8] -> 2 _ -> 3 } }
++pub fn later() { [1, 2] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_not_contains(&js, "$constant$1");
++}
++
++#[test]
++fn definitions_are_ordered_by_first_use() {
++    let js = lifted(
++        "pub fn go() { [2, 2] }
++pub fn again() { [1, 1] }",
++    );
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([2, 2]);");
++    assert_contains(&js, "const $constant$1 = /* @__PURE__ */ toList([1, 1]);");
++    assert_before(&js, "const $constant$0", "const $constant$1");
++}
++
++#[test]
++fn lifted_constants_are_not_exported() {
++    let js = lifted("pub fn go() { [1, 2] }");
++    assert_contains(&js, "const $constant$0");
++    assert_not_contains(&js, "export const $constant$0");
++}
++
++#[test]
++fn output_is_deterministic() {
++    let source = "pub type Wibble { Wibble(Int, String) }
++pub fn go() { #([1, 2], Wibble(1, \"a\"), <<3>>) }
++pub fn again() { [Wibble(1, \"a\"), Wibble(2, \"b\")] }";
++    let first = lifted(source);
++    let second = lifted(source);
++    assert_contains(&first, "$constant$0");
++    assert_eq!(first, second);
++}
++
++#[test]
++fn singleton_imports_are_registered_for_lifted_definitions() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Option { None Some(Int) }"),
++        (
++            "mymod",
++            "import other.{None}
++pub fn go() { [None, None] }",
++        ),
++    ]);
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([Option$None$const, Option$None$const]);",
++    );
++    assert_contains(&js, "Option$None$const");
++    assert_contains(&js, "import { Option$None$const } from \"./other.mjs\";");
++}
++
++// -- String concatenation --------------------------------------------------
++
++// -- More sharing and rendering cases --------------------------------------
++
++#[test]
++fn aliased_import_shares_with_qualified_use() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Wibble { Wibble(Int) }"),
++        (
++            "mymod",
++            "import other.{Wibble as Wobble}
++pub fn go() { Wobble(1) }
++pub fn again() { other.Wibble(1) }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ new Wobble(1);");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn literal_inside_use_body_is_lifted() {
++    let js = lifted(
++        "pub fn call(f: fn() -> a) -> a { f() }
++pub fn go() {
++  use <- call
++  [1, 2]
++}",
++    );
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return $constant$0;");
++}
++
++#[test]
++fn let_assert_subject_is_lifted() {
++    let js = lifted(
++        "pub fn go() {
++  let assert [x, ..] = [1, 2]
++  x
++}",
++    );
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    // Once for the definition, once for the use site.
++    assert_eq!(occurrences(&js, "$constant$0"), 2, "{js}");
++}
++
++#[test]
++fn imported_labelled_arguments_in_any_order_share_a_constant() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Pair { Pair(first: Int, second: Int) }"),
++        (
++            "mymod",
++            "import other.{Pair as P}
++pub fn go() { P(second: 2, first: 1) }
++pub fn again() { other.Pair(first: 1, second: 2) }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ new P(1, 2);");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn qualified_first_use_sets_the_emitted_spelling() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Wibble { Wibble(Int) }"),
++        (
++            "mymod",
++            "import other.{Wibble as Wobble}
++pub fn go() { other.Wibble(1) }
++pub fn again() { Wobble(1) }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ new $other.Wibble(1);",
++    );
++    assert_not_contains(&js, "new Wobble(1)");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn nested_mixed_forms_compare_by_value() {
++    let js = lifted(
++        "pub fn go() { Ok(#(\"\\u{61}\", [0x10])) }
++pub fn again() { Ok(#(\"a\", [16])) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    // Emitted with the first occurrence's spelling all the way down.
++    assert_contains(&js, "new Ok(");
++    assert_contains(&js, "[\"\\u{61}\", /* @__PURE__ */ toList([0x10])]");
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn fieldless_variant_identity_across_spellings() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Option { None Some(Int) }"),
++        (
++            "mymod",
++            "import other.{None as Nothing}
++pub fn go() { [Nothing, Nothing] }
++pub fn again() { [other.None, other.None] }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(
++        &js,
++        "import { Option$None$const as Option$Nothing$const } from \"./other.mjs\";",
++    );
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ toList([\n  Option$Nothing$const,\n  Option$Nothing$const,\n]);",
++    );
++    assert_eq!(occurrences(&js, "return $constant$0;"), 2, "{js}");
++}
++
++#[test]
++fn same_named_fieldless_variants_from_different_modules_are_distinct() {
++    let js = lifted_with_modules(&[
++        ("other", "pub type Status { Idle }"),
++        (
++            "mymod",
++            "import other
++pub type Status { Idle }
++pub fn go() { [Idle] }
++pub fn again() { [other.Idle] }",
++        ),
++    ]);
++    assert_eq!(definition_count(&js), 2, "{js}");
++    assert_contains(&js, "toList([Status$Idle$const])");
++    assert_contains(&js, "toList([$other.Status$Idle$const])");
++}
++
++#[test]
++fn record_with_constant_list_argument_shares_a_constant() {
++    let js = lifted(
++        "pub fn go() { Ok([1, 2]) }
++pub fn again() { Ok([1, 2]) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(
++        &js,
++        "const $constant$0 = /* @__PURE__ */ new Ok(/* @__PURE__ */ toList([1, 2]));",
++    );
++}
++
++#[test]
++fn record_update_is_not_lifted() {
++    let js = lifted(
++        "pub type Wibble { Wibble(a: Int, b: Int) }
++pub fn go(w: Wibble) { Wibble(..w, a: 1) }
++pub fn anchor() { Wibble(1, 2) }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ new Wibble(1, 2);");
++    assert_contains(&js, "new Wibble(1, w.b)");
++}
++
++#[test]
++fn let_assert_patterns_are_not_rewritten() {
++    let js = lifted(
++        "pub fn go(x) {
++  let assert [1, 2] = x
++  x
++}
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_not_contains(&js, "$constant$1");
++}
++
++#[test]
++fn tuple_record_and_bit_array_patterns_are_not_rewritten() {
++    let js = lifted(
++        "pub type Wibble { Wibble(Int) }
++pub fn tuples(x) { case x { #(1, 2) -> 1 _ -> 2 } }
++pub fn records(x) { case x { Wibble(1) -> 1 _ -> 2 } }
++pub fn bits(x) { case x { <<1, 2>> -> 1 _ -> 2 } }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_not_contains(&js, "$constant$1");
++}
++
++#[test]
++fn case_patterns_are_not_rewritten() {
++    let js = lifted(
++        "pub fn go(x) { case x { [1, 2] -> 1 _ -> 2 } }
++pub fn anchor() { [3] }",
++    );
++    assert_eq!(definition_count(&js), 1, "{js}");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([3]);");
++    assert_not_contains(&js, "$constant$1");
++}
++
++#[test]
++fn constants_are_shared_per_module_not_across_modules() {
++    let fs = compile_package(
++        LIFTING_CONFIG,
++        &[
++            ("mymod", "pub fn go() { [1, 2] }"),
++            ("second", "pub fn go() { [1, 2] }"),
++        ],
++    );
++    let first = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    let second = read(&fs, "/build/dev/javascript/thepackage/second.mjs");
++    assert_contains(
++        &first,
++        "const $constant$0 = /* @__PURE__ */ toList([1, 2]);",
++    );
++    assert_contains(&first, "return $constant$0;");
++    assert_contains(&second, "return $constant$0;");
++    assert_contains(
++        &second,
++        "const $constant$0 = /* @__PURE__ */ toList([1, 2]);",
++    );
++}
++
++#[test]
++fn source_maps_still_generate_with_lifting() {
++    let source = "pub fn go() { [1, 2] }
++pub fn again() { [1, 2] }";
++    let fs = compile_package(LIFTING_SOURCE_MAPS_CONFIG, &[("mymod", source)]);
++    let js = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "//# sourceMappingURL=mymod.mjs.map");
++    let map = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs.map");
++    assert_contains(&map, "\"mappings\":");
++
++    // Function positions still decode correctly with the definitions added:
++    // the second function's declaration maps to its source line.
++    let parsed = sourcemap::SourceMap::from_slice(map.as_bytes()).expect("parse source map");
++    let (line, text) = js
++        .lines()
++        .enumerate()
++        .find(|(_, text)| text.contains("export function again"))
++        .expect("function line");
++    let column = text.find("export function again").expect("function") as u32;
++    let token = parsed
++        .lookup_token(line as u32, column)
++        .expect("function token");
++    assert_eq!(token.get_src_line(), 1, "{js}");
++
++    // Source map generation is deterministic under lifting.
++    let fs = compile_package(LIFTING_SOURCE_MAPS_CONFIG, &[("mymod", source)]);
++    assert_eq!(js, read(&fs, "/build/dev/javascript/thepackage/mymod.mjs"));
++    assert_eq!(
++        map,
++        read(&fs, "/build/dev/javascript/thepackage/mymod.mjs.map")
++    );
++}
++
++#[test]
++fn typescript_declarations_are_unaffected() {
++    let fs = compile_package(
++        LIFTING_TYPESCRIPT_CONFIG,
++        &[("mymod", "pub fn go() { [1, 2] }")],
++    );
++    let js = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    let declarations = read(&fs, "/build/dev/javascript/thepackage/mymod.d.mts");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_not_contains(&declarations, "$constant$");
++}
++
++// -- The setting itself ----------------------------------------------------
++
++#[test]
++fn lifting_is_off_by_default() {
++    let source = "pub fn go() { [1, 2] }";
++    let fs = compile_package(PLAIN_CONFIG, &[("mymod", source)]);
++    let plain = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    assert_not_contains(&plain, "$constant$");
++    assert_contains(&plain, "return toList([1, 2]);");
++
++    // With the setting enabled the very same module is lifted.
++    let js = lifted(source);
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return $constant$0;");
++}
++
++#[test]
++fn each_package_setting_controls_its_output_through_the_project_compiler() {
++    let fs = InMemoryFileSystem::new();
++    // The root package does not enable lifting, but its dependency does.
++    fs.write(
++        Utf8Path::new("/gleam.toml"),
++        r#"
++name = "root_package"
++version = "1.0.0"
++target = "javascript"
++
++[dependencies]
++dep_package = { path = "/dep" }
++"#,
++    )
++    .expect("write root config");
++    fs.write(
++        Utf8Path::new("/src/mymod.gleam"),
++        "import depmod
++pub fn go() { #(depmod.wobble(), [1, 2]) }",
++    )
++    .expect("write root module");
++    fs.write(
++        Utf8Path::new("/dep/gleam.toml"),
++        r#"
++name = "dep_package"
++version = "1.0.0"
++target = "javascript"
++
++[javascript]
++lift_constants = true
++"#,
++    )
++    .expect("write dependency config");
++    fs.write(
++        Utf8Path::new("/dep/src/depmod.gleam"),
++        "pub fn wobble() { [1, 2] }",
++    )
++    .expect("write dependency module");
++
++    let config: PackageConfig =
++        PackageConfig::read(Utf8Path::new("/gleam.toml"), &fs).expect("read root config");
++    let manifest_package = ManifestPackage {
++        name: "dep_package".into(),
++        version: Version::new(1, 0, 0),
++        build_tools: vec!["gleam".into()],
++        otp_app: None,
++        requirements: vec![],
++        source: ManifestPackageSource::Local {
++            path: "/dep".into(),
++        },
++    };
++    let options = Options {
++        mode: Mode::Dev,
++        target: None,
++        compile: Compile::All,
++        codegen: Codegen::All,
++        warnings_as_errors: false,
++        root_target_support: TargetSupport::Enforced,
++        no_print_progress: true,
++    };
++    let telemetry: &'static dyn Telemetry = &NullTelemetry;
++    let compiler = ProjectCompiler::new(
++        config,
++        options,
++        vec![manifest_package],
++        telemetry,
++        Rc::new(VectorWarningEmitterIO::default()),
++        ProjectPaths::new("/".into()),
++        fs.clone(),
++    );
++    let _ = compiler.compile().expect("project to compile");
++
++    let dependency = read(&fs, "/build/dev/javascript/dep_package/depmod.mjs");
++    assert_contains(
++        &dependency,
++        "const $constant$0 = /* @__PURE__ */ toList([1, 2]);",
++    );
++    assert_contains(&dependency, "return $constant$0;");
++
++    let root = read(&fs, "/build/dev/javascript/root_package/mymod.mjs");
++    assert_not_contains(&root, "$constant$");
++    assert_contains(&root, "toList([1, 2])");
++}
++
++#[test]
++fn a_failed_build_does_not_leak_the_setting_into_the_next_one() {
++    // A package with the setting enabled fails before code generation...
++    let (_, result) =
++        try_compile_package(LIFTING_CONFIG, &[("mymod", "pub fn go() { [1, wibble] }")]);
++    assert!(result.is_err(), "expected the build to fail");
++
++    // ...and a following build without the setting is unaffected.
++    let fs = compile_package(PLAIN_CONFIG, &[("mymod", "pub fn go() { [1, 2] }")]);
++    let plain = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    assert_not_contains(&plain, "$constant$");
++    assert_contains(&plain, "return toList([1, 2]);");
++
++    // Lifting still works for a following build that enables it.
++    let js = lifted("pub fn go() { [1, 2] }");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++}
++
++#[test]
++fn the_setting_applies_to_each_compiled_package_independently() {
++    // Compile packages with different settings in one process, in both
++    // orders, so the setting cannot leak from one compilation to the next.
++    let source = "pub fn go() { [1, 2] }";
++    let lifted_first = lifted(source);
++    assert_contains(
++        &lifted_first,
++        "const $constant$0 = /* @__PURE__ */ toList([1, 2]);",
++    );
++
++    let fs = compile_package(PLAIN_CONFIG, &[("mymod", source)]);
++    let plain = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    assert_not_contains(&plain, "$constant$");
++    assert_contains(&plain, "return toList([1, 2]);");
++
++    let lifted_again = lifted(source);
++    assert_contains(
++        &lifted_again,
++        "const $constant$0 = /* @__PURE__ */ toList([1, 2]);",
++    );
++}
++
++#[test]
++fn explicitly_disabled_setting_produces_the_disabled_output() {
++    let source = "pub fn go() { [1, 2] }";
++    let explicitly_off = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "javascript"
++
++[javascript]
++lift_constants = false
++"#;
++    let fs = compile_package(explicitly_off, &[("mymod", source)]);
++    let plain = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    assert_not_contains(&plain, "$constant$");
++    assert_contains(&plain, "return toList([1, 2]);");
++    assert_eq!(
++        plain,
++        read(
++            &compile_package(PLAIN_CONFIG, &[("mymod", source)]),
++            "/build/dev/javascript/thepackage/mymod.mjs",
++        ),
++    );
++
++    // The very same module is lifted when the setting is enabled.
++    let js = lifted(source);
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++}
++
++#[test]
++fn non_boolean_setting_is_rejected() {
++    let invalid = r#"
++name = "thepackage"
++version = "1.0.0"
++target = "javascript"
++
++[javascript]
++lift_constants = "yes"
++"#;
++    let fs = InMemoryFileSystem::new();
++    fs.write(Utf8Path::new("/gleam.toml"), invalid)
++        .expect("write config");
++    assert!(
++        PackageConfig::read(Utf8Path::new("/gleam.toml"), &fs).is_err(),
++        "expected a non-boolean value for the setting to be rejected"
++    );
++}
++
++#[test]
++fn the_setting_round_trips_through_the_package_configuration() {
++    // The setting is observed through its effect on generated code rather
++    // than through any particular internal representation: written to
++    // gleam.toml, read back by a build, and observable in the output.
++    let source = "pub fn go() { [1, 2] }";
++    for (written, lifted_output) in [("true", true), ("false", false)] {
++        let config = format!(
++            "name = \"thepackage\"
++version = \"1.0.0\"
++target = \"javascript\"
++
++[javascript]
++lift_constants = {written}
++"
++        );
++        let fs = compile_package(&config, &[("mymod", source)]);
++        let js = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++        if lifted_output {
++            assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++            assert_contains(&js, "return $constant$0;");
++        } else {
++            assert_not_contains(&js, "$constant$");
++            assert_contains(&js, "return toList([1, 2]);");
++        }
++    }
++
++    // An omitted setting behaves exactly like an explicit false.
++    let omitted = compile_package(PLAIN_CONFIG, &[("mymod", source)]);
++    let omitted = read(&omitted, "/build/dev/javascript/thepackage/mymod.mjs");
++    assert_not_contains(&omitted, "$constant$");
++    assert_contains(&omitted, "return toList([1, 2]);");
++}
++
++#[test]
++fn disabled_output_is_byte_for_byte_unchanged() {
++    let source = "pub type Wibble {
++  Wibble(Int)
++  Wobble
++}
++
++pub const xs = [1, 2]
++
++pub fn go(x) {
++  case x {
++    [1] -> Wibble(1)
++    _ -> Wobble
++  }
++}
++
++pub fn again() {
++  #(xs, <<3>>, \"a\" <> \"b\")
++}
++";
++    let fs = compile_package(PLAIN_CONFIG, &[("mymod", source)]);
++    let plain = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    let expected = r#"import { toList, Empty as $Empty, CustomType as $CustomType, toBitArray } from "./gleam.mjs";
++
++export class Wibble extends $CustomType {
++  constructor($0) {
++    super();
++    this[0] = $0;
++  }
++}
++export const Wibble$Wibble = ($0) => new Wibble($0);
++export const Wibble$isWibble = (value) => value instanceof Wibble;
++export const Wibble$Wibble$0 = (value) => value[0];
++
++export class Wobble extends $CustomType {}
++export const Wibble$Wobble$const = new Wobble();
++export const Wibble$Wobble = () => Wibble$Wobble$const;
++export const Wibble$isWobble = (value) => value instanceof Wobble;
++
++export const xs = /* @__PURE__ */ toList([1, 2]);
++
++export function go(x) {
++  if (x instanceof $Empty) {
++    return Wibble$Wobble$const;
++  } else {
++    let $ = x.tail;
++    if ($ instanceof $Empty) {
++      let $1 = x.head;
++      if ($1 === 1) {
++        return new Wibble(1);
++      } else {
++        return Wibble$Wobble$const;
++      }
++    } else {
++      return Wibble$Wobble$const;
++    }
++  }
++}
++
++export function again() {
++  return [xs, toBitArray([3]), "a" + "b"];
++}
++"#;
++    assert_eq!(plain, expected);
++
++    // Enabling the setting for the very same module does change the output.
++    let js = lifted(source);
++    assert_contains(&js, "$constant$0");
++}
++
++#[test]
++fn dependency_without_the_setting_stays_unlifted_under_a_lifting_root() {
++    let fs = InMemoryFileSystem::new();
++    // The root package enables lifting, but its dependency does not.
++    fs.write(
++        Utf8Path::new("/gleam.toml"),
++        "name = \"root_package\"
++version = \"1.0.0\"
++target = \"javascript\"
++
++[dependencies]
++dep_package = { path = \"/dep\" }
++
++[javascript]
++lift_constants = true
++",
++    )
++    .expect("write root config");
++    fs.write(
++        Utf8Path::new("/src/mymod.gleam"),
++        "import depmod
++pub fn go() { #(depmod.wobble(), [1, 2]) }",
++    )
++    .expect("write root module");
++    fs.write(
++        Utf8Path::new("/dep/gleam.toml"),
++        "name = \"dep_package\"
++version = \"1.0.0\"
++target = \"javascript\"
++",
++    )
++    .expect("write dependency config");
++    fs.write(
++        Utf8Path::new("/dep/src/depmod.gleam"),
++        "pub fn wobble() { [1, 2] }",
++    )
++    .expect("write dependency module");
++
++    let config = PackageConfig::read(Utf8Path::new("/gleam.toml"), &fs).expect("read root config");
++    let manifest_package = ManifestPackage {
++        name: "dep_package".into(),
++        version: Version::new(1, 0, 0),
++        build_tools: vec!["gleam".into()],
++        otp_app: None,
++        requirements: vec![],
++        source: ManifestPackageSource::Local {
++            path: "/dep".into(),
++        },
++    };
++    let options = Options {
++        mode: Mode::Dev,
++        target: None,
++        compile: Compile::All,
++        codegen: Codegen::All,
++        warnings_as_errors: false,
++        root_target_support: TargetSupport::Enforced,
++        no_print_progress: true,
++    };
++    let telemetry: &'static dyn Telemetry = &NullTelemetry;
++    let compiler = ProjectCompiler::new(
++        config,
++        options,
++        vec![manifest_package],
++        telemetry,
++        Rc::new(VectorWarningEmitterIO::default()),
++        ProjectPaths::new("/".into()),
++        fs.clone(),
++    );
++    let _ = compiler.compile().expect("project to compile");
++
++    let dependency = read(&fs, "/build/dev/javascript/dep_package/depmod.mjs");
++    assert_not_contains(&dependency, "$constant$");
++    assert_contains(&dependency, "return toList([1, 2]);");
++
++    let root = read(&fs, "/build/dev/javascript/root_package/mymod.mjs");
++    assert_contains(&root, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++}
++
++#[test]
++fn a_target_override_selects_which_output_the_setting_affects() {
++    // The configured target is overridden by the build's own target, so the
++    // setting has to follow whichever output is actually generated.
++    fn build(config_toml: &str, target: Target) -> InMemoryFileSystem {
++        let fs = InMemoryFileSystem::new();
++        fs.write(Utf8Path::new("/gleam.toml"), config_toml)
++            .expect("write config");
++        fs.write(Utf8Path::new("/src/mymod.gleam"), "pub fn go() { [1, 2] }")
++            .expect("write module");
++        let config = PackageConfig::read(Utf8Path::new("/gleam.toml"), &fs).expect("read config");
++        let telemetry: &'static dyn Telemetry = &NullTelemetry;
++        let options = Options {
++            target: Some(target),
++            ..options()
++        };
++        let compiler = ProjectCompiler::new(
++            config,
++            options,
++            vec![],
++            telemetry,
++            Rc::new(VectorWarningEmitterIO::default()),
++            ProjectPaths::new("/".into()),
++            fs.clone(),
++        );
++        let _ = compiler.compile().expect("project to compile");
++        fs
++    }
++
++    // Configured for Erlang, built as JavaScript: the JavaScript is lifted.
++    let fs = build(ERLANG_LIFTING_CONFIG, Target::JavaScript);
++    let js = read(&fs, "/build/dev/javascript/thepackage/mymod.mjs");
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++    assert_contains(&js, "return $constant$0;");
++
++    // Configured for JavaScript, built as Erlang: the Erlang is untouched,
++    // and identical to a build with the setting off.
++    let with_setting = build(LIFTING_CONFIG, Target::Erlang);
++    let with_setting = read(
++        &with_setting,
++        "/build/dev/erlang/thepackage/_gleam_artefacts/mymod.erl",
++    );
++    let without_setting = build(PLAIN_CONFIG, Target::Erlang);
++    let without_setting = read(
++        &without_setting,
++        "/build/dev/erlang/thepackage/_gleam_artefacts/mymod.erl",
++    );
++    assert_not_contains(&with_setting, "$constant$");
++    assert_eq!(with_setting, without_setting);
++}
++
++#[test]
++fn erlang_code_generation_is_unaffected() {
++    let source = "pub fn go() { [1, 2] }";
++    let with_lifting = compile_package(ERLANG_LIFTING_CONFIG, &[("mymod", source)]);
++    let without_lifting = compile_package(ERLANG_PLAIN_CONFIG, &[("mymod", source)]);
++    let with_lifting = read(
++        &with_lifting,
++        "/build/dev/erlang/thepackage/_gleam_artefacts/mymod.erl",
++    );
++    let without_lifting = read(
++        &without_lifting,
++        "/build/dev/erlang/thepackage/_gleam_artefacts/mymod.erl",
++    );
++    assert_not_contains(&with_lifting, "$constant$");
++    assert_eq!(with_lifting, without_lifting);
++
++    // The setting does apply to the JavaScript output of the same package.
++    let js = lifted(source);
++    assert_contains(&js, "const $constant$0 = /* @__PURE__ */ toList([1, 2]);");
++}
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,267 @@
++#!/bin/bash
++# Test runner for the JavaScript constant lifting feature.
++#
++# Usage:
++#   ./test.sh base                       Run the pre-existing tests for the
++#                                        areas the feature touches.
++#   ./test.sh new                        Run the constant lifting tests.
++#   ./test.sh --output_path <p> base|new Also write a JUnit XML report to <p>.
++
++set -u
++
++MODE=""
++OUTPUT_PATH=""
++
++while [ $# -gt 0 ]; do
++    case "$1" in
++        --output_path)
++            OUTPUT_PATH="$2"
++            shift 2
++            ;;
++        base|new)
++            MODE="$1"
++            shift
++            ;;
++        *)
++            echo "Unknown argument: $1" >&2
++            exit 2
++            ;;
++    esac
++done
++
++if [ -z "$MODE" ]; then
++    echo "Usage: $0 [--output_path <path>] base|new" >&2
++    exit 2
++fi
++
++cd "$(dirname "$0")"
++
++# Locate the Rust toolchain, probing the common locations.
++for dir in "$HOME/.cargo/bin" /usr/local/cargo/bin /usr/local/bin /opt/cargo/bin; do
++    [ -d "$dir" ] && PATH="$dir:$PATH"
++done
++export PATH
++export CARGO_PROFILE_DEV_DEBUG=0
++
++NEW_TESTS_FILE="compiler-core/tests/constant_lifting_ynxq.rs"
++NEW_FILTER="constant_lifting_ynxq"
++
++write_report() {
++    # write_report <content>
++    if [ -n "$OUTPUT_PATH" ]; then
++        mkdir -p "$(dirname "$OUTPUT_PATH")"
++        printf '%s\n' "$1" > "$OUTPUT_PATH"
++    fi
++}
++
++# Escape text for embedding in XML. Terminal colour sequences and other
++# control characters are stripped first: they are not representable in XML
++# 1.0 at all, escaped or not.
++xml_escape() {
++    sed -e "s/$(printf '\033')\\[[0-9;]*m//g" \
++        -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' \
++        | tr -d '\000-\010\013\014\016-\037'
++}
++
++# Write a failing report for a build that produced no test results, naming
++# each test individually so the report stays comparable with a successful
++# run, and carrying the real compiler output.
++write_build_failure_report() {
++    build_log_escaped="$1"
++    if [ "$MODE" = "new" ] && [ -f "$NEW_TESTS_FILE" ]; then
++        cases=""
++        count=0
++        while IFS= read -r test_name; do
++            count=$((count + 1))
++            cases="$cases
++    <testcase name=\"$test_name\" classname=\"constant_lifting_ynxq\">
++      <error message=\"build failed\">The test suite failed to build. Compiler output:
++$build_log_escaped</error>
++    </testcase>"
++        done < <(awk '
++            /^#\[test\]$/ { expect_test = 1; next }
++            expect_test && /^fn [a-z0-9_]+\(/ {
++                name = $2
++                sub(/\(.*/, "", name)
++                print name
++            }
++            { expect_test = 0 }
++        ' "$NEW_TESTS_FILE")
++        write_report "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
++<testsuites tests=\"$count\" failures=\"0\" errors=\"$count\">
++  <testsuite name=\"gleam-core\" tests=\"$count\" failures=\"0\" errors=\"$count\">$cases
++  </testsuite>
++</testsuites>"
++    else
++        write_report "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
++<testsuites tests=\"1\" failures=\"0\" errors=\"1\">
++  <testsuite name=\"gleam-core\" tests=\"1\" failures=\"0\" errors=\"1\">
++    <testcase name=\"gleam_core::build\" classname=\"gleam_core\">
++      <error message=\"build failed\">The test suite failed to build. Compiler output:
++$build_log_escaped</error>
++    </testcase>
++  </testsuite>
++</testsuites>"
++    fi
++}
++
++# Write a failing report for a run whose filters selected no tests at all.
++# This is distinct from a build failure: the suite built and ran, so the
++# compiler output would be misleading here.
++write_no_tests_report() {
++    runner_output="$1"
++    write_report "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
++<testsuites tests=\"1\" failures=\"0\" errors=\"1\">
++  <testsuite name=\"gleam-core\" tests=\"1\" failures=\"0\" errors=\"1\">
++    <testcase name=\"gleam_core::selection\" classname=\"gleam_core\">
++      <error message=\"no tests selected\">The test suite built and ran, but the selection matched no tests. Runner output:
++$runner_output</error>
++    </testcase>
++  </testsuite>
++</testsuites>"
++}
++
++if ! command -v cargo > /dev/null 2>&1; then
++    message="The Rust toolchain could not be found on this system."
++    write_report "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
++<testsuites tests=\"1\" failures=\"0\" errors=\"1\">
++  <testsuite name=\"toolchain\" tests=\"1\" failures=\"0\" errors=\"1\">
++    <testcase name=\"toolchain::cargo_available\" classname=\"toolchain\">
++      <error message=\"cargo not found\">$message</error>
++    </testcase>
++  </testsuite>
++</testsuites>"
++    echo "$message" >&2
++    exit 127
++fi
++
++# Scrub any stale reports so a previous run cannot be mistaken for this one.
++if [ -n "$OUTPUT_PATH" ]; then
++    rm -f "$OUTPUT_PATH"
++fi
++rm -rf target/nextest
++
++# Build the list of test binaries and filters for the requested mode. The
++# base mode runs the repository's pre-existing tests for the areas the
++# feature touches: the JavaScript code generator, the package configuration,
++# and the build system. The new mode runs only the constant lifting tests.
++if [ "$MODE" = "base" ]; then
++    NEXTEST_EXPRESSION="package(gleam-core) & kind(lib) & (test(javascript::) | test(config::) | test(build::))"
++    CARGO_TEST_FILTERS=(javascript:: config:: build::)
++else
++    NEXTEST_EXPRESSION="package(gleam-core) & binary($NEW_FILTER)"
++    CARGO_TEST_FILTERS=(new)
++fi
++
++# Prefer cargo-nextest: it writes JUnit reports natively, including the real
++# per-test failure output.
++if command -v cargo-nextest > /dev/null 2>&1; then
++    config_dir="$(mktemp -d)"
++    cat > "$config_dir/nextest.toml" <<'EOF'
++[profile.default.junit]
++path = "junit.xml"
++EOF
++    log="$(mktemp)"
++    cargo nextest run \
++        --config-file "$config_dir/nextest.toml" \
++        --cargo-quiet \
++        --no-fail-fast \
++        -p gleam-core \
++        -E "$NEXTEST_EXPRESSION" 2>&1 | tee "$log"
++    status=${PIPESTATUS[0]}
++    rm -rf "$config_dir"
++
++    report="target/nextest/default/junit.xml"
++    if [ -f "$report" ]; then
++        if [ -n "$OUTPUT_PATH" ]; then
++            mkdir -p "$(dirname "$OUTPUT_PATH")"
++            cp "$report" "$OUTPUT_PATH"
++        fi
++        rm -f "$log"
++        exit "$status"
++    fi
++
++    # The runner produced no report, so the build must have failed before any
++    # test could run. Synthesize a failing report carrying the real compiler
++    # output so the failure cannot read as a pass.
++    build_log_escaped="$(tail -c 20000 "$log" | xml_escape)"
++    rm -f "$log"
++    write_build_failure_report "$build_log_escaped"
++    [ "$status" -ne 0 ] || status=1
++    exit "$status"
++fi
++
++# Fallback: plain cargo test, scraping its output into a JUnit report. The
++# filters select disjoint sets of tests, and are passed one invocation each
++# for the sake of test harnesses that only accept a single filter.
++log="$(mktemp)"
++status=0
++for filter in "${CARGO_TEST_FILTERS[@]}"; do
++    if [ "$MODE" = "base" ]; then
++        cargo test -p gleam-core --lib -- "$filter" >> "$log" 2>&1
++    else
++        cargo test -p gleam-core --test "$NEW_FILTER" >> "$log" 2>&1
++    fi
++    filter_status=$?
++    if [ "$filter_status" -ne 0 ]; then
++        status=$filter_status
++    fi
++done
++cat "$log"
++
++if [ -n "$OUTPUT_PATH" ]; then
++    if ! grep -qE '^test [a-zA-Z0-9_:]+ \.\.\.' "$log"; then
++        # No individual test ran. A runner that got as far as printing its
++        # summary built fine and simply selected nothing; anything else never
++        # built at all. Report each honestly, with the real output.
++        output_escaped="$(tail -c 20000 "$log" | xml_escape)"
++        if grep -qE '^test result:' "$log"; then
++            write_no_tests_report "$output_escaped"
++        else
++            write_build_failure_report "$output_escaped"
++        fi
++        rm -f "$log"
++        [ "$status" -ne 0 ] || status=1
++        exit "$status"
++    fi
++
++    cases=""
++    tests=0
++    failures=0
++    while IFS= read -r line; do
++        name="${line#test }"
++        name="${name%% ...*}"
++        result="${line##* }"
++        case "$result" in
++            ok)
++                tests=$((tests + 1))
++                cases="$cases
++    <testcase name=\"$name\" classname=\"gleam_core\"/>"
++                ;;
++            FAILED)
++                tests=$((tests + 1))
++                failures=$((failures + 1))
++                # Extract this test's failure output block from the log.
++                failure_output="$(awk -v test="---- $name stdout ----" '
++                    $0 == test { capture = 1; next }
++                    capture && /^---- / { capture = 0 }
++                    capture && /^failures:$/ { capture = 0 }
++                    capture { print }
++                ' "$log" | xml_escape)"
++                cases="$cases
++    <testcase name=\"$name\" classname=\"gleam_core\">
++      <failure message=\"test failed\">$failure_output</failure>
++    </testcase>"
++                ;;
++        esac
++    done < <(grep -E '^test [a-zA-Z0-9_:]+ \.\.\. (ok|FAILED)$' "$log")
++
++    write_report "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
++<testsuites tests=\"$tests\" failures=\"$failures\" errors=\"0\">
++  <testsuite name=\"gleam-core\" tests=\"$tests\" failures=\"$failures\" errors=\"0\">$cases
++  </testsuite>
++</testsuites>"
++fi
++
++rm -f "$log"
++exit "$status"

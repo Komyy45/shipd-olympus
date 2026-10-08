@@ -1,0 +1,1584 @@
+diff --git a/crates/ide/tests/item_graph_818851.rs b/crates/ide/tests/item_graph_818851.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ide/tests/item_graph_818851.rs
+@@ -0,0 +1,1302 @@
++//! Behavioral tests for the item dependency graph view (`view_item_graph`).
++//!
++//! These assert the behaviour the problem describes -- which items are nodes,
++//! how edges are classified and directed, determinism, and how the options
++//! change the result -- without pinning the exact rendering (identifier
++//! encoding, header comments, JSON field names, and so on), which the problem
++//! does not fix. Nodes are identified by their labels, and the rendering
++//! identifiers are read back out of the output rather than assumed.
++//!
++//! They run only in `new` mode: on a clean checkout they do not even compile,
++//! because the `view_item_graph` API does not exist yet.
++
++use std::collections::{BTreeMap, BTreeSet};
++
++use ide::{AnalysisHost, FilePosition, ItemGraphConfig};
++use test_fixture::ChangeFixture;
++
++/// Full control over the configuration, using the named format/direction tokens.
++fn cfg(
++    format: &str,
++    direction: &str,
++    include_tests: bool,
++    group_by_module: bool,
++    transitive_reduction: bool,
++    focus: Option<&str>,
++) -> ItemGraphConfig {
++    ItemGraphConfig::new(
++        format,
++        direction,
++        include_tests,
++        false,
++        group_by_module,
++        transitive_reduction,
++        focus.map(str::to_owned),
++        None,
++    )
++}
++
++/// Like [`cfg`], but with a focus `path` grown outward by `depth` dependency
++/// edges (the focus-depth constructor argument).
++fn cfg_depth(format: &str, direction: &str, focus: &str, depth: u32) -> ItemGraphConfig {
++    ItemGraphConfig::new(
++        format,
++        direction,
++        true,
++        false,
++        true,
++        false,
++        Some(focus.to_owned()),
++        Some(depth),
++    )
++}
++
++/// Like [`cfg`], but with dependency-crate items included (the include-external
++/// constructor argument set).
++fn cfg_external(format: &str) -> ItemGraphConfig {
++    ItemGraphConfig::new(format, "dependencies", true, true, true, false, None, None)
++}
++
++/// The common defaults: dependencies direction, tests included, grouped, no
++/// reduction, no focus.
++fn base(format: &str) -> ItemGraphConfig {
++    cfg(format, "dependencies", true, true, false, None)
++}
++
++fn run(text: &str, config: &ItemGraphConfig) -> String {
++    run_nth(text, config, 0)
++}
++/// Like [`run`], but graphs from the `idx`-th file of the fixture, so a test can
++/// select a file other than the crate root.
++fn run_nth(text: &str, config: &ItemGraphConfig, idx: usize) -> String {
++    let mut host = AnalysisHost::default();
++    let fixture = ChangeFixture::parse(text);
++    host.apply_change(fixture.change);
++    let file_id = fixture.files[idx].file_id();
++    host.analysis().view_item_graph(file_id, config).unwrap()
++}
++
++/// Render the cursor-based view: the fixture must contain a single `$0` marker.
++fn run_at(text: &str, config: &ItemGraphConfig) -> String {
++    let mut host = AnalysisHost::default();
++    let fixture = ChangeFixture::parse(text);
++    let (editioned, range_or_offset) =
++        fixture.file_position.expect("the fixture needs a $0 cursor marker");
++    host.apply_change(fixture.change);
++    let position = FilePosition { file_id: editioned.file_id(), offset: range_or_offset.expect_offset() };
++    host.analysis().view_item_graph_at(position, config).unwrap()
++}
++
++/// Render the public-reachability view of the crate root's graph.
++fn run_reachable(text: &str, config: &ItemGraphConfig) -> String {
++    let mut host = AnalysisHost::default();
++    let fixture = ChangeFixture::parse(text);
++    host.apply_change(fixture.change);
++    let file_id = fixture.files[0].file_id();
++    host.analysis().view_item_graph_reachable(file_id, config).unwrap()
++}
++
++/// The starting kind of a rendered dot edge between two labelled nodes, or the
++/// empty string when there is no such edge.
++fn edge_tag(dot: &Dot, from: &str, to: &str) -> String {
++    dot.edge(from, to).unwrap_or("").to_owned()
++}
++
++/// An impl item's path is canonical: anchored at where the self type is defined,
++/// not at the impl site or the name the impl spells. `Foo` is defined in `a` but
++/// implemented in `b` through a `use`.
++#[test]
++fn impl_item_paths_are_canonical() {
++    let dot = parse_dot(&run(
++        "mod a { pub struct Foo; }\nmod b { use crate::a::Foo; impl Foo { pub fn bar(&self) {} } }\n",
++        &base("dot"),
++    ));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::a::Foo::bar"), "path anchored at the type: {labels:?}");
++    assert!(
++        !labels.iter().any(|l| l.contains("crate::b::Foo")),
++        "path is not anchored at the impl site: {labels:?}"
++    );
++}
++
++/// Self-type anchoring and trait-path inclusion hold together: a trait impl
++/// written in a third module, for a type from one module and a trait from
++/// another, labels its method with the type's and trait's canonical paths, never
++/// the impl site's.
++#[test]
++fn trait_impl_path_anchors_self_type_and_trait_across_modules() {
++    let dot = parse_dot(&run(
++        "mod ty { pub struct S; }\n\
++         mod tr { pub trait Tr { fn m(&self); } }\n\
++         mod imp { use crate::ty::S; use crate::tr::Tr; impl Tr for S { fn m(&self) {} } }\n",
++        &base("dot"),
++    ));
++    // The impl method is the `::m` node that names the self type; the trait's own
++    // declared `m` names only the trait. We identify it by the self-type path
++    // rather than any particular separator spelling.
++    let method = dot
++        .label_set()
++        .into_iter()
++        .find(|l| l.starts_with("fn ") && l.ends_with("::m") && l.contains("crate::ty::S"))
++        .unwrap_or_else(|| panic!("no trait-impl method node: {:?}", dot.label_set()));
++    assert!(method.contains("crate::tr::Tr"), "includes the trait's canonical path: {method}");
++    assert!(!method.contains("crate::imp"), "not anchored at the impl site: {method}");
++}
++
++/// A struct or enum names other items in its fields, so it too has outgoing
++/// edges: an ADT depends on its field types (a type use).
++#[test]
++fn adt_field_types_are_edges() {
++    let dot = parse_dot(&run("struct Bar {}\nstruct Foo { x: Bar }\nenum En { V(Bar) }\n", &base("dot")));
++    assert!(
++        edge_tag(&dot, "struct crate::Foo", "struct crate::Bar").starts_with("type"),
++        "struct field type edge: {:?}",
++        dot.edges
++    );
++    assert!(
++        edge_tag(&dot, "enum crate::En", "struct crate::Bar").starts_with("type"),
++        "enum variant type edge: {:?}",
++        dot.edges
++    );
++}
++
++/// A trait names its supertraits in its declaration, so a trait depends on each
++/// supertrait (a type use).
++#[test]
++fn supertrait_is_an_edge() {
++    let dot = parse_dot(&run("trait Base {}\ntrait Derived: Base {}\n", &base("dot")));
++    assert!(
++        edge_tag(&dot, "trait crate::Derived", "trait crate::Base").starts_with("type"),
++        "supertrait edge Derived -> Base: {:?}",
++        dot.edges
++    );
++}
++
++/// A type alias names its target type, so it too has an outgoing edge (a type
++/// use) to that type.
++#[test]
++fn type_alias_target_is_an_edge() {
++    let dot = parse_dot(&run("struct Bar {}\ntype Al = Bar;\n", &base("dot")));
++    assert!(
++        edge_tag(&dot, "type crate::Al", "struct crate::Bar").starts_with("type"),
++        "type alias edge Al -> Bar: {:?}",
++        dot.edges
++    );
++}
++
++/// A minimal reader for the dot output: it recovers the `id -> label` map and
++/// the list of `(from_id, to_id, edge_label)` edges, so tests can reason about
++/// nodes by their (specified) labels without depending on how ids are encoded.
++struct Dot {
++    labels: BTreeMap<String, String>,
++    edges: Vec<(String, String, String)>,
++    /// Node labels in the order they are emitted.
++    order: Vec<String>,
++}
++
++/// Extract the value of a `label` attribute, tolerating GraphViz whitespace
++/// around `=` (`label="x"`, `label = "x"`, `label ="x"`, ...). Returns the
++/// empty string when the line has no `label` attribute.
++fn label_value(line: &str) -> String {
++    let mut rest = line;
++    while let Some(i) = rest.find("label") {
++        let after = rest[i + "label".len()..].trim_start();
++        if let Some(after) = after.strip_prefix('=')
++            && let Some(after) = after.trim_start().strip_prefix('"')
++            && let Some(end) = after.find('"')
++        {
++            return after[..end].to_owned();
++        }
++        rest = &rest[i + "label".len()..];
++    }
++    String::new()
++}
++
++fn parse_dot(dot: &str) -> Dot {
++    let mut labels = BTreeMap::new();
++    let mut edges = Vec::new();
++    let mut order = Vec::new();
++    for raw in dot.lines() {
++        let line = raw.trim();
++        // Edges use GraphViz's `->` operator; tolerate any surrounding spacing.
++        if let Some(idx) = line.find("->") {
++            let from = line[..idx].trim().split_whitespace().last().unwrap_or("").to_owned();
++            let to = line[idx + 2..].trim().split([' ', ';', '[']).next().unwrap_or("").to_owned();
++            edges.push((from, to, label_value(line)));
++        } else if line.contains('[') && !label_value(line).is_empty() {
++            // A node declaration `<id> [ ... label="..." ... ]`; the id is the
++            // text before the attribute list, with or without a space.
++            let id = line.split('[').next().unwrap_or("").trim().to_owned();
++            let label = label_value(line);
++            order.push(label.clone());
++            labels.insert(id, label);
++        }
++    }
++    Dot { labels, edges, order }
++}
++
++impl Dot {
++    fn label_set(&self) -> BTreeSet<String> {
++        self.labels.values().cloned().collect()
++    }
++
++    fn id_of(&self, label: &str) -> String {
++        self.labels
++            .iter()
++            .find(|(_, l)| l.as_str() == label)
++            .map(|(id, _)| id.clone())
++            .unwrap_or_else(|| panic!("no node labelled {label:?}; have {:?}", self.label_set()))
++    }
++
++    /// The edge annotation between two items named by label, or `None`.
++    fn edge(&self, from_label: &str, to_label: &str) -> Option<&str> {
++        let from = self.id_of(from_label);
++        let to = self.id_of(to_label);
++        self.edges
++            .iter()
++            .find(|(f, t, _)| *f == from && *t == to)
++            .map(|(_, _, kind)| kind.as_str())
++    }
++}
++
++#[test]
++fn nodes_and_classified_edges() {
++    let dot = parse_dot(&run(
++        r#"
++struct Data {}
++fn make() -> Data { Data {} }
++fn consume(d: Data) {}
++fn user() { let _ = make(); consume(make()); }
++"#,
++        &base("dot"),
++    ));
++
++    assert_eq!(
++        dot.label_set(),
++        BTreeSet::from([
++            "fn crate::user".to_owned(),
++            "fn crate::consume".to_owned(),
++            "fn crate::make".to_owned(),
++            "struct crate::Data".to_owned(),
++        ])
++    );
++
++    // `user` calls `make` and `consume`; `make` and `consume` name `Data` as a
++    // type. Kinds are call/type as specified.
++    assert!(dot.edge("fn crate::user", "fn crate::make").unwrap().starts_with("call"));
++    assert!(dot.edge("fn crate::user", "fn crate::consume").unwrap().starts_with("call"));
++    assert!(dot.edge("fn crate::make", "struct crate::Data").unwrap().starts_with("type"));
++    assert!(dot.edge("fn crate::consume", "struct crate::Data").unwrap().starts_with("type"));
++    assert_eq!(dot.edges.len(), 4);
++}
++
++/// A reference that is neither a call nor a type is classified as a plain
++/// reference.
++#[test]
++fn plain_reference_edge() {
++    let dot = parse_dot(&run(
++        r#"
++const A: u32 = 5;
++const B: u32 = A + 1;
++"#,
++        &base("dot"),
++    ));
++    assert!(dot.edge("const crate::B", "const crate::A").unwrap().starts_with("ref"));
++}
++
++/// A plain value-position mention of a type-defining item is a `ref`, not a
++/// `type` use: naming a unit struct as a value is neither a call nor a type
++/// position, so the kind is `ref` even though the target defines a type.
++#[test]
++fn value_position_reference_to_type_is_ref() {
++    let dot = parse_dot(&run("struct Token;\nfn f() { let _ = Token; }\n", &base("dot")));
++    assert!(
++        edge_tag(&dot, "fn crate::f", "struct crate::Token").starts_with("ref"),
++        "unit-struct value is a plain reference: {:?}",
++        dot.edges
++    );
++}
++
++/// A constructor CALL is a `call`, classified by its syntactic role (the callee
++/// of a call), not by the target item's kind. A tuple-struct constructor call
++/// `Pair(0)` is a call even though the target defines a type. (Contrast the
++/// value-position case above, where the same item named without calling is a
++/// plain reference.)
++#[test]
++fn constructor_call_is_a_call() {
++    let dot = parse_dot(&run("struct Pair(u8);\nfn make() { let _ = Pair(0); }\n", &base("dot")));
++    assert!(
++        edge_tag(&dot, "fn crate::make", "struct crate::Pair").starts_with("call"),
++        "tuple-struct constructor call: {:?}",
++        dot.edges
++    );
++}
++
++/// A method call `receiver.m()` is a `call` too. It is written as a method-call
++/// expression rather than a path call, so a classifier that only recognizes
++/// free calls would misclassify it.
++#[test]
++fn method_call_is_a_call() {
++    let dot = parse_dot(&run(
++        "struct S {}\nimpl S { fn go(&self) {} }\nfn caller(s: S) { s.go(); }\n",
++        &base("dot"),
++    ));
++    assert!(
++        edge_tag(&dot, "fn crate::caller", "fn crate::S::go").starts_with("call"),
++        "method call is a call: {:?}",
++        dot.edges
++    );
++}
++
++/// A reference from an item to itself does not produce an edge.
++#[test]
++fn self_reference_is_ignored() {
++    let dot = parse_dot(&run("fn recurse() { recurse(); }\n", &base("dot")));
++    assert!(dot.labels.values().any(|l| l == "fn crate::recurse"));
++    assert!(dot.edges.iter().all(|(f, t, _)| f != t), "no self edges: {:?}", dot.edges);
++}
++
++/// When the same pair is connected in more than one way -- here `f` both calls
++/// `helper` and names it as a plain value -- a single edge remains, it keeps the
++/// stronger `call` class, and it is annotated with how many references it
++/// collapses.
++#[test]
++fn edge_precedence_and_multiplicity() {
++    let dot = parse_dot(&run(
++        r#"
++fn helper() {}
++fn f() {
++    helper();
++    let _ = helper;
++}
++"#,
++        &base("dot"),
++    ));
++    let from = dot.id_of("fn crate::f");
++    let to = dot.id_of("fn crate::helper");
++    let matching: Vec<&(String, String, String)> =
++        dot.edges.iter().filter(|(a, b, _)| *a == from && *b == to).collect();
++    assert_eq!(matching.len(), 1, "one deduplicated edge, got {matching:?}");
++    let kind = &matching[0].2;
++    assert!(kind.starts_with("call"), "stronger class kept: {kind}");
++    assert!(kind.contains('2'), "annotated with the reference count: {kind}");
++}
++
++/// The dependents direction is the transpose: an edge that ran from the caller
++/// to the callee now runs the other way.
++#[test]
++fn dependents_is_transpose() {
++    let src = "fn helper() {}\nfn caller() { helper(); }\n";
++
++    let deps = parse_dot(&run(src, &base("dot")));
++    assert!(deps.edge("fn crate::caller", "fn crate::helper").is_some());
++    assert!(deps.edge("fn crate::helper", "fn crate::caller").is_none());
++
++    let dependents = parse_dot(&run(src, &cfg("dot", "dependents", true, true, false, None)));
++    assert!(dependents.edge("fn crate::helper", "fn crate::caller").is_some());
++    assert!(dependents.edge("fn crate::caller", "fn crate::helper").is_none());
++}
++
++/// The order is recomputed for the chosen direction: in either direction the
++/// nodes come out in an order consistent with that direction's edges (every
++/// edge's source is emitted before its target), which a direction-agnostic or
++/// merely-reversed order would not generally satisfy.
++///
++/// The item names are deliberately anti-topological -- `zebra` depends on
++/// `middle` depends on `alpha` -- so that sorting nodes by name (or by name
++/// reversed) does not accidentally satisfy the edge-order property.
++#[test]
++fn order_is_recomputed_per_direction() {
++    let src = "fn zebra() { middle(); }\nfn middle() { alpha(); }\nfn alpha() {}\n";
++
++    for direction in ["dependencies", "dependents"] {
++        let dot = parse_dot(&run(src, &cfg("dot", direction, true, false, false, None)));
++
++        let position = |id: &str| -> usize {
++            let label = dot.labels.get(id).unwrap();
++            dot.order.iter().position(|l| l == label).unwrap()
++        };
++        for (from, to, _) in &dot.edges {
++            assert!(
++                position(from) < position(to),
++                "emission order must respect edge {from} -> {to} for {direction}: {:?}",
++                dot.order
++            );
++        }
++    }
++}
++
++/// The rendering identifier of an item depends only on its path, so it is the
++/// same whether or not test-only items are included -- even though including
++/// them changes the node set.
++#[test]
++fn identifiers_are_stable_across_test_selection() {
++    // The `#[test]` attribute is indented so it is unambiguously fixture text,
++    // never mistaken for one of this file's own top-level test attributes.
++    let src = r#"
++fn helper() {}
++    #[test]
++    fn aaa_test() { helper(); }
++"#;
++
++    let with = parse_dot(&run(src, &cfg("dot", "dependencies", true, true, false, None)));
++    assert!(with.labels.values().any(|l| l == "fn crate::aaa_test"), "test item included");
++    let helper_id_with = with.id_of("fn crate::helper");
++
++    let without = parse_dot(&run(src, &cfg("dot", "dependencies", false, true, false, None)));
++    assert!(!without.labels.values().any(|l| l == "fn crate::aaa_test"), "test item excluded");
++    let helper_id_without = without.id_of("fn crate::helper");
++
++    assert_eq!(helper_id_with, helper_id_without, "identifier stable across selection");
++}
++
++/// A type reference outranks a plain reference: when an item names another both
++/// as a type and as a bare value, the single edge keeps the stronger `type`.
++#[test]
++fn edge_type_outranks_ref() {
++    // `f` names `Data` as its return type (a type use) and again in the record
++    // literal `Data {}` (a plain mention).
++    let dot = parse_dot(&run("struct Data {}\nfn f() -> Data { Data {} }\n", &base("dot")));
++    let edge = dot
++        .edge("fn crate::f", "struct crate::Data")
++        .unwrap_or_else(|| panic!("edge missing: {:?}", dot.edges));
++    assert!(edge.starts_with("type"), "type outranks a plain reference: {edge}");
++    assert!(edge.contains('2'), "both references are counted: {edge}");
++}
++
++/// A transitive reduction drops edges that a longer path already implies, and
++/// keeps every other edge; without it, the implied edge is present.
++#[test]
++fn transitive_reduction_drops_implied_edges() {
++    let src = "fn a() { b(); c(); }\nfn b() { c(); }\nfn c() {}\n";
++
++    let full = parse_dot(&run(src, &base("dot")));
++    assert!(full.edge("fn crate::a", "fn crate::c").is_some(), "full graph keeps a->c");
++    assert_eq!(full.edges.len(), 3);
++
++    let reduced = parse_dot(&run(src, &cfg("dot", "dependencies", true, true, true, None)));
++    assert!(reduced.edge("fn crate::a", "fn crate::c").is_none(), "implied a->c dropped");
++    assert!(reduced.edge("fn crate::a", "fn crate::b").is_some(), "a->b kept");
++    assert!(reduced.edge("fn crate::b", "fn crate::c").is_some(), "b->c kept");
++}
++
++/// A focus restricts the graph to the item at that path and anything beneath it.
++#[test]
++fn focus_restricts_to_subtree() {
++    let src = r#"
++mod a { pub fn f() { super::b::g(); } }
++mod b { pub fn g() {} }
++fn top() {}
++"#;
++    let dot = parse_dot(&run(src, &cfg("dot", "dependencies", true, true, false, Some("crate::a"))));
++    assert_eq!(dot.label_set(), BTreeSet::from(["fn crate::a::f".to_owned()]));
++}
++
++/// Grouping only changes the layout: the rendering differs from the ungrouped
++/// one, but the set of nodes and edges is exactly the same.
++#[test]
++fn grouping_changes_layout_only() {
++    let src = "mod a { pub fn f() { super::g(); } }\nfn g() {}\n";
++
++    let grouped_str = run(src, &cfg("dot", "dependencies", true, true, false, None));
++    let flat_str = run(src, &cfg("dot", "dependencies", true, false, false, None));
++
++    assert_ne!(grouped_str, flat_str, "grouping changes the rendering");
++
++    let grouped = parse_dot(&grouped_str);
++    let flat = parse_dot(&flat_str);
++    assert_eq!(grouped.label_set(), flat.label_set(), "same nodes either way");
++    assert!(flat.label_set().contains("fn crate::a::f"));
++    assert!(flat.label_set().contains("fn crate::g"));
++
++    // Identical edges, including their tags and counts, not just endpoints.
++    // Compare endpoints by their public labels (not raw ids): grouping is only
++    // promised to leave nodes and edges alone, so the observable contract is on
++    // labels and edge annotations, not on the id encoding.
++    let edge_triples = |d: &Dot| -> BTreeSet<(String, String, String)> {
++        d.edges
++            .iter()
++            .map(|(f, t, lbl)| (d.labels[f].clone(), d.labels[t].clone(), lbl.clone()))
++            .collect()
++    };
++    assert_eq!(edge_triples(&grouped), edge_triples(&flat), "same edges, tags and counts either way");
++    assert!(!grouped.edges.is_empty(), "the sample has an edge to compare");
++}
++
++/// Only items of the crate that owns the file become nodes; references to items
++/// in other crates (dependencies) produce neither a node nor an edge.
++#[test]
++fn cross_crate_references_are_excluded() {
++    let src = r#"
++//- /foo.rs crate:foo deps:bar
++fn local() {}
++fn user() { local(); bar::g(); }
++//- /bar.rs crate:bar
++pub fn g() {}
++"#;
++    let dot = parse_dot(&run(src, &base("dot")));
++
++    assert!(dot.label_set().contains("fn crate::user"), "own item is a node: {:?}", dot.label_set());
++    assert!(dot.label_set().contains("fn crate::local"), "own item is a node: {:?}", dot.label_set());
++    assert!(
++        !dot.label_set().iter().any(|l| l.contains("::g")),
++        "the dependency item bar::g is not a node: {:?}",
++        dot.label_set()
++    );
++    assert!(dot.edge("fn crate::user", "fn crate::local").is_some(), "same-crate edge kept");
++    assert_eq!(dot.edges.len(), 1, "no edge to the dependency item: {:?}", dot.edges);
++}
++
++/// Every listed top level item kind becomes a node, labelled with its keyword.
++#[test]
++fn all_item_kinds_become_nodes() {
++    let dot = parse_dot(&run(
++        r#"
++struct St {}
++enum En { A }
++union Un { a: u32 }
++trait Tr {}
++type Al = u32;
++const Co: u32 = 0;
++static Sta: u32 = 0;
++fn Fun() {}
++"#,
++        &base("dot"),
++    ));
++    let labels = dot.label_set();
++    for expected in [
++        "struct crate::St",
++        "enum crate::En",
++        "union crate::Un",
++        "trait crate::Tr",
++        "type crate::Al",
++        "const crate::Co",
++        "static crate::Sta",
++        "fn crate::Fun",
++    ] {
++        assert!(labels.contains(expected), "missing node {expected:?}; have {labels:?}");
++    }
++}
++
++/// Distinct items stay distinct nodes in the rendering. `crate::a::b` and a
++/// root `crate::a__b` differ only by `::` versus `__`, which a lossy node-id
++/// scheme could flatten to the same id and so merge two items into one graph
++/// node -- dropping a node the prompt requires every item to have.
++#[test]
++fn distinct_items_are_distinct_nodes() {
++    let dot = parse_dot(&run("mod a { pub fn b() {} }\nfn a__b() {}\n", &base("dot")));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::a::b"), "module item is a node: {labels:?}");
++    assert!(labels.contains("fn crate::a__b"), "root item is a node: {labels:?}");
++    // Two distinct items must render as two distinct node ids, or graphviz would
++    // draw them as a single merged node.
++    assert_eq!(dot.labels.len(), 2, "each item has its own node id: {:?}", dot.labels);
++}
++
++/// An inherent method and the same-named trait method implemented for the same
++/// type are separate nodes, never collapsed into one. We read the split off the
++/// edges rather than any particular label spelling: the inherent `go` references
++/// `A` and the trait-impl `go` references `B`, so if they were the same node it
++/// would point at both.
++#[test]
++fn inherent_and_trait_methods_are_distinct() {
++    let src = r#"
++struct S {}
++struct A {}
++struct B {}
++impl S { fn go(&self) -> A { A {} } }
++trait T { fn go(&self); }
++impl T for S { fn go(&self) { let _ = B {}; } }
++"#;
++    let dot = parse_dot(&run(src, &base("dot")));
++    let sources_into = |target: &str| -> Vec<String> {
++        dot.edges
++            .iter()
++            .filter(|(_, t, _)| dot.labels.get(t).map(String::as_str) == Some(target))
++            .map(|(f, _, _)| dot.labels[f].clone())
++            .collect()
++    };
++    let into_a = sources_into("struct crate::A");
++    let into_b = sources_into("struct crate::B");
++    assert_eq!(into_a.len(), 1, "one method reaches A: {into_a:?}");
++    assert_eq!(into_b.len(), 1, "one method reaches B: {into_b:?}");
++    assert!(
++        into_a[0].contains("go") && into_b[0].contains("go"),
++        "both edges start at a `go` method: {into_a:?} {into_b:?}"
++    );
++    assert_ne!(into_a[0], into_b[0], "inherent and trait-impl `go` are separate nodes");
++}
++
++/// Two same-named traits in different modules, both implemented for the same
++/// type, keep their methods as separate nodes. The trait must be qualified by
++/// where it is defined (its canonical path), or `a::T::f` and `b::T::f` would
++/// collapse to the same path and merge into one node. Each `f` references a
++/// different struct, so a collision would point one node at both.
++#[test]
++fn same_named_traits_in_different_modules_are_distinct() {
++    let src = r#"
++struct S {}
++struct A {}
++struct B {}
++mod a { pub trait T { fn f(&self); } }
++mod b { pub trait T { fn f(&self); } }
++impl crate::a::T for S { fn f(&self) { let _ = A {}; } }
++impl crate::b::T for S { fn f(&self) { let _ = B {}; } }
++"#;
++    let dot = parse_dot(&run(src, &base("dot")));
++    let sources_into = |target: &str| -> Vec<String> {
++        dot.edges
++            .iter()
++            .filter(|(_, t, _)| dot.labels.get(t).map(String::as_str) == Some(target))
++            .map(|(f, _, _)| dot.labels[f].clone())
++            .collect()
++    };
++    let into_a = sources_into("struct crate::A");
++    let into_b = sources_into("struct crate::B");
++    assert_eq!(into_a.len(), 1, "one method reaches A: {into_a:?}");
++    assert_eq!(into_b.len(), 1, "one method reaches B: {into_b:?}");
++    assert!(
++        into_a[0].contains("::f") && into_b[0].contains("::f"),
++        "both edges start at an `f` method: {into_a:?} {into_b:?}"
++    );
++    assert_ne!(
++        into_a[0], into_b[0],
++        "the two same-named trait methods are separate nodes: {into_a:?} {into_b:?}"
++    );
++}
++
++/// A trait-impl item's path incorporates the implemented trait's canonical path.
++/// We check the trait's canonical path appears in the method's path (which is
++/// what keeps same-named traits distinct), without pinning the exact separator
++/// syntax.
++#[test]
++fn trait_impl_path_includes_trait_canonical_path() {
++    let dot = parse_dot(&run(
++        "struct S {}\nmod a { pub trait T { fn f(&self); } }\nimpl crate::a::T for S { fn f(&self) {} }\n",
++        &base("dot"),
++    ));
++    // The impl method names the self type; the trait's own declared `f` does not.
++    // Select by self type so the trait declaration node can never be picked.
++    let method = dot
++        .label_set()
++        .into_iter()
++        .find(|l| l.ends_with("::f") && l.contains("crate::S"))
++        .unwrap_or_else(|| panic!("trait-impl method label not found: {:?}", dot.label_set()));
++    assert!(
++        method.contains("crate::a::T"),
++        "label includes the trait's canonical path: {method}"
++    );
++}
++
++/// Associated items of an impl beyond methods -- consts and type aliases --
++/// also become nodes, labelled by their kind and path.
++#[test]
++fn impl_associated_items_are_nodes() {
++    let dot = parse_dot(&run(
++        r#"
++struct S {}
++impl S {
++    const C: u32 = 0;
++    type A = u32;
++}
++"#,
++        &base("dot"),
++    ));
++    let labels = dot.label_set();
++    assert!(labels.contains("const crate::S::C"), "assoc const node; have {labels:?}");
++    assert!(labels.contains("type crate::S::A"), "assoc type node; have {labels:?}");
++}
++
++/// Cyclic input stays deterministic: mutually recursive items keep both edges
++/// and the whole rendering is byte identical across repeated runs, in every
++/// format.
++#[test]
++fn cycles_are_stable_and_deterministic() {
++    let src = "fn ping() { pong(); }\nfn pong() { ping(); }\nfn lonely() {}\n";
++
++    let dot = parse_dot(&run(src, &base("dot")));
++    assert!(dot.edge("fn crate::ping", "fn crate::pong").is_some());
++    assert!(dot.edge("fn crate::pong", "fn crate::ping").is_some());
++
++    for format in ["dot", "mermaid", "json"] {
++        let first = run(src, &base(format));
++        for _ in 0..3 {
++            assert_eq!(first, run(src, &base(format)), "output must be byte identical");
++        }
++    }
++}
++
++/// A crate with no graphable items yields a well formed but empty graph.
++#[test]
++fn empty_graph() {
++    let src = "use std::collections::HashMap;\n";
++    let dot = parse_dot(&run(src, &base("dot")));
++    assert!(dot.labels.is_empty(), "no nodes: {:?}", dot.labels);
++    assert!(dot.edges.is_empty(), "no edges: {:?}", dot.edges);
++
++    // Structural emptiness is asserted above via the dot parser. For the other
++    // formats we only require that rendering an empty crate is reproducible; the
++    // exact text (including whether it is empty) is unspecified.
++    for format in ["mermaid", "json"] {
++        assert_eq!(run(src, &base(format)), run(src, &base(format)), "{format} is deterministic");
++    }
++}
++
++/// The mermaid and json renderings render the crate's nodes under the same
++/// stable ids the dot view assigns (the prompt requires every format to reuse
++/// those ids). We check the ids appear -- so each rendering carries the actual
++/// nodes, not just a header -- without pinning either format's syntax, labels,
++/// or line layout.
++/// Whether `text` has a chunk -- a single line, or a `{...}` delimited object --
++/// that mentions both `from` and `to`, i.e. the rendering ties the two node ids
++/// together as one edge. Order within the chunk is not required, since the spec
++/// fixes neither the arrow (`a --> b`) nor the field (`"from"`/`"to"`) spelling
++/// or ordering of either format.
++fn links(text: &str, from: &str, to: &str) -> bool {
++    let together = |chunk: &str| chunk.contains(from) && chunk.contains(to);
++    // A line-oriented edge (`a --> b`), or a `{...}` object holding both ids.
++    // `skip(1)` drops the pre-`{` prefix, so a brace-free format contributes no
++    // object chunk (and thus cannot match spuriously on the whole text).
++    let by_line = text.lines().any(together);
++    let by_object = text.split('{').skip(1).filter_map(|s| s.split('}').next()).any(together);
++    by_line || by_object
++}
++
++/// The mermaid and json renderings carry the same graph as dot: the same node
++/// ids and the same edges, each tying the same two ids together, and each render
++/// is deterministic. Only the surface syntax differs, so the edges are checked
++/// without pinning the exact arrow or field spelling.
++#[test]
++fn mermaid_and_json_render_the_same_graph() {
++    let src = "struct Data {}\nfn make() -> Data { Data {} }\nfn user() { make(); }\n";
++    let dot = parse_dot(&run(src, &base("dot")));
++
++    let ids: BTreeSet<&String> = dot.labels.keys().collect();
++    assert_eq!(ids.len(), 3, "three node ids in dot: {ids:?}");
++    // The reference edges dot draws, which the other formats must also carry.
++    assert!(dot.edge("fn crate::user", "fn crate::make").is_some(), "call edge in dot");
++    assert!(dot.edge("fn crate::make", "struct crate::Data").is_some(), "type edge in dot");
++    assert_eq!(dot.edges.len(), 2, "two edges in dot: {:?}", dot.edges);
++
++    for format in ["mermaid", "json"] {
++        let out = run(src, &base(format));
++        // Same nodes, by id: the prompt fixes ids across formats, not label text.
++        for id in dot.labels.keys() {
++            assert!(out.contains(id.as_str()), "{format} uses node id {id}: {out}");
++        }
++        // Same edges: each endpoint pair is tied together (order-agnostic).
++        for (from, to, _) in &dot.edges {
++            assert!(links(&out, from, to), "{format} ties edge {from} -> {to}: {out}");
++        }
++        assert_eq!(out, run(src, &base(format)), "{format} render is deterministic");
++    }
++}
++
++/// The graph is keyed by the crate, not the selected file: graphing from any
++/// file of a crate covers every item in that crate, including items in sibling
++/// files. Here the file passed in is a non-root module file.
++#[test]
++fn any_file_graphs_the_owning_crate() {
++    let src = r#"
++//- /lib.rs crate:mycrate
++mod other;
++pub fn root() { other::helper(); }
++//- /other.rs
++pub fn helper() {}
++"#;
++    // Index 1 is `other.rs`, not the crate root `lib.rs`.
++    let dot = parse_dot(&run_nth(src, &base("dot"), 1));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::root"), "root-file item present: {labels:?}");
++    assert!(labels.contains("fn crate::other::helper"), "sibling-file item present: {labels:?}");
++    assert!(
++        dot.edge("fn crate::root", "fn crate::other::helper").is_some(),
++        "cross-file edge present: {:?}",
++        dot.edges
++    );
++}
++
++/// A node's id survives a focus change: an item present in both the full graph
++/// and a focused view keeps the same id, just as it does across selection and
++/// direction changes.
++#[test]
++fn identifiers_stable_across_focus() {
++    let src = "mod a { pub fn f() {} pub fn g() { f(); } }\nfn top() {}\n";
++    let full = parse_dot(&run(src, &base("dot")));
++    let focused =
++        parse_dot(&run(src, &cfg("dot", "dependencies", true, true, false, Some("crate::a"))));
++    let id_of = |d: &Dot, label: &str| -> String {
++        d.labels
++            .iter()
++            .find(|(_, l)| l.as_str() == label)
++            .map(|(id, _)| id.clone())
++            .unwrap_or_else(|| panic!("label {label:?} missing: {:?}", d.labels))
++    };
++    assert_eq!(
++        id_of(&full, "fn crate::a::f"),
++        id_of(&focused, "fn crate::a::f"),
++        "the id is unchanged when a focus trims the graph"
++    );
++}
++
++/// Focus accepts an exact item path, not only a module prefix: it keeps just that
++/// one item and drops every edge that touched the pruned items.
++#[test]
++fn focus_on_exact_item_path() {
++    let src = "fn a() { b(); }\nfn b() {}\nfn c() {}\n";
++    let dot = parse_dot(&run(src, &cfg("dot", "dependencies", true, true, false, Some("crate::b"))));
++    assert_eq!(dot.label_set(), BTreeSet::from(["fn crate::b".to_owned()]));
++    assert!(dot.edges.is_empty(), "focusing a leaf item leaves no edges: {:?}", dot.edges);
++}
++
++/// `Self` inside an impl counts as a reference to the impl's self type, even
++/// though it is a keyword rather than a path to the type.
++#[test]
++fn self_type_reference_counts() {
++    let dot = parse_dot(&run(
++        "struct Data {}\nimpl Data { fn id(self) -> Self { self } }\n",
++        &base("dot"),
++    ));
++    let edge = dot
++        .edge("fn crate::Data::id", "struct crate::Data")
++        .unwrap_or_else(|| panic!("Self should reference Data: {:?}", dot.edges));
++    assert!(edge.starts_with("type"), "Self is a type reference: {edge}");
++}
++
++
++/// A transitive reduction must not remove edges that lie inside a cycle. For a
++/// cycle a -> b -> c -> a with a chord a -> c, the chord is part of the strongly
++/// connected component and is kept, even though a -> b -> c reaches c.
++#[test]
++fn transitive_reduction_keeps_cycle_edges() {
++    let src = "fn a() { b(); c(); }\nfn b() { c(); }\nfn c() { a(); }\n";
++
++    let full = parse_dot(&run(src, &base("dot")));
++    assert_eq!(full.edges.len(), 4, "four edges without reduction: {:?}", full.edges);
++
++    let reduced = parse_dot(&run(src, &cfg("dot", "dependencies", true, true, true, None)));
++    assert!(
++        reduced.edge("fn crate::a", "fn crate::c").is_some(),
++        "the chord inside the cycle is kept: {:?}",
++        reduced.edges
++    );
++    assert_eq!(reduced.edges.len(), 4, "no cycle edge is dropped: {:?}", reduced.edges);
++}
++
++/// A rendering identifier depends only on the item's path, so it is the same
++/// whichever direction is chosen, even though direction changes node order. A
++/// positional or arena-index scheme would not be stable here.
++#[test]
++fn identifiers_stable_across_direction() {
++    let src = "fn a() { b(); }\nfn b() {}\n";
++
++    let deps = parse_dot(&run(src, &base("dot")));
++    let dependents = parse_dot(&run(src, &cfg("dot", "dependents", true, true, false, None)));
++    assert_eq!(
++        deps.id_of("fn crate::a"),
++        dependents.id_of("fn crate::a"),
++        "identifier stable across direction"
++    );
++}
++
++/// A qualified call `<S as Tr>::go(&s)` is a `call`. Its callee is written as a
++/// qualified path rather than a method-call or a plain free call, so a
++/// classifier that only recognizes `x.m()` and bare `f()` would misclassify it.
++#[test]
++fn qualified_call_is_a_call() {
++    let dot = parse_dot(&run(
++        "struct S;\ntrait Tr { fn go(&self); }\nimpl Tr for S { fn go(&self) {} }\nfn caller(s: S) { <S as Tr>::go(&s); }\n",
++        &base("dot"),
++    ));
++    // The prompt fixes only that a qualified `<S as Tr>::go(..)` is a *call*; it
++    // does not fix whether the callee node is the trait's `go` or the impl's `go`.
++    // So we require a call edge from `caller` to some `go` method, not a specific
++    // one, and never rely on label sort order.
++    let go_methods: Vec<String> =
++        dot.label_set().into_iter().filter(|l| l.starts_with("fn ") && l.ends_with("::go")).collect();
++    assert!(!go_methods.is_empty(), "a go method node exists: {:?}", dot.label_set());
++    assert!(
++        go_methods.iter().any(|m| edge_tag(&dot, "fn crate::caller", m).starts_with("call")),
++        "qualified UFCS call is a call to a go method: {:?}",
++        dot.edges
++    );
++}
++
++/// A reference that appears only as a macro argument is still found, resolved
++/// through the expansion. In `wrap!(helper())` the call to `helper` lives inside
++/// a macro invocation's token tree, so a walk over the unexpanded syntax alone
++/// would not see it.
++#[test]
++fn references_through_macros() {
++    let dot = parse_dot(&run(
++        "macro_rules! wrap { ($e:expr) => { $e } }\nfn helper() {}\nfn user() { wrap!(helper()); }\n",
++        &base("dot"),
++    ));
++    assert!(
++        edge_tag(&dot, "fn crate::user", "fn crate::helper").starts_with("call"),
++        "a call reached only through a macro is found and classified: {:?}",
++        dot.edges
++    );
++}
++
++/// An item produced by a macro invocation is a node like any other, and its own
++/// references become edges. `mk!()` expands to `fn generated() { helper(); }`, so
++/// `generated` is a node and depends on `helper`. A solver that collects items
++/// from the written syntax rather than from name resolution would miss it.
++#[test]
++fn macro_generated_item_is_a_node() {
++    let dot = parse_dot(&run(
++        "macro_rules! mk { () => { pub fn generated() { helper(); } } }\nfn helper() {}\nmk!();\n",
++        &base("dot"),
++    ));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::generated"), "macro-generated item is a node: {labels:?}");
++    assert!(
++        edge_tag(&dot, "fn crate::generated", "fn crate::helper").starts_with("call"),
++        "the generated item's own references are edges: {:?}",
++        dot.edges
++    );
++}
++
++/// A focus depth grows the focus outward along dependency edges: from the seed
++/// `a` in the chain a -> b -> c -> d, depth 0 keeps only `a`, and each further
++/// step pulls in one more item.
++#[test]
++fn focus_depth_grows_the_neighborhood() {
++    let src = "fn a() { b(); }\nfn b() { c(); }\nfn c() { d(); }\nfn d() {}\n";
++    let names = |depth: u32| -> BTreeSet<String> {
++        parse_dot(&run(src, &cfg_depth("dot", "dependencies", "crate::a", depth))).label_set()
++    };
++    assert_eq!(names(0), BTreeSet::from(["fn crate::a".to_owned()]), "depth 0 is the seed only");
++    assert_eq!(
++        names(1),
++        BTreeSet::from(["fn crate::a".to_owned(), "fn crate::b".to_owned()]),
++        "depth 1 adds the direct dependency"
++    );
++    assert_eq!(
++        names(2),
++        BTreeSet::from([
++            "fn crate::a".to_owned(),
++            "fn crate::b".to_owned(),
++            "fn crate::c".to_owned(),
++        ]),
++        "depth 2 reaches two hops"
++    );
++    assert_eq!(names(3).len(), 4, "depth 3 reaches the whole chain");
++}
++
++/// The focus depth follows the chosen direction. Seeded at `b` in `a -> b`,
++/// growing by one edge reaches nothing more under `dependencies` (b uses
++/// nothing) but reaches `a` under `dependents` (a uses b).
++#[test]
++fn focus_depth_follows_direction() {
++    let src = "fn a() { b(); }\nfn b() {}\n";
++
++    let deps = parse_dot(&run(src, &cfg_depth("dot", "dependencies", "crate::b", 1)));
++    assert_eq!(
++        deps.label_set(),
++        BTreeSet::from(["fn crate::b".to_owned()]),
++        "b depends on nothing, so depth adds nothing"
++    );
++
++    let dependents = parse_dot(&run(src, &cfg_depth("dot", "dependents", "crate::b", 1)));
++    assert_eq!(
++        dependents.label_set(),
++        BTreeSet::from(["fn crate::a".to_owned(), "fn crate::b".to_owned()]),
++        "a uses b, so it is one dependents-edge from b"
++    );
++}
++
++/// With external items included, references into a dependency crate become edges
++/// to leaf nodes labeled by their crate-qualified path; by default the graph
++/// stays inside the analyzed crate. External nodes are leaves: their own
++/// dependencies are not drawn.
++#[test]
++fn external_references_are_optional_leaf_nodes() {
++    let src = r#"
++//- /lib.rs crate:main deps:helper
++pub fn build() -> helper::Widget { helper::make() }
++//- /helper.rs crate:helper
++pub struct Widget;
++pub fn make() -> Widget { Widget }
++"#;
++
++    // Default: dependency-crate items are excluded.
++    let inside = parse_dot(&run(src, &base("dot")));
++    assert_eq!(
++        inside.label_set(),
++        BTreeSet::from(["fn crate::build".to_owned()]),
++        "without the flag the graph stays in the analyzed crate: {:?}",
++        inside.label_set()
++    );
++
++    // Included: helper's items appear as external leaf nodes, crate-qualified.
++    let outside = parse_dot(&run(src, &cfg_external("dot")));
++    let labels = outside.label_set();
++    assert!(labels.contains("fn helper::make"), "external fn node: {labels:?}");
++    assert!(labels.contains("struct helper::Widget"), "external struct node: {labels:?}");
++    assert!(
++        edge_tag(&outside, "fn crate::build", "fn helper::make").starts_with("call"),
++        "call into a dependency: {:?}",
++        outside.edges
++    );
++    assert!(
++        edge_tag(&outside, "fn crate::build", "struct helper::Widget").starts_with("type"),
++        "type use from a dependency: {:?}",
++        outside.edges
++    );
++    // helper::make also uses Widget, but external items are leaves, so that edge
++    // is not drawn.
++    assert!(
++        outside.edge("fn helper::make", "struct helper::Widget").is_none(),
++        "external items are not walked for their own dependencies: {:?}",
++        outside.edges
++    );
++
++    // The external leaf nodes carry into mermaid and json under the same ids.
++    let make_id = outside.id_of("fn helper::make");
++    let widget_id = outside.id_of("struct helper::Widget");
++    for format in ["mermaid", "json"] {
++        let out = run(src, &cfg_external(format));
++        assert!(out.contains(&make_id), "{format} carries external node id {make_id}: {out}");
++        assert!(out.contains(&widget_id), "{format} carries external node id {widget_id}: {out}");
++    }
++}
++
++/// A trait's own declared items are nodes, anchored at the trait (`crate::Tr::go`),
++/// distinct from any impl. A method call through a generic receiver *or* a trait
++/// object resolves to the trait method, so both draw a call edge to that
++/// trait-method node -- a solver that only collects impl items, or that
++/// misresolves the dispatch, would miss it.
++#[test]
++fn trait_method_is_a_node_and_dispatch_target() {
++    let dot = parse_dot(&run(
++        "trait Tr { fn go(&self); }\n\
++         fn via_generic<T: Tr>(x: T) { x.go(); }\n\
++         fn via_object(x: &dyn Tr) { x.go(); }\n",
++        &base("dot"),
++    ));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::Tr::go"), "trait method is a node: {labels:?}");
++    assert!(
++        edge_tag(&dot, "fn crate::via_generic", "fn crate::Tr::go").starts_with("call"),
++        "generic dispatch resolves to the trait method: {:?}",
++        dot.edges
++    );
++    assert!(
++        edge_tag(&dot, "fn crate::via_object", "fn crate::Tr::go").starts_with("call"),
++        "trait-object dispatch resolves to the trait method: {:?}",
++        dot.edges
++    );
++}
++
++/// The cursor query focuses on the item enclosing the position. Graphing from
++/// inside `mid` (whose body calls `leaf`) with focus depth 1 yields `mid` and
++/// its direct neighbor `leaf`, but not the unrelated `other`.
++#[test]
++fn cursor_query_focuses_on_the_item_at_the_position() {
++    let src = "fn mid() { lea$0f(); }\nfn leaf() {}\nfn other() {}\n";
++    let cfg = ItemGraphConfig::new("dot", "dependencies", true, false, false, false, None, Some(1));
++    let dot = parse_dot(&run_at(src, &cfg));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::mid"), "the item at the cursor is the focus: {labels:?}");
++    assert!(labels.contains("fn crate::leaf"), "its depth-1 neighbor is included: {labels:?}");
++    assert!(!labels.contains("fn crate::other"), "an unrelated item is excluded: {labels:?}");
++}
++
++
++/// The reachability view keeps only items reachable from the crate's public API.
++/// `api` is the only public root: a `pub(crate)` item and a `pub` item inside a
++/// private module are NOT public API. `helper` is kept because `api` uses it,
++/// while `orphan`, `crate_only`, and `hidden::buried` are pruned. A solver that
++/// treats any `pub` item as public (ignoring the enclosing module) would keep
++/// `hidden::buried`.
++#[test]
++fn reachable_view_keeps_only_public_reachable_items() {
++    let src = "pub fn api() { helper(); }\n\
++               fn helper() {}\n\
++               fn orphan() {}\n\
++               pub(crate) fn crate_only() {}\n\
++               mod hidden { pub fn buried() {} }\n";
++    let dot = parse_dot(&run_reachable(src, &base("dot")));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::api"), "public root kept: {labels:?}");
++    assert!(labels.contains("fn crate::helper"), "item used by the public API kept: {labels:?}");
++    assert!(!labels.contains("fn crate::orphan"), "unreachable private item pruned: {labels:?}");
++    assert!(
++        !labels.contains("fn crate::crate_only"),
++        "pub(crate) is not part of the public API: {labels:?}"
++    );
++    assert!(
++        !labels.iter().any(|l| l.contains("buried")),
++        "a pub item in a private module is not public API: {labels:?}"
++    );
++}
++
++
++/// A trait declares associated consts and type aliases, not just methods; those
++/// become nodes too, anchored at the trait's canonical path.
++#[test]
++fn trait_associated_const_and_type_are_nodes() {
++    let dot = parse_dot(&run("trait Tr { const C: u32; type A; fn m(&self); }\n", &base("dot")));
++    let labels = dot.label_set();
++    assert!(labels.contains("const crate::Tr::C"), "trait assoc const node: {labels:?}");
++    assert!(labels.contains("type crate::Tr::A"), "trait assoc type node: {labels:?}");
++    assert!(labels.contains("fn crate::Tr::m"), "trait method node: {labels:?}");
++}
++
++/// The reachability traversal honors direction. `pub api` uses private `helper`.
++/// Under `dependencies`, the reachable-from-public set grows to `helper`; under
++/// `dependents` (edges transposed) it stays at `api`, which nothing uses.
++#[test]
++fn reachable_view_follows_direction() {
++    let src = "pub fn api() { helper(); }\nfn helper() {}\n";
++    let deps = parse_dot(&run_reachable(src, &cfg("dot", "dependencies", true, true, false, None)));
++    assert!(
++        deps.label_set().contains("fn crate::helper"),
++        "dependencies reaches the used item: {:?}",
++        deps.label_set()
++    );
++    let dependents = parse_dot(&run_reachable(src, &cfg("dot", "dependents", true, true, false, None)));
++    assert_eq!(
++        dependents.label_set(),
++        BTreeSet::from(["fn crate::api".to_owned()]),
++        "dependents from api reaches only itself: {:?}",
++        dependents.label_set()
++    );
++}
++
++/// Topological order survives a cycle that absorbs all source nodes: for the
++/// cycle alpha<->zulu plus the acyclic edge zulu->beta (beta a pure sink), the
++/// clearly-orderable edge zulu->beta is still honored (zulu before beta), even
++/// though a Kahn sort that dumps the leftover cycle alphabetically would emit
++/// beta before zulu.
++#[test]
++fn topological_order_holds_for_acyclic_edges_past_a_cycle() {
++    let dot = parse_dot(&run(
++        "fn alpha() { zulu(); }\nfn zulu() { alpha(); beta(); }\nfn beta() {}\n",
++        &cfg("dot", "dependencies", true, false, false, None),
++    ));
++    let pos = |label: &str| {
++        dot.order.iter().position(|l| l == label).unwrap_or_else(|| panic!("no {label} in {:?}", dot.order))
++    };
++    assert!(pos("fn crate::zulu") < pos("fn crate::beta"), "zulu before beta: {:?}", dot.order);
++}
++
++/// The associated items of an impl block are nodes even when the self type is
++/// not an ADT (here `u32`); a solver that only handles ADT self types would drop
++/// the method entirely.
++#[test]
++fn non_adt_impl_associated_item_is_a_node() {
++    let dot = parse_dot(&run(
++        "trait Local { fn run(&self); }\nimpl Local for u32 { fn run(&self) {} }\n",
++        &base("dot"),
++    ));
++    assert!(
++        dot.label_set().iter().any(|l| l.starts_with("fn ") && l.ends_with("::run") && l.contains("u32")),
++        "impl-on-u32 method is a node: {:?}",
++        dot.label_set()
++    );
++}
++
++/// Test-only detection is structural: an ordinary function whose body, string
++/// literals, or comments merely mention `#[test]`/`cfg(test)` is NOT test-only
++/// and stays in the graph when test items are excluded.
++#[test]
++fn item_mentioning_test_in_body_is_not_test_only() {
++    let dot = parse_dot(&run(
++        "fn ordinary() { let _ = \"cfg(test) and #[test] are ordinary text\"; }\n",
++        &cfg("dot", "dependencies", false, true, false, None),
++    ));
++    assert!(
++        dot.label_set().contains("fn crate::ordinary"),
++        "ordinary fn kept despite test tokens in its body: {:?}",
++        dot.label_set()
++    );
++}
++
++/// A `#[cfg(any(test, unix))]` item is active outside tests (on unix), so it is
++/// NOT test-only and stays when test items are excluded -- a substring check for
++/// `test` in the cfg would wrongly drop it.
++#[test]
++fn cfg_any_test_or_active_item_is_not_test_only() {
++    let dot = parse_dot(&run(
++        "//- /lib.rs crate:main cfg:unix\n#[cfg(any(test, unix))] fn active() {}\n",
++        &cfg("dot", "dependencies", false, true, false, None),
++    ));
++    assert!(
++        dot.label_set().contains("fn crate::active"),
++        "cfg(any(test,unix)) item kept when tests excluded: {:?}",
++        dot.label_set()
++    );
++}
++
++/// A focus path that matches no item keeps nothing at or below it, so the graph
++/// is empty -- a direct consequence of "focus keeps items at or below its path".
++#[test]
++fn focus_matching_no_item_is_empty() {
++    let dot = parse_dot(&run(
++        "fn a() { b(); }\nfn b() {}\n",
++        &cfg("dot", "dependencies", true, true, false, Some("crate::nonexistent")),
++    ));
++    assert!(dot.labels.is_empty(), "no items match the focus: {:?}", dot.labels);
++    assert!(dot.edges.is_empty(), "no edges: {:?}", dot.edges);
++}
++
++
++/// A pub method on a private type, written in a pub module, is public API by the
++/// spec's definition (the item is pub with every enclosing module pub to the
++/// crate root), so it appears in the reachable view. A solver that also gates on
++/// the self type's visibility would wrongly drop it.
++#[test]
++fn reachable_view_keeps_pub_method_on_private_type() {
++    let dot = parse_dot(&run_reachable(
++        "mod private { pub struct S; }\n\
++         pub mod public { use crate::private::S; impl S { pub fn method(&self) {} } }\n",
++        &base("dot"),
++    ));
++    assert!(
++        dot.label_set().iter().any(|l| l.starts_with("fn ") && l.ends_with("::method")),
++        "a pub method with a pub module chain is public API: {:?}",
++        dot.label_set()
++    );
++}
++
++/// The cursor view focuses on the enclosing item even when it is an associated
++/// item: a cursor inside an impl method focuses on that method, so depth 1 keeps
++/// the method and what it calls but not unrelated items.
++#[test]
++fn cursor_query_focuses_on_an_enclosing_impl_method() {
++    let cfg = ItemGraphConfig::new("dot", "dependencies", true, false, false, false, None, Some(1));
++    let dot = parse_dot(&run_at(
++        "struct S;\nimpl S { fn method(&self) { hel$0per(); } }\nfn helper() {}\nfn other() {}\n",
++        &cfg,
++    ));
++    let labels = dot.label_set();
++    assert!(labels.iter().any(|l| l.ends_with("::method")), "focus is the impl method: {labels:?}");
++    assert!(labels.contains("fn crate::helper"), "its callee is included: {labels:?}");
++    assert!(!labels.contains("fn crate::other"), "an unrelated item is excluded: {labels:?}");
++}
++
++/// The reachable view surfaces external leaf nodes reached from the public API
++/// (with dependency-crate items included) but still never follows them further.
++#[test]
++fn reachable_view_surfaces_external_leaves() {
++    let src = r#"
++//- /lib.rs crate:main deps:helper
++pub fn build() -> helper::Widget { helper::make() }
++//- /helper.rs crate:helper
++pub struct Widget;
++pub fn make() -> Widget { Widget }
++"#;
++    let dot = parse_dot(&run_reachable(src, &cfg_external("dot")));
++    let labels = dot.label_set();
++    assert!(labels.contains("fn crate::build"), "public root: {labels:?}");
++    assert!(labels.contains("fn helper::make"), "external leaf reached from the public API: {labels:?}");
++    assert!(labels.contains("struct helper::Widget"), "external leaf reached from the public API: {labels:?}");
++    assert!(
++        dot.edge("fn helper::make", "struct helper::Widget").is_none(),
++        "external items are not followed further: {:?}",
++        dot.edges
++    );
++}
+diff --git a/crates/ide/tests/item_graph_smoke_818851.rs b/crates/ide/tests/item_graph_smoke_818851.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/ide/tests/item_graph_smoke_818851.rs
+@@ -0,0 +1,37 @@
++//! Always-green smoke tests for the item-graph feature area.
++//!
++//! These use only long-standing public API so they compile and pass on a clean
++//! checkout (they are the `base`-mode target); they guarantee the analysis
++//! harness itself works before the behavioral tests exercise the new feature.
++
++use ide::{Analysis, AnalysisHost};
++use test_fixture::ChangeFixture;
++
++fn analyze(text: &str) -> (Analysis, ide::FileId) {
++    let mut host = AnalysisHost::default();
++    let fixture = ChangeFixture::parse(text);
++    host.apply_change(fixture.change);
++    let file_id = fixture.files[0].file_id();
++    (host.analysis(), file_id)
++}
++
++#[test]
++fn single_file_analysis_is_constructible() {
++    let (analysis, file_id) = analyze("fn main() {}\n");
++    let text = analysis.file_text(file_id).unwrap();
++    assert!(text.contains("fn main"));
++}
++
++#[test]
++fn crate_graph_renders_dot() {
++    let (analysis, _) = analyze("struct S; fn f(_: S) {}\n");
++    let dot = analysis.view_crate_graph(false).unwrap();
++    assert!(dot.contains("digraph"));
++}
++
++#[test]
++fn highlight_produces_html() {
++    let (analysis, file_id) = analyze("fn a() {}\nstruct B {}\n");
++    let html = analysis.highlight_as_html(file_id, false).unwrap();
++    assert!(html.contains("struct"));
++}
+diff --git a/crates/ide/tests/nextest-item-graph-818851.toml b/crates/ide/tests/nextest-item-graph-818851.toml
+new file mode 100644
+--- /dev/null
++++ b/crates/ide/tests/nextest-item-graph-818851.toml
+@@ -0,0 +1,9 @@
++# Standalone nextest config for the item-graph problem's test runner.
++# Selected with `--config-file`, it defines a profile that writes a JUnit
++# report so the verifier can consume machine-readable results.
++[profile.default]
++slow-timeout = { period = "60s", terminate-after = 5 }
++
++[profile.item-graph]
++[profile.item-graph.junit]
++path = "junit.xml"
+diff --git a/test.sh b/test.sh
+new file mode 100755
+--- /dev/null
++++ b/test.sh
+@@ -0,0 +1,216 @@
++#!/usr/bin/env bash
++# Test runner for the item dependency graph problem.
++#
++# Usage:
++#   test.sh base|new
++#   test.sh --output_path <file> base|new
++#
++# `base` runs the always-green smoke tests (they pass on the clean checkout).
++# `new` runs the behavioral tests for the new view_item_graph feature, which
++# only compile once the feature exists.
++#
++# cargo-nextest is preferred because it writes a JUnit report directly, one
++# testcase per test. When it is not installed the runner falls back to
++# `cargo test`, parsing libtest's per-test result lines so the report still holds
++# one named testcase per test (passes clean, a genuine assertion failure as
++# <failure>). The real cargo/compiler output is preserved in the report either
++# way. When the test binary fails to build, both paths report every one of the
++# mode's tests as an <error> (named exactly as cargo-nextest would) -- a build
++# failure means the tests never ran, so it is an error, not a failure, and never
++# a skipped case -- with the compiler diagnostics in a suite-level <system-out>,
++# so the report holds the actual graded tests. Set ITEM_GRAPH_NO_NEXTEST=1 to
++# force the fallback.
++set -u
++
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++cd "$SCRIPT_DIR" || exit 2
++
++OUTPUT_PATH=""
++MODE=""
++while [ "$#" -gt 0 ]; do
++  case "$1" in
++    --output_path) OUTPUT_PATH="$2"; shift 2 ;;
++    --output_path=*) OUTPUT_PATH="${1#*=}"; shift ;;
++    base|new) MODE="$1"; shift ;;
++    *) echo "unknown arg: $1" >&2; exit 2 ;;
++  esac
++done
++[ -z "$MODE" ] && { echo "usage: $0 [--output_path <file>] base|new" >&2; exit 2; }
++[ -z "$OUTPUT_PATH" ] && OUTPUT_PATH="$SCRIPT_DIR/item-graph-report.xml"
++
++# Emit a log file's contents inside a CDATA section, splitting any embedded
++# `]]>` so the diagnostics can be dropped into JUnit verbatim (no lossy escaping
++# of the compiler output).
++emit_cdata() {
++  if [ -f "$1" ]; then
++    sed 's/]]>/]]]]><![CDATA[>/g' "$1"
++  fi
++}
++
++# This file's own top-level `#[test]` functions. Fixture attributes are indented,
++# so anchoring on a column-0 `#[test]` keeps them out.
++extract_test_names() {
++  grep -A1 -E '^#\[test\]$' "$1" 2>/dev/null | grep -E '^fn ' | sed -E 's/^fn ([A-Za-z0-9_]+).*/\1/'
++}
++
++# Write a JUnit report that records every one of the mode's own tests as an
++# <error> -- used when the test binary fails to build. A build failure is a
++# run-level error (the tests never executed), so each case is an <error>, not a
++# <failure>, and the run is never reported as skipped. Emitting the real,
++# individually-named testcases (matching how cargo-nextest names them, `name` +
++# `classname`) means the report holds the actual graded tests rather than a
++# placeholder the harness cannot map to a regression/new test. The compiler
++# output is kept once as suite-level <system-out>.
++write_build_failures() {
++  local message="$1" log="${2:-}" testfile classname names count
++  if [ "$MODE" = "base" ]; then
++    testfile="crates/ide/tests/item_graph_smoke_818851.rs"
++    classname="ide::item_graph_smoke_818851"
++  else
++    testfile="crates/ide/tests/item_graph_818851.rs"
++    classname="ide::item_graph_818851"
++  fi
++  names="$(extract_test_names "$testfile")"
++  count="$(printf '%s\n' "$names" | grep -c .)"
++  # `count` is always >= 1: this file and the test files ship in the same patch,
++  # so the test file is present whenever this runner is. A build failure is thus
++  # always recorded as named <error> cases below -- never as a skipped run.
++  mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++  {
++    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
++    printf '<testsuites name="item-graph" tests="%s" failures="0" errors="%s">\n' "$count" "$count"
++    printf '  <testsuite name="item-graph" tests="%s" failures="0" errors="%s">\n' "$count" "$count"
++    printf '%s\n' "$names" | while IFS= read -r name; do
++      [ -z "$name" ] && continue
++      printf '    <testcase name="%s" classname="%s"><error message="%s"/></testcase>\n' "$name" "$classname" "$message"
++    done
++    printf '    <system-out><![CDATA[\n'
++    emit_cdata "$log"
++    printf '\n]]></system-out>\n'
++    printf '%s\n' '  </testsuite>'
++    printf '%s\n' '</testsuites>'
++  } > "$OUTPUT_PATH"
++}
++
++# Locate a cargo binary, probing the usual global locations.
++CARGO=""
++for cand in cargo /usr/local/cargo/bin/cargo "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" "$HOME/.cargo/bin/cargo"; do
++  if command -v "$cand" >/dev/null 2>&1; then CARGO="$cand"; break; fi
++done
++if [ -z "$CARGO" ]; then
++  echo "cargo toolchain not found" >&2
++  write_build_failures "cargo toolchain not found"
++  exit 127
++fi
++
++CONFIG_FILE="crates/ide/tests/nextest-item-graph-818851.toml"
++TARGET_DIR="${CARGO_TARGET_DIR:-target}"
++REPORT="$TARGET_DIR/nextest/item-graph/junit.xml"
++LOG="$(mktemp 2>/dev/null || echo "${TMPDIR:-/tmp}/item-graph-run.$$")"
++
++# Scrub any stale report at both the nextest location and the destination.
++rm -f "$REPORT" "$OUTPUT_PATH" 2>/dev/null
++cleanup() { rm -f "$LOG" 2>/dev/null; }
++trap cleanup EXIT
++
++# ---- Fallback: run the target with `cargo test` and synthesize per-test JUnit --
++# `cargo test` does not write JUnit, but its console output names each test and
++# its result (`test NAME ... ok|FAILED|ignored`). Those lines are parsed so the
++# report holds the real, individually-named graded tests: a pass becomes a clean
++# testcase, a genuine test failure a <failure>, each carrying the full captured
++# cargo/compiler output once as suite-level <system-out> so no diagnostics are
++# lost. When the binary does not compile there are no such lines, so every one of
++# the mode's tests is reported as a named <error> (write_build_failures) -- a
++# build failure is never recorded as a skipped or unnamed placeholder.
++run_with_cargo_test() {
++  local target classname clog status results total fail
++  if [ "$MODE" = "base" ]; then
++    target="item_graph_smoke_818851"; classname="ide::item_graph_smoke_818851"
++  else
++    target="item_graph_818851"; classname="ide::item_graph_818851"
++  fi
++
++  clog="${LOG}.cargo"
++  "$CARGO" test -p ide --test "$target" -- --test-threads=1 2>&1 | tee "$clog"
++  status=${PIPESTATUS[0]}
++
++  # Per-test result lines emitted by libtest, e.g. `test my_case ... ok`.
++  results="$(grep -E '^test [A-Za-z0-9_:]+ \.\.\. (ok|FAILED|ignored)$' "$clog" 2>/dev/null)"
++  total="$(printf '%s\n' "$results" | grep -c .)"
++
++  if [ "${total:-0}" -eq 0 ]; then
++    # No per-test lines: the binary never ran (a compile failure). Fail every one
++    # of the mode's tests by name, with the diagnostics preserved.
++    write_build_failures "test binary failed to build or produced no test results" "$clog"
++    rm -f "$clog" 2>/dev/null
++    return 1
++  fi
++
++  fail="$(printf '%s\n' "$results" | grep -c 'FAILED$')"
++  mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++  {
++    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
++    printf '<testsuites name="item-graph" tests="%s" failures="%s" errors="0">\n' "$total" "${fail:-0}"
++    printf '  <testsuite name="item-graph" tests="%s" failures="%s" errors="0">\n' "$total" "${fail:-0}"
++    printf '%s\n' "$results" | while IFS= read -r line; do
++      [ -z "$line" ] && continue
++      name="${line#test }"; name="${name%% ...*}"
++      outcome="${line##*... }"
++      case "$outcome" in
++        FAILED)  printf '    <testcase name="%s" classname="%s"><failure message="test failed; see system-out"/></testcase>\n' "$name" "$classname" ;;
++        ignored) printf '    <testcase name="%s" classname="%s"><skipped message="ignored"/></testcase>\n' "$name" "$classname" ;;
++        *)       printf '    <testcase name="%s" classname="%s"/>\n' "$name" "$classname" ;;
++      esac
++    done
++    printf '    <system-out><![CDATA[\n'
++    emit_cdata "$clog"
++    printf '\n]]></system-out>\n'
++    printf '%s\n' '  </testsuite>'
++    printf '%s\n' '</testsuites>'
++  } > "$OUTPUT_PATH"
++
++  rm -f "$clog" 2>/dev/null
++  [ "$status" -eq 0 ]
++}
++
++# ---- Prefer cargo-nextest (writes JUnit directly), else fall back ----
++HAVE_NEXTEST=0
++if [ "${ITEM_GRAPH_NO_NEXTEST:-0}" != 1 ] && "$CARGO" nextest --version >/dev/null 2>&1; then
++  HAVE_NEXTEST=1
++fi
++
++if [ "$HAVE_NEXTEST" -ne 1 ]; then
++  echo "cargo-nextest not found; falling back to cargo test" >&2
++  run_with_cargo_test
++  exit $?
++fi
++
++if [ "$MODE" = "base" ]; then
++  # Feature-scoped smoke tests only.
++  "$CARGO" nextest run \
++    --config-file "$CONFIG_FILE" \
++    --profile item-graph \
++    -p ide --test item_graph_smoke_818851 2>&1 | tee "$LOG"
++  status=${PIPESTATUS[0]}
++else
++  # Patch-added behavioral tests for the item dependency graph feature.
++  "$CARGO" nextest run \
++    --config-file "$CONFIG_FILE" \
++    --profile item-graph \
++    -p ide --test item_graph_818851 2>&1 | tee "$LOG"
++  status=${PIPESTATUS[0]}
++fi
++
++if [ -f "$REPORT" ]; then
++  mkdir -p "$(dirname "$OUTPUT_PATH")" 2>/dev/null
++  cp "$REPORT" "$OUTPUT_PATH"
++  exit "$status"
++fi
++
++# No report means the run never produced testcases -- typically the test binary
++# failed to compile. Fail every one of the mode's tests, with the captured output.
++write_build_failures "test binary failed to build or produced no report" "$LOG"
++if [ "$status" -eq 0 ]; then
++  exit 1
++fi
++exit "$status"
